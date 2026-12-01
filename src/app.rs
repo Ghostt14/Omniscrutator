@@ -1,19 +1,49 @@
 // The UI itself. Two views: the search popup (default) and a settings panel.
-//
-// This pass:
-// - Borderless + transparent window with translucent ("glass") panel fills;
-//   a thin top strip is the drag handle since there's no OS title bar.
-// - Web search hands off to the OS default browser via `winplat`, which
-//   uses its own default search engine -- no hardcoded search-engine URL.
-// - The old fixed 5-tab priority list is now a free-form, drag-reorderable,
-//   add/removable list in Settings (`settings::PriorityKind`).
 
 use crate::everything::{EverythingBackend, MockBackend, SearchResult};
 use crate::mathexpr;
 use crate::settings::{addable_presets, PriorityKind, Settings};
 use crate::winplat;
 use eframe::egui;
-use egui::{Color32, Id};
+use egui::{Color32, Id, Rounding, Stroke};
+
+// --- A small design system, so colors/spacing are consistent everywhere
+// instead of each widget inventing its own numbers. ---
+const ACCENT: Color32 = Color32::from_rgb(122, 162, 247); // soft indigo-blue
+const ACCENT_DIM: Color32 = Color32::from_rgba_premultiplied(40, 55, 80, 160);
+const CARD_ROUNDING: f32 = 10.0;
+const ROW_GAP: f32 = 6.0;
+const PAGE_PAD: f32 = 14.0;
+
+fn badge(name: &str, is_dir: bool) -> (&'static str, Color32) {
+    if is_dir {
+        return ("DIR", Color32::from_rgb(224, 175, 104)); // warm amber for folders
+    }
+    let lower = name.to_lowercase();
+    let ends = |exts: &[&str]| exts.iter().any(|e| lower.ends_with(&format!(".{e}")));
+    if ends(&["exe", "bat", "cmd", "lnk"]) {
+        ("EXE", Color32::from_rgb(122, 162, 247))
+    } else if ends(&["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"]) {
+        ("IMG", Color32::from_rgb(158, 206, 106))
+    } else if ends(&["mp4", "mkv", "avi", "mov", "webm", "wmv"]) {
+        ("VID", Color32::from_rgb(192, 122, 220))
+    } else if ends(&["pdf", "docx", "doc", "xlsx", "pptx", "txt", "md"]) {
+        ("DOC", Color32::from_rgb(224, 124, 124))
+    } else {
+        ("FILE", Color32::from_rgb(140, 140, 150))
+    }
+}
+
+fn badge_ui(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::none()
+        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120)))
+        .rounding(5.0)
+        .inner_margin(egui::Margin::symmetric(5.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).color(color).small().strong());
+        });
+}
 
 /// One row in the results list.
 enum Row {
@@ -101,18 +131,13 @@ impl OmniscrutatorApp {
         }
 
         // 3. Normal file search, always unfiltered ("All"), then re-ordered
-        // by the user's priority list: everything matching row 0's category
-        // first, then row 1's (excluding anything row 0 already claimed),
-        // and so on, with "Exact text match" and "Math" skipped here since
-        // they're resolved earlier/specially.
+        // by the user's priority list.
         let mut files = self.backend.search(trimmed, self.settings.max_results);
         let text_lower = trimmed.to_lowercase();
         let order = &self.settings.priority_order;
         files.sort_by_key(|r| {
             let name_lower = r.name.to_lowercase();
             if !text_lower.is_empty() && name_lower == text_lower {
-                // "Exact text match" always wins among file rows, wherever
-                // it sits in the list (same reasoning as Math above).
                 return 0usize;
             }
             order
@@ -176,9 +201,6 @@ impl OmniscrutatorApp {
 
 impl eframe::App for OmniscrutatorApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Fully transparent clear so the OS compositor shows through around
-        // (and, on Windows 11, blurred-through by Acrylic) whatever egui
-        // itself doesn't paint over with its own translucent panel fills.
         [0.0, 0.0, 0.0, 0.0]
     }
 
@@ -201,31 +223,32 @@ impl eframe::App for OmniscrutatorApp {
             self.move_selection(-1);
         }
         if right_click {
-            // Interim stand-in for "right-click the tray icon" -- there's no
-            // tray icon yet (Win32-specific, future work), so right-clicking
-            // anywhere in the window opens Settings for now.
             self.show_settings = true;
         }
 
-        // Thin draggable strip along the top, since there's no OS title bar
-        // (decorations are off for the borderless glass look). Also doubles
-        // as the only way to close the window now besides Esc, via an "x".
+        // Thin draggable strip along the top with a subtle accent-tinted
+        // underline, since there's no OS title bar.
         egui::TopBottomPanel::top("drag_strip")
-            .exact_height(22.0)
+            .exact_height(24.0)
             .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Omniscrutator").small().color(ACCENT));
                     let drag_area = ui.allocate_response(
-                        egui::vec2(ui.available_width() - 24.0, 22.0),
+                        egui::vec2(ui.available_width() - 28.0, 24.0),
                         egui::Sense::drag(),
                     );
                     if drag_area.drag_started() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
-                    if ui.add(egui::Button::new("x").frame(false)).clicked() {
+                    if ui.add(egui::Button::new(egui::RichText::new("x").color(Color32::from_rgb(200, 90, 90))).frame(false)).clicked() {
                         std::process::exit(0);
                     }
                 });
+                ui.add_space(2.0);
+                let rect = ui.max_rect();
+                ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, ACCENT_DIM));
             });
 
         if self.show_settings {
@@ -233,101 +256,109 @@ impl eframe::App for OmniscrutatorApp {
             return;
         }
 
-        egui::TopBottomPanel::top("search_bar").show(ctx, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.add_space(4.0);
-                let resp = ui.add_sized(
-                    [ui.available_width() - 8.0, 34.0],
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("Search files, folders, apps... try \"4(5)-3\" or \"settings\"")
-                        .font(egui::TextStyle::Heading),
-                );
-                if resp.changed() {
-                    self.run_search();
-                }
-                resp.request_focus();
+        egui::TopBottomPanel::top("search_bar")
+            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(PAGE_PAD, 8.0)))
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(14, 14, 18, 235))
+                    .rounding(CARD_ROUNDING)
+                    .stroke(Stroke::new(1.0_f32, ACCENT_DIM))
+                    .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                    .show(ui, |ui| {
+                        let resp = ui.add_sized(
+                            [ui.available_width(), 36.0],
+                            egui::TextEdit::singleline(&mut self.query)
+                                .hint_text("Search files, folders, apps... try \"4(5)-3\" or \"settings\"")
+                                .font(egui::TextStyle::Heading)
+                                .frame(false),
+                        );
+                        if resp.changed() {
+                            self.run_search();
+                        }
+                        resp.request_focus();
+                    });
             });
-            ui.add_space(6.0);
-        });
 
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(PAGE_PAD, 4.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.weak(self.backend.status());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(msg) = &self.status_message {
+                            ui.colored_label(ACCENT, msg);
+                        } else {
+                            ui.weak("Up/Down move  Enter activate  Ctrl+Enter copy path  right-click settings");
+                        }
+                    });
+                });
                 ui.add_space(4.0);
-                ui.weak(self.backend.status());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(msg) = &self.status_message {
-                        ui.label(msg);
-                    } else {
-                        ui.weak("Up/Down move  Enter activate  Ctrl+Enter copy path  right-click settings");
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(PAGE_PAD, 4.0)))
+            .show(ctx, |ui| {
+                if self.is_web_search() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        let term = self.query.trim_start_matches(self.settings.web_search_prefix.as_str());
+                        ui.label(egui::RichText::new(format!("Press Enter to search the web for \"{}\"", term.trim())).size(16.0));
+                        ui.add_space(4.0);
+                        ui.colored_label(ACCENT, format!("Opens in {} \u{2014} its own default search engine", self.browser_label()));
+                    });
+                    return;
+                }
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for i in 0..self.results.len() {
+                        let selected = i == self.selected;
+                        ui.add_space(if i == 0 { 2.0 } else { ROW_GAP });
+
+                        let card = egui::Frame::none()
+                            .fill(if selected {
+                                Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 45)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                            })
+                            .stroke(if selected { Stroke::new(1.0_f32, ACCENT) } else { Stroke::NONE })
+                            .rounding(CARD_ROUNDING)
+                            .inner_margin(egui::Margin::symmetric(10.0, 8.0));
+
+                        card.show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match &self.results[i] {
+                                Row::Math(value) => {
+                                    ui.horizontal(|ui| {
+                                        badge_ui(ui, "=", ACCENT);
+                                        ui.label(egui::RichText::new(format!("{value}")).strong().size(24.0).color(ACCENT));
+                                        ui.weak("Enter to copy");
+                                    });
+                                }
+                                Row::Command(label) => {
+                                    ui.horizontal(|ui| {
+                                        badge_ui(ui, "CMD", Color32::from_rgb(192, 122, 220));
+                                        ui.label(egui::RichText::new(*label).strong());
+                                    });
+                                }
+                                Row::File(r) => {
+                                    let (text, color) = badge(&r.name, r.is_dir);
+                                    ui.horizontal(|ui| {
+                                        badge_ui(ui, text, color);
+                                        ui.vertical(|ui| {
+                                            ui.label(egui::RichText::new(&r.name).strong());
+                                            ui.label(egui::RichText::new(&r.full_path).weak().small());
+                                        });
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    if self.results.is_empty() {
+                        ui.add_space(30.0);
+                        ui.vertical_centered(|ui| ui.weak("No results"));
                     }
                 });
             });
-            ui.add_space(2.0);
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.is_web_search() {
-                ui.add_space(20.0);
-                ui.vertical_centered(|ui| {
-                    let term = self.query.trim_start_matches(self.settings.web_search_prefix.as_str());
-                    ui.label(format!("Press Enter to search the web for \"{}\"", term.trim()));
-                    ui.weak(format!("Opens in {} (your OS default browser), using its own default search engine", self.browser_label()));
-                });
-                return;
-            }
-
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for i in 0..self.results.len() {
-                    let selected = i == self.selected;
-                    let frame = egui::Frame::none()
-                        .fill(if selected {
-                            ui.visuals().selection.bg_fill
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .inner_margin(egui::Margin::symmetric(8.0, 6.0));
-                    frame.show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        match &self.results[i] {
-                            Row::Math(value) => {
-                                ui.horizontal(|ui| {
-                                    ui.label("[=]");
-                                    ui.label(
-                                        egui::RichText::new(format!("{value}"))
-                                            .strong()
-                                            .size(22.0),
-                                    );
-                                    ui.weak("Enter to copy");
-                                });
-                            }
-                            Row::Command(label) => {
-                                ui.horizontal(|ui| {
-                                    ui.label("[>]");
-                                    ui.label(egui::RichText::new(*label).strong());
-                                });
-                            }
-                            Row::File(r) => {
-                                // TODO: real icons once past the layout-skeleton phase;
-                                // egui's default font has no emoji glyphs.
-                                let icon = if r.is_dir { "[DIR]" } else { "[FILE]" };
-                                ui.horizontal(|ui| {
-                                    ui.label(icon);
-                                    ui.vertical(|ui| {
-                                        ui.label(egui::RichText::new(&r.name).strong());
-                                        ui.label(egui::RichText::new(&r.full_path).weak().small());
-                                    });
-                                });
-                            }
-                        }
-                    });
-                }
-                if self.results.is_empty() {
-                    ui.add_space(30.0);
-                    ui.vertical_centered(|ui| ui.weak("No results"));
-                }
-            });
-        });
 
         let (enter, ctrl_enter) = ctx.input(|i| {
             let enter = i.key_pressed(egui::Key::Enter);
@@ -352,47 +383,65 @@ impl eframe::App for OmniscrutatorApp {
 }
 
 impl OmniscrutatorApp {
+    fn section_heading(&self, ui: &mut egui::Ui, text: &str) {
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new(text).strong().color(ACCENT).size(15.0));
+        let rect = ui.max_rect();
+        ui.painter().hline(
+            egui::Rangef::new(rect.left(), rect.left() + 160.0),
+            ui.cursor().top() + 2.0,
+            Stroke::new(1.0_f32, ACCENT_DIM),
+        );
+        ui.add_space(8.0);
+    }
+
     fn settings_view(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Settings");
-            ui.add_space(10.0);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(PAGE_PAD, 4.0)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading(egui::RichText::new("Settings").color(ACCENT));
 
-            ui.label("What comes first? Drag to reorder, + to add, x to remove.");
-            ui.add_space(4.0);
-            self.priority_list_ui(ui);
-            ui.add_space(16.0);
+                    self.section_heading(ui, "Result priority");
+                    ui.weak("Drag to reorder, + to add, x to remove.");
+                    ui.add_space(6.0);
+                    self.priority_list_ui(ui);
 
-            ui.label("Summon hotkey");
-            ui.text_edit_singleline(&mut self.settings.hotkey);
-            ui.add_space(8.0);
+                    self.section_heading(ui, "Shortcuts");
+                    egui::Grid::new("shortcut_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label("Summon hotkey");
+                        ui.text_edit_singleline(&mut self.settings.hotkey);
+                        ui.end_row();
+                        ui.label("Copy-path hotkey");
+                        ui.text_edit_singleline(&mut self.settings.copy_path_hotkey);
+                        ui.end_row();
+                    });
 
-            ui.label("Copy-path hotkey");
-            ui.text_edit_singleline(&mut self.settings.copy_path_hotkey);
-            ui.add_space(8.0);
+                    self.section_heading(ui, "Search");
+                    ui.label("Max results shown");
+                    ui.add(egui::Slider::new(&mut self.settings.max_results, 10..=200));
+                    ui.add_space(8.0);
+                    ui.label("Web search prefix (type this to search the web instead)");
+                    ui.text_edit_singleline(&mut self.settings.web_search_prefix);
+                    ui.add_space(4.0);
+                    ui.colored_label(ACCENT, format!(
+                        "Opens in {} using its own default search engine \u{2014} not configurable here, Omniscrutator just hands the query to the OS.",
+                        self.browser_label()
+                    ));
 
-            ui.label("Max results shown");
-            ui.add(egui::Slider::new(&mut self.settings.max_results, 10..=200));
-            ui.add_space(8.0);
-
-            ui.label("Web search prefix (type this to search the web instead)");
-            ui.text_edit_singleline(&mut self.settings.web_search_prefix);
-            ui.weak(format!(
-                "Will open in {} using its own default search engine -- not configurable here, \
-                 Omniscrutator just hands the query to the OS.",
-                self.browser_label()
-            ));
-            ui.add_space(16.0);
-
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
-                    self.settings.save();
-                    self.status_message = Some("Settings saved".to_string());
-                }
-                if ui.button("Back").clicked() {
-                    self.show_settings = false;
-                }
+                    ui.add_space(20.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new("Save").fill(ACCENT)).clicked() {
+                            self.settings.save();
+                            self.status_message = Some("Settings saved".to_string());
+                        }
+                        if ui.button("Back").clicked() {
+                            self.show_settings = false;
+                        }
+                    });
+                    ui.add_space(20.0);
+                });
             });
-        });
     }
 
     fn priority_list_ui(&mut self, ui: &mut egui::Ui) {
@@ -402,27 +451,34 @@ impl OmniscrutatorApp {
 
         for idx in 0..self.settings.priority_order.len() {
             let kind = self.settings.priority_order[idx].clone();
+            ui.add_space(if idx == 0 { 0.0 } else { ROW_GAP });
 
             // IMPORTANT: only the small "::" grip below is wrapped in
-            // `dnd_drag_source`. An earlier version wrapped the *whole row*
-            // in it, which (verified by actually clicking it) silently eats
+            // `dnd_drag_source`. Wrapping the *whole row* silently eats
             // clicks meant for the "x"/">" buttons -- `dnd_drag_source`
             // layers its own full-rect drag-sense interaction on top of
-            // whatever you put inside it. Keeping the drag source to just
-            // the grip means the rest of the row's buttons stay clickable,
-            // and the row is still reordered as a whole (the grip carries
-            // `idx` as its payload).
+            // whatever's inside it (verified by testing, not assumed).
+            let (_, badge_color) = match &kind {
+                PriorityKind::Math => ("=", ACCENT),
+                PriorityKind::ExactMatch => ("Aa", Color32::from_rgb(158, 206, 106)),
+                PriorityKind::Extensions { .. } => ("EXT", Color32::from_rgb(122, 162, 247)),
+                PriorityKind::AnyFile => ("FILE", Color32::from_rgb(140, 140, 150)),
+                PriorityKind::Folders => ("DIR", Color32::from_rgb(224, 175, 104)),
+            };
+
             let row_response = egui::Frame::none()
-                .fill(ui.visuals().faint_bg_color)
-                .rounding(6.0)
-                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                .rounding(CARD_ROUNDING)
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let grip_id = Id::new("priority_grip").with(idx);
                         ui.dnd_drag_source(grip_id, idx, |ui| {
-                            ui.label("::");
+                            ui.label(egui::RichText::new("::").color(ACCENT));
                         });
+                        ui.add_space(4.0);
                         ui.label(egui::RichText::new(kind.label()).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("x").clicked() {
@@ -443,10 +499,8 @@ impl OmniscrutatorApp {
                 })
                 .response;
 
-            // Drop-target detection: is something being dragged over this
-            // row? `contains_pointer`/`dnd_*_payload` only need geometry,
-            // not a drag Sense, so the row's own passive frame response
-            // works fine for this.
+            let _ = badge_color; // reserved for a future colored dot per row; label text is enough for now
+
             if let (Some(pointer), Some(hovered_payload)) = (
                 ui.input(|i| i.pointer.hover_pos()),
                 row_response.dnd_hover_payload::<usize>(),
@@ -456,22 +510,21 @@ impl OmniscrutatorApp {
                 ui.painter().hline(
                     rect.x_range(),
                     if insert_at == idx { rect.top() } else { rect.bottom() },
-                    egui::Stroke::new(2.0_f32, ui.visuals().selection.bg_fill),
+                    Stroke::new(2.0_f32, ACCENT),
                 );
                 if let Some(dragged_idx) = row_response.dnd_release_payload::<usize>() {
                     drag_from = Some(*dragged_idx);
                     drag_to = Some(insert_at);
                 }
-                let _ = hovered_payload; // only used to confirm "something" is hovering
+                let _ = hovered_payload;
             }
 
-            // Per-row expandable extension editor.
             if let PriorityKind::Extensions { extensions, .. } = &kind {
                 if self.expanded_rows.contains(&idx) {
                     let mut buf = extensions.join(", ");
                     ui.horizontal(|ui| {
                         ui.add_space(20.0);
-                        ui.label("Extensions:");
+                        ui.weak("Extensions:");
                         if ui.text_edit_singleline(&mut buf).changed() {
                             if let PriorityKind::Extensions { extensions, .. } =
                                 &mut self.settings.priority_order[idx]
@@ -500,17 +553,18 @@ impl OmniscrutatorApp {
             self.expanded_rows.remove(&idx);
         }
 
-        ui.add_space(6.0);
-        if ui.button("+ Add category").clicked() {
+        ui.add_space(8.0);
+        if ui.add(egui::Button::new("+ Add category").rounding(Rounding::same(6.0))).clicked() {
             self.show_add_menu = !self.show_add_menu;
         }
         if self.show_add_menu {
+            ui.add_space(4.0);
             egui::Frame::none()
-                .fill(ui.visuals().faint_bg_color)
-                .rounding(6.0)
-                .inner_margin(egui::Margin::same(8.0))
+                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                .rounding(CARD_ROUNDING)
+                .inner_margin(egui::Margin::same(10.0))
                 .show(ui, |ui| {
-                    ui.label("Presets:");
+                    ui.weak("Presets");
                     ui.horizontal(|ui| {
                         for preset in addable_presets() {
                             if ui.button(preset.label()).clicked() {
@@ -519,15 +573,17 @@ impl OmniscrutatorApp {
                             }
                         }
                     });
-                    ui.add_space(6.0);
-                    ui.label("Custom:");
+                    ui.add_space(8.0);
+                    ui.weak("Custom");
                     ui.horizontal(|ui| {
                         ui.label("Name");
                         ui.text_edit_singleline(&mut self.custom_name);
-                        ui.label("Extensions (comma-separated)");
+                        ui.label("Extensions");
                         ui.text_edit_singleline(&mut self.custom_exts);
                     });
-                    if ui.button("Add custom category").clicked() && !self.custom_name.trim().is_empty() {
+                    if ui.add(egui::Button::new("Add custom category").fill(ACCENT_DIM)).clicked()
+                        && !self.custom_name.trim().is_empty()
+                    {
                         let extensions = self
                             .custom_exts
                             .split(',')
@@ -547,19 +603,24 @@ impl OmniscrutatorApp {
     }
 }
 
-/// Translucent dark "glass" visuals: semi-transparent panel/window fills so
-/// the OS compositor (and, on Windows 11, the Acrylic/Mica backdrop set up
-/// in `OmniscrutatorApp::new`) can show through. Not a true live blur by
-/// itself -- that part is Windows-only and best-effort -- but it gives the
-/// right look even where the OS-level blur isn't available.
+/// Translucent dark "glass" visuals with a soft indigo accent running
+/// through selection/focus states, so the whole app reads as one coherent
+/// palette rather than default-egui gray.
 fn glass_visuals() -> egui::Visuals {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgba_unmultiplied(24, 24, 28, 215);
-    visuals.window_fill = Color32::from_rgba_unmultiplied(24, 24, 28, 215);
+    visuals.panel_fill = Color32::from_rgba_unmultiplied(22, 22, 27, 210);
+    visuals.window_fill = Color32::from_rgba_unmultiplied(22, 22, 27, 210);
     visuals.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(40, 40, 46, 180);
     visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(50, 50, 58, 190);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(70, 70, 80, 210);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(50, 120, 180, 210);
+    visuals.widgets.inactive.rounding = Rounding::same(6.0);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(70, 85, 110, 210);
+    visuals.widgets.hovered.rounding = Rounding::same(6.0);
+    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 160);
+    visuals.widgets.active.rounding = Rounding::same(6.0);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 120);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     visuals.faint_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 12);
+    visuals.hyperlink_color = ACCENT;
+    visuals.window_rounding = Rounding::same(CARD_ROUNDING);
     visuals
 }
