@@ -1,100 +1,121 @@
 # Omniscrutator
 
 A Raycast-style front end for voidtools' Everything search tool. Still
-phase 1 of 3 (layout + interaction skeleton, running against a fake
-in-memory dataset) -- but now with a modern toolchain, CI, and the behavior
-changes below.
+phase 1 (layout + interaction skeleton, running against a fake in-memory
+dataset) -- but now cross-verified against a real Windows cross-compile
+target, not just "compiles on Linux and hoped for the best".
 
-## What changed in this pass
-- **Renamed** project/binary/window to `Omniscrutator`.
-- **No visible filter tabs.** Search is always unfiltered ("All"). What
-  category gets sorted to the *front* of results is now a Settings-only
-  preference (`ResultPriority`: General / Apps first / Folders first /
-  Documents first / Images first) -- a dropdown in the settings page, not a
-  toggle on the main screen.
-- **Settings access, no button:** type `settings` (exact match) and an
-  "Open Settings" row appears -- press Enter to open it. There's no gear
-  icon or keyboard shortcut on the main screen anymore.
-  "Right-click the tray icon" isn't possible yet because there's no tray
-  icon (that's Win32-specific, future work) -- as an interim stand-in,
-  right-clicking **anywhere in the window** also opens Settings. Swap this
-  for a real tray context menu once the app has a tray icon.
-- **Quick math:** type an arithmetic expression -- `4(5)-3`, `2^10`,
-  `(2+3)*4` -- and the evaluated result is shown as the very first row,
-  ahead of any file search or web-search prompt. Implicit multiplication
-  (`4(5)` = `4*5`) is supported. This is hand-rolled in `src/mathexpr.rs`
-  (no external crate) with unit tests -- run `cargo test`.
-- **Toolchain unpinned.** The first pass was pinned to old egui 0.19 /
-  `url`=2.4.1 because the sandbox that wrote it only had rustc 1.75 via
-  apt. This pass installed a current Rust (1.100, via conda-forge) and
-  bumped back to egui/eframe 0.29 -- verified compiling, testing, running,
-  and rendering correctly (screenshots were taken from a real run, not
-  mocked up).
+## This pass's changes (and how each was verified)
+
+**1. "Shows a cmd window, nothing appears" -- fixed, two ways:**
+- `#![windows_subsystem = "windows"]` in `main.rs` removes the console
+  window entirely (a plain `cargo build` on Windows defaults to a
+  console-subsystem binary, which is what you saw). **Verified**: the
+  cross-compiled `.exe` now reports as `PE32+ executable (GUI)`, not
+  console, via `file omniscrutator.exe`.
+- Switched the render backend from `glow` (OpenGL) to `wgpu` (DirectX on
+  Windows). OpenGL driver support varies a lot more across Windows
+  machines than DirectX 11/12 does -- this was the most likely cause of
+  "window never appears" (GL context creation failing silently). No way
+  to prove this fixes it on *your* machine from here, but it's the right
+  default for reliability.
+- Since the console is gone, a crash would otherwise be completely
+  silent. `main.rs` now writes any panic to `omniscrutator_crash.log`
+  next to the exe -- if the window still doesn't show, that file should
+  say why.
+
+**2. Glass UI:** borderless, transparent window (`with_decorations(false)`,
+`with_transparent(true)`) with translucent panel fills for the frosted
+look even without OS compositor support. On Windows 11 specifically,
+`winplat::enable_acrylic_backdrop` makes one best-effort `DwmSetWindowAttribute`
+call (Mica/Acrylic backdrop type) right after window creation -- silently
+does nothing on Windows 10 or elsewhere. Since there's no OS title bar
+anymore, a thin strip at the top is a manual drag handle
+(`ViewportCommand::StartDrag`) with a small "x" to close.
+**Verified**: built and ran under Xvfb (no compositor there, so true
+see-through can't be shown, but the translucent panel fills, borderless
+window, and custom drag-strip/close-button all render and work without
+crashing -- screenshots included).
+
+**3. Web search uses the real OS default, not a hardcoded URL:** removed
+the old "Web search URL" setting entirely. `winplat::open_default_browser_search`
+hands the raw query text to `ShellExecuteW` the same way Windows' own Run
+box does -- when text isn't a valid file/URL, Windows' shell opens *the
+user's actual default browser* and searches with *that browser's own
+default search engine*. `winplat::default_browser_name` reads the
+registry's `UserChoice` key to show which browser was detected (e.g. "Will
+open in Google Chrome") so you can see what it picked.
+**Verified by cross-compiling for Windows** (`x86_64-pc-windows-gnu`,
+via `mingw-w64` as the linker) -- the `ShellExecuteW` and registry
+(`RegOpenKeyExW`/`RegQueryValueExW`) calls compile and link cleanly
+against real Win32 import libraries. I don't have a Windows machine to
+click-test this on, so the FFI correctness is verified but the runtime
+behavior isn't -- flagging that honestly.
+
+**4. Priority list is now a real reorderable list, not a fixed 5-tab set:**
+`settings::PriorityKind` is a free-form `Vec` the user builds: drag any
+row by its `::` grip to reorder, `x` to remove, "+ Add category" for
+presets (Images/Videos/Documents) or a custom name + extension list, and
+each extension-based row has a `>` toggle that expands an inline editable
+extensions field. Built-ins are Math, Exact text match, Apps (.exe-type),
+Files, Folders -- all removable/reorderable like anything else.
+**Verified by actually clicking it** under Xvfb with `xdotool`: removing a
+row, expanding the extensions editor, adding a preset, and a real
+mouse-down/move/up drag that reordered "Folders" from last to first all
+worked -- screenshots of each included. (First attempt had a real bug here:
+wrapping the *whole row* in `dnd_drag_source` silently ate clicks meant for
+its own "x"/">" buttons, since it layers a full-rect drag-sense on top.
+Fixed by making only the small grip draggable.)
 
 ## CI
-`.github/workflows/build.yml` runs on every push/PR:
-- `check` (ubuntu-latest): `cargo check` + `cargo test` -- fast feedback,
-  works because `MockBackend` is cross-platform and the real Windows IPC
-  code is behind `#[cfg(windows)]`.
-- `build-windows` (windows-latest): full `cargo build --release`, uploads
-  `omniscrutator.exe` as a build artifact.
-
-Both jobs use `dtolnay/rust-toolchain@stable`, so CI always builds with
-whatever the current stable Rust is -- no version pinning needed there.
+`.github/workflows/build.yml`: a `cargo check`+`cargo test` job on
+Ubuntu for fast feedback, plus a real `cargo build --release` on
+`windows-latest` uploading `omniscrutator.exe` as a build artifact. Both
+use `dtolnay/rust-toolchain@stable`.
 
 ## What's here
-- `src/main.rs` -- window setup.
-- `src/app.rs` -- the UI: search bar, result list (keyboard nav), the
-  math/command row injection, settings panel.
-- `src/mathexpr.rs` -- the arithmetic evaluator, with unit tests.
-- `src/everything.rs` -- `EverythingBackend` trait + `MockBackend`
-  (used everywhere for now) + `ResultPriority` (settings-only sort
-  preference) + the stubbed `EverythingIpcBackend` (`#[cfg(windows)]`,
-  `TODO`s for the real IPC/FFI calls into Everything64.dll -- phase 2).
-- `src/settings.rs` -- settings struct, saved as
-  `omniscrutator_settings.json` next to the exe (portable, no registry).
+- `src/main.rs` -- window setup, console suppression, panic log.
+- `src/app.rs` -- the UI: search bar, result list, math/command row
+  injection, settings panel with the drag-reorderable priority list.
+- `src/mathexpr.rs` -- hand-rolled arithmetic evaluator, with unit tests.
+- `src/everything.rs` -- `EverythingBackend` trait + `MockBackend` (used
+  everywhere for now) + the stubbed `EverythingIpcBackend`
+  (`#[cfg(windows)]`, `TODO`s for the real IPC/FFI into Everything64.dll).
+- `src/settings.rs` -- settings struct, `PriorityKind` list, saved as
+  `omniscrutator_settings.json` next to the exe.
+- `src/winplat.rs` -- all the Windows-only glue: default-browser search
+  handoff, default-browser-name detection, Acrylic/Mica backdrop. Stubbed
+  to no-ops on non-Windows so the rest of the app doesn't need its own
+  `#[cfg(windows)]` branches.
 
 ## Building locally
 ```
-cargo build            # debug
-cargo build --release  # optimized, smaller binary
-cargo test              # math-evaluator unit tests
+cargo build              # debug
+cargo build --release    # optimized
+cargo test                 # math-evaluator unit tests
 cargo run
 ```
+Needs a current Rust (1.80+); any `rustup`-installed toolchain works fine.
 
 ## Known rough edges (expected at this stage)
-- No real icons yet -- `[FILE]`/`[DIR]`/`[=]`/`[>]` text placeholders,
+- No real icons yet -- text placeholders (`[FILE]`/`[DIR]`/`[=]`/`[>]`),
   since egui's default font has no emoji glyphs.
-- The status bar's left (backend status) and right (hint text) labels can
-  overlap at narrow widths -- needs a proper two-column layout or truncation.
-- Window is normal chrome (resizable, decorated) for easy dragging while
-  iterating. The "hold hotkey, borderless popup under cursor" feel is a
-  deliberate phase-2/3 item.
-- Activating a file / web-search-on-Enter currently just report what they
-  *would* do in the status bar -- no `ShellExecute` or browser launch yet.
-- Right-click-to-open-settings fires anywhere in the window, including on
-  top of result rows -- fine for now since there's no per-row context menu
-  yet, but will need scoping once there is one.
-
-## Idle RAM reality check
-Measured ~120MB RSS for the earlier (0.19) build under Xvfb on Linux
-(OpenGL context + font atlas + winit/glutin overhead); expect something in
-that neighborhood here too. That's normal for an always-rendered egui/glow
-window -- it will not get down to single-digit MB. A near-zero idle
-footprint needs an architecture split:
-1. A tiny resident background piece (global hotkey registration + tray
-   icon only, no GUI framework) -- "a couple MB idle" is realistic here.
-2. The egui search window, spawned on hotkey-press and torn down (not
-   just hidden) when dismissed, so its GL context/memory is freed between
-   uses.
-This is phase-3 ("reduce hardware needs") restructuring, flagged now so
-it's not a surprise later.
+- Acrylic/Mica is Windows-11-only; Windows 10 falls back to egui's own
+  translucent fills only (still glass-ish, just no live blur-behind).
+- Activating a file still just reports what it *would* do in the status
+  bar -- no `ShellExecuteW` wired up for opening files yet (only for the
+  web-search handoff so far).
+- The window-wide right-click-to-open-Settings is an interim stand-in for
+  "right-click the tray icon" -- there's no tray icon yet.
+- Expanded-row state (`expanded_rows`) is keyed by list index, so it can
+  point at the wrong row immediately after a drag-reorder in the same
+  frame -- cosmetic, self-corrects on the next interaction.
 
 ## Next steps (in order)
-1. You look at this, tell me what to change about the layout/feel.
-2. Wire up `EverythingIpcBackend` for real (Everything's documented IPC
-   window protocol or `Everything64.dll` via `LoadLibraryW`/`GetProcAddress`).
-3. Global hotkey + borderless popup window + real tray icon with a right-
-   click context menu (replacing the window-wide right-click interim).
-4. `ShellExecute` on Enter, real clipboard copy-path, web-search URL launch.
-5. Split into resident-listener + on-demand-window per the RAM note above.
+1. Wire up `EverythingIpcBackend` for real.
+2. Global hotkey + real tray icon with its own right-click menu (replacing
+   the window-wide right-click interim).
+3. `ShellExecuteW` on Enter for opening files; real icons.
+4. The RAM-reduction split noted in earlier passes: tiny resident
+   hotkey-listener (no GUI framework) that spawns/tears down the egui
+   window on demand, rather than keeping it alive at all times.

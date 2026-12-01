@@ -7,55 +7,10 @@
 // looked at. The real implementation (IPC/FFI into Everything64.dll) is
 // stubbed under `#[cfg(windows)]` below -- it compiles but returns nothing
 // yet. That's the next milestone.
-
-use serde::{Deserialize, Serialize};
-
-// Search is always unfiltered ("All") now -- per-type tabs were removed from
-// the main UI. `ResultPriority` instead lives in Settings and just re-orders
-// results: matches of the chosen category are stably sorted to the front,
-// everything else keeps its normal relevance order behind them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ResultPriority {
-    General,
-    Executables,
-    Folders,
-    Documents,
-    Images,
-}
-
-impl ResultPriority {
-    pub const ALL: [ResultPriority; 5] = [
-        ResultPriority::General,
-        ResultPriority::Executables,
-        ResultPriority::Folders,
-        ResultPriority::Documents,
-        ResultPriority::Images,
-    ];
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            ResultPriority::General => "General (no re-ordering)",
-            ResultPriority::Executables => "Apps first",
-            ResultPriority::Folders => "Folders first",
-            ResultPriority::Documents => "Documents first",
-            ResultPriority::Images => "Images first",
-        }
-    }
-
-    /// Does this result belong to the category this priority boosts?
-    /// `General` boosts nothing -- natural relevance order is kept.
-    pub fn matches(&self, r: &SearchResult) -> bool {
-        let lower = r.name.to_lowercase();
-        let ends_with_any = |exts: &[&str]| exts.iter().any(|e| lower.ends_with(&format!(".{e}")));
-        match self {
-            ResultPriority::General => false,
-            ResultPriority::Executables => ends_with_any(&["exe", "bat", "cmd", "lnk"]),
-            ResultPriority::Folders => r.is_dir,
-            ResultPriority::Documents => ends_with_any(&["pdf", "docx", "doc", "xlsx", "pptx", "txt", "md"]),
-            ResultPriority::Images => ends_with_any(&["png", "jpg", "jpeg", "gif", "webp", "svg"]),
-        }
-    }
-}
+//
+// Note: the old `ResultPriority` enum that used to live here (a fixed set
+// of 5 tab-like categories) has been replaced by `settings::PriorityKind`,
+// a free-form, reorderable list the user builds in the settings page.
 
 #[derive(Debug, Clone)]
 pub struct SearchResult {
@@ -66,8 +21,8 @@ pub struct SearchResult {
 
 pub trait EverythingBackend {
     /// Run an unfiltered query and return results, most-relevant first.
-    /// Re-ordering by `ResultPriority` happens afterward, in the UI layer,
-    /// not here -- the backend's job is just "find matches of this text".
+    /// Re-ordering by the user's priority list happens afterward, in the UI
+    /// layer, not here -- the backend's job is just "find matches of this text".
     fn search(&mut self, query: &str, max_results: usize) -> Vec<SearchResult>;
 
     /// Human-readable backend status shown in the UI's footer, e.g.
