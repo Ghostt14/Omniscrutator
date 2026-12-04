@@ -1,23 +1,21 @@
-// The UI itself. Two views: the search popup (default) and a settings panel.
-
-use crate::everything::{EverythingBackend, MockBackend, SearchResult};
+#[cfg(not(windows))]
+use crate::everything::MockBackend;
+use crate::everything::{EverythingBackend, SearchResult};
 use crate::mathexpr;
 use crate::settings::{addable_presets, PriorityKind, Settings};
 use crate::winplat;
 use eframe::egui;
-use egui::{Color32, Id, Rounding, Stroke};
+use egui::{Color32, Id, Stroke};
 
-// --- A small design system, so colors/spacing are consistent everywhere
-// instead of each widget inventing its own numbers. ---
-const ACCENT: Color32 = Color32::from_rgb(122, 162, 247); // soft indigo-blue
+const ACCENT: Color32 = Color32::from_rgb(122, 162, 247);
 const ACCENT_DIM: Color32 = Color32::from_rgba_premultiplied(40, 55, 80, 160);
 const CARD_ROUNDING: f32 = 10.0;
 const ROW_GAP: f32 = 6.0;
-const PAGE_PAD: f32 = 14.0;
+const PAGE_PAD: i8 = 14;
 
 fn badge(name: &str, is_dir: bool) -> (&'static str, Color32) {
     if is_dir {
-        return ("DIR", Color32::from_rgb(224, 175, 104)); // warm amber for folders
+        return ("DIR", Color32::from_rgb(224, 175, 104));
     }
     let lower = name.to_lowercase();
     let ends = |exts: &[&str]| exts.iter().any(|e| lower.ends_with(&format!(".{e}")));
@@ -35,20 +33,19 @@ fn badge(name: &str, is_dir: bool) -> (&'static str, Color32) {
 }
 
 fn badge_ui(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::none()
+    egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120)))
-        .rounding(5.0)
-        .inner_margin(egui::Margin::symmetric(5.0, 2.0))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(5, 2))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).color(color).small().strong());
         });
 }
 
-/// One row in the results list.
 enum Row {
     Math(f64),
-    Command(&'static str), // label shown; only "Open Settings" exists today
+    Command(&'static str),
     File(SearchResult),
 }
 
@@ -60,9 +57,7 @@ pub struct OmniscrutatorApp {
     settings: Settings,
     show_settings: bool,
     status_message: Option<String>,
-    default_browser: Option<String>, // detected once at startup, not re-read every frame
-
-    // Settings-page-only UI state:
+    default_browser: Option<String>,
     show_add_menu: bool,
     custom_name: String,
     custom_exts: String,
@@ -71,16 +66,27 @@ pub struct OmniscrutatorApp {
 
 impl OmniscrutatorApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // TODO: once EverythingIpcBackend::search is wired up, pick it here
-        // on Windows and fall back to MockBackend elsewhere. Staying on Mock
-        // everywhere for now so the skeleton behaves identically on any OS.
+        // On Windows, use the real Everything64.dll-backed search; its own
+        // `status()` says plainly when the DLL wasn't found or Everything
+        // isn't running, rather than silently falling back to fake data.
+        // Everywhere else (this was first built and tested on Linux), stay
+        // on the mock dataset since there's no Everything to talk to.
+        #[cfg(windows)]
+        let backend: Box<dyn EverythingBackend> =
+            Box::new(crate::everything::EverythingIpcBackend::default());
+        #[cfg(not(windows))]
         let backend: Box<dyn EverythingBackend> = Box::new(MockBackend::default());
 
         cc.egui_ctx.set_visuals(glass_visuals());
 
-        // Best-effort native Acrylic/Mica backdrop (Windows 11+; silently
-        // does nothing elsewhere or on Windows 10). Done once, here, rather
-        // than every frame.
+        // Explicitly ask for OS input focus on startup rather than relying
+        // on whatever the window manager/compositor does by default for a
+        // plain top-level window. This matters doubly once this becomes a
+        // hotkey-summoned popup (the whole point of a launcher is that you
+        // can type into it the instant it appears) -- so this is a real
+        // fix, not just a workaround for any one environment.
+        cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+
         #[cfg(windows)]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -113,25 +119,16 @@ impl OmniscrutatorApp {
         self.selected = 0;
         let trimmed = self.query.trim();
 
-        // 1. Math takes priority over everything else -- "4(5)-3" always
-        // shows 17 first, full stop, regardless of where "Math" sits in the
-        // user's priority list (its position there is informational).
         if let Some(value) = mathexpr::try_eval(trimmed) {
             self.results = vec![Row::Math(value)];
             return;
         }
 
         let mut rows = Vec::new();
-
-        // 2. The "settings" command. Exact match (case-insensitive) rather
-        // than a substring, so a real search for a file literally named
-        // "settings.ini" still works normally alongside it.
         if trimmed.eq_ignore_ascii_case("settings") {
             rows.push(Row::Command("Open Settings"));
         }
 
-        // 3. Normal file search, always unfiltered ("All"), then re-ordered
-        // by the user's priority list.
         let mut files = self.backend.search(trimmed, self.settings.max_results);
         let text_lower = trimmed.to_lowercase();
         let order = &self.settings.priority_order;
@@ -147,7 +144,6 @@ impl OmniscrutatorApp {
                 .unwrap_or(order.len() + 1)
         });
         rows.extend(files.into_iter().map(Row::File));
-
         self.results = rows;
     }
 
@@ -171,7 +167,6 @@ impl OmniscrutatorApp {
             }
             Some(Row::Command(_)) => {}
             Some(Row::File(r)) => {
-                // TODO: ShellExecuteW(path) on Windows. Just reporting for now.
                 self.status_message = Some(format!("Would open: {}", r.full_path));
             }
             None => {}
@@ -204,7 +199,14 @@ impl eframe::App for OmniscrutatorApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // eframe 0.3x's `App` trait hands us a `&mut Ui` directly (it used
+        // to be `update(&mut self, ctx: &egui::Context, ...)`). `ctx()` is
+        // a cheap clone (it's Arc-backed), so the rest of this method keeps
+        // using `ctx` exactly as before rather than threading `ui` through
+        // every call.
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         let (esc, down, up, right_click) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
@@ -226,12 +228,10 @@ impl eframe::App for OmniscrutatorApp {
             self.show_settings = true;
         }
 
-        // Thin draggable strip along the top with a subtle accent-tinted
-        // underline, since there's no OS title bar.
-        egui::TopBottomPanel::top("drag_strip")
-            .exact_height(24.0)
-            .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
-            .show(ctx, |ui| {
+        egui::Panel::top("drag_strip")
+            .exact_size(24.0)
+            .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("Omniscrutator").small().color(ACCENT));
@@ -252,25 +252,25 @@ impl eframe::App for OmniscrutatorApp {
             });
 
         if self.show_settings {
-            self.settings_view(ctx);
+            self.settings_view(ui);
             return;
         }
 
-        egui::TopBottomPanel::top("search_bar")
-            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(PAGE_PAD, 8.0)))
-            .show(ctx, |ui| {
-                egui::Frame::none()
+        egui::Panel::top("search_bar")
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(PAGE_PAD, 8)))
+            .show(ui, |ui| {
+                egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(14, 14, 18, 235))
-                    .rounding(CARD_ROUNDING)
+                    .corner_radius(CARD_ROUNDING)
                     .stroke(Stroke::new(1.0_f32, ACCENT_DIM))
-                    .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                    .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
                         let resp = ui.add_sized(
                             [ui.available_width(), 36.0],
                             egui::TextEdit::singleline(&mut self.query)
                                 .hint_text("Search files, folders, apps... try \"4(5)-3\" or \"settings\"")
                                 .font(egui::TextStyle::Heading)
-                                .frame(false),
+                                .frame(egui::Frame::new()),
                         );
                         if resp.changed() {
                             self.run_search();
@@ -279,9 +279,9 @@ impl eframe::App for OmniscrutatorApp {
                     });
             });
 
-        egui::TopBottomPanel::bottom("status_bar")
-            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(PAGE_PAD, 4.0)))
-            .show(ctx, |ui| {
+        egui::Panel::bottom("status_bar")
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(PAGE_PAD, 4)))
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.weak(self.backend.status());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -296,8 +296,8 @@ impl eframe::App for OmniscrutatorApp {
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(PAGE_PAD, 4.0)))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(PAGE_PAD, 4)))
+            .show(ui, |ui| {
                 if self.is_web_search() {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
@@ -314,15 +314,15 @@ impl eframe::App for OmniscrutatorApp {
                         let selected = i == self.selected;
                         ui.add_space(if i == 0 { 2.0 } else { ROW_GAP });
 
-                        let card = egui::Frame::none()
+                        let card = egui::Frame::new()
                             .fill(if selected {
                                 Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 45)
                             } else {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 10)
                             })
                             .stroke(if selected { Stroke::new(1.0_f32, ACCENT) } else { Stroke::NONE })
-                            .rounding(CARD_ROUNDING)
-                            .inner_margin(egui::Margin::symmetric(10.0, 8.0));
+                            .corner_radius(CARD_ROUNDING)
+                            .inner_margin(egui::Margin::symmetric(10, 8));
 
                         card.show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -395,10 +395,10 @@ impl OmniscrutatorApp {
         ui.add_space(8.0);
     }
 
-    fn settings_view(&mut self, ctx: &egui::Context) {
+    fn settings_view(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(PAGE_PAD, 4.0)))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(PAGE_PAD, 4)))
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading(egui::RichText::new("Settings").color(ACCENT));
 
@@ -453,28 +453,15 @@ impl OmniscrutatorApp {
             let kind = self.settings.priority_order[idx].clone();
             ui.add_space(if idx == 0 { 0.0 } else { ROW_GAP });
 
-            // IMPORTANT: only the small "::" grip below is wrapped in
-            // `dnd_drag_source`. Wrapping the *whole row* silently eats
-            // clicks meant for the "x"/">" buttons -- `dnd_drag_source`
-            // layers its own full-rect drag-sense interaction on top of
-            // whatever's inside it (verified by testing, not assumed).
-            let (_, badge_color) = match &kind {
-                PriorityKind::Math => ("=", ACCENT),
-                PriorityKind::ExactMatch => ("Aa", Color32::from_rgb(158, 206, 106)),
-                PriorityKind::Extensions { .. } => ("EXT", Color32::from_rgb(122, 162, 247)),
-                PriorityKind::AnyFile => ("FILE", Color32::from_rgb(140, 140, 150)),
-                PriorityKind::Folders => ("DIR", Color32::from_rgb(224, 175, 104)),
-            };
-
-            let row_response = egui::Frame::none()
+            let row_response = egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                .rounding(CARD_ROUNDING)
+                .corner_radius(CARD_ROUNDING)
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
-                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        let grip_id = Id::new("priority_grip").with(idx);
+                        let grip_id = Id::unique(("priority_grip", idx));
                         ui.dnd_drag_source(grip_id, idx, |ui| {
                             ui.label(egui::RichText::new("::").color(ACCENT));
                         });
@@ -498,8 +485,6 @@ impl OmniscrutatorApp {
                     });
                 })
                 .response;
-
-            let _ = badge_color; // reserved for a future colored dot per row; label text is enough for now
 
             if let (Some(pointer), Some(hovered_payload)) = (
                 ui.input(|i| i.pointer.hover_pos()),
@@ -554,15 +539,15 @@ impl OmniscrutatorApp {
         }
 
         ui.add_space(8.0);
-        if ui.add(egui::Button::new("+ Add category").rounding(Rounding::same(6.0))).clicked() {
+        if ui.add(egui::Button::new("+ Add category").corner_radius(egui::CornerRadius::same(6))).clicked() {
             self.show_add_menu = !self.show_add_menu;
         }
         if self.show_add_menu {
             ui.add_space(4.0);
-            egui::Frame::none()
+            egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                .rounding(CARD_ROUNDING)
-                .inner_margin(egui::Margin::same(10.0))
+                .corner_radius(CARD_ROUNDING)
+                .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.weak("Presets");
                     ui.horizontal(|ui| {
@@ -603,24 +588,21 @@ impl OmniscrutatorApp {
     }
 }
 
-/// Translucent dark "glass" visuals with a soft indigo accent running
-/// through selection/focus states, so the whole app reads as one coherent
-/// palette rather than default-egui gray.
 fn glass_visuals() -> egui::Visuals {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = Color32::from_rgba_unmultiplied(22, 22, 27, 210);
     visuals.window_fill = Color32::from_rgba_unmultiplied(22, 22, 27, 210);
     visuals.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(40, 40, 46, 180);
     visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(50, 50, 58, 190);
-    visuals.widgets.inactive.rounding = Rounding::same(6.0);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(70, 85, 110, 210);
-    visuals.widgets.hovered.rounding = Rounding::same(6.0);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 160);
-    visuals.widgets.active.rounding = Rounding::same(6.0);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 120);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     visuals.faint_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 12);
     visuals.hyperlink_color = ACCENT;
-    visuals.window_rounding = Rounding::same(CARD_ROUNDING);
+    visuals.window_corner_radius = egui::CornerRadius::same(CARD_ROUNDING as u8);
     visuals
 }

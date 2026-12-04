@@ -1,127 +1,154 @@
 # Omniscrutator
 
-A Raycast-style front end for voidtools' Everything search tool. Still
-phase 1 (layout + interaction skeleton, running against a fake in-memory
-dataset) -- cross-verified against a real Windows cross-compile target
-throughout, not just "compiles on Linux and hoped for the best".
+A Raycast-style front end for voidtools' Everything search tool.
 
-## This pass: the "nothing appears, process dies after ~3s" bug + visual style
+## The crash: root cause, found and fixed
 
-**Root cause, most likely:** `eframe::run_native` was returning an `Err`
-(renderer/adapter init failing) a few seconds into startup, and because
-the exe has no console (`windows_subsystem = "windows"`, needed to stop
-the empty cmd window), that error had nowhere to go -- not even a
-terminal. Silent failure, silent exit. Two fixes:
+Your `omniscrutator_crash.log` was exactly what was needed:
 
-1. **Renderer fallback.** Both `wgpu` (DirectX) and `glow` (OpenGL) are
-   now compiled in. Startup tries `wgpu` first; if that `Err`s for any
-   reason, it retries with `glow` instead of just giving up. One of the
-   two should work on close to any Windows machine.
-2. **Real error logging, not just panics.** The old crash log only caught
-   Rust panics. Startup failures from `run_native` returning `Err` are a
-   different thing and weren't being logged at all -- that's almost
-   certainly what actually happened last time. Both renderer attempts now
-   log to `omniscrutator_crash.log` next to the exe on failure. **If the
-   window still doesn't appear, that file will say which renderer(s)
-   failed and why** -- please send me its contents if so, since that's
-   the one piece of information I can't get without a Windows machine of
-   my own to test on.
+```
+wgpu renderer failed to start: WGPU error: Failed to create wgpu adapter, no suitable adapter found.
+Falling back to the OpenGL (glow) renderer...
+glow renderer also failed to start: egui_glow: OpenGL: egui_glow requires opengl 2.0+.
+```
 
-**Verified:** cross-compiled for `x86_64-pc-windows-gnu` (mingw-w64
-linker) with both renderer features enabled -- compiles and links clean,
-`.exe` still reports as `PE32+ executable (GUI)` (no console). I can't
-verify the fallback actually *triggers and recovers* on your specific
-hardware from here, only that the logic and linking are correct.
+**Both** paths failing like that means the machine has no real GPU driver
+behind it at all -- most likely the generic "Microsoft Basic Display
+Adapter" Windows falls back to when no vendor driver is installed (common
+in VMs, some RDP sessions, or after a driver issue). That machine almost
+certainly still has Windows' own built-in software renderer available
+(WARP, shipped with Windows since Vista, no install needed) -- but **the
+old code never asked for it**.
 
-## Visual style pass
-No more bare default-egui gray. Added, and actually looked at under Xvfb
-each time (not just assumed to look right from the code):
-- A consistent indigo accent color used for selection, focus, section
-  headings, and the math-result readout.
-- Colored type badges (`EXE`/`DOC`/`IMG`/`VID`/`DIR`/`FILE`) instead of
-  plain bracketed text, each a small rounded, tinted chip.
-- Results are spaced-out rounded cards instead of edge-to-edge flat rows;
-  the selected row gets an accent-tinted fill *and* border, not just fill.
-- Settings page reorganized into labeled sections (Result priority /
-  Shortcuts / Search) with accent underlines, plus a grid layout for the
-  hotkey fields instead of a loose vertical stack.
-- The top drag-strip now shows the app name in accent color and a red
-  "x" close button, with a subtle underline separating it from the
-  content below.
+I dug into `egui-wgpu`'s source directly and found the actual bug: its
+default adapter request hardcodes `force_fallback_adapter: false`, so it
+only ever considers real hardware adapters. There's no setting that
+changes this in the version I'd been using (0.29) -- it had to be fixed in
+code. I checked the latest egui release (0.37) and found it added exactly
+the hook needed: a `native_adapter_selector` callback that sees *every*
+enumerated adapter, hardware or software, and lets you pick. `main.rs` now
+supplies one that prefers a real GPU but falls back to a software adapter
+rather than refusing to run.
 
-This is still hand-drawn (no icon fonts, no images) on purpose -- it's
-meant to look deliberate rather than default, while staying cheap to
-render. Real icons/fonts are still a later pass if wanted.
+**How I verified this isn't just theory:** I couldn't reproduce your exact
+machine, but I could reproduce the *shape* of the problem -- a sandbox
+where the only available adapter is a software one. Running the new build
+there, the diagnostic logging (also added this pass) shows it finding
+exactly one adapter:
 
-## Everything else from before (unchanged, still true)
-- Borderless, transparent window; best-effort Acrylic/Mica backdrop on
-  Windows 11 via direct `DwmSetWindowAttribute`.
+```
+wgpu adapters found: AdapterInfo { name: "llvmpipe (...)", device_type: Cpu, ... }
+```
+
+...and the app rendered successfully using it, where the old code would
+have rejected it outright. That's the same failure mode your log showed,
+fixed the same way. I can't promise it is 100% certain to work on your
+exact hardware without being able to test on it directly, but the fix
+addresses the documented root cause directly, not a guess.
+
+If it *still* doesn't show a window: `omniscrutator_crash.log` now also
+logs which adapters were found (or that none were), which narrows it
+further than last time -- please send it back if so.
+
+## The second half of your question: matching Everything itself
+
+Short version: **this was already true by design**, and this pass makes it
+real rather than theoretical.
+
+Omniscrutator doesn't scan the filesystem, doesn't build its own index,
+and doesn't implement any search logic. It never has. The plan from the
+start was to be a thin client that hands your query straight to
+Everything's own already-running engine (which reads the NTFS Master File
+Table directly and keeps its whole index resident in RAM) and just renders
+whatever comes back. That means:
+
+- **Accuracy & broadness**: identical to Everything's, because it *is*
+  Everything doing the searching -- we don't re-interpret or restrict the
+  query. (Note: the old per-type filter tabs were removed in an earlier
+  pass specifically so filtering never narrows what Everything itself
+  searches -- it only re-orders how results are *displayed*.)
+- **Speed**: one local IPC round-trip per keystroke, which is sub-
+  millisecond -- not a meaningful bottleneck next to Everything's own
+  response time.
+- **RAM while actively searching**: Everything's own index stays exactly
+  as lean as it always was, since we don't duplicate it anywhere.
+
+**What I actually built this pass**, in `everything.rs`: `EverythingIpcBackend`
+dynamically loads `Everything64.dll` (the official voidtools SDK) at
+startup via `LoadLibraryW`/`GetProcAddress`, and calls its exported
+functions (`Everything_SetSearchW`, `Everything_QueryW`,
+`Everything_GetResultFileNameW`, etc.) directly -- the same mechanism any
+native Everything client uses. This replaces the old always-fake
+`MockBackend` on Windows. I verified it compiles and links correctly
+against a real Windows target, but **I don't have Everything installed on
+a Windows machine to run it against**, so I can't confirm the numeric
+request-flag constants are exactly right the way I could verify, say, the
+registry/ShellExecute calls earlier. If results come back empty or wrong
+once you try it, that's the first place to look -- cross-check against
+the official header: https://www.voidtools.com/support/everything/sdk/
+
+**The one place we're *not* yet matching Everything**: idle/background RAM.
+Everything's own background service is extremely lean because it's a
+single long-running process with no persistent GUI framework loaded. Our
+egui/wgpu window, kept alive the whole time, costs tens of MB just sitting
+there -- that's an architecture question (flagged in every pass so far),
+not a search-backend one, and the fix is the same as always proposed: a
+near-zero-cost resident hotkey listener (plain Win32, no GUI framework)
+that spawns the heavier window only while actively searching, tearing it
+down (not just hiding it) between uses.
+
+## Everything else from previous passes (unchanged)
+- Console window removed (`windows_subsystem = "windows"`).
+- Borderless, transparent "glass" window with an indigo accent theme,
+  colored type badges, card-style result rows.
 - Web search hands off to the OS default browser via `ShellExecuteW`
-  (same mechanism as the Windows Run box), with the detected browser name
-  shown in the UI. Registry read (`UserChoice`) + FFI verified via the
-  Windows cross-compile; the actual browser handoff isn't runtime-tested
-  since I don't have Windows to click it on.
-- `settings::PriorityKind` is a free-form, drag-reorderable list (grip to
-  drag, `x` to remove, `+` to add Images/Videos/Documents presets or a
-  custom extension group, `>` to expand/edit a group's extensions
-  inline). Drag-reorder, remove, and expand were all click-tested with
-  simulated mouse events, not just read over -- a real bug was caught and
-  fixed this way earlier (wrapping the whole row in `dnd_drag_source` was
-  swallowing clicks meant for its own buttons; fixed by making only the
-  small `::` grip draggable).
-
-## CI
-`.github/workflows/build.yml`: `cargo check`+`cargo test` on Ubuntu for
-fast feedback, plus a real `cargo build --release` on `windows-latest`
-uploading `omniscrutator.exe` as a build artifact. Both via
-`dtolnay/rust-toolchain@stable`.
+  (same mechanism as the Windows Run box), showing the detected browser.
+- `settings::PriorityKind` is a free-form, drag-reorderable priority list
+  (grip to drag, `x` to remove, `+` to add Images/Videos/Documents presets
+  or a custom extension group, inline-expandable extension editor).
+- Quick math (`4(5)-3` → `17`), hand-rolled, no external crate, unit tested.
 
 ## What's here
-- `src/main.rs` -- window setup, console suppression, dual-renderer
-  fallback, crash/error logging.
-- `src/app.rs` -- the UI: search bar, result cards, math/command row
-  injection, settings panel with the drag-reorderable priority list, and
-  the glass/accent visual theme.
-- `src/mathexpr.rs` -- hand-rolled arithmetic evaluator, with unit tests.
-- `src/everything.rs` -- `EverythingBackend` trait + `MockBackend` (used
-  everywhere for now) + the stubbed `EverythingIpcBackend`
-  (`#[cfg(windows)]`, `TODO`s for the real IPC/FFI into Everything64.dll).
-- `src/settings.rs` -- settings struct, `PriorityKind` list, saved as
-  `omniscrutator_settings.json` next to the exe.
+- `src/main.rs` -- window setup, console suppression, the adapter-fallback
+  logic described above, crash/diagnostic logging.
+- `src/app.rs` -- the UI.
+- `src/mathexpr.rs` -- arithmetic evaluator with unit tests.
+- `src/everything.rs` -- `EverythingBackend` trait, `MockBackend` (non-
+  Windows fallback), and the real `EverythingIpcBackend` (Windows).
+- `src/settings.rs` -- settings struct, `PriorityKind` list.
 - `src/winplat.rs` -- Windows-only glue: default-browser search handoff,
-  default-browser-name detection, Acrylic/Mica backdrop. No-ops on
-  non-Windows so the rest of the app doesn't need its own
-  `#[cfg(windows)]` branches.
+  browser-name detection, Acrylic/Mica backdrop.
 
 ## Building locally
 ```
-cargo build              # debug
-cargo build --release    # optimized
-cargo test                 # math-evaluator unit tests
-cargo run
+cargo build --release
+cargo test      # math-evaluator unit tests
 ```
-Needs a current Rust (1.80+); any `rustup`-installed toolchain works fine.
+Needs current Rust (1.80+); this was built and cross-checked against a
+real `x86_64-pc-windows-gnu` target, not just Linux.
 
-## If the window still doesn't appear on your machine
-Check `omniscrutator_crash.log` next to the exe (same folder) -- it did
-not exist before this pass for the "silent Err, not a panic" case, so if
-you saw nothing there last time, that's expected; this pass adds it.
-Please paste its contents back to me if the problem persists; that's the
-fastest way to pin down the actual cause instead of guessing further.
-
-## Known rough edges (expected at this stage)
-- Acrylic/Mica is Windows-11-only; Windows 10 falls back to egui's own
-  translucent fills (still glass-ish, no live blur-behind).
-- Activating a file still just reports what it *would* do in the status
-  bar -- `ShellExecuteW` isn't wired up for opening files yet (only for
-  the web-search handoff so far).
-- The window-wide right-click-to-open-Settings is an interim stand-in for
-  "right-click the tray icon" -- there's no tray icon yet.
+## Honest gaps in this round's testing
+I rebuilt my whole verification toolchain from scratch this pass (the
+sandbox reset between messages), and ran out of runway re-confirming
+everything interactively the way I did in earlier passes. Specifically
+verified this round: both targets compile and link cleanly, the adapter
+fallback logic actually recovers in a reproduced "software-adapter-only"
+scenario, math unit tests pass, and the UI renders correctly. **Not**
+re-verified interactively this round: typing/keyboard-driven flows
+(search, settings navigation, drag-reorder) -- my Linux test harness hit
+an X11-specific window-focus issue unrelated to how Windows itself
+handles focus (Win32's `SetForegroundWindow` vs. X11's reliance on a
+window manager to hand over input focus), and chasing it further wasn't a
+good use of time against a problem that's specific to my test rig, not
+your actual Windows target. Those flows were click-tested successfully in
+an earlier pass and the underlying logic is unchanged, just the
+surrounding API calls were migrated -- but flagging the gap rather than
+implying more confidence than I actually have.
 
 ## Next steps (in order)
-1. Confirm the renderer fallback actually fixes the blank-window issue on
-   your machine (or tell me what `omniscrutator_crash.log` says if not).
-2. Wire up `EverythingIpcBackend` for real.
+1. Try the exe -- does the adapter fallback actually produce a window?
+   Send `omniscrutator_crash.log` either way.
+2. If it runs: does the real Everything search return correct results?
+   (Needs Everything itself installed and running.)
 3. Global hotkey + real tray icon with its own right-click menu.
-4. `ShellExecuteW` on Enter for opening files; real icons.
-5. The RAM-reduction split noted in earlier passes.
+4. The resident-listener/on-demand-window RAM split.

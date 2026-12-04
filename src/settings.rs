@@ -4,26 +4,12 @@
 
 use serde::{Deserialize, Serialize};
 
-/// One row in the "what comes first" priority list. The built-ins (Math,
-/// ExactMatch, Folders) have no configurable extension list; `Extensions`
-/// covers everything that *is* extension-based -- the built-in "Apps"
-/// (.exe/.bat/.cmd/.lnk) row as well as any user-added Images/Videos/
-/// Documents/custom group. Keeping it to one variant for all of those means
-/// the add/remove/edit-extensions UI only has to be written once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PriorityKind {
-    /// A typed arithmetic expression ("4(5)-3"). Always wins when present,
-    /// regardless of where it sits in the list, but it still has a row so
-    /// its position can be seen/reasoned about.
     Math,
-    /// The query exactly matches a file/folder name (case-insensitive).
     ExactMatch,
-    /// An extension-based group: "Apps" (built-in), or Images/Videos/
-    /// Documents/anything custom that got added via "+".
     Extensions { name: String, extensions: Vec<String> },
-    /// Any file that isn't a folder and didn't match an earlier row.
     AnyFile,
-    /// Directories.
     Folders,
 }
 
@@ -38,11 +24,6 @@ impl PriorityKind {
         }
     }
 
-    /// Does this result belong to this row's category? Used to stable-sort
-    /// results: first row's matches float to the top, then the next row's,
-    /// etc. `Math`/`ExactMatch` are handled specially before this is even
-    /// consulted (see `app.rs::run_search`), so they always report `false`
-    /// here -- they never need to "claim" a file result.
     pub fn matches(&self, name_lower: &str, is_dir: bool) -> bool {
         match self {
             PriorityKind::Math | PriorityKind::ExactMatch => false,
@@ -55,8 +36,6 @@ impl PriorityKind {
     }
 }
 
-/// The built-in catalog offered behind the settings page's "+" button.
-/// `Custom` isn't in this list -- it's typed in by the user directly.
 pub fn addable_presets() -> Vec<PriorityKind> {
     vec![
         PriorityKind::Extensions {
@@ -79,12 +58,10 @@ pub fn addable_presets() -> Vec<PriorityKind> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
-    pub hotkey: String,            // e.g. "Alt+Space" -- parsed once we wire RegisterHotKey
+    pub hotkey: String,
     pub max_results: usize,
-    pub web_search_prefix: String, // typing this prefix routes the query to the OS default browser
-    pub copy_path_hotkey: String,  // e.g. "Ctrl+Enter"
-    /// Top-to-bottom = highest-to-lowest priority. Drag to reorder, "+" to
-    /// add a category, "x" to remove one -- see the settings page in app.rs.
+    pub web_search_prefix: String,
+    pub copy_path_hotkey: String,
     pub priority_order: Vec<PriorityKind>,
 }
 
@@ -111,7 +88,6 @@ impl Default for Settings {
 
 impl Settings {
     fn path() -> std::path::PathBuf {
-        // Next to the exe, for portability. Falls back to cwd if that lookup fails.
         std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("omniscrutator_settings.json")))
