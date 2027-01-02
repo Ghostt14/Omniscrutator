@@ -1,0 +1,656 @@
+/// Anomaly Release Protocol v1 client: strict SemVer validation, manifest parsing,
+/// target URL resolution, pure-Blood RFC 8032 Ed25519 manifest/target signature
+/// verification, and the pure `release_decide` policy function matching `anomalyco/release`
+/// (`docs/protocol.md` and `test-vectors/decisions.json`).
+namespace switchblade
+
+priv const RELEASE_MAX_SAFE_INT: u64 = 9007199254740991
+priv const RELEASE_MAX_ARTIFACT_SIZE: u64 = 8589934592
+priv const RELEASE_MAX_TARGETS: u64 = 64
+priv const RELEASE_MAX_DISTRIBUTIONS: u64 = 32
+priv const RELEASE_MAX_NAME: u64 = 32
+priv const RELEASE_MAX_VERSION: u64 = 128
+priv const RELEASE_MAX_FILENAME: u64 = 200
+priv const RELEASE_MAX_DIST_FIELD: u64 = 256
+priv const RELEASE_MAX_SIGNATURE: u64 = 256
+priv const RELEASE_MAX_COMMAND: u64 = 512
+priv const RELEASE_MAX_URL: u64 = 2048
+
+@derive(Copy)
+pub struct ReleaseParseError {}
+
+@derive(Eq)
+pub enum SignaturePolicy {
+    Optional { pubkey_hex: str },
+    Required { pubkey_hex: str },
+}
+
+@derive(Eq)
+pub struct ReleaseTarget {
+    pub name: str
+    pub url: str
+    pub size: u64
+    pub sha256: str
+    pub signature: Option<str> = Option<str>.None
+}
+
+@derive(Eq)
+pub struct ReleaseDistribution {
+    pub kind: str
+    pub version: Option<str> = Option<str>.None
+    pub command: Option<str> = Option<str>.None
+}
+
+pub struct ReleaseManifest {
+    pub app: str
+    pub artifact: str
+    pub channel: str
+    pub sequence: u64 = 1
+    pub version: str
+    pub notes_url: Option<str> = Option<str>.None
+    pub rollout_percent: u64
+    pub required: bool = false
+    pub targets: Vec<ReleaseTarget>
+    pub distributions: Vec<ReleaseDistribution>
+    pub signature: Option<str> = Option<str>.None
+}
+
+pub struct ReleaseInstall {
+    pub version: str
+    pub target: str
+    pub distribution: str
+    pub rollout_bucket: u64
+    pub sha256: Option<str> = Option<str>.None
+    pub channel: Option<str> = Option<str>.None
+}
+
+pub struct ReleaseDecideInput {
+    pub app: str
+    pub artifact: str
+    pub channel: str
+    pub manifest: str
+    pub install: ReleaseInstall
+    pub sig_policy: SignaturePolicy = SignaturePolicy.Optional { pubkey_hex: "" }
+}
+
+@derive(Eq, Copy)
+pub enum ReleaseRejectReason { Malformed, WrongApp, WrongArtifact, WrongChannel, BadSignature }
+
+@derive(Eq, Copy)
+pub enum ReleaseNoneReason { UpToDate, RolloutDeferred, NoTarget, DistributionUnlisted, DistributionPending }
+
+@derive(Eq, Copy)
+pub enum ReleaseActionReason { Update, Required, Switch }
+
+@derive(Eq)
+pub enum ReleaseDecision {
+    Reject { reason: ReleaseRejectReason },
+    None { reason: ReleaseNoneReason },
+    Install { reason: ReleaseActionReason, version: str, target: ReleaseTarget },
+    Notify {
+        reason: ReleaseActionReason,
+        version: str,
+        distribution: str,
+        command: Option<str>,
+        notes_url: Option<str>,
+    },
+}
+
+/// Decode a 32-byte Ed25519 public key from 64 ASCII hex digits (either case).
+priv fn release_decode_ed25519_pubkey(pubkey_hex: str) -> Option<[u8; 32]> {
+    if pubkey_hex.len() != 64 { return .None }
+    let raw = (try std.text.from_hex(pubkey_hex)).ok() ?? return .None
+    if raw.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { out[i] = raw[i] }
+    .Some(out)
+}
+
+priv fn release_try_b64_sig(raw: str, alphabet: std.enc.Base64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    let n = (try std.enc.base64_decode(raw, alphabet, mut out.items)).ok() ?? return .None
+    if n == 64 && out.len() == 64 { .Some(out) } else { .None }
+}
+
+/// Decode a 64-byte Ed25519 signature from either 128 ASCII hex digits or RFC 4648
+/// Standard / URL-safe Base64 (88 padded chars or 86 unpadded chars).
+priv fn release_decode_ed25519_sig(raw: str) -> Option<Vec<u8>> {
+    if raw.len() == 128 {
+        let v = (try std.text.from_hex(raw)).ok() ?? return .None
+        return if v.len() == 64 { .Some(v) } else { .None }
+    }
+    if raw.len() == 88 {
+        if release_try_b64_sig(raw, std.enc.Base64.Standard) is .Some(v) { return .Some(v) }
+        return release_try_b64_sig(raw, std.enc.Base64.Url)
+    }
+    if raw.len() == 86 {
+        if release_try_b64_sig(raw, std.enc.Base64.UrlNoPad) is .Some(v) { return .Some(v) }
+        return release_try_b64_sig("$raw==", std.enc.Base64.Standard)
+    }
+    .None
+}
+
+/// Canonical domain-separated signing payload for a single `(version, target, sha256, size)` artifact.
+priv fn release_target_payload(version: str, target: str, sha256: str, size: u64) -> str {
+    "anomaly-release-v1-target\nversion:$version\ntarget:$target\nsha256:$sha256\nsize:$size"
+}
+
+/// Canonical domain-separated signing payload for an entire `ReleaseManifest` (order-independent
+/// across `targets` and `distributions`, excluding detached `signature` / `ed25519_sig` fields).
+priv fn release_manifest_payload(m: ReleaseManifest) -> str {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    buf.push_str("anomaly-release-v1-manifest\napp:")
+    buf.push_str(m.app)
+    buf.push_str("\nartifact:")
+    buf.push_str(m.artifact)
+    buf.push_str("\nchannel:")
+    buf.push_str(m.channel)
+    buf.push_str("\nsequence:${m.sequence}\nversion:")
+    buf.push_str(m.version)
+    buf.push_str("\nrollout_percent:${m.rollout_percent}\nrequired:")
+    buf.push_str(if m.required { "true" } else { "false" })
+    buf.push_str("\nnotes_url:")
+    if m.notes_url is .Some(u) { buf.push_str(u) }
+
+    let t_order: Vec<u64> = Vec.with_capacity(m.targets.len())
+    for i: u64 in 0..m.targets.len() {
+        t_order.push(i)
+        let j = i
+        while j > 0 && (m.targets[t_order[j]].name.cmp(m.targets[t_order[j - 1]].name) is Ordering.Less) {
+            let tmp = t_order[j - 1]
+            t_order[j - 1] = t_order[j]
+            t_order[j] = tmp
+            j -= 1
+        }
+    }
+    for ix in t_order {
+        let t = m.targets[ix]
+        buf.push_str("\ntarget:")
+        buf.push_str(t.name)
+        buf.push_str("\nsha256:")
+        buf.push_str(t.sha256)
+        buf.push_str("\nsize:${t.size}\nurl:")
+        buf.push_str(t.url)
+    }
+
+    let d_order: Vec<u64> = Vec.with_capacity(m.distributions.len())
+    for i: u64 in 0..m.distributions.len() {
+        d_order.push(i)
+        let j = i
+        while j > 0 && (m.distributions[d_order[j]].kind.cmp(m.distributions[d_order[j - 1]].kind) is Ordering.Less) {
+            let tmp = d_order[j - 1]
+            d_order[j - 1] = d_order[j]
+            d_order[j] = tmp
+            j -= 1
+        }
+    }
+    for ix in d_order {
+        let d = m.distributions[ix]
+        buf.push_str("\ndist:")
+        buf.push_str(d.kind)
+        buf.push_str("\ndist_version:")
+        if d.version is .Some(dv) { buf.push_str(dv) }
+        buf.push_str("\ndist_command:")
+        if d.command is .Some(dc) { buf.push_str(dc) }
+    }
+    bytes_into_str(buf)
+}
+
+/// Pure-Blood RFC 8032 Ed25519 signature check over `payload` under `policy`.
+/// - `SignaturePolicy.Required { pubkey_hex }` fails closed whenever `pubkey_hex` or `sig` is
+///   missing, malformed, wrong length, or invalid under `std.crypto.ed25519_verify`.
+/// - `SignaturePolicy.Optional { pubkey_hex }` permits an absent signature (`Option.None`) when
+///   `pubkey_hex` is empty or valid 64-char hex, and verifies + rejects any malformed or tampered
+///   signature whenever `sig` is `Option.Some`.
+priv fn verify_ed25519_raw(pk: [u8; 32], payload: [u8], raw_sig: str) -> bool {
+    let sig_bytes = release_decode_ed25519_sig(raw_sig) ?? return false
+    let msg: Vec<u8> = Vec.with_capacity(payload.len())
+    for i: u64 in 0..payload.len() { msg.push(payload[i]) }
+    std.crypto.ed25519_verify(pk, msg, sig_bytes) is std.crypto.SignatureCheck.Valid
+}
+
+priv fn verify_release_signature(payload: [u8], sig: Option<str>, policy: SignaturePolicy) -> bool {
+    match policy {
+        SignaturePolicy.Required { pubkey_hex } => {
+            let pk = release_decode_ed25519_pubkey(pubkey_hex) ?? return false
+            let raw_sig = sig ?? return false
+            verify_ed25519_raw(pk, payload, raw_sig)
+        }
+        SignaturePolicy.Optional { pubkey_hex } => {
+            let pk_opt = if pubkey_hex.len() > 0 {
+                let pk = release_decode_ed25519_pubkey(pubkey_hex) ?? return false
+                Option<[u8; 32]>.Some(pk)
+            } else {
+                Option<[u8; 32]>.None
+            }
+            match sig {
+                .None => true
+                .Some(raw_sig) => {
+                    let pk = pk_opt ?? return false
+                    verify_ed25519_raw(pk, payload, raw_sig)
+                }
+            }
+        }
+    }
+}
+
+/// Verify detached Ed25519 signatures on a parsed `ReleaseManifest` and its targets under `policy`.
+priv fn release_verify_manifest(m: ReleaseManifest, target_name: str, policy: SignaturePolicy) -> bool {
+    let (is_required, pk_opt) = match policy {
+        SignaturePolicy.Required { pubkey_hex } => {
+            let pk = release_decode_ed25519_pubkey(pubkey_hex) ?? return false
+            (true, Option<[u8; 32]>.Some(pk))
+        }
+        SignaturePolicy.Optional { pubkey_hex } => {
+            if pubkey_hex.len() > 0 {
+                let pk = release_decode_ed25519_pubkey(pubkey_hex) ?? return false
+                (false, Option<[u8; 32]>.Some(pk))
+            } else {
+                (false, Option<[u8; 32]>.None)
+            }
+        }
+    }
+    let manifest_verified: bool = if m.signature is Option.Some {
+        if !verify_release_signature(release_manifest_payload(m), m.signature, policy) { return false }
+        true
+    } else {
+        false
+    }
+    let target_verified: bool = false
+    for t in m.targets {
+        if t.signature is .Some(raw_sig) {
+            let pk = pk_opt ?? return false
+            let tpay = release_target_payload(m.version, t.name, t.sha256, t.size)
+            if !verify_ed25519_raw(pk, tpay, raw_sig) { return false }
+            if t.name == target_name { target_verified = true }
+        }
+    }
+    !is_required || manifest_verified || target_verified
+}
+
+/// `User-Agent: <app>/<channel>/<version>` per Anomaly Release Protocol v1.
+priv fn release_user_agent(app: str, channel: str, version: str) -> str {
+    "$app/$channel/$version"
+}
+
+/// Manifest poll URL: `<service>/<app>/<artifact>/<channel>.json`.
+/// Accepts either `https://anoma.ly/release` or `https://anoma.ly/release/<app>` as `service`.
+pub struct ReleaseManifestKey { pub service: str, pub app: str, pub artifact: str, pub channel: str }
+
+priv fn release_manifest_url(key: ReleaseManifestKey) -> str {
+    let base = if key.service.ends_with("/") { key.service[0..(key.service.len() - 1)].clone() } else { key.service.clone() }
+    let app_suffix = "/${key.app}"
+    let root = if base.ends_with(app_suffix) { base[0..(base.len() - app_suffix.len())].clone() } else { base }
+    "$root/${key.app}/${key.artifact}/${key.channel}.json"
+}
+
+/// Resolve an absolute-path target URL (`/release/<app>/files/<sha256>/<file>`) against the
+/// service origin (`https://anoma.ly`). Rejects scheme-relative `//` paths and non-HTTP(S) bases.
+priv fn release_resolve_target_url(service: str, target_url: str) -> Option<str> {
+    if !target_url.starts_with("/") || target_url.starts_with("//") { return Option<str>.None }
+    let allowed = service.starts_with("https://")
+        || service.starts_with("http://127.0.0.1")
+        || service.starts_with("http://localhost")
+    if !allowed { return Option<str>.None }
+    let scheme_end = (find_sub_from(service, "://", 0) ?? return .None) + 3
+    let origin_end = find_byte_at(service, '/', scheme_end) ?? service.len()
+    if origin_end <= scheme_end { return .None }
+    .Some("${service[0..origin_end]}$target_url")
+}
+
+/// `^[a-z][a-z0-9-]{0,31}$` — app, artifact, channel and distribution kind names.
+priv fn release_is_valid_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > RELEASE_MAX_NAME || !std.text.is_ascii_lower(s.byte(0)) { return false }
+    for i: u64 in 1..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' { return false }
+    }
+    true
+}
+
+/// `^[a-z0-9]+(?:-[a-z0-9_]+){0,3}$` — target names like `macos-arm64`.
+priv fn release_is_valid_target_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    let parts = std.text.split(s, "-")
+    if parts.len() == 0 || parts.len() > 4 { return false }
+    for k: u64 in 0..parts.len() {
+        let p = parts[k]
+        if p.len() == 0 { return false }
+        for i: u64 in 0..p.len() {
+            let b = p.byte(i)
+            let ok = std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || (k > 0 && b == '_')
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn release_is_valid_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i: u64 in 0..64 {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn release_is_valid_filename(s: str) -> bool {
+    if s.len() == 0 || s.len() > RELEASE_MAX_FILENAME || !std.text.is_ascii_alnum(s.byte(0)) { return false }
+    for i: u64 in 1..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '+' && b != '-' { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn release_parse_safe_uint(s: str) -> Option<u64> {
+    if s.len() > 1 && s.byte(0) == '0' { return .None }
+    let v = parse_u64(s) ?? return .None
+    if v <= RELEASE_MAX_SAFE_INT { .Some(v) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn release_valid_pre_part(p: str) -> bool {
+    if p.len() == 0 { return false }
+    let all_digits: bool = true
+    for j: u64 in 0..p.len() {
+        let b = p.byte(j)
+        if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+        if !std.text.is_ascii_digit(b) { all_digits = false }
+    }
+    !all_digits || (release_parse_safe_uint(p) is Option.Some)
+}
+
+/// Strict SemVer 2.0.0 without build metadata; numeric identifiers fit in JS safe integers.
+priv fn release_is_valid_semver(s: str) -> bool {
+    if s.len() == 0 || s.len() > RELEASE_MAX_VERSION { return false }
+    let dash = find_byte_at(s, '-', 0)
+    let core = match dash {
+        .Some(idx) => s[0..idx].clone()
+        .None => s.clone()
+    }
+    let core_parts = std.text.split(core, ".")
+    if core_parts.len() != 3 { return false }
+    for p in core_parts { if release_parse_safe_uint(p) is .None { return false } }
+    match dash {
+        .None => true
+        .Some(idx) => {
+            if idx + 1 >= s.len() { return false }
+            let parts = std.text.split(s[(idx + 1)..s.len()].clone(), ".")
+            for p in parts { if !release_valid_pre_part(p) { return false } }
+            parts.len() > 0
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn release_no_ctrl(s: str, disallow_ws: bool) -> bool {
+    if s.len() == 0 { return false }
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b == 127 || (disallow_ws && b == ' ') { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn release_is_valid_https_url(s: str) -> bool {
+    if s.len() <= 8 || s.len() > RELEASE_MAX_URL || !s.starts_with("https://") || !release_no_ctrl(s, true) { return false }
+    let host_end = find_byte_at(s, '/', 8) ?? s.len()
+    if host_end <= 8 { return false }
+    let b0 = s.byte(8)
+    if !std.text.is_ascii_alpha(b0) && !std.text.is_ascii_digit(b0) { return false }
+    for i: u64 in 8..host_end {
+        let b = s.byte(i)
+        if b == '?' || b == '#' { return false }
+    }
+    true
+}
+
+priv fn j_req(obj: std.json.Value, key: str) -> std.json.Value fails { ReleaseParseError } {
+    json_get(obj, key) ?? fail ReleaseParseError {}
+}
+
+priv fn j_str(v: std.json.Value, max_len: u64) -> str fails { ReleaseParseError } {
+    let s = json_as_str(v) ?? fail ReleaseParseError {}
+    if s.len() <= max_len { s } else { fail ReleaseParseError {} }
+}
+
+priv fn j_u64(v: std.json.Value, min_v: u64, max_v: u64) -> u64 fails { ReleaseParseError } {
+    let txt = json_as_num_text(v) ?? fail ReleaseParseError {}
+    let n = release_parse_safe_uint(txt) ?? fail ReleaseParseError {}
+    if n >= min_v && n <= max_v { n } else { fail ReleaseParseError {} }
+}
+
+priv fn j_name(obj: std.json.Value, key: str) -> str fails { ReleaseParseError } {
+    let s = j_str(j_req(obj, key)?, RELEASE_MAX_NAME)?
+    if release_is_valid_name(s) { s } else { fail ReleaseParseError {} }
+}
+
+priv fn parse_optional_sig(obj: std.json.Value) -> Option<str> fails { ReleaseParseError } {
+    let s1 = match json_get(obj, "signature") {
+        .None => Option<str>.None
+        .Some(v) => Option<str>.Some(j_str(v, RELEASE_MAX_SIGNATURE)?)
+    }
+    let s2 = match json_get(obj, "ed25519_sig") {
+        .None => Option<str>.None
+        .Some(v) => Option<str>.Some(j_str(v, RELEASE_MAX_SIGNATURE)?)
+    }
+    match (s1, s2) {
+        (.Some(a), .Some(b)) => {
+            if a != b { fail ReleaseParseError {} }
+            .Some(a)
+        }
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+}
+
+priv fn validate_target_url(url: str, app: str, sha256: str) -> bool {
+    let parts = std.text.split(url, "/")
+    parts.len() == 6
+        && parts[0].len() == 0
+        && parts[1] == "release"
+        && parts[2] == app
+        && parts[3] == "files"
+        && parts[4] == sha256
+        && release_is_valid_filename(parts[5])
+}
+
+priv fn parse_distribution_item(item: std.json.Value) -> ReleaseDistribution fails { ReleaseParseError } {
+    if !(item is std.json.Value.Object) { fail ReleaseParseError {} }
+    let kind = j_name(item, "kind")?
+    if kind == "direct" { return ReleaseDistribution { kind } }
+    let version = match json_get(item, "version") {
+        .None => Option<str>.None
+        .Some(v) => {
+            let s = j_str(v, RELEASE_MAX_VERSION)?
+            if !release_is_valid_semver(s) { fail ReleaseParseError {} }
+            Option<str>.Some(s)
+        }
+    }
+    let command = match json_get(item, "command") {
+        .None => Option<str>.None
+        .Some(v) => {
+            let s = j_str(v, RELEASE_MAX_COMMAND)?
+            if !release_no_ctrl(s, false) { fail ReleaseParseError {} }
+            Option<str>.Some(s)
+        }
+    }
+    let extra_fields: Vec<str> = ["package", "formula", "cask", "id", "bucket", "attribute", "repository"]
+    for ef in extra_fields {
+        if json_get(item, ef) is .Some(ev) {
+            let es = j_str(ev, RELEASE_MAX_DIST_FIELD)?
+            if !release_no_ctrl(es, true) { fail ReleaseParseError {} }
+        }
+    }
+    ReleaseDistribution { kind, version, command }
+}
+
+priv fn parse_manifest_inner(text: str) -> ReleaseManifest fails { ReleaseParseError } {
+    let root = json_parse(text) ?? fail ReleaseParseError {}
+    if !(root is std.json.Value.Object) { fail ReleaseParseError {} }
+    let _ = j_u64(j_req(root, "schema")?, 1, 1)?
+    let app = j_name(root, "app")?
+    let artifact = j_name(root, "artifact")?
+    let channel = j_name(root, "channel")?
+    let sequence = j_u64(j_req(root, "sequence")?, 1, RELEASE_MAX_SAFE_INT)?
+    let _ = j_str(j_req(root, "published_at")?, RELEASE_MAX_URL)?
+    let root_sig = parse_optional_sig(root)?
+
+    let rel = j_req(root, "release")?
+    if !(rel is std.json.Value.Object) { fail ReleaseParseError {} }
+    let rel_sig = parse_optional_sig(rel)?
+    let signature = match (root_sig, rel_sig) {
+        (.Some(a), .Some(b)) => {
+            if a != b { fail ReleaseParseError {} }
+            Option<str>.Some(a)
+        }
+        (.Some(a), .None) => Option<str>.Some(a)
+        (.None, .Some(b)) => Option<str>.Some(b)
+        (.None, .None) => Option<str>.None
+    }
+    let version = j_str(j_req(rel, "version")?, RELEASE_MAX_VERSION)?
+    if !release_is_valid_semver(version) { fail ReleaseParseError {} }
+    let rollout_percent = j_u64(j_req(rel, "rollout_percent")?, 0, 100)?
+    let required: bool = match json_get(rel, "required") {
+        .None => false
+        .Some(std.json.Value.Bool { value: b }) => b
+        _ => fail ReleaseParseError {}
+    }
+    let notes_url = match json_get(rel, "notes_url") {
+        .None => Option<str>.None
+        .Some(v) => {
+            let s = j_str(v, RELEASE_MAX_URL)?
+            if !release_is_valid_https_url(s) { fail ReleaseParseError {} }
+            Option<str>.Some(s)
+        }
+    }
+
+    let targets: Vec<ReleaseTarget> = []
+    let seen_targets: Map<str, bool> = Map.new()
+    match j_req(rel, "targets")? {
+        std.json.Value.Object { keys, values } => {
+            if keys.len() > RELEASE_MAX_TARGETS { fail ReleaseParseError {} }
+            for i: u64 in 0..keys.len() {
+                let tname = keys.get(i)
+                let tv = values.get(i)
+                if !release_is_valid_target_name(tname) || seen_targets.contains(tname) || !(tv is std.json.Value.Object) { fail ReleaseParseError {} }
+                seen_targets.insert(tname.clone(), true)
+                let turl = j_str(j_req(tv, "url")?, RELEASE_MAX_URL)?
+                let tsize = j_u64(j_req(tv, "size")?, 0, RELEASE_MAX_ARTIFACT_SIZE)?
+                let tsha = j_str(j_req(tv, "sha256")?, 64)?
+                if !release_is_valid_sha256(tsha) || !validate_target_url(turl, app, tsha) { fail ReleaseParseError {} }
+                let tsig = parse_optional_sig(tv)?
+                targets.push(ReleaseTarget { name: tname.clone(), url: turl, size: tsize, sha256: tsha, signature: tsig })
+            }
+        }
+        _ => fail ReleaseParseError {}
+    }
+
+    let distributions: Vec<ReleaseDistribution> = []
+    let seen_kinds: Map<str, bool> = Map.new()
+    match j_req(rel, "distributions")? {
+        std.json.Value.List { items } => {
+            if items.len() > RELEASE_MAX_DISTRIBUTIONS { fail ReleaseParseError {} }
+            for i: u64 in 0..items.len() {
+                let d = parse_distribution_item(items.get(i))?
+                if seen_kinds.contains(d.kind) { fail ReleaseParseError {} }
+                seen_kinds.insert(d.kind.clone(), true)
+                distributions.push(d)
+            }
+        }
+        _ => fail ReleaseParseError {}
+    }
+
+    ReleaseManifest {
+        app,
+        artifact,
+        channel,
+        sequence,
+        version,
+        notes_url,
+        rollout_percent,
+        required,
+        targets,
+        distributions,
+        signature,
+    }
+}
+
+/// Parse and validate an Anomaly Release Protocol v1 manifest JSON document.
+priv fn release_parse_manifest(text: str) -> Option<ReleaseManifest> {
+    (try parse_manifest_inner(text)).ok()
+}
+
+priv enum ResolvedCandidate {
+    None { reason: ReleaseNoneReason },
+    Direct { version: str, target: ReleaseTarget },
+    Managed { version: str, distribution: str, command: Option<str> },
+}
+
+priv fn resolve_candidate(inst: ReleaseInstall, m: ReleaseManifest) -> ResolvedCandidate {
+    if inst.distribution == "direct" {
+        for t in m.targets {
+            if t.name == inst.target { return ResolvedCandidate.Direct { version: m.version.clone(), target: t.clone() } }
+        }
+        ResolvedCandidate.None { reason: ReleaseNoneReason.NoTarget }
+    } else if inst.distribution == "unknown" {
+        ResolvedCandidate.Managed { version: m.version.clone(), distribution: "unknown", command: Option<str>.None }
+    } else {
+        for d in m.distributions {
+            if d.kind == inst.distribution {
+                return match d.version {
+                    .Some(dv) => ResolvedCandidate.Managed { version: dv.clone(), distribution: inst.distribution.clone(), command: d.command.clone() }
+                    .None => ResolvedCandidate.None { reason: ReleaseNoneReason.DistributionPending }
+                }
+            }
+        }
+        ResolvedCandidate.None { reason: ReleaseNoneReason.DistributionUnlisted }
+    }
+}
+
+/// Pure client decision rule from Anomaly Release Protocol v1 (`decide.ts`), extended with
+/// pure-Blood RFC 8032 Ed25519 manifest/target signature verification under `input.sig_policy`.
+priv fn release_decide(input: ReleaseDecideInput) -> ReleaseDecision {
+    let m = release_parse_manifest(input.manifest) ?? return .Reject { reason: ReleaseRejectReason.Malformed }
+    if m.app != input.app { return ReleaseDecision.Reject { reason: ReleaseRejectReason.WrongApp } }
+    if m.artifact != input.artifact { return ReleaseDecision.Reject { reason: ReleaseRejectReason.WrongArtifact } }
+    if m.channel != input.channel { return ReleaseDecision.Reject { reason: ReleaseRejectReason.WrongChannel } }
+    if !release_verify_manifest(m, input.install.target, input.sig_policy) {
+        return ReleaseDecision.Reject { reason: ReleaseRejectReason.BadSignature }
+    }
+
+    let inst = input.install
+    let cand = resolve_candidate(inst, m)
+    let running: bool = match cand {
+        ResolvedCandidate.None { reason } => return ReleaseDecision.None { reason }
+        ResolvedCandidate.Direct { version, target } => match inst.sha256 {
+            .Some(sha) => sha == target.sha256
+            .None => version == inst.version
+        }
+        ResolvedCandidate.Managed { version, .. } => version == inst.version
+    }
+    if running { return ReleaseDecision.None { reason: ReleaseNoneReason.UpToDate } }
+
+    let switching = match inst.channel {
+        .Some(ch) => ch != input.channel
+        .None => false
+    }
+    let reason = if switching { ReleaseActionReason.Switch }
+        else if m.required { ReleaseActionReason.Required }
+        else if inst.rollout_bucket < m.rollout_percent { ReleaseActionReason.Update }
+        else { return ReleaseDecision.None { reason: ReleaseNoneReason.RolloutDeferred } }
+
+    match cand {
+        ResolvedCandidate.Direct { version, target } => ReleaseDecision.Install { reason, version, target }
+        ResolvedCandidate.Managed { version, distribution, command } => ReleaseDecision.Notify {
+            reason, version, distribution, command, notes_url: m.notes_url,
+        }
+        ResolvedCandidate.None { reason: r } => ReleaseDecision.None { reason: r }
+    }
+}

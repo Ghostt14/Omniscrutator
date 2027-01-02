@@ -1,0 +1,777 @@
+/// Package a Linux x86_64 release executable as AppImage, .deb, and .rpm.
+/// Invoked by `scripts/package-linux.sh`.
+namespace sb_package_linux
+
+priv const USAGE: str = "usage: scripts/package-linux.sh <executable> <output-dir>"
+priv const REQUIRED_TOOLS: [str; 7] = [
+    "curl",
+    "sha256sum",
+    "objdump",
+    "mksquashfs",
+    "rpmbuild",
+    "rpm",
+    "dpkg-deb",
+]
+priv const RUNTIME_TAG: str = "20251108"
+priv const RUNTIME_X86_64_SHA256: str = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+priv const ICON_REL: str = "share/icons/hicolor/1024x1024/apps/switchblade.png"
+priv const ICON_512_REL: str = "share/icons/hicolor/512x512/apps/switchblade.png"
+priv const ICON_512_2X_REL: str = "share/icons/hicolor/512x512@2/apps/switchblade.png"
+priv const DESKTOP_REL: str = "share/applications/switchblade.desktop"
+priv const COPYRIGHT_REL: str = "share/doc/switchblade/copyright"
+
+priv const DESKTOP_ENTRY: str = """
+[Desktop Entry]
+Type=Application
+Name=Switchblade
+Comment=Fast native launcher
+Exec=switchblade %u
+Icon=switchblade
+Terminal=false
+Categories=Utility;
+MimeType=x-scheme-handler/switchblade;
+StartupNotify=false
+StartupWMClass=switchblade
+"""
+
+priv struct PackageConfig {
+    priv bin: str,
+    priv repo_root: str,
+    priv version: str,
+    priv expected: str,
+    priv glibc_min: str,
+    priv machine: str,
+    priv deb_arch: str,
+    priv runtime_sha: str,
+    priv icon_src: str,
+    priv stem: str,
+}
+
+priv fn err_code(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("package-linux.sh: $msg")
+    1
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let bytes = std.bytes.of_str(line)
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn strip_ascii_space(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_space(b) {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Match POSIX command substitution by stripping trailing LF bytes only.
+priv fn strip_trailing_lf(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '\n' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_follow(path) {
+        .Some(st) => st.kind is std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_follow(path) {
+        .Some(st) => (st.kind is std.sys.FileKind.File) && (st.mode & 0o111) != 0,
+        .None => false,
+    }
+}
+
+priv fn is_elf_binary(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(fd) = (try std.sys.Fs.open(path, std.sys.OpenHow.Read)).ok() else {
+        return false
+    }
+    let magic = (try std.sys.Fs.read_exact_at(fd, 0, 4)).ok()
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(bs) = magic else { return false }
+    bs.len() == 4 && bs[0] == 0x7f && bs[1] == 'E' && bs[2] == 'L' && bs[3] == 'F'
+}
+
+priv fn mkdir_p(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.make_dir_all(path)).is_ok() { return true }
+    std.sys.Stdio.eprintln("package-linux.sh: failed to create directory $path")
+    false
+}
+
+priv fn set_mode(path: str, mode: u32) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(fd) = (try std.sys.Fs.open(path, std.sys.OpenHow.Read)).ok() else {
+        std.sys.Stdio.eprintln("package-linux.sh: failed to open $path to set mode")
+        return false
+    }
+    let ok = (try std.sys.set_file_mode(fd, mode)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        std.sys.Stdio.eprintln("package-linux.sh: failed to chmod $path")
+    }
+    ok
+}
+
+priv fn write_bytes_mode(path: str, bytes: [u8], mode: u32) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let parent = std.path.parent(path) ?? "."
+    if !mkdir_p(parent) { return false }
+    let os_path = std.path.OsPath.from_str(path)
+    let .Some(fd) = (try std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, mode)).ok() else {
+        std.sys.Stdio.eprintln("package-linux.sh: failed to open $path for writing")
+        return false
+    }
+    let wrote = (try std.sys.Fs.write_all(fd, bytes)).is_ok()
+    let chmod_ok = wrote && (try std.sys.set_file_mode(fd, mode)).is_ok()
+    let closed = (try std.sys.Fs.close(move fd)).is_ok()
+    if !wrote || !chmod_ok || !closed {
+        std.sys.Stdio.eprintln("package-linux.sh: failed to write $path")
+        return false
+    }
+    true
+}
+
+priv fn write_text_mode(path: str, text: str, mode: u32) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    write_bytes_mode(path, bytes.view_of(), mode)
+}
+
+priv fn install_file(src: str, dst: str, mode: u32) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let parent = std.path.parent(dst) ?? "."
+    if !mkdir_p(parent) { return false }
+    if !(try std.sys.Fs.copy_file(src, dst)).is_ok() {
+        std.sys.Stdio.eprintln("package-linux.sh: failed to copy $src to $dst")
+        return false
+    }
+    set_mode(dst, mode)
+}
+
+priv fn copy_stream_into(src_path: str, dst_fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let .Some(src_fd) = (try std.sys.Fs.open(src_path, std.sys.OpenHow.Read)).ok() else {
+        return false
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let ok = true
+    loop {
+        buf.clear()
+        let .Some(n) = (try std.sys.Fs.read_some(src_fd, mut buf)).ok() else {
+            ok = false
+            break
+        }
+        if n == 0 { break }
+        if !(try std.sys.Fs.write_all(dst_fd, buf.view_of())).is_ok() {
+            ok = false
+            break
+        }
+    }
+    std.sys.Fs.close_quiet(move src_fd)
+    ok
+}
+
+priv fn concat_files_mode(first: str, second: str, dst: str, mode: u32) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let os_path = std.path.OsPath.from_str(dst)
+    let .Some(fd) = (try std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, mode)).ok() else {
+        std.sys.Stdio.eprintln("package-linux.sh: failed to create $dst")
+        return false
+    }
+    let ok = copy_stream_into(first, fd)
+        && copy_stream_into(second, fd)
+        && (try std.sys.set_file_mode(fd, mode)).is_ok()
+    let closed = (try std.sys.Fs.close(move fd)).is_ok()
+    if !ok || !closed {
+        std.sys.Stdio.eprintln("package-linux.sh: failed to write $dst")
+        return false
+    }
+    true
+}
+
+/// Mirror a directory tree of regular files and directories using hard links (`cp -al`).
+priv fn hardlink_tree(src_dir: str, dst_dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !mkdir_p(dst_dir) { return false }
+    let stack: Vec<(str, str)> = [(src_dir.clone(), dst_dir.clone())]
+    while !stack.is_empty() {
+        let .Some((cur_src, cur_dst)) = (try stack.pop()).ok() else { break }
+        let .Some(entries) = (try std.sys.Fs.list(cur_src)).ok() else {
+            std.sys.Stdio.eprintln("package-linux.sh: failed to list $cur_src")
+            return false
+        }
+        for e in entries {
+            let s = "$cur_src/${e.name}"
+            let d = "$cur_dst/${e.name}"
+            if e.kind is std.sys.FileKind.Dir {
+                if !mkdir_p(d) { return false }
+                stack.push((s, d))
+            } else {
+                let s_os = std.path.OsPath.from_str(s)
+                let d_os = std.path.OsPath.from_str(d)
+                if !(try std.sys.Fs.link_os(s_os, d_os)).is_ok() {
+                    std.sys.Stdio.eprintln("package-linux.sh: failed to hardlink $s to $d")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn make_symlink(target: str, link_path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.symlink(target, link_path)).is_ok() { return true }
+    std.sys.Stdio.eprintln("package-linux.sh: failed to symlink $link_path -> $target")
+    false
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => if number <= 127 { 128 + number } else { 1 },
+        .Unknown => 1,
+    }
+}
+
+priv fn run_inherit(prog: str, args: Vec<str>, quiet_stdout: bool) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = if quiet_stdout { std.sys.Stream.Null } else { std.sys.Stream.Inherit }
+    cmd.stderr = std.sys.Stream.Inherit
+    let .Some(out) = (try std.sys.Process.run_status(cmd)).ok() else {
+        return err_code("failed to run $prog")
+    }
+    exit_code(out.status)
+}
+
+priv fn run_capture(prog: str, args: Vec<str>, cwd: str) -> Result<str, u8> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(prog)
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Inherit
+    let .Some(out) = (try std.sys.Process.run_status(cmd)).ok() else {
+        return .Err(err_code("failed to run $prog"))
+    }
+    let rc = exit_code(out.status)
+    if rc != 0 { return .Err(rc) }
+    .Ok(strip_trailing_lf(out.stdout))
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Match `^[0-9]+(\.[0-9]+)+$`.
+priv fn is_valid_glibc_ver(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() < 2 { return false }
+    for p in parts {
+        if p.is_empty() { return false }
+        for i in 0..p.len() {
+            if !is_digit(p.byte(i)) { return false }
+        }
+    }
+    true
+}
+
+/// Compare two validated dotted-numeric versions using `sort -V` ordering.
+priv fn glibc_ver_gt(a: str, b: str) -> bool {
+    let pa = a.split(".")
+    let pb = b.split(".")
+    let n = std.num.max(pa.len(), pb.len())
+    for i in 0..n {
+        if i >= pa.len() { return false }
+        if i >= pb.len() { return true }
+        let na = (try std.num.parse_u64(pa[i])).ok() ?? 0
+        let nb = (try std.num.parse_u64(pb[i])).ok() ?? 0
+        if na != nb { return na > nb }
+    }
+    false
+}
+
+/// Extract the highest `GLIBC_<ver>` referenced by an `*UND*` line in `objdump -T` output.
+priv fn find_max_glibc(objdump_out: str) -> Option<str> {
+    let best: str = ""
+    for line in objdump_out.split("\n") {
+        let .Some(und) = (try line.find("*UND*")).ok() else { continue }
+        let pos = und + 5
+        let found: str = ""
+        while (try line.find_from("(GLIBC_", pos)).ok() is .Some(idx) {
+            let start = idx + 7
+            let end = start
+            while end < line.len() && (is_digit(line.byte(end)) || line.byte(end) == '.') {
+                end += 1
+            }
+            if end > start && end < line.len() && line.byte(end) == ')' {
+                found = line[start..end].clone()
+            }
+            pos = idx + 1
+        }
+        if !found.is_empty() && is_valid_glibc_ver(found) {
+            if best.is_empty() || glibc_ver_gt(found, best) {
+                best = found
+            }
+        }
+    }
+    if best.is_empty() { .None } else { .Some(best) }
+}
+
+priv fn has_exact_line(text: str, needle: str) -> bool {
+    for line in text.split("\n") {
+        if line == needle { return true }
+    }
+    false
+}
+
+/// Tilde sorts prereleases before stable, and neither deb nor rpm allows '-' in
+/// the upstream version: 0.1.0-dev.42 becomes 0.1.0~dev.42.
+priv fn to_pkg_version(version: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(version.len())
+    let seen_dash = false
+    for i in 0..version.len() {
+        let b = version.byte(i)
+        if b == '-' {
+            if !seen_dash {
+                out.push_byte('~')
+                seen_dash = true
+            } else {
+                out.push_byte('.')
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn render_rpm_spec(pkg_version: str, glibc_min: str, root: str, has_icon_512: bool) -> str {
+    let icon_512_line = if has_icon_512 { "/usr/$ICON_512_REL" } else { "" }
+    let body = """
+Name: switchblade
+Version: $pkg_version
+Release: 1
+Summary: Fast native launcher by Anomaly
+License: MIT
+URL: https://github.com/anomalyco/switchblade
+AutoReqProv: no
+Requires: glibc >= $glibc_min, libgcc_s.so.1()(64bit)
+Requires: libcairo.so.2()(64bit), libpng16.so.16()(64bit), libharfbuzz.so.0()(64bit), libfontconfig.so.1()(64bit), libfreetype.so.6()(64bit), libwayland-client.so.0()(64bit), libxkbcommon.so.0()(64bit), libxcb.so.1()(64bit), libvulkan.so.1()(64bit), curl
+Recommends: wl-clipboard, xclip, xdg-utils, libnotify, libxkbcommon-x11.so.0()(64bit)
+
+%description
+Switchblade is a fast native launcher for Linux (Wayland/X11 + Vulkan).
+
+%install
+mkdir -p "%{buildroot}"
+cp -a "$root/usr" "%{buildroot}/"
+
+%files
+%license /usr/$COPYRIGHT_REL
+/usr/bin/switchblade
+/usr/$ICON_REL
+/usr/$ICON_512_2X_REL
+$icon_512_line
+/usr/$DESKTOP_REL
+
+%post
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+
+%postun
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+"""
+    "$body\n"
+}
+
+priv fn render_deb_control(pkg_version: str, deb_arch: str, glibc_min: str) -> str {
+    let body = """
+Package: switchblade
+Version: $pkg_version
+Architecture: $deb_arch
+Section: utils
+Priority: optional
+Maintainer: Anomaly <support@anoma.ly>
+Homepage: https://github.com/anomalyco/switchblade
+Depends: libc6 (>= $glibc_min), libgcc-s1, libcairo2, libpng16-16t64 | libpng16-16, libharfbuzz0b, libfontconfig1, libfreetype6, libwayland-client0, libxkbcommon0, libxcb1, libvulkan1, curl
+Recommends: mesa-vulkan-drivers, wl-clipboard, xclip, xdg-utils, libnotify-bin, libxkbcommon-x11-0
+Description: Fast native launcher by Anomaly
+ Switchblade is a fast native launcher for Linux (Wayland/X11 + Vulkan).
+"""
+    "$body\n"
+}
+
+priv fn render_deb_postinst() -> str {
+    let arg1 = "\u{24}{1:-}"
+    let body = """
+#!/bin/sh
+set -e
+if [ "$arg1" = "configure" ]; then
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+  fi
+fi
+"""
+    "$body\n"
+}
+
+priv fn render_deb_postrm() -> str {
+    let arg1 = "\u{24}{1:-}"
+    let body = """
+#!/bin/sh
+set -e
+if [ "$arg1" = "remove" ] || [ "$arg1" = "purge" ]; then
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+  fi
+fi
+"""
+    "$body\n"
+}
+
+priv fn stage_root(cfg: PackageConfig, root: str, has_icon_512: bool, icon_512_src: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !install_file(cfg.bin, "$root/usr/bin/switchblade", 0o755) { return false }
+    // hicolor-icon-theme's index.theme lists 512x512 and 512x512@2 (not 1024x1024);
+    // keep 1024x1024 as well for compatibility with existing package checks.
+    if !install_file(cfg.icon_src, "$root/usr/$ICON_REL", 0o644) { return false }
+    if !install_file(cfg.icon_src, "$root/usr/$ICON_512_2X_REL", 0o644) { return false }
+    if has_icon_512 && !install_file(icon_512_src, "$root/usr/$ICON_512_REL", 0o644) { return false }
+
+    let lic_path = "${cfg.repo_root}/LICENSE"
+    let bwasm_lic_path = "${cfg.repo_root}/libs/bwasm/LICENSE"
+    let .Some(lic) = (try std.sys.Fs.read(lic_path)).ok() else {
+        std.sys.Stdio.eprintln("package-linux.sh: failed to read $lic_path")
+        return false
+    }
+    let .Some(bwasm_lic) = (try std.sys.Fs.read(bwasm_lic_path)).ok() else {
+        std.sys.Stdio.eprintln("package-linux.sh: failed to read $bwasm_lic_path")
+        return false
+    }
+    let combined = std.bytes.Bytes.with_capacity(lic.len() + bwasm_lic.len() + 32)
+    combined.push_bytes(lic.view_of())
+    combined.push_str("\nWebAssembly runtime\n\n")
+    combined.push_bytes(bwasm_lic.view_of())
+    if !write_bytes_mode("$root/usr/$COPYRIGHT_REL", combined.view_of(), 0o644) { return false }
+
+    write_text_mode("$root/usr/$DESKTOP_REL", "$DESKTOP_ENTRY\n", 0o644)
+}
+
+priv fn build_appimage(cfg: PackageConfig, work: str, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let runtime_url = "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_TAG/runtime-${cfg.machine}"
+    let runtime_path = "$work/runtime"
+    let curl_rc = run_inherit("curl", [
+        "--fail", "--location", "--silent", "--show-error", "--retry", "3",
+        runtime_url, "-o", runtime_path.clone(),
+    ], false)
+    if curl_rc != 0 { return curl_rc }
+
+    let sum_path = "$work/runtime.sha256"
+    if !write_text_mode(sum_path, "${cfg.runtime_sha}  $runtime_path\n", 0o644) { return 1 }
+    let sha_rc = run_inherit("sha256sum", ["--check", "--status", sum_path], false)
+    if sha_rc != 0 { return sha_rc }
+
+    let appdir = "$work/AppDir"
+    if !hardlink_tree("$root/usr", "$appdir/usr") { return 1 }
+    if !make_symlink("usr/bin/switchblade", "$appdir/AppRun") { return 1 }
+    if !make_symlink("usr/$ICON_REL", "$appdir/switchblade.png") { return 1 }
+    if !make_symlink("usr/$ICON_REL", "$appdir/.DirIcon") { return 1 }
+    if !make_symlink("usr/$DESKTOP_REL", "$appdir/switchblade.desktop") { return 1 }
+
+    let sqfs = "$work/app.squashfs"
+    let sq_rc = run_inherit("mksquashfs", [
+        appdir, sqfs.clone(), "-root-owned", "-noappend", "-comp", "gzip", "-no-progress",
+    ], true)
+    if sq_rc != 0 { return sq_rc }
+
+    let appimage = "${cfg.stem}.AppImage"
+    if !concat_files_mode(runtime_path, sqfs, appimage, 0o755) { return 1 }
+
+    let appimage_ver = match run_capture(appimage, ["--appimage-extract-and-run", "--version"], work) {
+        .Ok(v) => v,
+        .Err(rc) => return rc,
+    }
+    if appimage_ver != cfg.expected {
+        return err_code("AppImage version mismatch: got '$appimage_ver', expected '${cfg.expected}'")
+    }
+    0
+}
+
+priv fn build_rpm(cfg: PackageConfig, work: str, root: str, pkg_version: str, has_icon_512: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let rpm_top = "$work/rpm"
+    if !mkdir_p(rpm_top) { return 1 }
+    let spec_path = "$work/switchblade.spec"
+    let spec = render_rpm_spec(pkg_version, cfg.glibc_min, root, has_icon_512)
+    if !write_text_mode(spec_path, spec, 0o644) { return 1 }
+
+    let rc = run_inherit("rpmbuild", [
+        "-bb",
+        "--define", "_topdir $rpm_top",
+        "--define", "debug_package %{nil}",
+        "--define", "__strip /bin/true",
+        spec_path,
+    ], false)
+    if rc != 0 { return rc }
+
+    let rpms_dir = "$rpm_top/RPMS/${cfg.machine}"
+    let .Some(entries) = (try std.sys.Fs.list(rpms_dir)).ok() else {
+        return err_code("failed to list $rpms_dir")
+    }
+    let built: Vec<str> = []
+    for e in entries {
+        if (e.kind is std.sys.FileKind.File) && e.name.ends_with(".rpm") {
+            built.push("$rpms_dir/${e.name}")
+        }
+    }
+    if built.len() != 1 {
+        return err_code("expected 1 built rpm in $rpms_dir, found ${built.len()}")
+    }
+    let rpm_out = "${cfg.stem}.rpm"
+    if !(try std.sys.Fs.copy_file(built[0], rpm_out)).is_ok() {
+        return err_code("failed to copy ${built[0]} to $rpm_out")
+    }
+
+    let rpm_files = match run_capture("rpm", ["-qp", "--list", rpm_out.clone()], "") {
+        .Ok(v) => v,
+        .Err(code) => return code,
+    }
+    if !has_exact_line(rpm_files, "/usr/bin/switchblade")
+        || !has_exact_line(rpm_files, "/usr/$DESKTOP_REL")
+        || !has_exact_line(rpm_files, "/usr/$ICON_REL") {
+        return err_code("rpm missing expected files")
+    }
+    let rpm_license = match run_capture("rpm", ["-qp", "--queryformat", "%{LICENSE}", rpm_out.clone()], "") {
+        .Ok(v) => v,
+        .Err(code) => return code,
+    }
+    if rpm_license != "MIT" {
+        return err_code("rpm license mismatch: got '$rpm_license', expected 'MIT'")
+    }
+    let rpm_licenses = match run_capture("rpm", ["-qp", "--list", "--licensefiles", rpm_out], "") {
+        .Ok(v) => v,
+        .Err(code) => return code,
+    }
+    if !has_exact_line(rpm_licenses, "/usr/$COPYRIGHT_REL") {
+        return err_code("rpm missing license file /usr/$COPYRIGHT_REL")
+    }
+    0
+}
+
+priv fn build_deb(cfg: PackageConfig, work: str, root: str, pkg_version: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let debian = "$root/DEBIAN"
+    if !mkdir_p(debian) { return 1 }
+    if !write_text_mode("$debian/control", render_deb_control(pkg_version, cfg.deb_arch, cfg.glibc_min), 0o644) {
+        return 1
+    }
+    if !write_text_mode("$debian/postinst", render_deb_postinst(), 0o755) { return 1 }
+    if !write_text_mode("$debian/postrm", render_deb_postrm(), 0o755) { return 1 }
+
+    let deb_out = "${cfg.stem}.deb"
+    let build_rc = run_inherit("dpkg-deb", ["--root-owner-group", "--build", root.clone(), deb_out.clone()], false)
+    if build_rc != 0 { return build_rc }
+
+    let installed = "$work/installed"
+    let ext_rc = run_inherit("dpkg-deb", ["--extract", deb_out, installed.clone()], false)
+    if ext_rc != 0 { return ext_rc }
+
+    let deb_ver = match run_capture("$installed/usr/bin/switchblade", ["--version"], "") {
+        .Ok(v) => v,
+        .Err(code) => return code,
+    }
+    if deb_ver != cfg.expected {
+        return err_code("deb binary version mismatch: got '$deb_ver', expected '${cfg.expected}'")
+    }
+
+    let installed_desktop = "$installed/usr/$DESKTOP_REL"
+    let .Some(desktop_text) = (try std.sys.Fs.read_text(installed_desktop)).ok() else {
+        return err_code("failed to read $installed_desktop")
+    }
+    if !has_exact_line(desktop_text, "Exec=switchblade %u")
+        || !has_exact_line(desktop_text, "MimeType=x-scheme-handler/switchblade;") {
+        return err_code("deb desktop entry missing expected Exec or MimeType")
+    }
+
+    let .Some(orig_copy) = (try std.sys.Fs.read("$root/usr/$COPYRIGHT_REL")).ok() else {
+        return err_code("failed to read $root/usr/$COPYRIGHT_REL")
+    }
+    let .Some(inst_copy) = (try std.sys.Fs.read("$installed/usr/$COPYRIGHT_REL")).ok() else {
+        return err_code("failed to read $installed/usr/$COPYRIGHT_REL")
+    }
+    if orig_copy != inst_copy {
+        return err_code("deb copyright file differs from staged copy")
+    }
+    0
+}
+
+priv fn format_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let kib = bytes / 1024
+    if kib < 1024 { return "${kib}K" }
+    let tenths = (bytes * 10) / (1024 * 1024)
+    "${tenths / 10}.${tenths % 10}M"
+}
+
+priv fn package_in_work(cfg: PackageConfig, work: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let root = "$work/root"
+    let icon_512_src = "${cfg.repo_root}/assets/icons/vamp.png"
+    let has_icon_512 = is_file(icon_512_src)
+    if !stage_root(cfg, root, has_icon_512, icon_512_src) { return 1 }
+
+    // 1. Type 2 AppImage: pinned AppImage runtime + squashfs AppDir.
+    let ai_rc = build_appimage(cfg, work, root)
+    if ai_rc != 0 { return ai_rc }
+
+    let pkg_version = to_pkg_version(cfg.version)
+
+    // 2. RPM package (Fedora / openSUSE).
+    let rpm_rc = build_rpm(cfg, work, root, pkg_version, has_icon_512)
+    if rpm_rc != 0 { return rpm_rc }
+
+    // 3. DEB package (Debian / Ubuntu).
+    let deb_rc = build_deb(cfg, work, root, pkg_version)
+    if deb_rc != 0 { return deb_rc }
+
+    let outputs: [str; 3] = ["${cfg.stem}.AppImage", "${cfg.stem}.deb", "${cfg.stem}.rpm"]
+    for p in outputs {
+        let size = match stat_follow(p) {
+            .Some(st) => format_size(st.len),
+            .None => "?",
+        }
+        println("$size  $p")
+    }
+    0
+}
+
+priv fn detect_machine() -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    match std.os.uname_arch() {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => "aarch64",
+        .None => match run_capture("uname", ["-m"], "") {
+            .Ok(m) => m,
+            .Err(_) => "unknown",
+        },
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+
+    let .Some(bin) = (try std.sys.Fs.resolve(args[0])).ok() else {
+        return err_code("executable not found or not executable: ${args[0]}")
+    }
+    if !mkdir_p(args[1]) { return 1 }
+    let .Some(out) = (try std.sys.Fs.resolve(args[1])).ok() else {
+        return err_code("failed to resolve output directory: ${args[1]}")
+    }
+    let raw_root = std.sys.Env.var_non_empty("SB_ROOT") ?? "."
+    let .Some(repo_root) = (try std.sys.Fs.resolve(raw_root)).ok() else {
+        return err_code("failed to resolve repository root: $raw_root")
+    }
+
+    let default_ver: str = "0.1.0"
+    let ver_file = "$repo_root/VERSION"
+    if is_file(ver_file) {
+        let .Some(raw) = (try std.sys.Fs.read_text(ver_file)).ok() else {
+            return err_code("failed to read $ver_file")
+        }
+        default_ver = strip_ascii_space(raw)
+    }
+    let version = std.sys.Env.var_non_empty("SWITCHBLADE_VERSION") ?? default_ver
+    let channel = std.sys.Env.var_non_empty("SWITCHBLADE_BUILD_CHANNEL") ?? "local"
+    let expected = "switchblade $version ($channel)"
+
+    for tool in REQUIRED_TOOLS {
+        if std.sys.which(tool, std.sys.WhichMode.BinaryOnly).is_none() {
+            return err_code("missing required tool: $tool")
+        }
+    }
+
+    if !is_executable_file(bin) {
+        return err_code("executable not found or not executable: $bin")
+    }
+    if !is_elf_binary(bin) {
+        return err_code("$bin is not an ELF binary")
+    }
+    let actual = match run_capture(bin, ["--version"], "") {
+        .Ok(v) => v,
+        .Err(rc) => return rc,
+    }
+    if actual != expected {
+        return err_code("version mismatch: got '$actual', expected '$expected'")
+    }
+
+    // Use the versions the executable imports. The build host may have a newer libc.
+    let objdump_out = match run_capture("objdump", ["-T", bin.clone()], "") {
+        .Ok(v) => v,
+        .Err(rc) => return rc,
+    }
+    let .Some(glibc_min) = find_max_glibc(objdump_out) else {
+        return err_code("no versioned glibc imports in $bin")
+    }
+
+    let machine = detect_machine()
+    if machine != "x86_64" {
+        return err_code("unsupported architecture: $machine")
+    }
+    let arch = "x64"
+    let deb_arch = "amd64"
+    let runtime_sha = RUNTIME_X86_64_SHA256.clone()
+
+    let icon_src = "$repo_root/assets/AppIcon-1024.png"
+    if !is_file(icon_src) {
+        return err_code("missing icon $icon_src")
+    }
+
+    let stem = "$out/switchblade-$version-linux-$arch"
+    let .Some(tmp) = (try std.r#test.TempDir.new_in(out, "package")).ok() else {
+        return err_code("failed to create staging directory in $out")
+    }
+    let cfg = PackageConfig {
+        bin,
+        repo_root,
+        version,
+        expected,
+        glibc_min,
+        machine,
+        deb_arch,
+        runtime_sha,
+        icon_src,
+        stem,
+    }
+    let rc = package_in_work(cfg, tmp.path())
+    tmp.close_quiet()
+    rc
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run() }
+}

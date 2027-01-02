@@ -1,0 +1,212 @@
+/// Format selection, auto-detection (by extension and content), and unified decoding for all
+/// pure-Blood snippet and quicklink importers.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum ImportFormat {
+    Auto,
+    Raycast,
+    Alfred,
+    Espanso,
+    Csv,
+    MacosPlist,
+    TextExpander,
+    Json,
+}
+
+pub fn ImportFormat.parse(raw: str) -> Option<ImportFormat> {
+    match std.text.lower(std.text.trim(raw)) {
+        "" | "auto" => .Some(ImportFormat.Auto)
+        "raycast" => .Some(ImportFormat.Raycast)
+        "alfred" => .Some(ImportFormat.Alfred)
+        "espanso" | "yaml" | "yml" => .Some(ImportFormat.Espanso)
+        "csv" | "tsv" => .Some(ImportFormat.Csv)
+        "macos-plist" | "plist" | "macos" => .Some(ImportFormat.MacosPlist)
+        "textexpander" | "te" => .Some(ImportFormat.TextExpander)
+        "json" => .Some(ImportFormat.Json)
+        _ => .None
+    }
+}
+
+pub fn ImportFormat.name(fmt: ImportFormat) -> str {
+    match fmt {
+        ImportFormat.Auto => "auto"
+        ImportFormat.Raycast => "raycast"
+        ImportFormat.Alfred => "alfred"
+        ImportFormat.Espanso => "espanso"
+        ImportFormat.Csv => "csv"
+        ImportFormat.MacosPlist => "macos-plist"
+        ImportFormat.TextExpander => "textexpander"
+        ImportFormat.Json => "json"
+    }
+}
+
+priv fn import_path_ext(path: str) -> str {
+    let slash: u64 = 0
+    for i: u64 in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { slash = i + 1 }
+    }
+    let dot: Option<u64> = .None
+    for i: u64 in slash..path.len() {
+        if path.byte(i) == '.' && i > slash && i + 1 < path.len() {
+            dot = .Some(i + 1)
+        }
+    }
+    match dot {
+        .Some(pos) => std.text.lower(path[pos..path.len()])
+        .None => ""
+    }
+}
+
+priv fn import_looks_like_textexpander_xml(trimmed: str) -> bool {
+    trimmed.contains("<key>snippetPlists</key>") || trimmed.contains("<key>snippetsTE2</key>")
+}
+
+priv fn import_looks_like_alfred_json(trimmed: str) -> bool {
+    if !trimmed.contains("\"alfredsnippet\"") && !trimmed.contains("\"AlfredSnippet\"") { return false }
+    if !mig_raw_container_ok(trimmed) { return false }
+    let root = json_parse(trimmed) ?? return false
+    match root {
+        std.json.Value.Object { .. } => mig_alfred_snippet_get(root) is .Some
+        std.json.Value.List { items } => items.len() > 0 && mig_alfred_snippet_get(items[0]) is .Some
+        _ => false
+    }
+}
+
+priv fn import_detect_json_format(trimmed: str, ext: str) -> ImportFormat {
+    if import_looks_like_alfred_json(trimmed) { return ImportFormat.Alfred }
+    if import_looks_like_macos_json(trimmed) { return ImportFormat.MacosPlist }
+    if ext == "rayconfig" { return ImportFormat.Raycast }
+    ImportFormat.Json
+}
+
+/// Detect the concrete `ImportFormat` for a UTF-8 text payload and optional filename/path hint.
+priv fn import_detect_format(raw: str, path_hint: str) -> ImportFormat {
+    if raw.starts_with("ALFRED\n") { return ImportFormat.Alfred }
+    let trimmed = std.text.trim(mig_strip_bom(raw))
+    let ext = import_path_ext(path_hint)
+    if ext == "alfredsnippets" || ext == "zip" { return ImportFormat.Alfred }
+    if ext == "textexpander" { return ImportFormat.TextExpander }
+    if ext == "plist" {
+        return if import_looks_like_textexpander_xml(trimmed) { ImportFormat.TextExpander } else { ImportFormat.MacosPlist }
+    }
+    if ext == "yml" || ext == "yaml" { return ImportFormat.Espanso }
+    if ext == "csv" || ext == "tsv" { return ImportFormat.Csv }
+    if ext == "json" || ext == "rayconfig" { return import_detect_json_format(trimmed, ext) }
+    if trimmed.starts_with("bplist00") { return ImportFormat.MacosPlist }
+    if trimmed.len() > 0 && (trimmed.byte(0) == '{' || trimmed.byte(0) == '[') {
+        return import_detect_json_format(trimmed, "")
+    }
+    if trimmed.len() > 0 && trimmed.byte(0) == '<' {
+        return if import_looks_like_textexpander_xml(trimmed) { ImportFormat.TextExpander } else { ImportFormat.MacosPlist }
+    }
+    if import_looks_like_espanso(trimmed) { return ImportFormat.Espanso }
+    if import_looks_like_csv_header(trimmed) { return ImportFormat.Csv }
+    ImportFormat.Json
+}
+
+priv fn import_decode_alfred_lines(raw: str) -> MigrationBatch {
+    let out = MigrationBatch {}
+    let payload = raw[7..raw.len()].clone()
+    for line in std.text.split(payload, "\n") {
+        if line.len() == 0 { continue }
+        if out.items.len() + out.rejected >= MIGRATION_MAX_ITEMS {
+            return MigrationBatch { issue: "Choose at most 2,000 entries" }
+        }
+        let batch = migration_decode(line)
+        if batch.items.len() == 1 && batch.items[0].kind is MigrationKind.Snippet {
+            out.items.push(batch.items[0].clone())
+        } else {
+            if batch.skips.len() > 0 { out.skips.push(batch.skips[0].clone()) }
+            out.rejected += 1
+        }
+    }
+    out
+}
+
+/// Decode a UTF-8 export payload using `fmt` (or auto-detecting when `ImportFormat.Auto`).
+/// Returns the resolved concrete format and parsed `MigrationBatch`.
+priv fn import_decode_text(raw: str, path_hint: str, fmt: ImportFormat) -> (ImportFormat, MigrationBatch) {
+    let resolved = if fmt is ImportFormat.Auto { import_detect_format(raw, path_hint) } else { fmt }
+    let batch = match resolved {
+        ImportFormat.Alfred => if raw.starts_with("ALFRED\n") {
+            import_decode_alfred_lines(raw)
+        } else {
+            migration_decode(raw)
+        }
+        ImportFormat.Raycast => migration_decode(raw)
+        ImportFormat.Json => {
+            let trimmed = std.text.trim(mig_strip_bom(raw))
+            if import_looks_like_macos_json(trimmed) {
+                import_macos_plist_decode(raw)
+            } else {
+                migration_decode(raw)
+            }
+        }
+        ImportFormat.Espanso => import_espanso_decode(raw)
+        ImportFormat.Csv => import_csv_decode(raw, path_hint)
+        ImportFormat.MacosPlist => import_macos_plist_decode(raw)
+        ImportFormat.TextExpander => import_textexpander_decode(raw)
+        ImportFormat.Auto => migration_decode(raw)
+    }
+    (resolved, batch)
+}
+
+priv fn import_is_zip_magic(data: [u8]) -> bool {
+    data.len() >= 4 && data[0] == 'P' && data[1] == 'K'
+        && ((data[2] == 3 && data[3] == 4) || (data[2] == 5 && data[3] == 6))
+}
+
+priv fn import_is_bplist_magic(data: [u8]) -> bool {
+    let magic: [u8; 8] = ['b', 'p', 'l', 'i', 's', 't', '0', '0']
+    data.len() >= 8 && std.bytes.eq(data[0..8], magic)
+}
+
+/// Decode raw file bytes (including `.alfredsnippets` ZIP archives and binary-plist detection).
+priv fn import_decode_bytes(data: [u8], path_hint: str, fmt: ImportFormat) -> (ImportFormat, MigrationBatch) {
+    import_decode_bytes_with_password(data, path_hint, fmt, .None)
+}
+
+/// Decode raw file bytes, optionally supplying a passphrase for encrypted `.rayconfig` backups.
+priv fn import_decode_bytes_with_password(data: [u8], path_hint: str, fmt: ImportFormat, password: Option<[u8]>) -> (ImportFormat, MigrationBatch) {
+    let ext = import_path_ext(path_hint)
+    let is_zip = ext == "alfredsnippets" || ext == "zip" || import_is_zip_magic(data)
+    if is_zip && (fmt is ImportFormat.Auto | ImportFormat.Alfred) {
+        if data.len() > LAUNCHER_IMPORT_MAX_INPUT_BYTES {
+            return (ImportFormat.Alfred, MigrationBatch { issue: "Alfred archive exceeds 8 MiB limit" })
+        }
+        match launcher_import_parse_alfred_zip_bytes(data, LAUNCHER_IMPORT_MAX_OUT_BYTES) {
+            .Some(decoded) => return (ImportFormat.Alfred, import_decode_alfred_lines(decoded))
+            .None => return (ImportFormat.Alfred, MigrationBatch { issue: "Couldn't read Alfred archive. Check its format and size." })
+        }
+    }
+    let is_rayconfig = ext == "rayconfig" || import_is_rayconfig_container(data)
+    if is_rayconfig && (fmt is ImportFormat.Auto | ImportFormat.Raycast) {
+        return (ImportFormat.Raycast, import_rayconfig_decode_bytes_with_password(data, password))
+    }
+    if import_is_bplist_magic(data) {
+        let resolved = if fmt is ImportFormat.TextExpander || ext == "textexpander" {
+            ImportFormat.TextExpander
+        } else {
+            ImportFormat.MacosPlist
+        }
+        return (resolved, MigrationBatch { issue: PLIST_BINARY_ISSUE })
+    }
+    if data.len() > MIGRATION_MAX_RAW_BYTES {
+        let resolved = if fmt is ImportFormat.Auto { ImportFormat.Json } else { fmt }
+        return (resolved, MigrationBatch { issue: "Choose an export file up to 1 MiB" })
+    }
+    if std.bytes.find_byte(data, 0, data.len(), 0) < data.len() {
+        let resolved = if fmt is ImportFormat.Auto { ImportFormat.Json } else { fmt }
+        return (resolved, MigrationBatch { issue: "Import file contains NUL bytes (binary formats are not supported)" })
+    }
+    let text = match (try std.bytes.to_str(data)).ok() {
+        .Some(s) => s
+        .None => {
+            let resolved = if fmt is ImportFormat.Auto { ImportFormat.Json } else { fmt }
+            return (resolved, MigrationBatch { issue: "Import file is not valid UTF-8" })
+        }
+    }
+    import_decode_text(text, path_hint, fmt)
+}

@@ -1,0 +1,533 @@
+/// GIF conversion as a pure step machine: each stage names the one command to run next (curl for
+/// the fxtwitter lookup and downloads, yt-dlp for other sites, ffmpeg for the two-pass palette
+/// encode), and each result picks the next step, shrinking along `GIF_LADDER` until the GIF fits.
+/// The app runs the steps off the main thread; the CLI runs them in turn.
+namespace switchblade
+
+/// One encode setting: frame rate, width cap, palette size, and the palette's bits in thousandths
+/// (log2 of `colors`), which the size estimate scales by.
+@derive(Eq, Copy)
+pub struct GifLevel {
+    pub fps: u64
+    pub width: u64
+    pub colors: u64
+    pub bits_milli: u64
+}
+
+/// From the sharpest setting down to the smallest. Each step trades a little motion, size or color.
+priv const GIF_LADDER: [GifLevel; 8] = [
+    GifLevel { fps: 15, width: 480, colors: 256, bits_milli: 8000 },
+    GifLevel { fps: 12, width: 480, colors: 256, bits_milli: 8000 },
+    GifLevel { fps: 12, width: 420, colors: 192, bits_milli: 7585 },
+    GifLevel { fps: 10, width: 380, colors: 160, bits_milli: 7322 },
+    GifLevel { fps: 10, width: 340, colors: 128, bits_milli: 7000 },
+    GifLevel { fps: 8, width: 300, colors: 96, bits_milli: 6585 },
+    GifLevel { fps: 8, width: 260, colors: 64, bits_milli: 6000 },
+    GifLevel { fps: 6, width: 220, colors: 48, bits_milli: 5585 },
+]
+
+/// Slack shows GIFs under 2 MB inline; that is the default target.
+priv const GIF_DEFAULT_MAX_BYTES: u64 = 2_097_152
+
+priv fn gif_level(i: u64) -> GifLevel {
+    GIF_LADDER[std.num.min(i, GIF_LADDER.len() - 1)]
+}
+
+/// Roughly what a GIF of `size` bytes at `from` weighs at `to`: bytes scale with frames, pixels
+/// (width squared, height follows) and palette bits.
+@budget(max_heap_allocs: 0)
+priv fn gif_estimate(size: u64, from: GifLevel, to: GifLevel) -> u64 {
+    let est = size * to.fps / std.num.max(from.fps, 1)
+    est = est * to.width / std.num.max(from.width, 1)
+    est = est * to.width / std.num.max(from.width, 1)
+    est * to.bits_milli / std.num.max(from.bits_milli, 1)
+}
+
+/// The next ladder step for a GIF of `size` bytes made at step `cur`: the first one estimated to
+/// land under 92% of `target` (so one retry usually fits), else the smallest. `None` when it
+/// already fits or nothing smaller is left.
+@budget(max_heap_allocs: 0)
+priv fn gif_next_level(cur: u64, size: u64, target: u64) -> Option<u64> {
+    if size <= target || cur + 1 >= GIF_LADDER.len() { return .None }
+    let from = gif_level(cur)
+    let goal = target / 100 * 92
+    for i: u64 in (cur + 1)..GIF_LADDER.len() {
+        if gif_estimate(size, from, GIF_LADDER[i]) <= goal { return .Some(i) }
+    }
+    .Some(GIF_LADDER.len() - 1)
+}
+
+/// `1.4 MB`, `820 KB` or `512 B`.
+priv fn gif_size_label(bytes: u64) -> str {
+    if bytes >= 1_048_576 {
+        let tenths = (bytes * 10 + 524_288) / 1_048_576
+        "${tenths / 10}.${tenths % 10} MB"
+    } else if bytes >= 1024 {
+        "${(bytes + 512) / 1024} KB"
+    } else {
+        "$bytes B"
+    }
+}
+
+/// Seconds for ffmpeg's `-ss` / `-t` and for labels, without trailing zeros: `1.5`, `2.005`, `30`.
+priv fn gif_seconds_arg(ms: u64) -> str {
+    let frac = ms % 1000
+    if frac == 0 { return "${ms / 1000}" }
+    let digits = if frac < 10 { "00$frac" } else if frac < 100 { "0$frac" } else { "$frac" }
+    "${ms / 1000}.${gif_trim_zeros(digits)}"
+}
+
+priv fn gif_trim_zeros(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '0' { end = end - 1 }
+    s[0..end].clone()
+}
+
+/// Escape and quote a filter option value for both layers of ffmpeg's filtergraph parser:
+/// first `\`, `:` and `'` for the option parser, then single quotes for the graph parser.
+priv fn gif_ff_quote(s: str) -> str {
+    let esc = std.text.replace(s, "\\", "\\\\")
+    esc = std.text.replace(esc, ":", "\\:")
+    esc = std.text.replace(esc, "'", "\\'")
+    "'${std.text.replace(esc, "'", "'\\''")}'"
+}
+
+/// The two-pass palette filtergraph at `level`, with the caption burned in when `caption_file` is set.
+priv fn gif_filter_graph(level: GifLevel, caption_file: str, caption_chars: u64, font: str) -> str {
+    let scale = "fps=${level.fps},scale='min(${level.width},iw)':-1:flags=lanczos"
+    let text = if caption_file.len() == 0 { "" } else {
+        let border = std.num.max(2, level.width / 160)
+        let font_opt = if font.len() > 0 { ":fontfile=${gif_ff_quote(font)}" } else { "" }
+        let fit = std.num.max(caption_chars, 1)
+        ",drawtext=textfile=${gif_ff_quote(caption_file)}:expansion=none$font_opt:fontcolor=white:bordercolor=black:borderw=$border:fontsize='min(h/7,w*1.5/$fit)':x=(w-text_w)/2:y=h-text_h-h/18"
+    }
+    "$scale$text,split[a][b];[a]palettegen=max_colors=${level.colors}:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
+}
+
+/// Bold fonts drawtext can use for captions, most meme-like first; the app keeps the first that covers the text.
+priv fn gif_caption_fonts(platform: Platform) -> Vec<str> {
+    if platform.is_macos() {
+        ["/System/Library/Fonts/Supplemental/Impact.ttf", "/Library/Fonts/Impact.ttf", "/System/Library/Fonts/Supplemental/Arial Black.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"]
+    } else if platform.is_windows() {
+        ["C:/Windows/Fonts/impact.ttf", "C:/Windows/Fonts/arialbd.ttf"]
+    } else {
+        ["/usr/share/fonts/truetype/msttcorefonts/Impact.ttf", "/usr/share/fonts/TTF/impact.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", "/usr/share/fonts/liberation/LiberationSans-Bold.ttf"]
+    }
+}
+
+priv fn gif_caption_is_ascii(caption: str) -> bool {
+    for i: u64 in 0..caption.len() {
+        if caption.byte(i) >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn gif_caption_has_kana(caption: str) -> bool {
+    for cp: u32 in caption.chars() {
+        if (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0xff65 && cp <= 0xff9f) { return true }
+    }
+    false
+}
+
+priv fn gif_caption_cp_ignored(cp: u32) -> bool {
+    cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r'
+        || cp == 0xfe0e || cp == 0xfe0f || cp == 0x200d
+}
+
+/// True for full-width East Asian glyphs and emoji that take roughly twice a Latin glyph's width.
+priv fn gif_caption_cp_wide(cp: u32) -> bool {
+    (cp >= 0x1100 && cp <= 0x115f)
+        || (cp >= 0x2e80 && cp <= 0x303e)
+        || (cp >= 0x3040 && cp <= 0xa4cf)
+        || (cp >= 0xac00 && cp <= 0xd7a3)
+        || (cp >= 0xf900 && cp <= 0xfaff)
+        || (cp >= 0xff01 && cp <= 0xff60)
+        || (cp >= 0x1f300 && cp <= 0x1faff)
+        || (cp >= 0x20000 && cp <= 0x3ffff)
+}
+
+/// Approximate width units for sizing `drawtext`: 1 per narrow glyph, 2 per full-width glyph.
+priv fn gif_caption_fit_units(caption: str) -> u64 {
+    let units: u64 = 0
+    for cp: u32 in caption.chars() {
+        if cp == 0xfe0e || cp == 0xfe0f || cp == 0x200d { continue }
+        units += if gif_caption_cp_wide(cp) { 2 } else { 1 }
+    }
+    units
+}
+
+priv fn gif_push_all(mut dst: Vec<str>, src: Vec<str>) {
+    for s in src { dst.push(s.clone()) }
+}
+
+/// Candidate scalable outline fonts for `caption`: bold Latin first, then CJK, Unicode and
+/// monochrome symbol fonts when `caption` contains non-ASCII. Color bitmap emoji fonts are omitted
+/// because ffmpeg's `drawtext` cannot scale or composite them.
+priv fn gif_caption_fonts_for(platform: Platform, caption: str) -> Vec<str> {
+    let out = gif_caption_fonts(platform)
+    if gif_caption_is_ascii(caption) { return out }
+    let kana = gif_caption_has_kana(caption)
+    if platform.is_macos() {
+        let jp: Vec<str> = ["/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc"]
+        let zh: Vec<str> = ["/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/STHeiti Medium.ttc"]
+        if kana { gif_push_all(mut out, jp); gif_push_all(mut out, zh) }
+        else { gif_push_all(mut out, zh); gif_push_all(mut out, jp) }
+        gif_push_all(mut out, ["/System/Library/Fonts/AppleSDGothicNeo.ttc", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/Library/Fonts/Arial Unicode.ttf", "/System/Library/Fonts/Apple Symbols.ttf"])
+    } else if platform.is_windows() {
+        let jp: Vec<str> = ["C:/Windows/Fonts/YuGothB.ttc", "C:/Windows/Fonts/meiryob.ttc", "C:/Windows/Fonts/msgothic.ttc"]
+        let zh: Vec<str> = ["C:/Windows/Fonts/msyhbd.ttc", "C:/Windows/Fonts/msjhbd.ttc", "C:/Windows/Fonts/simhei.ttf"]
+        if kana { gif_push_all(mut out, jp); gif_push_all(mut out, zh) }
+        else { gif_push_all(mut out, zh); gif_push_all(mut out, jp) }
+        gif_push_all(mut out, ["C:/Windows/Fonts/malgunbd.ttf", "C:/Windows/Fonts/seguisym.ttf", "C:/Windows/Fonts/seguiemj.ttf", "C:/Windows/Fonts/ARIALUNI.TTF"])
+    } else {
+        let cjk: Vec<str> = [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+        ]
+        let jp: Vec<str> = ["/usr/share/fonts/opentype/noto/NotoSansJP-Bold.otf", "/usr/share/fonts/truetype/noto/NotoSansJP-Bold.ttf", "/usr/share/fonts/truetype/fonts-japanese/GothicBBB-Medium.ttf", "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf"]
+        let zh: Vec<str> = ["/usr/share/fonts/opentype/noto/NotoSansSC-Bold.otf", "/usr/share/fonts/truetype/noto/NotoSansSC-Bold.ttf", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc"]
+        gif_push_all(mut out, cjk)
+        if kana { gif_push_all(mut out, jp); gif_push_all(mut out, zh) }
+        else { gif_push_all(mut out, zh); gif_push_all(mut out, jp) }
+        gif_push_all(mut out, [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/truetype/noto/NotoEmoji-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
+            "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+            "/usr/share/fonts/truetype/ancient-scripts/Symbola.ttf",
+            "/usr/share/fonts/TTF/Symbola.ttf",
+            "/usr/share/fonts/truetype/unifont/unifont.ttf",
+        ])
+    }
+    out
+}
+
+priv const GIF_MAX_SFNT_TABLES: u64 = 256
+priv const GIF_MAX_CMAP_BYTES: u64 = 4_194_304
+
+priv fn gif_be_u16(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 8) | b[off + 1].to_u64()
+}
+
+priv fn gif_be_u32(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 24) | (b[off + 1].to_u64() << 16) | (b[off + 2].to_u64() << 8) | b[off + 3].to_u64()
+}
+
+priv fn gif_tag_eq(b: [u8], off: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> bool {
+    b[off] == t0 && b[off + 1] == t1 && b[off + 2] == t2 && b[off + 3] == t3
+}
+
+/// Byte offset of face 0's SFNT header (drawtext's `fontfile=` always opens face 0 of a `.ttc`).
+priv fn gif_sfnt_face0_offset(head: [u8]) -> Option<u64> {
+    if head.len() < 12 { return .None }
+    if gif_tag_eq(head, 0, 't', 't', 'c', 'f') {
+        if head.len() < 16 || gif_be_u32(head, 8) == 0 { return .None }
+        return .Some(gif_be_u32(head, 12))
+    }
+    let sfnt = gif_be_u32(head, 0) == 0x0001_0000
+        || gif_tag_eq(head, 0, 'O', 'T', 'T', 'O')
+        || gif_tag_eq(head, 0, 't', 'r', 'u', 'e')
+    if sfnt { .Some(0) } else { .None }
+}
+
+priv fn gif_sfnt_table_count(hdr: [u8]) -> Option<u64> {
+    if hdr.len() < 12 { return .None }
+    let n = gif_be_u16(hdr, 4)
+    if n == 0 || n > GIF_MAX_SFNT_TABLES { .None } else { .Some(n) }
+}
+
+/// Return `(offset, length)` of the `cmap` table for a scalable outline font without color bitmap
+/// strikes (`sbix`, `CBDT`, `CBLC`), which `drawtext` cannot scale or draw reliably.
+priv fn gif_sfnt_cmap_span(records: [u8], num_tables: u64) -> Option<(u64, u64)> {
+    if num_tables == 0 || num_tables > GIF_MAX_SFNT_TABLES || records.len() < num_tables * 16 { return .None }
+    let has_outline = false
+    let has_bitmap = false
+    let cmap_off: u64 = 0
+    let cmap_len: u64 = 0
+    for i: u64 in 0..num_tables {
+        let o = i * 16
+        if gif_tag_eq(records, o, 'g', 'l', 'y', 'f') || gif_tag_eq(records, o, 'C', 'F', 'F', ' ') || gif_tag_eq(records, o, 'C', 'F', 'F', '2') {
+            has_outline = true
+        } else if gif_tag_eq(records, o, 's', 'b', 'i', 'x') || gif_tag_eq(records, o, 'C', 'B', 'D', 'T') || gif_tag_eq(records, o, 'C', 'B', 'L', 'C') {
+            has_bitmap = true
+        } else if gif_tag_eq(records, o, 'c', 'm', 'a', 'p') {
+            cmap_off = gif_be_u32(records, o + 8)
+            cmap_len = gif_be_u32(records, o + 12)
+        }
+    }
+    if !has_outline || has_bitmap || cmap_len < 4 || cmap_len > GIF_MAX_CMAP_BYTES { return .None }
+    .Some((cmap_off, cmap_len))
+}
+
+priv fn gif_cmap_fmt12_has(cmap: [u8], sub: u64, cp: u32) -> bool {
+    if sub + 16 > cmap.len() { return false }
+    let groups = gif_be_u32(cmap, sub + 12)
+    if groups > (cmap.len() - (sub + 16)) / 12 { return false }
+    let target = cp.to_u64()
+    let lo: u64 = 0
+    let hi = groups
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let g = sub + 16 + mid * 12
+        let start = gif_be_u32(cmap, g)
+        let end = gif_be_u32(cmap, g + 4)
+        if target < start { hi = mid }
+        else if target > end { lo = mid + 1 }
+        else { return gif_be_u32(cmap, g + 8) + (target - start) != 0 }
+    }
+    false
+}
+
+priv fn gif_cmap_fmt4_has(cmap: [u8], sub: u64, cp: u32) -> bool {
+    if cp > 0xffff || sub + 14 > cmap.len() { return false }
+    let seg_x2 = gif_be_u16(cmap, sub + 6)
+    if seg_x2 == 0 || (seg_x2 & 1) != 0 { return false }
+    let segs = seg_x2 / 2
+    let end_off = sub + 14
+    if seg_x2 * 4 + 2 > cmap.len() - end_off { return false }
+    let start_off = end_off + seg_x2 + 2
+    let delta_off = start_off + seg_x2
+    let range_off = delta_off + seg_x2
+    let target = cp.to_u64()
+    let lo: u64 = 0
+    let hi = segs
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if target > gif_be_u16(cmap, end_off + mid * 2) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= segs { return false }
+    let start = gif_be_u16(cmap, start_off + lo * 2)
+    if target < start { return false }
+    let delta = gif_be_u16(cmap, delta_off + lo * 2)
+    let ro = gif_be_u16(cmap, range_off + lo * 2)
+    if ro == 0 { return ((target + delta) & 0xffff) != 0 }
+    let g_off = range_off + lo * 2 + ro + (target - start) * 2
+    if g_off + 2 > cmap.len() { return false }
+    let g = gif_be_u16(cmap, g_off)
+    g != 0 && ((g + delta) & 0xffff) != 0
+}
+
+/// Count visible characters in `caption` missing from `cmap`, plus the first missing code point.
+priv fn gif_cmap_missing(cmap: [u8], caption: str) -> (u64, u32) {
+    let f12: Option<u64> = .None
+    let f4: Option<u64> = .None
+    if cmap.len() >= 4 {
+        let n = gif_be_u16(cmap, 2)
+        if n <= (cmap.len() - 4) / 8 {
+            for i: u64 in 0..n {
+                let r = 4 + i * 8
+                let plat = gif_be_u16(cmap, r)
+                let enc = gif_be_u16(cmap, r + 2)
+                let sub = gif_be_u32(cmap, r + 4)
+                if sub + 2 > cmap.len() { continue }
+                let fmt = gif_be_u16(cmap, sub)
+                let uni_full = plat == 0 || (plat == 3 && (enc == 1 || enc == 10))
+                let uni_bmp = plat == 0 || (plat == 3 && enc == 1)
+                if uni_full && fmt == 12 && f12 is .None { f12 = .Some(sub) }
+                else if uni_bmp && fmt == 4 && f4 is .None { f4 = .Some(sub) }
+            }
+        }
+    }
+    let count: u64 = 0
+    let first: u32 = 0
+    for cp: u32 in caption.chars() {
+        if gif_caption_cp_ignored(cp) { continue }
+        let ok = if f12 is .Some(s) { gif_cmap_fmt12_has(cmap, s, cp) }
+            else if f4 is .Some(s) { gif_cmap_fmt4_has(cmap, s, cp) }
+            else { false }
+        if !ok {
+            if count == 0 { first = cp }
+            count += 1
+        }
+    }
+    (count, first)
+}
+
+priv fn gif_first_non_ascii_cp(caption: str) -> u32 {
+    for cp: u32 in caption.chars() {
+        if cp >= 0x80 && !gif_caption_cp_ignored(cp) { return cp }
+    }
+    0
+}
+
+priv fn gif_caption_missing_error(cp: u32) -> str {
+    if cp == 0 { return "Can’t draw some characters in this GIF caption because no installed caption font includes them." }
+    let out = std.bytes.Bytes.with_capacity(4)
+    lp_push_utf8_cp(mut out, cp)
+    let ch = bytes_into_str(out)
+    "Can’t draw “$ch” in a GIF caption because no installed caption font includes it. Remove unsupported characters and try again."
+}
+
+@derive(Eq, Copy)
+pub enum GifStage {
+    Idle,
+    Fetching,
+    Downloading,
+    Encoding,
+    Done,
+    Failed,
+}
+
+/// One command for the runner: the tool it needs (for errors) and its argv.
+pub struct GifStep {
+    pub tool: GifTool
+    pub argv: Vec<str>
+}
+
+/// A conversion in flight. `work_dir` is private scratch; `out` is where ffmpeg writes the GIF.
+pub struct GifJob {
+    pub stage: GifStage = GifStage.Idle
+    pub req: GifRequest = GifRequest { source: GifSource.Local { path: "" } }
+    pub work_dir: str = ""
+    pub input: str = ""
+    pub out: str = ""
+    pub caption_file: str = ""
+    pub font: str = ""
+    pub target: u64 = GIF_DEFAULT_MAX_BYTES
+    pub level: u64 = 0
+    /// Size and saved pixel width of the last encode (0 when unknown), and how many encodes ran.
+    pub size: u64 = 0
+    pub width: u64 = 0
+    pub encodes: u64 = 0
+    pub tool: GifTool = GifTool.Ffmpeg
+    /// `video 2 of 3` when the post had several.
+    pub note: str = ""
+    pub error: str = ""
+}
+
+pub fn GifJob.busy(j: GifJob) -> bool {
+    j.stage is GifStage.Fetching | GifStage.Downloading | GifStage.Encoding
+}
+
+pub fn GifJob.fits(j: GifJob) -> bool { j.size > 0 && j.size <= j.target }
+
+pub fn GifJob.post_json(j: GifJob) -> str { "${j.work_dir}/post.json" }
+
+priv fn GifJob.fail(mut j: GifJob, reason: str) -> Option<GifStep> {
+    j.stage = .Failed
+    j.error = reason.clone()
+    .None
+}
+
+priv fn GifJob.step(mut j: GifJob, tool: GifTool, argv: Vec<str>) -> Option<GifStep> {
+    j.tool = tool
+    .Some(GifStep { tool, argv: argv.clone() })
+}
+
+priv fn GifJob.download(mut j: GifJob, url: str) -> Option<GifStep> {
+    j.stage = .Downloading
+    j.input = "${j.work_dir}/source.media"
+    GifJob.step(mut j, GifTool.Curl, ["curl", "-fsSL", "--proto", "=https,http", "--proto-redir", "=https,http", "--max-redirs", "5", "--max-time", "240", "--max-filesize", "209715200", "-A", "Switchblade", "-o", j.input.clone(), url.clone()])
+}
+
+priv fn GifJob.encode(mut j: GifJob) -> Option<GifStep> {
+    j.stage = .Encoding
+    j.width = 0
+    j.encodes = j.encodes + 1
+    let argv: Vec<str> = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    if j.req.start_ms > 0 { argv.push("-ss"); argv.push(gif_seconds_arg(j.req.start_ms)) }
+    argv.push("-t")
+    argv.push(gif_seconds_arg(j.req.duration_ms()))
+    argv.push("-i")
+    argv.push(j.input.clone())
+    argv.push("-an")
+    argv.push("-filter_complex")
+    argv.push(gif_filter_graph(gif_level(j.level), j.caption_file, gif_caption_fit_units(j.req.caption), j.font))
+    argv.push("-loop")
+    argv.push("0")
+    argv.push(j.out.clone())
+    GifJob.step(mut j, GifTool.Ffmpeg, argv)
+}
+
+/// Start converting `req` in `work_dir` toward `target` bytes. `caption_file` holds the caption
+/// text already written (empty for none); `font` is a bold font file (empty: ffmpeg's default).
+pub fn GifJob.begin(mut j: GifJob, req: GifRequest, work_dir: str, target: u64, caption_file: str, font: str) -> Option<GifStep> {
+    j = GifJob { req: req.clone(), work_dir: work_dir.clone(), out: "$work_dir/out.gif", target: std.num.max(target, 65_536), caption_file: caption_file.clone(), font: font.clone() }
+    match req.source {
+        GifSource.XPost { user, id, .. } => {
+            j.stage = .Fetching
+            GifJob.step(mut j, GifTool.Curl, ["curl", "-sSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", "--max-time", "30", "-A", "Switchblade", "-o", j.post_json(), gif_fxtwitter_url(user, id)])
+        }
+        GifSource.Direct { url } => GifJob.download(mut j, url)
+        GifSource.Site { url } => {
+            j.stage = .Downloading
+            j.input = "$work_dir/source.media"
+            GifJob.step(mut j, GifTool.YtDlp, ["yt-dlp", "--no-playlist", "--no-progress", "--no-part", "-f", "bv*[height<=720]/b[height<=720]/bv*/b", "--max-filesize", "200M", "-o", j.input.clone(), url.clone()])
+        }
+        GifSource.Local { path } => {
+            j.input = path.clone()
+            GifJob.encode(mut j)
+        }
+    }
+}
+
+/// Take the running step's result: its exit code and output, the fxtwitter answer (read from
+/// `post_json()` after a fetch) and the GIF's size on disk (after an encode). Returns the next
+/// step, or `None` once the job is `Done` or `Failed`.
+pub fn GifJob.advance(mut j: GifJob, exit_code: u32, output: str, post_json: str, out_size: u64, platform: Platform) -> Option<GifStep> {
+    if !j.busy() { return .None }
+    if exit_code != 0 {
+        if j.tool is GifTool.Ffmpeg && j.req.start_ms > 0 && out_size == 0 && gif_ffmpeg_empty_output(output) {
+            return GifJob.fail(mut j, GIF_EMPTY_RANGE_ERROR)
+        }
+        return GifJob.fail(mut j, gif_tool_error(j.tool, exit_code, output, platform))
+    }
+    match j.stage {
+        GifStage.Fetching => match gif_parse_fxtwitter(post_json, if j.req.source is GifSource.XPost { media, .. } { media } else { 0 }) {
+            FxPick.Video { url, index, count } => {
+                j.note = if count > 1 { "video $index of $count" } else { "" }
+                GifJob.download(mut j, url)
+            }
+            FxPick.Failed { reason } => GifJob.fail(mut j, reason)
+        }
+        GifStage.Downloading => {
+            if j.tool is GifTool.YtDlp && gif_ytdlp_too_large(output) {
+                return GifJob.fail(mut j, GIF_TOO_LARGE_ERROR)
+            }
+            GifJob.encode(mut j)
+        }
+        GifStage.Encoding => {
+            j.size = out_size
+            if out_size == 0 {
+                return GifJob.fail(mut j, if j.req.start_ms > 0 { GIF_EMPTY_RANGE_ERROR } else { "ffmpeg didn’t write a GIF." })
+            }
+            match gif_next_level(j.level, out_size, j.target) {
+                .Some(next) => {
+                    j.level = next
+                    GifJob.encode(mut j)
+                }
+                .None => {
+                    j.stage = .Done
+                    .None
+                }
+            }
+        }
+        GifStage.Idle | GifStage.Done | GifStage.Failed => .None
+    }
+}
+
+/// What the footer says while the job runs.
+pub fn GifJob.status(j: GifJob) -> str {
+    let lv = gif_level(j.level)
+    match j.stage {
+        GifStage.Fetching => "Finding the video in ${j.req.source.label()}’s post…"
+        GifStage.Downloading => if j.note.len() > 0 { "Downloading ${j.note}…" } else { "Downloading…" }
+        GifStage.Encoding => if j.encodes > 1 { "Shrinking to fit ${gif_size_label(j.target)} · ${lv.width}px ${lv.fps} fps…" } else { "Encoding ${lv.width}px · ${lv.fps} fps…" }
+        GifStage.Done => j.summary()
+        GifStage.Failed => j.error.clone()
+        GifStage.Idle => ""
+    }
+}
+
+/// `1.4 MB · 480px · 15 fps · 256 colors`, plus a warning when even the smallest setting is over target.
+/// Reports the saved GIF's actual width when known, else the ladder step's width cap.
+pub fn GifJob.summary(j: GifJob) -> str {
+    let lv = gif_level(j.level)
+    let width = if j.width > 0 { j.width } else { lv.width }
+    let base = "${gif_size_label(j.size)} · ${width}px · ${lv.fps} fps · ${lv.colors} colors"
+    if j.fits() { base } else { "$base · over ${gif_size_label(j.target)}, try a shorter range" }
+}

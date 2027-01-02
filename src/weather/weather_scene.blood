@@ -1,0 +1,492 @@
+/// Forecast selection and ambient sky-wash shader state are local to the Weather view.
+/// Scrubbing hours never changes the location, its clock, or the forecast.
+namespace switchblade
+
+priv const WX_FRAME_NS: u64 = 33_333_333
+priv const WX_INIT_SECONDS: f32 = 24.6
+priv const WX_INIT_FLOW: f32 = 3.0
+priv const WX_PI: f32 = 3.14159265
+
+/// Indices into the 10-lane damped `WeatherGPU.light` parameter vector.
+priv const WX_SUN_ELEV: u64 = 0
+priv const WX_SUN_X: u64 = 1
+priv const WX_NIGHT: u64 = 2
+priv const WX_MOON_PHASE: u64 = 3
+priv const WX_CLOUD: u64 = 4
+priv const WX_RAIN: u64 = 5
+priv const WX_SNOW: u64 = 6
+priv const WX_FOG: u64 = 7
+priv const WX_STORM: u64 = 8
+priv const WX_WIND: u64 = 9
+
+@derive(Copy, Eq)
+pub enum WeatherDrag { None, Hours }
+
+pub struct WeatherScene {
+    pub hour: u64 = 0
+    pub wheel_ns: u64 = 0
+    pub wheel_across: bool = false
+    pub wheel_residual: f32 = 0.0
+    pub drag: WeatherDrag = .None
+    pub gpu: WeatherGPU = WeatherGPU {}
+}
+
+pub struct WeatherGPU {
+    pub active: bool = false
+    pub dirty: bool = true
+    pub settling: bool = false
+    pub last: u64 = 0
+    pub seconds: f32 = WX_INIT_SECONDS
+    pub flow: f32 = WX_INIT_FLOW
+    pub light: [f32; 10] = [0.0; 10]
+    pub velocity: [f32; 10] = [0.0; 10]
+}
+
+priv fn weather_city(label: str) -> str {
+    if find_sub_from(label, ",", 0) is .Some(i) { label[0..i].clone() } else { label.clone() }
+}
+
+pub fn WeatherScene.selected(s: WeatherScene, w: WeatherState) -> u64 {
+    if s.hour < w.hourly.len() && s.hour < WX_HOURS { s.hour } else { 0 }
+}
+
+priv fn weather_scene_enabled(st: LauncherState) -> bool {
+    st.mode is ViewMode.Weather && st.weather.status is WeatherStatus.Ready
+}
+
+pub fn WeatherScene.search(s: WeatherScene, query: str) -> bool {
+    query.len() > 0
+}
+
+priv fn weather_scene_scroll(mut st: LauncherState, dx: f32, dy: f32, now: u64) {
+    if st.scenery.search(st.query) || !(st.scenery.drag is WeatherDrag.None) || (dx == 0.0 && dy == 0.0) { return }
+    // Lock the dominant axis for the whole gesture, including momentum; only horizontal scrubs hours.
+    if st.scenery.wheel_ns == 0 || now > st.scenery.wheel_ns + 160_000_000 {
+        st.scenery.wheel_across = dx.abs() > dy.abs()
+        st.scenery.wheel_residual = 0.0
+    }
+    st.scenery.wheel_ns = now
+    if !st.scenery.wheel_across { return }
+    let n = std.num.min(WX_HOURS, st.weather.hourly.len())
+    if n == 0 { return }
+    let i = st.scenery.selected(st.weather)
+    let residual = st.scenery.wheel_residual - dx
+    let step: f32 = 40.0
+    let delta = (residual / step).to_i64()
+    let j = std.num.clamp(i.to_i64() + delta, 0, (n - 1).to_i64()).to_u64()
+    residual -= delta.to_f32() * step
+    if (j == 0 && residual < 0.0) || (j + 1 == n && residual > 0.0) { residual = 0.0 }
+    st.scenery.wheel_residual = residual
+    if j != i {
+        st.scenery.hour = j
+        st.scenery.gpu.dirty = true
+        st.dirty = true
+    }
+}
+
+priv fn weather_scene_key(mut st: LauncherState, key: u32, mods: KeyMods) -> bool {
+    if mods.cmd || mods.alt || mods.ctrl || !weather_scene_enabled(st) { return false }
+    if st.scenery.search(st.query) { return false }
+    if key == KEY_LEFT || key == KEY_RIGHT || key == KEY_END {
+        let n = std.num.min(st.weather.hourly.len(), WX_HOURS)
+        let i = st.scenery.selected(st.weather)
+        if key == KEY_LEFT && i > 0 { st.scenery.hour = i - 1 }
+        if key == KEY_RIGHT && i + 1 < n { st.scenery.hour = i + 1 }
+        if key == KEY_END && n > 0 { st.scenery.hour = n - 1 }
+    } else if key == KEY_HOME {
+        st.scenery.hour = 0
+    } else { return false }
+    st.scenery.drag = .None
+    st.scenery.gpu.dirty = true
+    st.dirty = true
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn weather_hour_x(i: u64) -> f32 {
+    let first = SPINE_X + WX_HOUR_PILL_W * 0.5
+    first + i.to_f32() * (PANEL_W - 2.0 * first) / (WX_HOURS - 1).to_f32()
+}
+
+priv fn weather_scene_down(mut st: LauncherState, x: f32, y: f32) {
+    if !weather_scene_enabled(st) || st.scenery.search(st.query) { return }
+    if y < WX_HOURLY_Y || y >= WX_HOURLY_Y + WX_HOUR_PILL_H { return }
+    st.scenery.wheel_ns = 0
+    st.scenery.wheel_residual = 0.0
+    st.scenery.drag = .Hours
+    weather_scene_move(mut st, x, y, false)
+}
+
+priv fn weather_scene_move(mut st: LauncherState, x: f32, y: f32, up: bool) {
+    let _ = y
+    if !(st.scenery.drag is WeatherDrag.Hours) { return }
+    let i = ((x - weather_hour_x(0)) / (weather_hour_x(1) - weather_hour_x(0))).round()
+    let n = std.num.min(WX_HOURS, st.weather.hourly.len())
+    if n > 0 {
+        let picked = std.num.clamp(i, 0.0, (n - 1).to_f32()).to_u64()
+        if picked == st.scenery.hour && !up { return }
+        st.scenery.hour = picked
+    }
+    if up { st.scenery.drag = .None }
+    st.scenery.gpu.dirty = true
+    st.dirty = true
+}
+
+pub struct WeatherReading {
+    pub temp: i64
+    pub feels: Option<i64>
+    pub wind: Option<i64>
+    pub direction: u16
+    pub humidity: Option<u8>
+    pub code: u16
+    pub day: bool
+    pub precip: u8 = 0
+    pub clock: f32 = 12.0
+    pub rise: f32 = 6.0
+    pub set: f32 = 18.0
+    pub epoch: i64
+}
+
+priv fn weather_reading(w: WeatherState, i: u64) -> WeatherReading {
+    let r = WeatherReading { temp: w.temp_x10, feels: .Some(w.feels_x10), wind: .Some(w.wind_x10), direction: w.wind_dir, humidity: .Some(w.humidity), code: w.code, day: w.is_day, epoch: w.fetched_s }
+    if i >= w.hourly.len() { return r }
+    let h = w.hourly[i]
+    r.precip = h.precip_pct
+    let elapsed = (std.num.clamp(w.fetched_s, 0, 4102444800) + h.offset_s + 86400) % 3600
+    r.clock = if h.wall_hour < 0.0 { 12.0 + i.to_f32() } else { h.wall_hour }
+    r.rise = h.sunrise
+    r.set = h.sunset
+    if i == 0 {
+        r.clock += elapsed.to_f32() / 3600.0
+    } else {
+        r.epoch = std.num.clamp(w.fetched_s, 0, 4102444800) + i.to_i64() * 3600 - elapsed
+        r.temp = h.temp_x10
+        r.feels = h.feels_x10
+        r.wind = h.wind_x10
+        r.direction = h.wind_dir ?? w.wind_dir
+        r.humidity = h.humidity
+        r.code = h.code
+        r.day = h.is_day
+    }
+    r
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wx_wrap24(h: f32) -> f32 {
+    h - 24.0 * (h / 24.0).floor()
+}
+
+/// Damped parameters packed into `QUAD_WEATHER` for the ambient sky-wash shader.
+/// Frames the sun and moon in the right half of the panel, away from the left hero text.
+priv fn weather_light(w: WeatherState, i: u64) -> [f32; 10] {
+    let r = weather_reading(w, i)
+    let c = r.code
+    let snow: f32 = if c == 71 { 0.55 } else if c == 73 { 0.85 }
+        else if (c >= 75 && c <= 77) || c == 85 || c == 86 { 1.0 } else { 0.0 }
+    let fog: f32 = if c == 45 || c == 48 { 1.0 } else { 0.0 }
+    let storm: f32 = if c >= 95 { 1.0 } else { 0.0 }
+    let rain: f32 = if storm > 0.0 { 0.82 }
+        else if c == 65 || c == 67 || c == 82 { 1.0 }
+        else if c == 63 || c == 81 { 0.85 }
+        else if c == 61 || c == 66 || c == 80 { 0.58 }
+        else if c >= 51 && c <= 57 { 0.35 } else { 0.0 }
+    let cloud: f32 = if c == 0 { 0.0 }
+        else if c == 1 { 0.22 }
+        else if c == 2 { 0.42 }
+        else if fog > 0.0 { 0.45 }
+        else if snow > 0.0 { 0.80 }
+        else if storm > 0.0 { 1.0 }
+        else if (c >= 51 && c <= 67) || (c >= 80 && c <= 82) { 0.86 }
+        else { 0.95 }
+    let clock = wx_wrap24(r.clock)
+    let valid_solar = r.set > r.rise
+    let in_day = valid_solar && clock >= r.rise && clock <= r.set
+    let sun_elev: f32 = 0.0
+    let sun_x: f32 = 0.60
+    if valid_solar && in_day && r.day {
+        let f = clamp_unit((clock - r.rise) / (r.set - r.rise))
+        sun_elev = (WX_PI * f).sin()
+        sun_x = 0.46 + 0.29 * f
+    } else if valid_solar && !in_day && !r.day {
+        let night_len = std.num.max(24.0 - (r.set - r.rise), 1.0)
+        let f = clamp_unit(wx_wrap24(clock - r.set) / night_len)
+        sun_elev = -0.6 * (WX_PI * f).sin()
+        sun_x = 0.69 + 0.08 * f
+    } else if r.day {
+        // Polar day or missing/disagreeing solar bounds.
+        sun_elev = 0.65
+        sun_x = 0.60
+    } else {
+        sun_elev = -0.45
+        sun_x = 0.73
+    }
+    let night = clamp_unit((0.02 - sun_elev) / 0.08)
+    // wind_x10 is in tenths of mph (Imperial) or tenths of km/h (Metric); 25 mph == 40.2336 km/h.
+    let speed_x10 = (r.wind ?? w.wind_x10).to_f32()
+    let wind = clamp_unit(speed_x10 / (if w.units is WeatherUnits.Imperial { 250.0 } else { 402.336 }))
+    let moon = moon_at(r.epoch)
+    [sun_elev, sun_x, night, moon.fraction, cloud, rain, snow, fog, storm, wind]
+}
+
+pub fn WeatherScene.step(mut s: WeatherScene, target: [f32; 10], now: u64, play: bool) {
+    let dt = if play && s.gpu.active && s.gpu.last > 0 && now > s.gpu.last {
+        let elapsed = now - s.gpu.last
+        if elapsed < 250_000_000 { elapsed.to_f32() * 0.000000001 } else if s.gpu.dirty { 0.016 } else { 0.0 }
+    } else { 0.0 }
+    let light = target
+    let settling = false
+    if dt > 0.0 {
+        // Closed-form critical damping. Retain velocity when a scrub changes
+        // direction between frames, even at uneven frame intervals.
+        let rate: f32 = 12.0
+        let decay = (-rate * dt).exp()
+        for i in 0..10 {
+            let delta = s.gpu.light[i] - target[i]
+            let impulse = (s.gpu.velocity[i] + rate * delta) * dt
+            let next_l = target[i] + (delta + impulse) * decay
+            let next_v = (s.gpu.velocity[i] - rate * impulse) * decay
+            if (next_l - target[i]).abs() < 0.001 && next_v.abs() < 0.001 {
+                light[i] = target[i]
+                s.gpu.velocity[i] = 0.0
+            } else {
+                light[i] = next_l
+                s.gpu.velocity[i] = next_v
+                settling = true
+            }
+        }
+    } else {
+        s.gpu.velocity = [0.0; 10]
+    }
+    s.gpu.seconds += dt
+    s.gpu.flow += dt * (0.25 + clamp_unit(light[WX_WIND]) * 1.6)
+    s.gpu.light = light
+    s.gpu.last = now
+    s.gpu.active = true
+    s.gpu.settling = settling
+    s.gpu.dirty = false
+}
+
+priv fn weather_animating(st: LauncherState) -> bool {
+    st.visible && !st.headless && weather_scene_enabled(st) && !st.panel.reduced_motion
+        && (st.scenery.gpu.dirty || st.scenery.gpu.settling)
+}
+
+priv fn weather_tick(mut st: LauncherState, now: u64) {
+    if !st.visible && st.scenery.gpu.active {
+        host_weather_release(mut st.scenery.gpu)
+    } else if weather_animating(st) && now >= st.scenery.gpu.last + WX_FRAME_NS {
+        st.dirty = true
+    }
+}
+
+priv fn weather_suggest_has_state(st: LauncherState) -> bool {
+    st.suggest.query.len() > 0
+        || st.suggest.items.len() > 0
+        || st.suggest.due_ns > 0
+        || !(st.suggest.status is WeatherSuggestStatus.Idle)
+        || st.live.http.wx_suggest.active || st.live.http.wx_suggest.req_id != 0
+}
+
+/// Clear Weather city autocomplete state and cancel any in-flight suggestion request.
+priv fn weather_suggest_reset(mut st: LauncherState, host: HostHandle) needs { Http } {
+    let had = weather_suggest_has_state(st)
+    WeatherSuggestState.reset(mut st.suggest)
+    if st.live.http.wx_suggest.active || st.live.http.wx_suggest.req_id != 0 {
+        weather_suggest_net_cancel(mut st.live.http, host)
+    }
+    if had { st.dirty = true }
+}
+
+/// Dismiss the visible suggestion dropdown while keeping `st.query` and preventing immediate re-open.
+priv fn weather_suggest_dismiss(mut st: LauncherState, host: HostHandle) needs { Http } {
+    st.suggest.query = std.text.trim(st.query)
+    st.suggest.items.clear()
+    st.suggest.selected = 0
+    st.suggest.status = WeatherSuggestStatus.Idle
+    st.suggest.due_ns = 0
+    if st.live.http.wx_suggest.active || st.live.http.wx_suggest.req_id != 0 {
+        weather_suggest_net_cancel(mut st.live.http, host)
+    }
+    st.dirty = true
+}
+
+priv fn weather_suggest_keep_selection(sg: WeatherSuggestState, next: Vec<WxPlace>) -> u64 {
+    if sg.selected == 0 || sg.selected >= sg.items.len() { return 0 }
+    let cur = sg.items[sg.selected]
+    for i in 0..next.len() {
+        let cand = next[i]
+        if cand.name == cur.name && cand.country_code == cur.country_code && cand.admin1 == cur.admin1 {
+            return i
+        }
+    }
+    0
+}
+
+/// Cache every successful autocomplete reply (even if the user kept typing, so backspacing is
+/// instant) and apply it to the dropdown only when it matches the active `Loading` Weather query.
+priv fn app_weather_suggest_apply(mut st: LauncherState, move rep: WxSuggestReply) {
+    if rep.ok {
+        weather_suggest_cache_put(mut st.suggest, rep.query, rep.items)
+    }
+    if !(st.mode is ViewMode.Weather) || !(st.suggest.status is WeatherSuggestStatus.Loading) { return }
+    if st.suggest.query != rep.query || std.text.trim(st.query) != rep.query { return }
+    if rep.ok {
+        if rep.items.len() > 0 {
+            let next_sel = weather_suggest_keep_selection(st.suggest, rep.items)
+            st.suggest.items = rep.items
+            st.suggest.selected = next_sel
+        } else if st.suggest.items.len() == 0 {
+            st.suggest.selected = 0
+        }
+        st.suggest.status = WeatherSuggestStatus.Ready
+    } else {
+        // Keep any instant local or carried-over matches visible when the live lookup fails.
+        st.suggest.status = WeatherSuggestStatus.Error
+    }
+    st.dirty = true
+}
+
+/// Sync Weather city autocomplete with `st.query` and fire a debounced live geocode when due.
+/// In `--demo` and `--headless` (`!st.is_live()`), filters curated fixtures immediately with zero network.
+priv fn weather_suggest_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http } {
+    if !(st.mode is ViewMode.Weather) || !st.visible {
+        if weather_suggest_has_state(st) { weather_suggest_reset(mut st, host) }
+        return
+    }
+    let q = std.text.trim(st.query)
+    if q != st.suggest.query {
+        let prev = std.mem.replace(mut st.suggest.items, [])
+        st.suggest.selected = 0
+        st.suggest.status = WeatherSuggestStatus.Idle
+        st.suggest.due_ns = 0
+        st.suggest.query = q.clone()
+        if st.is_live() {
+            if weather_suggest_eligible(q) {
+                if weather_suggest_cache_get(st.suggest, q) is .Some(cached) {
+                    st.suggest.items = if cached.len() > 0 { cached } else { weather_local_suggestions(q) }
+                    st.suggest.status = WeatherSuggestStatus.Ready
+                } else {
+                    let local = weather_local_suggestions(q)
+                    st.suggest.items = if local.len() > 0 { local } else { weather_filter_places(prev, q) }
+                    st.suggest.due_ns = now_ns + WX_SUGGEST_DEBOUNCE_NS
+                    st.suggest.status = WeatherSuggestStatus.Pending
+                }
+                // Leave any in-flight request running while typing so it can finish warming the TLS
+                // connection and populate the cache; it is cancelled only when replaced, reset, or dismissed.
+            } else if st.live.http.wx_suggest.active || st.live.http.wx_suggest.req_id != 0 {
+                weather_suggest_net_cancel(mut st.live.http, host)
+            }
+        } else if weather_suggest_eligible(q) {
+            st.suggest.items = weather_demo_suggestions(q)
+            st.suggest.status = WeatherSuggestStatus.Ready
+        }
+        st.dirty = true
+    }
+    if st.suggest.due_ns > 0 && now_ns >= st.suggest.due_ns {
+        st.suggest.due_ns = 0
+        let req_q = st.suggest.query.clone()
+        let sent = weather_suggest_net_request(mut st.live.http, host, req_q)
+        if sent {
+            st.suggest.status = WeatherSuggestStatus.Loading
+        } else {
+            st.suggest.status = WeatherSuggestStatus.Error
+        }
+        st.dirty = true
+    }
+}
+
+/// Pick an autocomplete candidate and fetch its forecast directly by lat/lon (no second geocode hop).
+priv fn app_weather_select_place(mut st: LauncherState, host: HostHandle, place: WxPlace) needs { AppServices, std.sys.Clock } {
+    let city = place.label()
+    let lat = place.lat
+    let lon = place.lon
+    weather_suggest_reset(mut st, host)
+    app_set_query_plain(mut st, "")
+    st.input.query_w = 0.0
+    st.scenery.wheel_ns = 0
+    st.scenery.wheel_residual = 0.0
+    st.scenery.hour = 0
+    st.scenery.gpu.dirty = true
+    if !st.is_live() {
+        app_request_weather(mut st, host, city)
+        return
+    }
+    let now_s = now_epoch_s()
+    if WeatherState.begin_request(mut st.weather, city, now_s) {
+        st.weather.saved_lat = lat
+        st.weather.saved_lon = lon
+        st.weather.saved_label = ""
+        st.weather.saved_tz = place.tz_name.clone()
+        let flags = st.weather.request_flags(false)
+        let sent = weather_net_request_place(mut st.live.http, host, city, lat, lon, city, flags, now_s)
+        if sent && place.tz_name.len() > 0 {
+            st.live.http.wx.tz_name = place.tz_name.clone()
+        }
+        if !sent {
+            let _ = WeatherState.complete(mut st.weather, "ERR\tWeather unavailable\n")
+        }
+    } else if st.weather.query_city == city {
+        st.weather.saved_lat = lat
+        st.weather.saved_lon = lon
+        st.weather.saved_label = ""
+        st.weather.saved_tz = place.tz_name.clone()
+    }
+    let _ = save_weather_prefs(st.home, st.weather)
+    st.dirty = true
+}
+
+/// Hit-test a visible Weather suggestion row using the same rect helper as the renderer.
+priv fn weather_suggest_hit(st: LauncherState, px: f32, py: f32) -> Option<u64> {
+    if !weather_suggest_open(st.suggest, st.query) { return .None }
+    let n = st.suggest.items.len()
+    let box = weather_suggest_box(st.weather, weather_scene_enabled(st), n)
+    if !hit_test_rect(box, 0.0, px, py) { return .None }
+    for i in 0..n {
+        if hit_test_rect(weather_suggest_row_rect(box, i), 0.0, px, py) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Handle Up/Down/Return/Tab/Escape while Weather city suggestions are open and match `st.query`.
+priv fn weather_suggest_key(mut st: LauncherState, host: HostHandle, key: u32, mods: KeyMods) -> bool needs { AppServices, std.sys.Clock } {
+    if mods.cmd || mods.alt || mods.ctrl { return false }
+    if !weather_suggest_open(st.suggest, st.query) { return false }
+    if key == KEY_UP {
+        st.suggest.selected = weather_suggest_step(st.suggest, true)
+        st.dirty = true
+        return true
+    }
+    if key == KEY_DOWN {
+        st.suggest.selected = weather_suggest_step(st.suggest, false)
+        st.dirty = true
+        return true
+    }
+    if key == KEY_RETURN || (key == KEY_TAB && !mods.shift) {
+        let idx = if st.suggest.selected < st.suggest.items.len() { st.suggest.selected } else { 0 }
+        let place = st.suggest.items[idx].clone()
+        app_weather_select_place(mut st, host, place)
+        return true
+    }
+    if key == KEY_ESCAPE {
+        weather_suggest_dismiss(mut st, host)
+        return true
+    }
+    false
+}
+
+/// Handle a pointer press while Weather city suggestions are open.
+priv fn weather_suggest_pointer_down(mut st: LauncherState, host: HostHandle, px: f32, py: f32) -> bool needs { AppServices, std.sys.Clock } {
+    if !weather_suggest_open(st.suggest, st.query) { return false }
+    if weather_suggest_hit(st, px, py) is .Some(i) {
+        let place = st.suggest.items[i].clone()
+        app_weather_select_place(mut st, host, place)
+        return true
+    }
+    let box = weather_suggest_box(st.weather, weather_scene_enabled(st), st.suggest.items.len())
+    if hit_test_rect(box, 0.0, px, py) { return true }
+    weather_suggest_dismiss(mut st, host)
+    // Let header controls (Back, unit pill, tool buttons) handle their own click in one press.
+    py >= HEADER_H
+}

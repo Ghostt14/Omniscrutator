@@ -1,0 +1,794 @@
+/// Numeric math helpers, token types, and lexer for the inline calculator (`src/calc.blood`).
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum CalcFn {
+    Sqrt, Cbrt, Abs, Sin, Cos, Tan, Asin, Acos, Atan, Deg, Rad, Log10, Log2, Ln, Exp, Floor, Ceil, Round, Min, Max,
+}
+
+@derive(Eq, Copy)
+pub enum CalcScale { Half, Quarter, Third, Double, Triple }
+
+@derive(Eq, Copy)
+pub enum CalcTok {
+    Num { value: f64 },
+    Const { value: f64 },
+    Func { kind: CalcFn },
+    Scale { kind: CalcScale },
+    Plus, Minus, Mul, Div,
+    Mod { attached: bool },
+    Rem, Of, Off, On, Pow, Bang, Squared, Cubed, Deg, Rad, Open, Close, Comma,
+}
+
+priv const CALC_PI: f64 = 3.14159265358979323846
+
+priv const CALC_TAU: f64 = 6.28318530717958647692
+
+priv const CALC_E: f64 = 2.71828182845904523536
+
+priv const CALC_LN2: f64 = 0.69314718055994530942
+
+priv const CALC_LN10: f64 = 2.30258509299404568402
+
+/// Relative tolerance (~4.5 ULPs) for snapping IEEE 754 cancellation and trig-zero noise to 0.
+priv const CALC_ZERO_EPS: f64 = 0.000000000000001
+
+@budget(max_heap_allocs: 0)
+priv fn calc_snap_zero(v: f64, scale: f64) -> f64 {
+    if v.abs() <= scale * CALC_ZERO_EPS { 0.0 } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_finite_f64(v: f64) -> bool { (v.to_bits() & std.f64.INF) != std.f64.INF }
+
+/// Truncate an f64 toward zero via IEEE 754 bit masking.
+@budget(max_heap_allocs: 0)
+priv fn trunc_f64(x: f64) -> f64 {
+    let u: u64 = x.to_bits()
+    let exp: u64 = (u >> 52) & 2047
+    if exp >= 1075 { return x }
+    if exp < 1023 { return std.f64.from_bits(u & std.f64.SIGN) }
+    std.f64.from_bits(u & (~((1 << (1075 - exp)) - 1)))
+}
+
+/// Floating-point remainder matching Rust f64 % f64 (sign of dividend, never traps), snapping
+/// fractional-operand IEEE 754 noise near 0 or the divisor to 0.
+@budget(max_heap_allocs: 0)
+priv fn rem_f64(a: f64, b: f64) -> Option<f64> {
+    if !is_finite_f64(a) || !is_finite_f64(b) || b == 0.0 { return .None }
+    let r: f64 = a % b
+    if !is_finite_f64(r) { return .None }
+    let aa = a.abs()
+    let ab = b.abs()
+    if aa >= ab && (a != trunc_f64(a) || b != trunc_f64(b)) {
+        let tol = aa * CALC_ZERO_EPS
+        let ar = r.abs()
+        if tol < ab && (ar <= tol || ab - ar <= tol) { return .Some(0.0) }
+    }
+    .Some(r)
+}
+
+/// Exact binary exponentiation for integer powers so `2^53` never drifts by 1 ULP via `exp(y * ln(x))`.
+@budget(max_heap_allocs: 0)
+priv fn pow_u64(base: f64, exp: u64) -> f64 {
+    let acc: f64 = 1.0
+    let cur: f64 = base
+    let e: u64 = exp
+    while e > 0 {
+        if (e & 1) == 1 { acc = acc * cur }
+        e = e >> 1
+        if e > 0 { cur = cur * cur }
+    }
+    acc
+}
+
+/// Real exponentiation base^exp matching Rust f64::powf for finite calculator inputs.
+@budget(max_heap_allocs: 0)
+priv fn pow_f64(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 { return 1.0 }
+    if !is_finite_f64(base) || !is_finite_f64(exp) { return 0.0 / 0.0 }
+    if base == 1.0 { return 1.0 }
+    if base == 0.0 { return if exp > 0.0 { 0.0 } else { 1.0 / 0.0 } }
+    if exp == 0.5 && base > 0.0 { return base.sqrt() }
+    if exp == -0.5 && base > 0.0 { return 1.0 / base.sqrt() }
+    if exp == trunc_f64(exp) {
+        let mag: f64 = exp.abs()
+        if mag <= 1024.0 {
+            let k: u64 = mag.to_u64()
+            let p: f64 = pow_u64(base, k)
+            if exp >= 0.0 { return p }
+            return if p == 0.0 || !is_finite_f64(p) { pow_u64(1.0 / base, k) } else { 1.0 / p }
+        }
+        return std.f64.pow(base, exp)
+    }
+    if base < 0.0 { return 0.0 / 0.0 }
+    std.f64.pow(base, exp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn calc_factorial(v: f64) -> Option<f64> {
+    if !is_finite_f64(v) || v < 0.0 || v > 170.0 || v != trunc_f64(v) { return .None }
+    let acc: f64 = 1.0
+    for k: u64 in 2..(v.to_u64() + 1) { acc = acc * k.to_f64() }
+    if is_finite_f64(acc) { .Some(acc) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn calc_apply_fn(kind: CalcFn, x: f64) -> Option<f64> {
+    if !is_finite_f64(x) { return .None }
+    let out: f64 = match kind {
+        CalcFn.Sqrt => if x < 0.0 { return .None } else { x.sqrt() },
+        CalcFn.Cbrt => std.f64.cbrt(x),
+        CalcFn.Abs => x.abs(),
+        CalcFn.Sin => calc_snap_zero(std.f64.sin(x), std.num.min(x.abs(), 1000000.0)),
+        CalcFn.Cos => calc_snap_zero(std.f64.cos(x), std.num.min(x.abs(), 1000000.0)),
+        CalcFn.Tan => {
+            let sc = std.num.min(x.abs(), 1000000.0)
+            let c = calc_snap_zero(std.f64.cos(x), sc)
+            if c == 0.0 { return .None }
+            let s = calc_snap_zero(std.f64.sin(x), sc)
+            if s == 0.0 { 0.0 } else { s / c }
+        },
+        CalcFn.Asin => if x < -1.0 || x > 1.0 { return .None } else { std.f64.atan2(x, ((1.0 - x) * (1.0 + x)).sqrt()) },
+        CalcFn.Acos => if x < -1.0 || x > 1.0 { return .None } else { std.f64.atan2(((1.0 - x) * (1.0 + x)).sqrt(), x) },
+        CalcFn.Atan => std.f64.atan2(x, 1.0),
+        CalcFn.Deg => x * (180.0 / CALC_PI),
+        CalcFn.Rad => x * (CALC_PI / 180.0),
+        CalcFn.Ln => if x <= 0.0 { return .None } else { std.f64.ln(x) },
+        CalcFn.Log2 => {
+            if x <= 0.0 { return .None }
+            let bits = x.to_bits()
+            let exp_bits = (bits >> 52) & 2047
+            if exp_bits > 0 && (bits & 0x000f_ffff_ffff_ffff) == 0 { (exp_bits.to_i64() - 1023).to_f64() }
+            else { std.f64.ln(x) / CALC_LN2 }
+        },
+        CalcFn.Log10 => {
+            if x <= 0.0 { return .None }
+            let raw = std.f64.ln(x) / CALC_LN10
+            let r = std.f64.round(raw)
+            if r >= -22.0 && r <= 22.0 && pow_f64(10.0, r) == x { r } else { raw }
+        },
+        CalcFn.Exp => std.f64.exp(x),
+        CalcFn.Floor => std.f64.floor(x),
+        CalcFn.Ceil => std.f64.ceil(x),
+        CalcFn.Round => std.f64.round(x),
+        CalcFn.Min | CalcFn.Max => return .None,
+    }
+    if is_finite_f64(out) { .Some(out) } else { .None }
+}
+
+priv fn parse_f64(s: str) -> Option<f64> { (try std.num.parse_f64(s)).ok() }
+
+priv fn has_calc_op(s: str) -> bool {
+    let start = skip_spaces(s, 0)
+    if start >= s.len() { return false }
+    let end = std.text.rskip_bytes(s, s.len(), std.text.is_ascii_space)
+    let span = s[start..end]
+    if std.text.eq_ignore_ascii_case(span, "pi") || std.text.eq_ignore_ascii_case(span, "tau") { return true }
+    let i: u64 = start
+    let has_space = false
+    let has_digit = false
+    while i < end {
+        let b = s.byte(i)
+        let ascii_op = b == '+' || b == '-' || b == '*' || b == '/' || b == '%'
+            || b == '^' || b == '(' || b == ')' || b == '!' || b == 'x'
+        let utf8_op = b == 195 && i + 1 < end && (s.byte(i + 1) == 151 || s.byte(i + 1) == 183)
+        let utf8_const = b == 207 && i + 1 < end && (s.byte(i + 1) == 128 || s.byte(i + 1) == 132)
+        if ascii_op || utf8_op || utf8_const { return true }
+        if std.text.is_ascii_space(b) { has_space = true }
+        else if std.text.is_ascii_digit(b) { has_digit = true }
+        i = i + 1
+    }
+    if !has_space {
+        if !has_digit { return false }
+        let n = span.len()
+        let ends_pi = n >= 3 && std.text.ascii_lower(span.byte(n - 2)) == 'p'
+            && std.text.ascii_lower(span.byte(n - 1)) == 'i'
+        let ends_tau = n >= 4 && std.text.ascii_lower(span.byte(n - 3)) == 't'
+            && std.text.ascii_lower(span.byte(n - 2)) == 'a'
+            && std.text.ascii_lower(span.byte(n - 1)) == 'u'
+        return ends_pi || ends_tau
+    }
+    if has_digit { return true }
+    let lo: str = std.text.lower(span)
+    lo.contains("pi") || lo.contains("tau") || lo.ends_with(" e") || lo.contains(" e ")
+}
+
+/// Byte span of an unsigned decimal literal scanned by `calc_scan_decimal`.
+/// `dec_at == end` marks an integer literal; otherwise `s.byte(dec_at)` is its `.` or `,` decimal point.
+@derive(Copy)
+priv struct CalcNumSpan {
+    end: u64,
+    dec_at: u64,
+    needs_norm: bool,
+    has_under: bool,
+}
+
+/// True when `s[at..]` begins with a run of exactly three ASCII digits.
+@budget(max_heap_allocs: 0)
+priv fn calc_is_three_digits(s: str, at: u64) -> bool {
+    at + 2 < s.len() && std.text.is_ascii_digit(s.byte(at)) && std.text.is_ascii_digit(s.byte(at + 1))
+        && std.text.is_ascii_digit(s.byte(at + 2)) && (at + 3 >= s.len() || !std.text.is_ascii_digit(s.byte(at + 3)))
+}
+
+/// Scan ASCII digits starting at `at`, allowing single `_` separators between digits when `allow_under` is set.
+/// Returns `(end, digit_count, saw_under)`.
+@budget(max_heap_allocs: 0)
+priv fn calc_scan_digits(s: str, at: u64, allow_under: bool) -> (u64, u64, bool) {
+    let n = s.len()
+    let i = at
+    let digits: u64 = 0
+    let saw_under = false
+    while i < n {
+        let b = s.byte(i)
+        if std.text.is_ascii_digit(b) {
+            digits = digits + 1
+            i = i + 1
+        } else if allow_under && b == '_' && digits > 0 && i + 1 < n && std.text.is_ascii_digit(s.byte(i + 1)) {
+            saw_under = true
+            i = i + 1
+        } else {
+            break ()
+        }
+    }
+    (i, digits, saw_under)
+}
+
+/// Scan a grouped decimal literal using `grp` as the thousands separator and `dec` as the decimal
+/// point (`1.234,56`, `1.851.852`, `1 851,85`, `1'769.91`). Requires a non-zero 1..3-digit leading
+/// group and one or more `<grp>DDD` groups; `require_dec` also requires `<dec>` plus 1+ digits.
+/// When `allow_comma` is false (inside function argument lists), `,` ends the literal as a separator.
+@budget(max_heap_allocs: 0)
+priv fn calc_scan_grouped(s: str, start: u64, allow_under: bool, grp: u8, dec: u8, require_dec: bool, allow_comma: bool) -> Option<CalcNumSpan> {
+    let n = s.len()
+    if start >= n || s.byte(start) == '0' { return .None }
+    let i = std.text.skip_bytes(s, start, std.text.is_ascii_digit)
+    if i == start || i - start > 3 { return .None }
+    let groups: u64 = 0
+    while i < n && s.byte(i) == grp && calc_is_three_digits(s, i + 1) {
+        i = i + 4
+        groups = groups + 1
+    }
+    if groups == 0 { return .None }
+    if i < n && s.byte(i) == dec && (allow_comma || dec != ',') {
+        let dec_at = i
+        let (end, frac_digits, frac_under) = calc_scan_digits(s, i + 1, allow_under)
+        if frac_digits == 0 { return .None }
+        if end < n && ((allow_comma && s.byte(end) == ',') || s.byte(end) == '.' || (grp != ' ' && s.byte(end) == grp)) { return .None }
+        return .Some(CalcNumSpan { end, dec_at, needs_norm: true, has_under: frac_under })
+    }
+    if require_dec { return .None }
+    if i < n && ((allow_comma && s.byte(i) == ',') || s.byte(i) == '.' || (grp != ' ' && s.byte(i) == grp)) { return .None }
+    .Some(CalcNumSpan { end: i, dec_at: i, needs_norm: true, has_under: false })
+}
+
+/// Scan an Indian-grouped decimal literal (`1,00,000`, `12,34,567.89`): a non-zero 1..2-digit
+/// leading group, one or more `,DD` groups, a final `,DDD` group, and an optional `.` fraction.
+@budget(max_heap_allocs: 0)
+priv fn calc_scan_indian_grouped(s: str, start: u64, allow_under: bool) -> Option<CalcNumSpan> {
+    let n = s.len()
+    if start >= n || s.byte(start) == '0' { return .None }
+    let i = std.text.skip_bytes(s, start, std.text.is_ascii_digit)
+    if i == start || i - start > 2 { return .None }
+    let pairs: u64 = 0
+    while i + 2 < n && s.byte(i) == ',' && std.text.is_ascii_digit(s.byte(i + 1))
+        && std.text.is_ascii_digit(s.byte(i + 2)) && (i + 3 >= n || !std.text.is_ascii_digit(s.byte(i + 3))) {
+        i = i + 3
+        pairs = pairs + 1
+    }
+    if pairs == 0 || i >= n || s.byte(i) != ',' || !calc_is_three_digits(s, i + 1) { return .None }
+    i = i + 4
+    if i < n && s.byte(i) == '.' {
+        let (end, frac_digits, frac_under) = calc_scan_digits(s, i + 1, allow_under)
+        if frac_digits == 0 || (end < n && (s.byte(end) == ',' || s.byte(end) == '.')) { return .None }
+        return .Some(CalcNumSpan { end, dec_at: i, needs_norm: true, has_under: frac_under })
+    }
+    if i < n && (s.byte(i) == ',' || s.byte(i) == '.') { return .None }
+    .Some(CalcNumSpan { end: i, dec_at: i, needs_norm: true, has_under: false })
+}
+
+/// Scan an unsigned decimal literal at `start` (digits or leading `.`) in `style`. When
+/// `allow_comma` is true, accepts English `,` thousands grouping (`1,000`, `1,234.56`),
+/// dot-grouped comma decimals (`1.234,56`), unambiguous comma decimals (`1,5`, `0,125`, `1234,567`),
+/// and `style`'s own thousands grouping (including whole-number dot, space, and apostrophe groups),
+/// treating a lone `1,234` as a decimal in decimal-comma styles unless another `,` or `.` follows.
+@budget(max_heap_allocs: 0)
+priv fn calc_scan_decimal_in(s: str, start: u64, allow_under: bool, allow_comma: bool, style: NumberStyle) -> Option<CalcNumSpan> {
+    let n = s.len()
+    if start >= n { return .None }
+    let b0 = s.byte(start)
+    if !std.text.is_ascii_digit(b0) && b0 != '.' { return .None }
+    let (grp, dec) = locale_number_seps(style)
+    if std.text.is_ascii_digit(b0) {
+        if grp != ',' {
+            if calc_scan_grouped(s, start, allow_under, grp, dec, false, allow_comma) is .Some(g) { return .Some(g) }
+        }
+        if allow_comma && !(style is NumberStyle.DotComma) {
+            if calc_scan_grouped(s, start, allow_under, '.', ',', true, true) is .Some(eu) { return .Some(eu) }
+        }
+        if allow_comma {
+            if calc_scan_indian_grouped(s, start, allow_under) is .Some(ind) { return .Some(ind) }
+        }
+    }
+    let (i0, whole_digits, whole_under) = calc_scan_digits(s, start, allow_under)
+    let i = i0
+    let has_under = whole_under
+    let needs_norm = whole_under
+    if allow_comma && whole_digits > 0 && i < n && s.byte(i) == ',' {
+        let d_end = std.text.skip_bytes(s, i + 1, std.text.is_ascii_digit)
+        let d_len = d_end - (i + 1)
+        if d_len > 0 {
+            let more_sep = d_end < n && (s.byte(d_end) == ',' || s.byte(d_end) == '.')
+            let is_thousands = !has_under && b0 != '0' && whole_digits <= 3 && d_len == 3 && (dec != ',' || more_sep)
+            if is_thousands {
+                i = d_end
+                needs_norm = true
+                while i < n && s.byte(i) == ',' && calc_is_three_digits(s, i + 1) {
+                    i = i + 4
+                }
+            } else {
+                let dec_at = i
+                let (end, _, frac_under) = calc_scan_digits(s, i + 1, allow_under)
+                return .Some(CalcNumSpan { end, dec_at, needs_norm: true, has_under: has_under || frac_under })
+            }
+        }
+    }
+    if i < n && s.byte(i) == '.' {
+        let dec_at = i
+        let (end, frac_digits, frac_under) = calc_scan_digits(s, i + 1, allow_under)
+        if whole_digits == 0 && frac_digits == 0 { return .None }
+        let under = has_under || frac_under
+        return .Some(CalcNumSpan { end, dec_at, needs_norm: needs_norm || frac_under, has_under: under })
+    }
+    if whole_digits == 0 { return .None }
+    .Some(CalcNumSpan { end: i, dec_at: i, needs_norm, has_under })
+}
+
+/// Scan an optional ASCII scientific-notation exponent (`[eE][+-]?[0-9]+`) immediately at `at`.
+/// Returns the end offset, or `at` when no complete exponent follows.
+@budget(max_heap_allocs: 0)
+priv fn calc_scan_exp(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at >= n || std.text.ascii_lower(s.byte(at)) != 'e' { return at }
+    let i = at + 1
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i = i + 1 }
+    let end = std.text.skip_bytes(s, i, std.text.is_ascii_digit)
+    if end == i { at } else { end }
+}
+
+/// Normalize a `CalcNumSpan` into plain `[0-9.]` digits with `.` as the decimal point.
+priv fn calc_norm_decimal(s: str, start: u64, span: CalcNumSpan) -> str {
+    if !span.needs_norm { return s[start..span.end].clone() }
+    let out = std.bytes.Bytes.with_capacity(span.end - start)
+    for i in start..span.end {
+        if i == span.dec_at {
+            out.push_byte('.')
+        } else {
+            let c = s.byte(i)
+            if std.text.is_ascii_digit(c) { out.push_byte(c) }
+        }
+    }
+    bytes_into_str(out)
+}
+
+/// Shift the decimal point of a plain `[0-9.]` literal right by `exp10` digits so magnitude
+/// suffixes like `1.001k` parse as exact `1001` instead of `1.001 * 1000.0` (1000.9999999999999).
+priv fn calc_shift_pow10(raw: str, exp10: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + exp10)
+    let seen_dot = false
+    let rem = exp10
+    for k: u64 in 0..raw.len() {
+        let c = raw.byte(k)
+        if c == '.' {
+            seen_dot = true
+        } else {
+            if seen_dot {
+                if rem == 0 {
+                    out.push_byte('.')
+                    seen_dot = false
+                } else {
+                    rem = rem - 1
+                }
+            }
+            out.push_byte(c)
+        }
+    }
+    for _ in 0..rem { out.push_byte('0') }
+    bytes_into_str(out)
+}
+
+priv fn calc_parse_span(input: str, start: u64, span: CalcNumSpan, exp_end: u64, exp10: u64) -> Option<f64> {
+    let raw = calc_norm_decimal(input, start, span)
+    let parsed: Option<f64> = if exp_end > span.end { parse_f64("$raw${input[span.end..exp_end]}") }
+        else if exp10 == 0 { parse_f64(raw) }
+        else if parse_f64(raw) is .Some(_) { parse_f64(calc_shift_pow10(raw, exp10)) }
+        else { .None }
+    let v = parsed ?? return .None
+    if is_finite_f64(v) { .Some(v) } else { .None }
+}
+
+/// Match a single trimmed ISO date token accepted by `eval_datetime_in`: `YYYY-MM` (year
+/// 1000..9999, month 01..12) or a valid `YYYY-MM-DD`. Slash divisions (`5000/12`) and unpadded or
+/// out-of-range forms (`2026-1-5`, `1000-10-50`) are not parsed by datetime and stay arithmetic.
+priv fn calc_is_date_token(s: str) -> bool {
+    dt_parse_iso_ym(s) is .Some || dt_parse_iso_date(s) is .Some
+}
+
+/// Standalone ISO dates (`2024-01`, `2024-01-30`) and date differences (`2024-11 - 2024-05`,
+/// `2026-12-25-2026-11-25`) accepted by `eval_datetime_in` read as dates rather than math.
+/// Caller passes a trimmed string.
+priv fn calc_looks_like_date(s: str) -> bool {
+    if calc_is_date_token(s) { return true }
+    if s.len() < 15 || s.byte(4) != '-' { return false }
+    for p: u64 in 7..(s.len() - 7) {
+        if s.byte(p) == '-' {
+            let lhs = std.text.trim(s[0..p])
+            let rhs = std.text.trim(s[(p + 1)..s.len()])
+            if calc_is_date_token(lhs) && calc_is_date_token(rhs) { return true }
+        }
+    }
+    false
+}
+
+priv fn calc_match_word_at(input: str, at: u64, word: str) -> bool {
+    if at + word.len() > input.len() { return false }
+    for k in 0..word.len() {
+        if std.text.ascii_lower(input.byte(at + k)) != std.text.ascii_lower(word.byte(k)) { return false }
+    }
+    let end = at + word.len()
+    end == input.len() || !std.text.is_ascii_alpha(input.byte(end))
+}
+
+priv fn calc_match_mag_word(input: str, at: u64) -> (u64, u64) {
+    if at >= input.len() { return (0, at) }
+    let c0: u8 = std.text.ascii_lower(input.byte(at))
+    if c0 != 't' && c0 != 'm' && c0 != 'b' { return (0, at) }
+    let end: u64 = at + 1
+    let lim: u64 = std.num.min(input.len(), at + 10)
+    while end < lim && std.text.is_ascii_alpha(input.byte(end)) { end = end + 1 }
+    let w = input[at..end]
+    let exp10: u64 = match c0 {
+        't' => if (w.len() == 8 && w.eq_ignore_ascii_case("thousand")) || (w.len() == 9 && w.eq_ignore_ascii_case("thousands")) { 3 }
+            else if (w.len() == 2 && w.eq_ignore_ascii_case("tn")) || (w.len() == 4 && w.eq_ignore_ascii_case("tril")) || (w.len() == 8 && w.eq_ignore_ascii_case("trillion")) || (w.len() == 9 && w.eq_ignore_ascii_case("trillions")) { 12 } else { 0 }
+        'm' => if (w.len() == 2 && w.eq_ignore_ascii_case("mn")) || (w.len() == 3 && w.eq_ignore_ascii_case("mil")) || (w.len() == 7 && w.eq_ignore_ascii_case("million")) || (w.len() == 8 && w.eq_ignore_ascii_case("millions")) { 6 } else { 0 }
+        _ => if (w.len() == 2 && w.eq_ignore_ascii_case("bn")) || (w.len() == 3 && w.eq_ignore_ascii_case("bil")) || (w.len() == 7 && w.eq_ignore_ascii_case("billion")) || (w.len() == 8 && w.eq_ignore_ascii_case("billions")) { 9 } else { 0 }
+    }
+    if exp10 > 0 { (exp10, end) } else { (0, at) }
+}
+
+/// Optional magnitude suffix after a numeric literal (`k`/`m`/`b`/`t` or scale word), as a base-10 exponent.
+priv fn calc_scan_mag_suffix(input: str, i: u64) -> (u64, u64) {
+    let n = input.len()
+    if i < n && std.text.is_ascii_alpha(input.byte(i)) {
+        let (ws, we) = calc_match_mag_word(input, i)
+        if we > i { return (ws, we) }
+        if i + 1 == n || !std.text.is_ascii_alnum(input.byte(i + 1)) {
+            let lo = std.text.ascii_lower(input.byte(i))
+            if lo == 'k' { return (3, i + 1) }
+            if lo == 'm' { return (6, i + 1) }
+            if lo == 'b' { return (9, i + 1) }
+            if lo == 't' { return (12, i + 1) }
+        }
+        return (0, i)
+    }
+    let sp = i
+    while sp < n && input.byte(sp) == ' ' { sp = sp + 1 }
+    if sp > i && sp < n && std.text.is_ascii_alpha(input.byte(sp)) {
+        let (ws, we) = calc_match_mag_word(input, sp)
+        if we > sp { return (ws, we) }
+    }
+    (0, i)
+}
+
+priv fn calc_scan_radix_u64(input: str, at: u64, radix: u64) -> Option<(u64, u64)> {
+    let j: u64 = at + 2
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while j < input.len() {
+        let c = input.byte(j)
+        if c == '_' {
+            j = j + 1
+            continue
+        }
+        let dv = std.num.digit_value(c).to_u64()
+        if dv < radix {
+            if acc > (std.u64.MAX - dv) / radix { return .None }
+            acc = acc * radix + dv
+            digits = digits + 1
+            j = j + 1
+        } else if std.text.is_ascii_alnum(c) || c == '.' { return .None }
+        else { break () }
+    }
+    if digits == 0 { .None } else { .Some((acc, j)) }
+}
+
+priv fn calc_scan_radix_num(input: str, at: u64, radix: u64) -> Option<(f64, u64)> {
+    let (acc, j) = calc_scan_radix_u64(input, at, radix) ?? return .None
+    .Some((acc.to_f64(), j))
+}
+
+/// Parse an optionally signed integer literal (decimal, 0x, 0b, or 0o) with full 64-bit precision.
+priv fn calc_parse_exact_int(s: str, style: NumberStyle) -> Option<(bool, u64)> {
+    let (_, dec) = locale_number_seps(style)
+    let sub = std.text.trim(s)
+    let n = sub.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if sub.byte(0) == '-' || sub.byte(0) == '+' {
+        neg = sub.byte(0) == '-'
+        i = skip_spaces(sub, 1)
+        if i >= n { return .None }
+    }
+    if sub.byte(i) == '0' && i + 1 < n {
+        let p = std.text.ascii_lower(sub.byte(i + 1))
+        if p == 'x' || p == 'b' || p == 'o' {
+            let rad: u64 = if p == 'x' { 16 } else if p == 'b' { 2 } else { 8 }
+            let (mag, end) = calc_scan_radix_u64(sub, i, rad) ?? return .None
+            if end != n { return .None }
+            return .Some((neg && mag > 0, mag))
+        }
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    let seen_comma = false
+    let start = i
+    while i < n {
+        let c = sub.byte(i)
+        if std.text.is_ascii_digit(c) {
+            let dv = (c - '0').to_u64()
+            if acc > (std.u64.MAX - dv) / 10 { return .None }
+            acc = acc * 10 + dv
+            digits = digits + 1
+            i = i + 1
+        } else if c == '_' && digits > 0 {
+            i = i + 1
+        } else if c == ',' && dec != ',' && i > start && sub.byte(start) != '0'
+            && (seen_comma || digits <= 3) && calc_is_three_digits(sub, i + 1) {
+            seen_comma = true
+            i = i + 1
+        } else {
+            return .None
+        }
+    }
+    if digits == 0 { .None } else { .Some((neg && acc > 0, acc)) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn calc_fn_from_word(w: str) -> Option<CalcFn> {
+    if w.eq_ignore_ascii_case("sqrt") { .Some(CalcFn.Sqrt) }
+    else if w.eq_ignore_ascii_case("cbrt") { .Some(CalcFn.Cbrt) }
+    else if w.eq_ignore_ascii_case("abs") { .Some(CalcFn.Abs) }
+    else if w.eq_ignore_ascii_case("sin") { .Some(CalcFn.Sin) }
+    else if w.eq_ignore_ascii_case("cos") { .Some(CalcFn.Cos) }
+    else if w.eq_ignore_ascii_case("tan") { .Some(CalcFn.Tan) }
+    else if w.eq_ignore_ascii_case("asin") { .Some(CalcFn.Asin) }
+    else if w.eq_ignore_ascii_case("acos") { .Some(CalcFn.Acos) }
+    else if w.eq_ignore_ascii_case("atan") { .Some(CalcFn.Atan) }
+    else if w.eq_ignore_ascii_case("log") || w.eq_ignore_ascii_case("log10") { .Some(CalcFn.Log10) }
+    else if w.eq_ignore_ascii_case("log2") { .Some(CalcFn.Log2) }
+    else if w.eq_ignore_ascii_case("ln") { .Some(CalcFn.Ln) }
+    else if w.eq_ignore_ascii_case("exp") { .Some(CalcFn.Exp) }
+    else if w.eq_ignore_ascii_case("floor") { .Some(CalcFn.Floor) }
+    else if w.eq_ignore_ascii_case("ceil") { .Some(CalcFn.Ceil) }
+    else if w.eq_ignore_ascii_case("round") { .Some(CalcFn.Round) }
+    else if w.eq_ignore_ascii_case("min") { .Some(CalcFn.Min) }
+    else if w.eq_ignore_ascii_case("max") { .Some(CalcFn.Max) }
+    else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn calc_scale_from_word(w: str) -> Option<CalcScale> {
+    if w.eq_ignore_ascii_case("half") { .Some(CalcScale.Half) }
+    else if w.eq_ignore_ascii_case("quarter") { .Some(CalcScale.Quarter) }
+    else if w.eq_ignore_ascii_case("third") { .Some(CalcScale.Third) }
+    else if w.eq_ignore_ascii_case("double") { .Some(CalcScale.Double) }
+    else if w.eq_ignore_ascii_case("triple") { .Some(CalcScale.Triple) }
+    else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn calc_after_op_ok(input: str, end: u64) -> bool {
+    end < input.len() && (input.byte(end) == ' ' || input.byte(end) == '(')
+}
+
+@budget(max_heap_allocs: 0)
+priv fn calc_scan_word_tok(input: str, i: u64, prev_is_val: bool) -> Option<(CalcTok, u64, bool)> {
+    let end = i
+    while end < input.len() && std.text.is_ascii_alnum(input.byte(end)) { end = end + 1 }
+    let w = input[i..end]
+    let prev_space = i > 0 && input.byte(i - 1) == ' '
+    let prev_pct_or_sp = i > 0 && (input.byte(i - 1) == ' ' || input.byte(i - 1) == '%' || input.byte(i - 1) == ')')
+    let prev_alnum = i > 0 && std.text.is_ascii_alnum(input.byte(i - 1))
+    if prev_pct_or_sp && calc_after_op_ok(input, end) {
+        if w.eq_ignore_ascii_case("of") { return .Some((CalcTok.Of, end, false)) }
+        if w.eq_ignore_ascii_case("off") { return .Some((CalcTok.Off, end, false)) }
+        if w.eq_ignore_ascii_case("on") { return .Some((CalcTok.On, end, false)) }
+    }
+    if prev_space && calc_after_op_ok(input, end) {
+        if w.eq_ignore_ascii_case("over") { return .Some((CalcTok.Div, end, false)) }
+        if w.eq_ignore_ascii_case("times") { return .Some((CalcTok.Mul, end, false)) }
+        if w.eq_ignore_ascii_case("plus") { return .Some((CalcTok.Plus, end, false)) }
+        if w.eq_ignore_ascii_case("minus") { return .Some((CalcTok.Minus, end, false)) }
+        if w.eq_ignore_ascii_case("mod") { return .Some((CalcTok.Rem, end, false)) }
+    }
+    if w.eq_ignore_ascii_case("divided") && prev_space {
+        let by_at = skip_spaces(input, end)
+        if by_at > end && calc_match_word_at(input, by_at, "by") && calc_after_op_ok(input, by_at + 2) {
+            return .Some((CalcTok.Div, by_at + 2, false))
+        }
+        return .None
+    }
+    if (prev_space || (i > 0 && input.byte(i - 1) == ')')) && (w.eq_ignore_ascii_case("squared") || w.eq_ignore_ascii_case("cubed")) {
+        return .Some((if w.eq_ignore_ascii_case("squared") { CalcTok.Squared } else { CalcTok.Cubed }, end, false))
+    }
+    if w.eq_ignore_ascii_case("deg") || w.eq_ignore_ascii_case("rad") {
+        let is_deg = w.eq_ignore_ascii_case("deg")
+        if prev_is_val && (i == 0 || !std.text.is_ascii_alpha(input.byte(i - 1))) {
+            return .Some((if is_deg { CalcTok.Deg } else { CalcTok.Rad }, end, false))
+        }
+        let nx = skip_spaces(input, end)
+        if !prev_alnum && nx < input.len() && input.byte(nx) == '(' {
+            return .Some((CalcTok.Func { kind: if is_deg { CalcFn.Deg } else { CalcFn.Rad } }, end, false))
+        }
+        return .None
+    }
+    if w.eq_ignore_ascii_case("pi") || w.eq_ignore_ascii_case("tau") {
+        let implicit_mul = i > 0 && std.text.is_ascii_digit(input.byte(i - 1))
+        if !implicit_mul && prev_alnum { return .None }
+        return .Some((CalcTok.Const { value: if w.eq_ignore_ascii_case("pi") { CALC_PI } else { CALC_TAU } }, end, implicit_mul))
+    }
+    if !prev_alnum {
+        if w.eq_ignore_ascii_case("e") { return .Some((CalcTok.Num { value: CALC_E }, end, false)) }
+        if calc_scale_from_word(w) is .Some(sc) {
+            let nx = skip_spaces(input, end)
+            if nx > end && calc_match_word_at(input, nx, "of") && calc_after_op_ok(input, nx + 2) {
+                return .Some((CalcTok.Scale { kind: sc }, nx + 2, false))
+            }
+            if calc_after_op_ok(input, end) { return .Some((CalcTok.Scale { kind: sc }, end, false)) }
+            return .None
+        }
+        if calc_fn_from_word(w) is .Some(fk) { return .Some((CalcTok.Func { kind: fk }, end, false)) }
+    }
+    .None
+}
+
+priv fn tokenize_in(input: str, style: NumberStyle) -> Option<Vec<CalcTok>> {
+    let tokens: Vec<CalcTok> = Vec.with_capacity(16)
+    let arg_list_stack: Vec<bool> = []
+    let i: u64 = 0
+    let n = input.len()
+    let ok = true
+    while i < n {
+        let b = input.byte(i)
+        if b == '$' && i + 1 < n && (std.text.is_ascii_digit(input.byte(i + 1)) || input.byte(i + 1) == '.') {
+            i = i + 1
+        } else if b == '0' && i + 1 < n && (std.text.ascii_lower(input.byte(i + 1)) == 'x' || std.text.ascii_lower(input.byte(i + 1)) == 'b' || std.text.ascii_lower(input.byte(i + 1)) == 'o') {
+            let p = std.text.ascii_lower(input.byte(i + 1))
+            let rad: u64 = if p == 'x' { 16 } else if p == 'b' { 2 } else { 8 }
+            if calc_scan_radix_num(input, i, rad) is .Some((v, next_i)) {
+                tokens.push(CalcTok.Num { value: v })
+                i = next_i
+            } else {
+                ok = false
+                break ()
+            }
+        } else if std.text.is_ascii_digit(b) || b == '.' {
+            let in_args = arg_list_stack.len() > 0 && arg_list_stack[arg_list_stack.len() - 1]
+            if calc_scan_decimal_in(input, i, true, !in_args, style) is .Some(span) {
+                let exp_end = calc_scan_exp(input, span.end)
+                let (exp10, next_i): (u64, u64) = if exp_end > span.end { (0, exp_end) } else { calc_scan_mag_suffix(input, span.end) }
+                if calc_parse_span(input, i, span, exp_end, exp10) is .Some(v) {
+                    i = next_i
+                    tokens.push(CalcTok.Num { value: v })
+                } else {
+                    ok = false
+                    break ()
+                }
+            } else {
+                ok = false
+                break ()
+            }
+        } else if b == 'x' && (i + 1 == n || !std.text.is_ascii_alpha(input.byte(i + 1))) {
+            tokens.push(CalcTok.Mul)
+            i = i + 1
+        } else if std.text.is_ascii_alpha(b) {
+            if calc_scan_word_tok(input, i, calc_tok_ends_val(tokens)) is .Some((tok, next_i, mul_before)) {
+                if mul_before { tokens.push(CalcTok.Mul) }
+                tokens.push(tok)
+                i = next_i
+            } else {
+                ok = false
+                break ()
+            }
+        } else {
+            match b {
+                ' ' => { i = i + 1 },
+                '+' => {
+                    tokens.push(CalcTok.Plus)
+                    i = i + 1
+                },
+                '-' => {
+                    tokens.push(CalcTok.Minus)
+                    i = i + 1
+                },
+                '*' => {
+                    tokens.push(CalcTok.Mul)
+                    i = i + 1
+                },
+                '/' => {
+                    tokens.push(CalcTok.Div)
+                    i = i + 1
+                },
+                '%' => {
+                    tokens.push(CalcTok.Mod { attached: i > 0 && input.byte(i - 1) != ' ' })
+                    i = i + 1
+                },
+                '^' => {
+                    tokens.push(CalcTok.Pow)
+                    i = i + 1
+                },
+                '!' => {
+                    if i + 1 < n && input.byte(i + 1) == '=' {
+                        ok = false
+                        break ()
+                    }
+                    tokens.push(CalcTok.Bang)
+                    i = i + 1
+                },
+                '(' => {
+                    let is_variadic = tokens.len() > 0
+                        && (tokens[tokens.len() - 1] is CalcTok.Func { kind: CalcFn.Min | CalcFn.Max })
+                    arg_list_stack.push(is_variadic)
+                    tokens.push(CalcTok.Open)
+                    i = i + 1
+                },
+                ')' => {
+                    let _ = arg_list_stack.pop() ?? false
+                    tokens.push(CalcTok.Close)
+                    i = i + 1
+                },
+                ',' => {
+                    tokens.push(CalcTok.Comma)
+                    i = i + 1
+                },
+                0xC2 => {
+                    if i + 1 < n && input.byte(i + 1) == 0xB0 {
+                        tokens.push(CalcTok.Deg)
+                        i = i + 2
+                    } else {
+                        ok = false
+                        break ()
+                    }
+                },
+                195 => {
+                    if i + 1 < n && input.byte(i + 1) == 151 {
+                        tokens.push(CalcTok.Mul)
+                        i = i + 2
+                    } else if i + 1 < n && input.byte(i + 1) == 183 {
+                        tokens.push(CalcTok.Div)
+                        i = i + 2
+                    } else {
+                        ok = false
+                        break ()
+                    }
+                },
+                207 => {
+                    if i + 1 < n && (input.byte(i + 1) == 128 || input.byte(i + 1) == 132) && (i + 2 == n || !std.text.is_ascii_alnum(input.byte(i + 2))) {
+                        if i > 0 && std.text.is_ascii_digit(input.byte(i - 1)) { tokens.push(CalcTok.Mul) }
+                        tokens.push(CalcTok.Const { value: if input.byte(i + 1) == 128 { CALC_PI } else { CALC_TAU } })
+                        i = i + 2
+                    } else {
+                        ok = false
+                        break ()
+                    }
+                },
+                _ => {
+                    ok = false
+                    break ()
+                },
+            }
+        }
+    }
+    if ok { .Some(tokens) } else { .None }
+}

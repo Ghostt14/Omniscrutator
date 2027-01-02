@@ -1,0 +1,567 @@
+namespace bwasm
+
+struct DecodedModule {
+    pub module: Module,
+    pub bodies: Vec<RawBodySpan>,
+}
+
+fn section_order(id: u8) -> u32 fails { WasmError } {
+    match id {
+        1u8 => 1u32,   // Type
+        2u8 => 2u32,   // Import
+        3u8 => 3u32,   // Function
+        4u8 => 4u32,   // Table
+        5u8 => 5u32,   // Memory
+        6u8 => 6u32,   // Global
+        7u8 => 7u32,   // Export
+        8u8 => 8u32,   // Start
+        9u8 => 9u32,   // Element
+        12u8 => 10u32, // DataCount (between Element and Code)
+        10u8 => 11u32, // Code
+        11u8 => 12u32, // Data
+        _ => fail .Malformed("malformed section id"),
+    }
+}
+
+fn read_val_type(data: [u8], mut r: Reader, cfg: Config) -> u8 fails { WasmError } {
+    let b = read_u8(data, mut r)?
+    if !is_val_type(b) {
+        fail .Malformed("malformed value type")
+    }
+    if b == VAL_V128 && !cfg.enable_simd {
+        fail .Malformed("malformed value type")
+    }
+    b
+}
+
+fn read_ref_type(data: [u8], mut r: Reader) -> u8 fails { WasmError } {
+    let b = read_u8(data, mut r)?
+    if !is_ref_type(b) {
+        fail .Malformed("malformed reference type")
+    }
+    b
+}
+
+fn read_limits(data: [u8], mut r: Reader, is_mem: bool) -> Limits fails { WasmError } {
+    let flag = read_u8(data, mut r)?
+    if flag != 0x00u8 && flag != 0x01u8 {
+        fail .Malformed("malformed limits flag")
+    }
+    let min = read_u32_leb(data, mut r)?
+    let max: Option<u32> = if flag == 0x01u8 {
+        .Some(read_u32_leb(data, mut r)?)
+    } else {
+        .None
+    }
+    if is_mem {
+        if min > WASM_MAX_PAGES {
+            fail .Invalid("memory size must be at most 65536 pages")
+        }
+        if max is .Some(mx) {
+            if mx > WASM_MAX_PAGES {
+                fail .Invalid("memory size must be at most 65536 pages")
+            }
+        }
+    }
+    if max is .Some(mx) {
+        if min > mx {
+            fail .Invalid("size minimum must not be greater than maximum")
+        }
+    }
+    Limits { min: min, max: max }
+}
+
+fn read_table_type(data: [u8], mut r: Reader) -> TableType fails { WasmError } {
+    let et = read_ref_type(data, mut r)?
+    let lim = read_limits(data, mut r, false)?
+    TableType { elem_type: et, limits: lim }
+}
+
+fn read_mem_type(data: [u8], mut r: Reader) -> MemType fails { WasmError } {
+    let lim = read_limits(data, mut r, true)?
+    MemType { limits: lim }
+}
+
+fn read_global_type(data: [u8], mut r: Reader, cfg: Config) -> GlobalType fails { WasmError } {
+    let vt = read_val_type(data, mut r, cfg)?
+    let mut_b = read_u8(data, mut r)?
+    if mut_b != 0x00u8 && mut_b != 0x01u8 {
+        fail .Malformed("malformed mutability")
+    }
+    GlobalType { val_type: vt, mutable: mut_b == 0x01u8 }
+}
+
+fn read_const_expr(data: [u8], mut r: Reader, expected_ty: u8, mut m: Module) -> ConstExpr fails { WasmError } {
+    let op = read_u8(data, mut r)?
+    let expr: ConstExpr = match op {
+        0x0Bu8 => fail .Invalid("type mismatch"),
+        0x41u8 => ConstExpr.I32(read_i32_leb(data, mut r)?),
+        0x42u8 => ConstExpr.I64(read_i64_leb(data, mut r)?),
+        0x43u8 => ConstExpr.F32(read_u32_le(data, mut r)?),
+        0x44u8 => ConstExpr.F64(read_u64_le(data, mut r)?),
+        0xD0u8 => {
+            let ht = read_ref_type(data, mut r)?
+            ConstExpr.RefNull(ht)
+        },
+        0xD2u8 => {
+            let idx = read_u32_leb(data, mut r)?
+            if idx >= m.total_funcs() {
+                fail .Invalid("unknown function")
+            }
+            mark_declared_func(mut m, idx)
+            ConstExpr.RefFunc(idx)
+        },
+        0x23u8 => {
+            let idx = read_u32_leb(data, mut r)?
+            if idx >= m.num_imported_globals {
+                if idx < m.total_globals() {
+                    fail .Invalid("constant expression required")
+                }
+                fail .Invalid("unknown global")
+            }
+            let gt = m.imported_global_types[idx.to_u64()]
+            if gt.mutable {
+                fail .Invalid("constant expression required")
+            }
+            ConstExpr.GlobalGet(idx)
+        },
+        0xFDu8 => {
+            if !m.config.enable_simd {
+                fail .Malformed("illegal opcode")
+            }
+            let sub = read_u32_leb(data, mut r)?
+            if sub != 12u32 {
+                fail .Invalid("constant expression required")
+            }
+            let lo = read_u64_le(data, mut r)?
+            let hi = read_u64_le(data, mut r)?
+            m.uses_simd = true
+            ConstExpr.V128(lo, hi)
+        },
+        x if x <= 0x05u8 || (x >= 0x0Cu8 && x <= 0x13u8) || (x >= 0x1Au8 && x <= 0x1Cu8)
+            || (x >= 0x20u8 && x <= 0x26u8) || (x >= 0x28u8 && x <= 0xC4u8)
+            || x == 0xD1u8 || x == 0xFCu8 => fail .Invalid("constant expression required"),
+        _ => fail .Malformed("illegal opcode"),
+    }
+    let end_op = read_u8(data, mut r)?
+    if end_op != 0x0Bu8 {
+        if end_op <= 0x05u8 || (end_op >= 0x0Cu8 && end_op <= 0x13u8) || (end_op >= 0x1Au8 && end_op <= 0x1Cu8)
+            || (end_op >= 0x20u8 && end_op <= 0x26u8) || (end_op >= 0x28u8 && end_op <= 0xC4u8)
+            || (end_op >= 0xD0u8 && end_op <= 0xD2u8) || end_op == 0xFCu8 || end_op == 0xFDu8 {
+            fail .Invalid("constant expression required")
+        }
+        fail .Malformed("END opcode expected")
+    }
+    let actual_ty: u8 = match expr {
+        .I32(_) => VAL_I32,
+        .I64(_) => VAL_I64,
+        .F32(_) => VAL_F32,
+        .F64(_) => VAL_F64,
+        .V128(_, _) => VAL_V128,
+        .RefNull(ht) => ht,
+        .RefFunc(_) => VAL_FUNCREF,
+        .GlobalGet(idx) => m.imported_global_types[idx.to_u64()].val_type,
+    }
+    if actual_ty != expected_ty {
+        fail .Invalid("type mismatch")
+    }
+    expr
+}
+
+fn ensure_declared_vec(mut m: Module) {
+    let total = m.total_funcs().to_u64()
+    if m.declared_funcs.len() < total {
+        let need = total - m.declared_funcs.len()
+        m.declared_funcs.reserve(need)
+        let i: u64 = 0u64
+        while i < need {
+            m.declared_funcs.push(0u8)
+            i = i + 1u64
+        }
+    }
+}
+
+fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
+    if data.len() < 4u64 {
+        fail .Malformed("unexpected end")
+    }
+    if data[0u64] != 0x00u8 || data[1u64] != 0x61u8 || data[2u64] != 0x73u8 || data[3u64] != 0x6Du8 {
+        fail .Malformed("magic header not detected")
+    }
+    if data.len() < 8u64 {
+        fail .Malformed("unexpected end")
+    }
+    if data[4u64] != 0x01u8 || data[5u64] != 0x00u8 || data[6u64] != 0x00u8 || data[7u64] != 0x00u8 {
+        fail .Malformed("unknown binary version")
+    }
+
+    let m = Module {
+        config: cfg,
+        types: [],
+        imports: [],
+        num_imported_funcs: 0u32,
+        num_imported_tables: 0u32,
+        num_imported_mems: 0u32,
+        num_imported_globals: 0u32,
+        imported_func_types: [],
+        imported_table_types: [],
+        imported_mem_types: [],
+        imported_global_types: [],
+        func_type_idxs: [],
+        tables: [],
+        mems: [],
+        globals: [],
+        exports: [],
+        start: .None,
+        elems: [],
+        datas: [],
+        data_count: .None,
+        declared_funcs: [],
+        code: [],
+        funcs: [],
+        max_frame_words: 0u32,
+        uses_simd: false,
+    }
+    let bodies: Vec<RawBodySpan> = []
+    let r = Reader.new(8u64, data.len())
+    let last_order: u32 = 0u32
+    let saw_code: bool = false
+    let saw_data: bool = false
+
+    while !r.at_end() {
+        let sec_id = read_u8(data, mut r)?
+        let sec_len = read_u32_leb(data, mut r)?.to_u64()
+        if sec_len > r.remaining() {
+            fail .Malformed("length out of bounds")
+        }
+        let sec_end = r.pos + sec_len
+        let sr = Reader.new(r.pos, sec_end)
+
+        if sec_id == 0u8 {
+            // Custom section: validate UTF-8 name, ignore payload.
+            let _ = read_name(data, mut sr)?
+        } else {
+            let ord = section_order(sec_id)?
+            if ord <= last_order {
+                fail .Malformed("unexpected content after last section")
+            }
+            last_order = ord
+
+            if sec_id == 1u8 {
+                let count = read_u32_leb(data, mut sr)?
+                if count > MAX_TYPES { fail .Malformed("too many types") }
+                m.types.reserve(count.to_u64())
+                let i: u32 = 0u32
+                while i < count {
+                    let tag = read_u8(data, mut sr)?
+                    if tag != 0x60u8 {
+                        fail .Malformed("malformed func type")
+                    }
+                    let np = read_u32_leb(data, mut sr)?
+                    if np > MAX_PARAMS { fail .Malformed("too many parameters") }
+                    let params: Vec<u8> = std.Vec.with_capacity(np.to_u64())
+                    let pi: u32 = 0u32
+                    while pi < np {
+                        let vt = read_val_type(data, mut sr, cfg)?
+                        if vt == VAL_V128 { m.uses_simd = true }
+                        params.push(vt)
+                        pi = pi + 1u32
+                    }
+                    let nr = read_u32_leb(data, mut sr)?
+                    if nr > MAX_RESULTS { fail .Malformed("too many results") }
+                    let results: Vec<u8> = std.Vec.with_capacity(nr.to_u64())
+                    let ri: u32 = 0u32
+                    while ri < nr {
+                        let vt = read_val_type(data, mut sr, cfg)?
+                        if vt == VAL_V128 { m.uses_simd = true }
+                        results.push(vt)
+                        ri = ri + 1u32
+                    }
+                    m.types.push(func_type_new(move params, move results))
+                    i = i + 1u32
+                }
+            } else if sec_id == 2u8 {
+                let count = read_u32_leb(data, mut sr)?
+                if count > MAX_IMPORTS { fail .Malformed("too many imports") }
+                m.imports.reserve(count.to_u64())
+                let i: u32 = 0u32
+                while i < count {
+                    let mod_name = read_name(data, mut sr)?
+                    let field_name = read_name(data, mut sr)?
+                    let kind = read_u8(data, mut sr)?
+                    let desc: ImportDesc = match kind {
+                        0u8 => {
+                            let tidx = read_u32_leb(data, mut sr)?
+                            if tidx.to_u64() >= m.types.len() {
+                                fail .Invalid("unknown type")
+                            }
+                            m.imported_func_types.push(tidx)
+                            m.num_imported_funcs = m.num_imported_funcs + 1u32
+                            ImportDesc.Func(tidx)
+                        },
+                        1u8 => {
+                            let tt = read_table_type(data, mut sr)?
+                            m.imported_table_types.push(tt)
+                            m.num_imported_tables = m.num_imported_tables + 1u32
+                            ImportDesc.Table(tt)
+                        },
+                        2u8 => {
+                            let mt = read_mem_type(data, mut sr)?
+                            m.imported_mem_types.push(mt)
+                            m.num_imported_mems = m.num_imported_mems + 1u32
+                            if m.total_mems() > 1u32 {
+                                fail .Invalid("multiple memories")
+                            }
+                            ImportDesc.Memory(mt)
+                        },
+                        3u8 => {
+                            let gt = read_global_type(data, mut sr, cfg)?
+                            m.imported_global_types.push(gt)
+                            m.num_imported_globals = m.num_imported_globals + 1u32
+                            ImportDesc.Global(gt)
+                        },
+                        _ => fail .Malformed("malformed import kind"),
+                    }
+                    m.imports.push(ImportDef { module: move mod_name, name: move field_name, desc: desc })
+                    i = i + 1u32
+                }
+            } else if sec_id == 3u8 {
+                let count = read_u32_leb(data, mut sr)?
+                if count > MAX_FUNCTIONS { fail .Malformed("too many functions") }
+                m.func_type_idxs.reserve(count.to_u64())
+                let i: u32 = 0u32
+                while i < count {
+                    let tidx = read_u32_leb(data, mut sr)?
+                    if tidx.to_u64() >= m.types.len() {
+                        fail .Invalid("unknown type")
+                    }
+                    m.func_type_idxs.push(tidx)
+                    i = i + 1u32
+                }
+            } else if sec_id == 4u8 {
+                let count = read_u32_leb(data, mut sr)?
+                if count > MAX_TABLES { fail .Malformed("too many tables") }
+                m.tables.reserve(count.to_u64())
+                let i: u32 = 0u32
+                while i < count {
+                    m.tables.push(read_table_type(data, mut sr)?)
+                    i = i + 1u32
+                }
+            } else if sec_id == 5u8 {
+                let count = read_u32_leb(data, mut sr)?
+                let i: u32 = 0u32
+                while i < count {
+                    m.mems.push(read_mem_type(data, mut sr)?)
+                    if m.total_mems() > 1u32 {
+                        fail .Invalid("multiple memories")
+                    }
+                    i = i + 1u32
+                }
+            } else if sec_id == 6u8 {
+                ensure_declared_vec(mut m)
+                let count = read_u32_leb(data, mut sr)?
+                if count > MAX_GLOBALS { fail .Malformed("too many globals") }
+                m.globals.reserve(count.to_u64())
+                let i: u32 = 0u32
+                while i < count {
+                    let gt = read_global_type(data, mut sr, cfg)?
+                    if gt.val_type == VAL_V128 { m.uses_simd = true }
+                    let init = read_const_expr(data, mut sr, gt.val_type, mut m)?
+                    m.globals.push(GlobalDef { ty: gt, init: init })
+                    i = i + 1u32
+                }
+            } else if sec_id == 7u8 {
+                ensure_declared_vec(mut m)
+                let count = read_u32_leb(data, mut sr)?
+                if count > MAX_EXPORTS { fail .Malformed("too many exports") }
+                m.exports.reserve(count.to_u64())
+                let seen: Map<str, u8> = Map.new()
+                let i: u32 = 0u32
+                while i < count {
+                    let name = read_name(data, mut sr)?
+                    if seen.contains_str(name) {
+                        fail .Invalid("duplicate export name")
+                    }
+                    seen.insert(name.clone(), 1u8)
+                    let kind = read_u8(data, mut sr)?
+                    let idx = read_u32_leb(data, mut sr)?
+                    match kind {
+                        0u8 => {
+                            if idx >= m.total_funcs() { fail .Invalid("unknown function") }
+                            mark_declared_func(mut m, idx)
+                        },
+                        1u8 => if idx >= m.total_tables() { fail .Invalid("unknown table") },
+                        2u8 => if idx >= m.total_mems() { fail .Invalid("unknown memory") },
+                        3u8 => if idx >= m.total_globals() { fail .Invalid("unknown global") },
+                        _ => fail .Malformed("malformed export kind"),
+                    }
+                    m.exports.push(ExportDef { name: move name, kind: kind, idx: idx })
+                    i = i + 1u32
+                }
+            } else if sec_id == 8u8 {
+                let idx = read_u32_leb(data, mut sr)?
+                let .Some(tidx) = m.func_type_idx(idx) else {
+                    fail .Invalid("unknown function")
+                }
+                let ft = m.types[tidx.to_u64()]
+                if ft.params.len() != 0u64 || ft.results.len() != 0u64 {
+                    fail .Invalid("start function")
+                }
+                m.start = .Some(idx)
+            } else if sec_id == 9u8 {
+                ensure_declared_vec(mut m)
+                let count = read_u32_leb(data, mut sr)?
+                if count > MAX_ELEM_SEGMENTS { fail .Malformed("too many element segments") }
+                m.elems.reserve(count.to_u64())
+                let i: u32 = 0u32
+                while i < count {
+                    let flags = read_u32_leb(data, mut sr)?
+                    if flags > 7u32 {
+                        fail .Malformed("malformed element segment")
+                    }
+                    let is_passive_or_decl = (flags & 1u32) != 0u32
+                    let has_table_idx = !is_passive_or_decl && (flags & 2u32) != 0u32
+                    let is_declarative = is_passive_or_decl && (flags & 2u32) != 0u32
+                    let uses_exprs = (flags & 4u32) != 0u32
+                    let table_idx: u32 = 0u32
+                    let offset_expr = ConstExpr.I32(0i32)
+                    if !is_passive_or_decl {
+                        if has_table_idx {
+                            table_idx = read_u32_leb(data, mut sr)?
+                        }
+                        if table_idx >= m.total_tables() {
+                            fail .Invalid("unknown table")
+                        }
+                        offset_expr = read_const_expr(data, mut sr, VAL_I32, mut m)?
+                    }
+                    let elem_type: u8 = VAL_FUNCREF
+                    if is_passive_or_decl || has_table_idx {
+                        if uses_exprs {
+                            elem_type = read_ref_type(data, mut sr)?
+                        } else {
+                            let ek = read_u8(data, mut sr)?
+                            if ek != 0x00u8 {
+                                fail .Malformed("malformed element kind")
+                            }
+                            elem_type = VAL_FUNCREF
+                        }
+                    }
+                    if !is_passive_or_decl {
+                        if m.table_type(table_idx) is .Some(tt) {
+                            if tt.elem_type != elem_type {
+                                fail .Invalid("type mismatch")
+                            }
+                        } else {
+                            fail .Invalid("unknown table")
+                        }
+                    }
+                    let n = read_u32_leb(data, mut sr)?
+                    if n > MAX_TABLE_INIT_ELEMS { fail .Malformed("element segment too large") }
+                    let items: Vec<ConstExpr> = std.Vec.with_capacity(n.to_u64())
+                    if uses_exprs {
+                        let j: u32 = 0u32
+                        while j < n {
+                            items.push(read_const_expr(data, mut sr, elem_type, mut m)?)
+                            j = j + 1u32
+                        }
+                    } else {
+                        let j: u32 = 0u32
+                        while j < n {
+                            let fidx = read_u32_leb(data, mut sr)?
+                            if fidx >= m.total_funcs() {
+                                fail .Invalid("unknown function")
+                            }
+                            mark_declared_func(mut m, fidx)
+                            items.push(ConstExpr.RefFunc(fidx))
+                            j = j + 1u32
+                        }
+                    }
+                    let mode: ElemMode = if !is_passive_or_decl {
+                        ElemMode.Active(table_idx, offset_expr)
+                    } else if is_declarative {
+                        ElemMode.Declarative
+                    } else {
+                        ElemMode.Passive
+                    }
+                    m.elems.push(ElemSeg { elem_type: elem_type, mode: mode, items: move items })
+                    i = i + 1u32
+                }
+            } else if sec_id == 12u8 {
+                let dc = read_u32_leb(data, mut sr)?
+                if dc > MAX_DATA_SEGMENTS { fail .Malformed("too many data segments") }
+                m.data_count = .Some(dc)
+            } else if sec_id == 10u8 {
+                saw_code = true
+                let count = read_u32_leb(data, mut sr)?
+                if count.to_u64() != m.func_type_idxs.len() {
+                    fail .Malformed("function and code section have inconsistent lengths")
+                }
+                bodies.reserve(count.to_u64())
+                let i: u32 = 0u32
+                while i < count {
+                    let body_len = read_u32_leb(data, mut sr)?.to_u64()
+                    if body_len > sr.remaining() {
+                        fail .Malformed("unexpected end")
+                    }
+                    bodies.push(RawBodySpan { start: sr.pos, end: sr.pos + body_len })
+                    sr.pos = sr.pos + body_len
+                    i = i + 1u32
+                }
+            } else if sec_id == 11u8 {
+                saw_data = true
+                let count = read_u32_leb(data, mut sr)?
+                if count > MAX_DATA_SEGMENTS { fail .Malformed("too many data segments") }
+                if m.data_count is .Some(dc) {
+                    if count != dc {
+                        fail .Malformed("data count and data section have inconsistent lengths")
+                    }
+                }
+                m.datas.reserve(count.to_u64())
+                let i: u32 = 0u32
+                while i < count {
+                    let flags = read_u32_leb(data, mut sr)?
+                    if flags > 2u32 {
+                        fail .Malformed("malformed data segment")
+                    }
+                    let mode: DataMode = if flags == 0u32 {
+                        if m.total_mems() == 0u32 {
+                            fail .Invalid("unknown memory")
+                        }
+                        let off = read_const_expr(data, mut sr, VAL_I32, mut m)?
+                        DataMode.Active(0u32, off)
+                    } else if flags == 1u32 {
+                        DataMode.Passive
+                    } else {
+                        let mem_idx = read_u32_leb(data, mut sr)?
+                        if mem_idx >= m.total_mems() {
+                            fail .Invalid("unknown memory")
+                        }
+                        let off = read_const_expr(data, mut sr, VAL_I32, mut m)?
+                        DataMode.Active(mem_idx, off)
+                    }
+                    let blen = read_u32_leb(data, mut sr)?.to_u64()
+                    let bytes = read_bytes_copy(data, mut sr, blen)?
+                    m.datas.push(DataSeg { mode: mode, bytes: move bytes })
+                    i = i + 1u32
+                }
+            }
+            if sr.pos != sec_end {
+                fail .Malformed("section size mismatch")
+            }
+        }
+        r.pos = sec_end
+    }
+
+    if !saw_code && m.func_type_idxs.len() > 0u64 {
+        fail .Malformed("function and code section have inconsistent lengths")
+    }
+    if !saw_data {
+        if m.data_count is .Some(dc) {
+            if dc > 0u32 {
+                fail .Malformed("data count and data section have inconsistent lengths")
+            }
+        }
+    }
+    ensure_declared_vec(mut m)
+    DecodedModule { module: move m, bodies: move bodies }
+}

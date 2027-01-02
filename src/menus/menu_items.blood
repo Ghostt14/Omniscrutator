@@ -1,0 +1,376 @@
+/// Search Menu Items domain model: the MENU_ITEMS_V1 wire parser, path & press-spec building,
+/// reconstituted shortcut chords, multi-term filtering/ranking, per-bundle-id caching with
+/// PID/TTL/cap invalidation, and privacy-safe demo fixtures. Pure Blood with no host dependencies.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum MenuItemsStatus {
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+    NeedsPermission,
+    Unsupported,
+}
+
+/// How long a cached bundle's menu tree stays fresh before a background walk refreshes it.
+priv const MENU_ITEMS_CACHE_TTL_S: i64 = 300
+/// The most bundle ids kept cached (oldest evicted first past this).
+priv const MENU_ITEMS_CACHE_MAX_APPS: u64 = 16
+/// The most menu items one payload may contribute.
+priv const MENU_ITEMS_MAX_ITEMS: u64 = 1024
+
+priv const MENU_PATH_SEP: str = " › "
+
+/// A flattened, pressable menu leaf with its reconstructed path and shortcut.
+pub struct MenuItem {
+    pub title: str = ""
+    pub title_lower: str = ""
+    pub path: str = ""
+    pub path_lower: str = ""
+    pub shortcut: str = ""
+    pub press_spec: str = ""
+    pub enabled: bool = true
+    pub checked: bool = false
+}
+
+/// One decoded MENU_ITEMS_V1 payload: the target app plus its flattened menu leaves.
+pub struct MenuItemsPayload {
+    pub walk_id: u64 = 0
+    pub pid: u64 = 0
+    pub bundle_id: str = ""
+    pub app_name: str = ""
+    pub app_path: str = ""
+    pub truncated: bool = false
+    pub items: Vec<MenuItem> = []
+}
+
+/// A per-bundle-id cached snapshot kept warm across summons so frame 0 renders instantly.
+pub struct MenuItemsCacheEntry {
+    pub pid: u64 = 0
+    pub app_name: str = ""
+    pub app_path: str = ""
+    pub truncated: bool = false
+    pub fetched_s: i64 = 0
+    pub items: Vec<MenuItem> = []
+}
+
+/// Live menu search state: status, target app metadata, parsed items, filtered indices, and the cache.
+pub struct MenuItemsState {
+    pub root_focused: bool = false
+    pub walk_id: u64 = 0
+    pub requested_s: i64 = 0
+    pub pending: bool = false
+    pub status: MenuItemsStatus = MenuItemsStatus.Idle
+    pub pid: u64 = 0
+    pub bundle_id: str = ""
+    pub app_name: str = ""
+    pub app_path: str = ""
+    pub truncated: bool = false
+    pub items: Vec<MenuItem> = []
+    pub filtered: Vec<u64> = []
+    pub cache: Map<str, MenuItemsCacheEntry> = Map.new()
+    pub cache_order: Vec<str> = []
+}
+
+/// Offer the last walk briefly on rapid re-selection/entry. Older snapshots still paint frame
+/// zero from the longer-lived cache, but start a fresh walk to pick up dynamic menu changes.
+pub fn MenuItemsState.reuse_walk(m: MenuItemsState, now_s: i64, force: bool) -> u64 {
+    if force || now_s < m.requested_s || now_s - m.requested_s >= 5 { return 0 }
+    m.walk_id
+}
+
+/// The single-line `switchblade_mac_menu_items_request` reply: status, pid, bundle, app, path, walk id.
+@derive(Eq, Copy)
+pub enum MenuTargetStatus {
+    Ok,
+    NoAx,
+    NoTarget,
+    Unsupported,
+}
+
+pub struct MenuItemsTarget {
+    pub walk_id: u64 = 0
+    pub status: MenuTargetStatus = MenuTargetStatus.Unsupported
+    pub pid: u64 = 0
+    pub bundle_id: str = ""
+    pub app_name: str = ""
+    pub app_path: str = ""
+}
+
+/// Parse the request reply: an OK / NO_AX / NONE target line, empty or unknown meaning unsupported.
+priv fn menu_items_parse_target(raw: str) -> MenuItemsTarget {
+    if raw.len() == 0 { return MenuItemsTarget {} }
+    let f = std.text.split(raw, "\t")
+    if f.len() == 0 { return MenuItemsTarget {} }
+    let status = if f[0] == "OK" { MenuTargetStatus.Ok }
+        else if f[0] == "NO_AX" { MenuTargetStatus.NoAx }
+        else if f[0] == "NONE" { MenuTargetStatus.NoTarget }
+        else { MenuTargetStatus.Unsupported }
+    let pid: u64 = if f.len() > 1 { std.num.parse_u64(f[1]) ?? 0 } else { 0 }
+    let bundle_id = if f.len() > 2 { f[2].clone() } else { "" }
+    let app_name = if f.len() > 3 { f[3].clone() } else { "" }
+    let app_path = if f.len() > 4 { f[4].clone() } else { "" }
+    let walk_id = if f.len() > 5 { std.num.parse_u64(f[5]) ?? 0 } else { 0 }
+    MenuItemsTarget { status, pid, bundle_id, app_name, app_path, walk_id }
+}
+
+/// Join ancestor menu titles and a leaf title into a `File › Export › PDF…` path.
+priv fn menu_build_path(ancestors: Vec<str>, move title: str) -> str {
+    if ancestors.len() == 0 { return title }
+    "${std.text.join(ancestors, MENU_PATH_SEP)} › ${title}"
+}
+
+/// Build the press spec `<idx0>.<idx1>… tab <seg0> tab <seg1>… tab <leaf_title>` the host re-walks.
+priv fn menu_build_press_spec(indices: Vec<u64>, leaf_idx: u64, ancestors: Vec<str>, move title: str) -> str {
+    let idx_parts: Vec<str> = []
+    for ix in indices { idx_parts.push("$ix") }
+    idx_parts.push("$leaf_idx")
+    "${std.text.join(idx_parts, ".")}\t${std.text.join(ancestors, "\t")}\t${title}"
+}
+
+/// Split a host-supplied chord into display keycaps ("Ctrl+Shift+S" -> "Ctrl Shift S",
+/// "Ctrl++" -> "Ctrl +"). Windows UI Automation reports an AcceleratorKey in this form; the
+/// renderer draws one cap per token.
+priv fn menu_shortcut_tokens(raw: str) -> str {
+    let s = std.text.trim(raw)
+    if s == "+" { return "+" }
+    let parts: Vec<str> = []
+    let segs = std.text.split(s, "+")
+    let i: u64 = 0
+    while i < segs.len() {
+        let token = std.text.trim(segs[i])
+        if token.len() > 0 {
+            parts.push(token.clone())
+        } else if i > 0 && i + 1 < segs.len() && std.text.trim(segs[i + 1]).len() == 0 {
+            parts.push("+")
+            i = i + 1
+        }
+        i = i + 1
+    }
+    std.text.join(parts, " ")
+}
+
+/// Reconstruct a canonical shortcut chord, omitting the command key for no-command items and
+/// returning an empty string when there is no key. A host-supplied accelerator arrives in the
+/// no-command-key form and keeps its own tokens instead of gaining a synthetic command glyph.
+priv fn menu_shortcut_label(mods: u64, cmd_key: str) -> str {
+    if cmd_key.len() == 0 { return "" }
+    if mods == 8 {
+        if std.text.contains(cmd_key, "+") { return menu_shortcut_tokens(cmd_key) }
+        return cmd_key.clone()
+    }
+    let parts: Vec<str> = []
+    if (mods & 16) != 0 { parts.push("🌐") }
+    if (mods & 4) != 0 { parts.push("⌃") }
+    if (mods & 2) != 0 { parts.push("⌥") }
+    if (mods & 1) != 0 { parts.push("⇧") }
+    if (mods & 8) == 0 { parts.push("⌘") }
+    parts.push(cmd_key.clone())
+    std.text.join(parts, "")
+}
+
+/// Parse a MENU_ITEMS_V1 payload: the header line then P (parent) and I (leaf) rows. Maintains the
+/// ancestor-title and child-index stacks so nested submenus build correct paths and press specs,
+/// popping deeper levels back off on both row kinds. Skips separators, empty titles, malformed rows,
+/// and orphan depths.
+priv fn menu_items_parse_tsv(raw: str) -> Option<MenuItemsPayload> {
+    if raw.len() == 0 { return .None }
+    let ancestors: Vec<str> = []
+    let indices: Vec<u64> = []
+    let items: Vec<MenuItem> = []
+    let payload: Option<MenuItemsPayload> = .None
+    for raw_ln in std.text.split(raw, "\n") {
+        let ln = strip_cr(raw_ln)
+        if ln.len() == 0 { continue }
+        if payload is .None {
+            if !std.text.starts_with(ln, "MENU_ITEMS_V1\t") && ln != "MENU_ITEMS_V1" { continue }
+            let f = std.text.split(ln, "\t")
+            if f.len() < 5 { continue }
+            let pid = std.num.parse_u64(f[1]) ?? 0
+            payload = .Some(MenuItemsPayload {
+                pid,
+                bundle_id: f[2].clone(),
+                app_name: f[3].clone(),
+                app_path: f[4].clone(),
+                walk_id: if f.len() > 6 { std.num.parse_u64(f[6]) ?? 0 } else { 0 },
+                truncated: f.len() > 5 && f[5] == "1",
+                items: [],
+            })
+            continue
+        }
+        if std.text.starts_with(ln, "P\t") {
+            let f = std.text.split(ln, "\t")
+            if f.len() < 4 { continue }
+            let depth = std.num.parse_u64(f[1]) ?? MENU_ITEMS_MAX_ITEMS
+            let child_idx = std.num.parse_u64(f[2]) ?? MENU_ITEMS_MAX_ITEMS
+            let title = f[3]
+            if title.len() == 0 { continue }
+            if depth > ancestors.len() { continue }
+            while ancestors.len() > depth {
+                let _ = (try ancestors.pop()).ok()
+                let _ = (try indices.pop()).ok()
+            }
+            ancestors.push(title.clone())
+            indices.push(child_idx)
+            continue
+        }
+        if std.text.starts_with(ln, "I\t") {
+            let f = std.text.split(ln, "\t")
+            if f.len() < 7 { continue }
+            let depth = std.num.parse_u64(f[1]) ?? MENU_ITEMS_MAX_ITEMS
+            let child_idx = std.num.parse_u64(f[2]) ?? MENU_ITEMS_MAX_ITEMS
+            let flags = std.num.parse_u64(f[3]) ?? 0
+            let mods = std.num.parse_u64(f[4]) ?? 0
+            let cmd_key = f[5]
+            let title = f[6]
+            if title.len() == 0 { continue }
+            if depth == 0 { continue }
+            if (flags & 4) != 0 { continue }
+            if depth > ancestors.len() { continue }
+            while ancestors.len() > depth {
+                let _ = (try ancestors.pop()).ok()
+                let _ = (try indices.pop()).ok()
+            }
+            if ancestors.len() != depth { continue }
+            if items.len() >= MENU_ITEMS_MAX_ITEMS { break () }
+            let path = menu_build_path(ancestors, title.clone())
+            let spec = menu_build_press_spec(indices, child_idx, ancestors, title.clone())
+            items.push(MenuItem {
+                title: title.clone(),
+                title_lower: idx_lower(title),
+                path: path.clone(),
+                path_lower: idx_lower(path),
+                shortcut: menu_shortcut_label(mods, cmd_key),
+                press_spec: spec,
+                enabled: (flags & 1) != 0,
+                checked: (flags & 2) != 0,
+            })
+        }
+    }
+    match payload {
+        .Some(p) => .Some(MenuItemsPayload { items: items.clone(), ..p }),
+        .None => .None,
+    }
+}
+
+@derive(Copy)
+pub struct MenuHit {
+    pub idx: u64
+    pub score: i64
+}
+
+priv fn menu_items_matches(it: MenuItem, terms: Vec<str>) -> bool {
+    for term in terms {
+        if !std.text.contains(it.title_lower, term) && !std.text.contains(it.path_lower, term) {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+/// Relevance for a matched item: title-prefix > title-substring > path-segment hit, with a small
+/// enabled bonus so live commands outrank identically named disabled peers.
+priv fn menu_items_match_score(it: MenuItem, terms: Vec<str>) -> i64 {
+    let score: i64 = 0
+    for term in terms {
+        if std.text.starts_with(it.title_lower, term) {
+            score = score + 50
+        } else if std.text.contains(it.title_lower, term) {
+            score = score + 30
+        } else if std.text.contains(it.path_lower, term) {
+            score = score + 12
+        }
+    }
+    if it.enabled { score + 8 } else { score }
+}
+
+/// Filter and rank items by query. Blank query preserves menu-bar order; otherwise every term must
+/// match title or path and results rank by the title-prefix > substring > path-segment order.
+priv fn menu_items_filter(items: Vec<MenuItem>, query: str) -> Vec<u64> {
+    let trimmed = std.text.trim(query)
+    if trimmed.len() == 0 {
+        let out: Vec<u64> = []
+        for i: u64 in 0..items.len() { out.push(i) }
+        return out
+    }
+    let terms = split_query_terms(trimmed)
+    let hits: Vec<MenuHit> = []
+    for i: u64 in 0..items.len() {
+        if menu_items_matches(items[i], terms) {
+            hits.push(MenuHit { idx: i, score: menu_items_match_score(items[i], terms) })
+        }
+    }
+    for i: u64 in 1..hits.len() {
+        let cur = hits[i]
+        let j: u64 = i
+        while j > 0 && (hits[j - 1].score < cur.score
+            || (hits[j - 1].score == cur.score && hits[j - 1].idx > cur.idx)) {
+            hits[j] = hits[j - 1]
+            j = j - 1
+        }
+        hits[j] = cur
+    }
+    let out: Vec<u64> = []
+    for h in hits { out.push(h.idx) }
+    out
+}
+
+/// Remove a bundle's cached entry, if present.
+pub fn MenuItemsState.cache_invalidate(mut m: MenuItemsState, bundle_id: str) {
+    if m.cache.contains_str(bundle_id) {
+        let _ = m.cache.remove(bundle_id.clone())
+    }
+    m.cache_order.retain(|k: str| -> bool { k != bundle_id })
+}
+
+/// Store a payload under its bundle id, evicting the oldest cached app past the cap.
+pub fn MenuItemsState.cache_put(mut m: MenuItemsState, payload: MenuItemsPayload, now_s: i64) {
+    if payload.bundle_id.len() == 0 { return () }
+    MenuItemsState.cache_invalidate(mut m, payload.bundle_id)
+    m.cache.insert_str_view(payload.bundle_id, MenuItemsCacheEntry {
+        pid: payload.pid,
+        app_name: payload.app_name.clone(),
+        app_path: payload.app_path.clone(),
+        truncated: payload.truncated,
+        fetched_s: now_s,
+        items: payload.items.clone(),
+    })
+    m.cache_order.push(payload.bundle_id.clone())
+    while m.cache_order.len() > MENU_ITEMS_CACHE_MAX_APPS {
+        let victim = m.cache_order[0].clone()
+        let next_order: Vec<str> = []
+        for i: u64 in 1..m.cache_order.len() { next_order.push(m.cache_order[i].clone()) }
+        m.cache_order = next_order
+        if m.cache.contains_str(victim) { let _ = m.cache.remove(victim) }
+    }
+}
+
+/// Look up a cached bundle, invalidating it when its PID changed or it aged past the TTL.
+pub fn MenuItemsState.cache_lookup(mut m: MenuItemsState, bundle_id: str, pid: u64, now_s: i64) -> Option<MenuItemsCacheEntry> {
+    if bundle_id.len() == 0 { return .None }
+    let entry = m.cache.lookup_str(bundle_id) ?? return .None
+    if entry.pid != pid || now_s - entry.fetched_s >= MENU_ITEMS_CACHE_TTL_S {
+        MenuItemsState.cache_invalidate(mut m, bundle_id)
+        return .None
+    }
+    .Some(entry)
+}
+
+/// Privacy-safe synthetic fixture: a made-up Sketchpad app with a separator, a depth-3 path, a
+/// no-shortcut leaf, disabled leaves, and a checked toggle, all through the real parser.
+pub fn MenuItemsState.demo() -> MenuItemsState {
+    let raw = "MENU_ITEMS_V1\t4100\tcom.example.Sketchpad\tSketchpad\t\t0\nP\t0\t1\tFile\nI\t1\t0\t1\t0\tN\tNew Canvas\nI\t1\t1\t1\t0\tO\tOpen…\nI\t1\t2\t1\t0\tS\tSave\nI\t1\t3\t4\t0\t\t—\nP\t1\t4\tExport\nI\t2\t0\t1\t1\tE\tPDF…\nI\t2\t1\t1\t0\t\tPNG Image…\nI\t1\t5\t0\t0\t\tRevert to Saved\nP\t0\t2\tEdit\nI\t1\t0\t0\t0\tZ\tUndo\nP\t1\t1\tFind\nI\t2\t0\t1\t0\tF\tFind…\nP\t0\t3\tView\nI\t1\t0\t3\t0\tG\tShow Grid\nP\t0\t4\tWindow\nI\t1\t0\t1\t0\tM\tMinimize\n"
+    let parsed = menu_items_parse_tsv(raw) ?? return MenuItemsState {}
+    MenuItemsState {
+        status: MenuItemsStatus.Ready,
+        pid: parsed.pid,
+        bundle_id: parsed.bundle_id.clone(),
+        app_name: parsed.app_name.clone(),
+        app_path: parsed.app_path.clone(),
+        truncated: parsed.truncated,
+        items: parsed.items.clone(),
+        filtered: menu_items_filter(parsed.items, ""),
+    }
+}

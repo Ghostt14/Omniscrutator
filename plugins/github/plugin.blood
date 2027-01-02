@@ -1,0 +1,368 @@
+/// GitHub pull request search plugin with host-injected bearer token auth.
+namespace github
+
+priv const SEARCH_URL: str = "https://api.github.com/search/issues"
+priv const REPO_URL_PREFIX: str = "https://api.github.com/repos/"
+priv const TOKEN_KEY: str = "token"
+priv const USER_AGENT: str = "switchblade-github-plugin/0.1"
+priv const ACCEPT_HEADER: str = "application/vnd.github+json"
+priv const MAX_JSON_DEPTH: u64 = 32
+priv const MAX_BODY_BYTES: u64 = 1600
+
+pub struct PullRequest {
+    pub id: str
+    pub number: u64
+    pub title: str
+    pub html_url: str
+    pub state: str
+    pub author: str
+    pub repository: str
+    pub body: str
+    pub comments: u64
+    pub labels: Vec<str>
+}
+
+pub struct State {
+    pub query: str = ""
+    pub items: Vec<PullRequest> = []
+    pub in_flight: Option<plugin.ReqId> = .None
+    pub loading: bool = false
+    pub error: str = ""
+    pub editing_token: bool = false
+    pub token_error: str = ""
+    pub try_auth: bool = true
+    pub authenticated: bool = false
+}
+
+priv fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    (try value.get(key)).ok()
+}
+
+priv fn json_str(value: std.json.Value, key: str) -> str {
+    match json_get(value, key) {
+        .Some(std.json.Value.Str { value: text }) => text.clone(),
+        _ => "",
+    }
+}
+
+priv fn json_u64(value: std.json.Value, key: str) -> u64 {
+    match json_get(value, key) {
+        .Some(std.json.Value.Number { value: number }) => (try std.text.parse_u64(number.text)).ok() ?? 0,
+        _ => 0,
+    }
+}
+
+priv fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let cut = std.text.floor_char_boundary(text, max_bytes)
+    let out: str = text[0..cut].clone()
+    out.push("\n\n…")
+    out
+}
+
+/// Drop HTML comments, which pull request templates are full of. An unclosed one runs to the end.
+priv fn strip_html_comments(text: str) -> str {
+    let out: str = ""
+    let rest: str = text.clone()
+    while (try std.text.find(rest, "<!--")).ok() is .Some(start) {
+        out.push(rest[0..start].clone())
+        let tail: str = rest[start..rest.len()].clone()
+        let end = (try std.text.find(tail, "-->")).ok() ?? return std.text.trim(out)
+        rest = tail[(end + 3)..tail.len()].clone()
+    }
+    out.push(rest)
+    std.text.trim(out)
+}
+
+priv fn label_names(entry: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if json_get(entry, "labels") is .Some(std.json.Value.List { items }) {
+        for i in 0..items.len() {
+            let name = std.text.trim(json_str(items[i], "name"))
+            if !name.is_empty() { out.push(name) }
+        }
+    }
+    out
+}
+
+priv fn repo_name_from_url(repository_url: str) -> str {
+    match try std.text.strip_prefix(repository_url, REPO_URL_PREFIX) {
+        .Ok(name) => name,
+        .Err(_) => repository_url.clone(),
+    }
+}
+
+priv fn parse_pull_requests(body: [u8]) -> Result<Vec<PullRequest>, str> {
+    let root = match try std.json.decode_value_bytes(body, MAX_JSON_DEPTH) {
+        .Ok(parsed) => parsed,
+        .Err(bad) => return .Err("Invalid JSON response: ${bad.format()}"),
+    }
+    let items_val = json_get(root, "items") ?? return .Err("Missing items array in response")
+    let out: Vec<PullRequest> = []
+    match items_val {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                let entry = items[i]
+                let title = std.text.trim(json_str(entry, "title"))
+                let html_url = std.text.trim(json_str(entry, "html_url"))
+                if title.is_empty() || html_url.is_empty() { continue }
+                let raw_state = std.text.trim(json_str(entry, "state"))
+                let author = match json_get(entry, "user") {
+                    .Some(user) => {
+                        let login = std.text.trim(json_str(user, "login"))
+                        if login.is_empty() { "unknown" } else { login }
+                    }
+                    .None => "unknown",
+                }
+                out.push(PullRequest {
+                    id: html_url.clone(),
+                    number: json_u64(entry, "number"),
+                    title,
+                    html_url,
+                    state: if raw_state.is_empty() { "open" } else { raw_state },
+                    author,
+                    repository: repo_name_from_url(std.text.trim(json_str(entry, "repository_url"))),
+                    body: truncate_utf8(strip_html_comments(json_str(entry, "body")), MAX_BODY_BYTES),
+                    comments: json_u64(entry, "comments"),
+                    labels: label_names(entry),
+                })
+            }
+        }
+        _ => return .Err("Expected items to be a JSON array"),
+    }
+    .Ok(move out)
+}
+
+priv fn send_search(query: str, with_secret: bool) -> plugin.ReqId needs { plugin.Http } fails { plugin.Error } {
+    let qualifier = if query.is_empty() {
+        "is:pr is:open sort:updated-desc"
+    } else if std.text.contains(query, "is:pr") {
+        query.clone()
+    } else {
+        "is:pr $query"
+    }
+    plugin.Http.get(SEARCH_URL,
+        query: [("q", qualifier), ("per_page", "30")],
+        headers: [("User-Agent", USER_AGENT), ("Accept", ACCEPT_HEADER)],
+        secret_header: if with_secret { "Authorization" } else { "" },
+        secret_key: if with_secret { TOKEN_KEY } else { "" },
+        secret_prefix: if with_secret { "Bearer " } else { "" })?
+}
+
+priv fn start_fetch(mut s: State, query: str) needs { plugin.Http } {
+    if s.in_flight is .Some(previous) {
+        plugin.Http.cancel(previous)
+        s.in_flight = .None
+    }
+    let trimmed = std.text.trim(query)
+    s.query = trimmed.clone()
+    if s.try_auth {
+        match try send_search(trimmed, true) {
+            .Ok(req_id) => {
+                s.in_flight = .Some(req_id)
+                s.authenticated = true
+                s.loading = true
+                s.error = ""
+                return
+            }
+            .Err(err) => {
+                if !(err.kind is .NotFound) {
+                    s.loading = false
+                    s.error = err.message("Failed to search GitHub pull requests")
+                    return
+                }
+                s.try_auth = false
+                s.authenticated = false
+            }
+        }
+    }
+    match try send_search(trimmed, false) {
+        .Ok(req_id) => {
+            s.in_flight = .Some(req_id)
+            s.authenticated = false
+            s.loading = true
+            s.error = ""
+        }
+        .Err(err) => {
+            s.loading = false
+            s.error = err.message("Failed to search GitHub pull requests")
+        }
+    }
+}
+
+priv fn find_pr(s: State, item_id: str) -> Option<PullRequest> {
+    for pr in s.items {
+        if pr.id == item_id { return .Some(pr.clone()) }
+    }
+    .None
+}
+
+priv fn submitted_token(fields: Vec<plugin.FieldEntry>) -> str {
+    for f in fields {
+        if f.id == TOKEN_KEY {
+            return match f.value { .Text(text) => std.text.trim(text), _ => "" }
+        }
+    }
+    ""
+}
+
+priv fn handle_token_submit(mut s: State, fields: Vec<plugin.FieldEntry>) needs { plugin.Http, plugin.Secrets, plugin.Notify } {
+    let token = submitted_token(fields)
+    if token.is_empty() {
+        match try plugin.Secrets.delete(TOKEN_KEY) {
+            .Ok(_) => (),
+            .Err(err) => if !(err.kind is .NotFound) {
+                s.token_error = err.message("Failed to remove token")
+                return
+            },
+        }
+        s.try_auth = false
+        s.authenticated = false
+        s.editing_token = false
+        s.token_error = ""
+        plugin.Notify.toast("Removed GitHub token")
+    } else {
+        match try plugin.Secrets.set(TOKEN_KEY, token) {
+            .Ok(_) => {
+                s.try_auth = true
+                s.editing_token = false
+                s.token_error = ""
+                plugin.Notify.toast("Saved GitHub token")
+            }
+            .Err(err) => {
+                s.token_error = err.message("Failed to save token")
+                return
+            }
+        }
+    }
+    let current = s.query.clone()
+    start_fetch(mut s, current)
+}
+
+pub fn on(mut s: State, ev: plugin.Event)
+    needs { plugin.Http, plugin.Secrets, plugin.Shell, plugin.Clipboard, plugin.Notify }
+{
+    match ev {
+        .Launch { trigger, .. } => {
+            s.editing_token = false
+            s.token_error = ""
+            let arg = match trigger { .Command { arg, .. } => std.text.trim(arg), _ => "" }
+            start_fetch(mut s, arg)
+        }
+        .Query { text, composing } => {
+            if !composing && !s.editing_token { start_fetch(mut s, text) }
+        }
+        .HttpDone { id, result } => {
+            if s.in_flight != .Some(id) { return }
+            s.in_flight = .None
+            s.loading = false
+            match result {
+                .Ok(response) => {
+                    if response.status < 200 || response.status >= 300 {
+                        s.error = "GitHub returned HTTP ${response.status}"
+                    } else {
+                        match parse_pull_requests(response.body) {
+                            .Ok(prs) => { s.items = move prs; s.error = "" }
+                            .Err(message) => s.error = message,
+                        }
+                    }
+                }
+                .Err(err) => s.error = err.message("Network error contacting GitHub"),
+            }
+        }
+        .Action { id, item_id } => {
+            if id == "set-token" {
+                s.editing_token = true
+                s.token_error = ""
+                return
+            }
+            let pr = find_pr(s, item_id) ?? return
+            if id == "open" {
+                match try plugin.Shell.open(pr.html_url) {
+                    .Ok(_) => plugin.Shell.close(),
+                    .Err(err) => s.error = err.message("Failed to open pull request"),
+                }
+            } else if id == "copy" {
+                match try plugin.Clipboard.copy(pr.html_url) {
+                    .Ok(_) => plugin.Notify.toast("Copied URL"),
+                    .Err(err) => s.error = err.message("Failed to copy URL"),
+                }
+            }
+        }
+        .Submit { fields } => if s.editing_token { handle_token_submit(mut s, fields) },
+        .Back => if s.editing_token {
+            s.editing_token = false
+            s.token_error = ""
+        },
+        .Refresh { .. } => {
+            let current = s.query.clone()
+            start_fetch(mut s, current)
+        }
+        _ => (),
+    }
+}
+
+priv fn pr_metadata(pr: PullRequest) -> Vec<plugin.MetaRow> {
+    let rows: Vec<plugin.MetaRow> = []
+    if !pr.repository.is_empty() { rows.push(plugin.meta("Repository", pr.repository)) }
+    rows.push(plugin.meta_link("Pull Request", "#${pr.number}", pr.html_url))
+    rows.push(plugin.meta("Author", pr.author))
+    rows.push(plugin.meta("State", pr.state))
+    if !pr.labels.is_empty() { rows.push(plugin.meta_tags("Labels", pr.labels)) }
+    rows
+}
+
+pub fn draw(s: State) -> plugin.View {
+    if s.editing_token {
+        return plugin.form(
+            [.Secret {
+                id: TOKEN_KEY,
+                label: "Personal Access Token",
+                placeholder: "ghp_… (leave empty to remove)",
+                error: "",
+            }],
+            title: "Set GitHub Token",
+            submit_label: "Save Token",
+            error: s.token_error.clone(),
+            can_go_back: true,
+        )
+    }
+    let items: Vec<plugin.ListItem> = Vec.with_capacity<plugin.ListItem>(s.items.len())
+    for pr in s.items {
+        let subtitle = if pr.repository.is_empty() {
+            "#${pr.number} · ${pr.author}"
+        } else {
+            "${pr.repository} #${pr.number} · ${pr.author}"
+        }
+        items.push(plugin.item(pr.id, pr.title,
+            subtitle: subtitle,
+            icon: "arrow.triangle.branch",
+            tint: "blue",
+            accessory: if pr.state != "open" { pr.state.clone() } else if pr.comments > 0 { "${pr.comments}" } else { "" },
+            accessory_icon: if pr.state == "open" && pr.comments > 0 { "bubble.left" } else { "" },
+            detail: pr.body.clone(),
+            metadata: pr_metadata(pr),
+            actions: [
+                plugin.action("open", "Open Pull Request", icon: "globe"),
+                plugin.action("copy", "Copy URL", icon: "doc.on.doc", shortcut: "primary+c"),
+            ]))
+    }
+    let title = if s.authenticated { "Pull Requests (Authenticated)" } else { "Pull Requests (Public)" }
+    let sections: Vec<plugin.Section> = if items.is_empty() { [] } else { [plugin.section(title, items)] }
+    let empty_msg = if s.loading {
+        "Searching GitHub…"
+    } else if s.query.is_empty() {
+        "No open pull requests returned."
+    } else {
+        "No pull requests matched \"${s.query}\"."
+    }
+    plugin.list(
+        placeholder: "Search GitHub pull requests…",
+        loading: s.loading,
+        error: s.error.clone(),
+        sections: sections,
+        empty: .Some(plugin.empty("No pull requests", icon: "arrow.triangle.branch", message: empty_msg)),
+        detail: true,
+        actions: [plugin.action("set-token", "Set GitHub Token", icon: "key")],
+    )
+}

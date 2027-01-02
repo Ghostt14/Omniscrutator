@@ -1,0 +1,751 @@
+/// The app is a value and two functions, and `Window.step` is the one function holding a frame's
+/// phases: build (`App.draw` into `View`), layout (`place`), paint (`commit` and `project`) and
+/// present (`Shell.present`, then `Shell.access` when the a11y tree changed). Each phase reads the groups before it and writes only its own.
+namespace ui.slab
+
+/// `draw` declares the current model, including its input eligibility; `on` is the only place
+/// app state changes, and its effects come back as data.
+pub trait App<Msg> {
+    fn draw(s: Self, mut v: ui.slab.View<Msg>)
+    fn on(mut s: Self, msg: Msg) -> ui.Cmd<Msg> from {}
+}
+
+/// Where a committed frame goes: a window and its GPU, a terminal, or `FakeShell`.
+pub trait Shell {
+    fn present(mut sh: Self, decl: ui.slab.Decl, shown: ui.slab.Shown, out: ui.slab.Projected, kind: ui.slab.FrameKind)
+    /// The frame's a11y tree, handed over only when `a.update` is not empty.
+    fn access(mut sh: Self, a: ui.slab.Access)
+    /// Takes the window into full screen or back out; a shell with no window ignores it.
+    fn fullscreen(mut sh: Self)
+    /// Whether `present` reads `Projected`'s `quads` and `runs`. A shell that encodes `shown` into
+    /// its own buffers answers `false`, so a frame builds only the hit targets it needs and no
+    /// second projection of the same nodes that `present` would throw away.
+    fn projects_paint() -> bool
+}
+
+/// A key the shell delivers: the named keys, and every other character as `Char`, its Unicode
+/// scalar (with Shift already applied, lowercase under Cmd or Ctrl), and a system-wide hotkey as
+/// `Hotkey`, the id it was registered under (`MacShell.register_hotkey`), bound like any key.
+@derive(Eq, Show, Hash, Copy)
+pub enum KeyIn {
+    Tab
+    Enter
+    Escape
+    Backspace
+    Space
+    Delete
+    Home
+    End
+    PageUp
+    PageDown
+    Left
+    Right
+    Up
+    Down
+    Char { ch: u32 }
+    Hotkey { id: u32 }
+}
+
+/// The modifiers held with a key.
+@derive(Eq, Show, Hash, Copy)
+pub struct Mods { cmd: bool = false, shift: bool = false, opt: bool = false, ctrl: bool = false }
+
+/// A binding `View.key` declared: `key` pressed with exactly `mods` sends the `View`'s message `msg`.
+@derive(Eq, Show, Copy)
+pub struct KeyBind { key: KeyIn, mods: Mods, msg: u32, id: ui.Id, scope: ui.Id }
+
+/// One input from the shell, in the window's unit.
+pub enum Input {
+    Move { x: f32, y: f32 }
+    Down { x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    /// A wheel or trackpad scroll; `dx` is the horizontal delta (macOS and Windows hosts send it
+    /// in `EV_SCROLL.a`), kept for horizontal scroll views.
+    Wheel { x: f32, y: f32, dy: f32, dx: f32 = 0.0 }
+    /// A trackpad scroll: precise, rubber-banded past the ends, springing back.
+    Pan { x: f32, y: f32, dy: f32 }
+    Key { key: ui.slab.KeyIn, mods: ui.slab.Mods = ui.slab.Mods {} }
+    /// Active IME preedit updated in the focused field; an empty `text` clears composition.
+    Preedit { text: str, cursor_start: u32 = 0u32, cursor_end: u32 = 0u32 }
+    /// Committed text for the focused field (`composed` is true when IME preedit preceded it).
+    Commit { text: str, composed: bool = false }
+    /// Drop pointer capture without committing a click (blur or pointer cancellation).
+    Cancel
+    /// Focus or activate an enabled control in the last presented frame by stable identity.
+    Focus { id: ui.Id }
+    Activate { id: ui.Id }
+    /// The VoiceOver cursor moved to `id`.
+    Voice { id: ui.Id }
+    Resize { width: f32, height: f32 }
+    Tick { now_ns: u64 }
+}
+
+/// A message `Cmd.after` asked for, due at `due_ns`.
+@derive(Copy)
+pub struct Later<Msg> { due_ns: u64, msg: Msg }
+
+/// Minimum concurrent `Cmd.after` timers pre-allocated at window open so warm ticks never grow `later`.
+pub const LATER_RESERVE: u64 = 32
+
+/// Per-event `WindowHost` clipboard outcome so Cut never erases on write failure and Paste never uses stale cache.
+@derive(Eq, Copy)
+enum HostClip { Local, Wrote, Read, Rejected }
+
+/// One window: its slab, its `Ephemera`, its moving values, and the frame its inputs have
+/// asked for so far. `now_ns` is the next frame's present time; `shown_ns` the last painted one's.
+pub struct Window<Msg> {
+    slab: ui.slab.FrameSlab<Msg>
+    eph: ui.slab.Ephemera
+    motion: ui.slab.Tracks
+    a11y: ui.slab.Access
+    authority: ui_authority.Authority
+    latch: ui_authority.DisplayedLatch
+    auto_confirm: bool = true
+    /// Last prepared route revision owned by the previous code image.
+    image_boundary: u64 = 0
+    routing: Routing
+    members: Membership
+    bindings: Vec<Bindings<Msg>>
+    draft: View<Msg>
+    staged: bool = false
+    pending: ui.slab.FrameKind
+    later: Vec<ui.slab.Later<Msg>>
+    now_ns: u64
+    shown_ns: u64
+    frames: u64
+    quit: bool
+    /// Set when an effect asked to enter or leave full screen; the next step hands it to the shell.
+    fullscreen: bool
+    /// Field clipboard last written by Cmd+C/Cmd+X and read by Cmd+V.
+    clipboard: str
+    /// True after a local Cmd+C/Cmd+X until synced out to `WindowHost.clipboard_write`.
+    clipboard_dirty: bool = false
+    host_clip: HostClip = .Local
+    /// True iff the most recent painted step changed any `View.surface` placement; cleared on `Idle`.
+    surfaces_dirty: bool = false
+    /// Set when wheel or pan changed a scroll offset so the next paint re-picks hover against post-scroll hits.
+    scroll_moved: bool = false
+}
+
+/// A window of `vw` by `vh` with room for `cap` live nodes (and `cap` simultaneous ghosts);
+/// its first frame rebuilds.
+pub fn Window.open<Msg>(cap: u64, vw: f32, vh: f32) -> ui.slab.Window<Msg> {
+    Window.open_in<Msg>(1, cap, vw, vh)
+}
+
+/// Supply a distinct stable window id when hosting more than one window.
+pub fn Window.open_in<Msg>(window: u64, cap: u64, vw: f32, vh: f32) -> Window<Msg> {
+    let later_cap: u64 = if cap == 0u64 { 0u64 } else { std.num.max<u64>(LATER_RESERVE, cap / 2u64) }
+    ui.slab.Window<Msg> {
+        slab: ui.slab.FrameSlab.new<Msg>(cap, vw, vh)
+        eph: ui.slab.Ephemera.with_capacity(cap)
+        motion: ui.slab.Tracks.new(cap)
+        a11y: ui.slab.Access.new(cap)
+        authority: ui_authority.Authority.new(cap + std.num.max<u64>(32, cap), later_cap)
+        latch: ui_authority.DisplayedLatch.new(window, cap * 2, cap * 8)
+        routing: Routing.new(window, cap)
+        members: Membership.new(cap)
+        bindings: Bindings.reserve<Msg>(cap)
+        draft: View.new<Msg>(cap, vw, vh)
+        pending: ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Open }
+        later: Vec.with_capacity(later_cap)
+        now_ns: 0
+        shown_ns: 0
+        frames: 0
+        quit: false
+        fullscreen: false
+        clipboard: ""
+    }
+}
+
+/// Sets how much the window moves from the next frame on.
+@budget(max_heap_allocs: 0)
+pub fn Window.prefer<Msg>(mut w: ui.slab.Window<Msg>, pref: ui.slab.MotionPref) {
+    if pref == w.motion.pref { return }
+    if w.motion.items.len() > 0 {
+        w.pending = w.pending.join(if w.motion.sizing { .Relayout } else { .Paint })
+    }
+    if pref is .Instant && w.eph.scroll_busy(w.shown_ns) {
+        for i in 0..w.eph.scroll.len() {
+            w.eph.scroll[i].y = Sprung.rest(w.eph.scroll[i].y.seg.target)
+        }
+        w.pending = w.pending.join(.Paint)
+    }
+    w.motion.restrict(pref)
+}
+
+/// Whether the shell should keep its display link running: a frame is asked for, something
+/// shown in the last one is still moving, a canvas stroke drifts, or a `Cmd.after` is still to fire.
+@budget(max_heap_allocs: 0)
+pub fn Window.wants_frame<Msg>(w: ui.slab.Window<Msg>) -> bool {
+    !(w.pending is ui.slab.FrameKind.Idle) || moving(w) || w.later.len() > 0
+}
+
+/// Marks app state dirty after an external mutation outside `App.on` (such as draining async I/O),
+/// discarding any staged draft view and scheduling a `.Rebuild`.
+@budget(max_heap_allocs: 0)
+pub fn Window.invalidate<Msg>(mut w: ui.slab.Window<Msg>) {
+    w.staged = false
+    w.pending = w.pending.join(.Rebuild { cause: .Msg })
+}
+
+/// Number of semantic accessibility nodes committed in the window's latest frame.
+@budget(max_heap_allocs: 0)
+pub fn Window.a11y_count<Msg>(w: ui.slab.Window<Msg>) -> u64 {
+    w.a11y.curr.nodes.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn moving<Msg>(w: ui.slab.Window<Msg>) -> bool {
+    w.motion.busy(w.shown_ns) || w.eph.scroll_busy(w.shown_ns) || w.slab.v.decl.drifting()
+}
+
+/// A declaration made by an update is already the next frame's declaration.
+/// Reuse it unless its clock or viewport changed before the step.
+fn build_view<A: App<Msg>, Msg>(mut w: Window<Msg>, app: A) {
+    if w.staged && w.draft.now_ns == w.now_ns && w.draft.vw == w.slab.v.vw && w.draft.vh == w.slab.v.vh {
+        let old = move w.slab.v
+        w.slab.v = move w.draft
+        w.draft = move old
+    } else {
+        w.slab.v.take_memo(mut w.draft)
+        w.slab.v.begin()
+        w.slab.v.window = w.routing.window
+        w.slab.v.now_ns = w.now_ns
+        App.draw(app, mut w.slab.v)
+        w.slab.v.finish_build()
+        w.members.sync(mut w.authority, w.routing.window, w.slab.v.decl, w.slab.v.fields)
+        let _ = w.release_unmounted()
+    }
+    w.staged = false
+    w.members.apply_blocks(mut w.slab.v.decl)
+    w.bind_messages()
+}
+
+fn begin_draft<Msg>(mut w: Window<Msg>) {
+    w.staged = false
+    w.draft.take_memo(mut w.slab.v)
+    w.draft.begin()
+    w.draft.window = w.routing.window
+    w.draft.vw = w.slab.v.vw
+    w.draft.vh = w.slab.v.vh
+    w.draft.now_ns = w.now_ns
+}
+
+/// Refresh in the update turn, even across nested Cmd.send dispatches. Do
+/// not disturb the declaration, routes or message data of a visible frame.
+fn refresh_live<A: App<Msg>, Msg>(mut w: Window<Msg>, app: A) {
+    begin_draft(mut w)
+    App.draw(app, mut w.draft)
+    w.draft.finish_build()
+    w.members.sync(mut w.authority, w.routing.window, w.draft.decl, w.draft.fields)
+    w.staged = true
+    let _ = w.release_unmounted()
+}
+
+/// Runs the frame the inputs asked for, its phases in order, and returns it.
+pub fn Window.step<A: ui.slab.App<Msg>, Msg, S: ui.slab.Shell, T: ui.slab.TextSystem>(mut w: ui.slab.Window<Msg>, app: A, mut shell: S, text: T) -> ui.slab.FrameKind {
+    provide { NoHostText } { w.step_with(app, mut shell, text) }
+}
+
+@derive(Copy)
+priv struct StepNoText {}
+
+impl ui.slab.TextSystem for StepNoText {
+    @budget(max_heap_allocs: 0)
+    fn line(_t: StepNoText, _font: ui.slab.Font, _bytes: Vec<u8>, _at: u32, _len: u32) -> ui.slab.Ink { ui.slab.Ink { w: 0.0, h: 0.0, base: 0.0 } }
+    @budget(max_heap_allocs: 0)
+    fn wrap(_t: StepNoText, _font: ui.slab.Font, _bytes: Vec<u8>, _at: u32, _len: u32, _width: f32) -> ui.slab.Ink { ui.slab.Ink { w: 0.0, h: 0.0, base: 0.0 } }
+    @budget(max_heap_allocs: 0)
+    fn empty(_t: StepNoText, _font: ui.slab.Font) -> ui.slab.Ink { ui.slab.Ink { w: 0.0, h: 0.0, base: 0.0 } }
+}
+
+fn Window.step_host_text<A: ui.slab.App<Msg>, Msg, S: ui.slab.Shell>(mut w: ui.slab.Window<Msg>, app: A, mut shell: S, text: ui.HostText) -> ui.slab.FrameKind needs { ui.WindowHost } {
+    provide { LiveHostText(text) } { w.step_with(app, mut shell, StepNoText {}) }
+}
+
+priv fn Window.step_with<A: ui.slab.App<Msg>, Msg, S: ui.slab.Shell, T: ui.slab.TextSystem>(mut w: ui.slab.Window<Msg>, app: A, mut shell: S, text: T) -> ui.slab.FrameKind needs { HostTextOps } {
+    let kind = w.pending
+    w.pending = ui.slab.FrameKind.Idle
+    w.slab.ran.clear()
+    w.a11y.begin()
+    let build = kind is ui.slab.FrameKind.Rebuild { cause: _ }
+    let layout = build || kind is ui.slab.FrameKind.Relayout
+    let paint = !(kind is ui.slab.FrameKind.Idle)
+    if w.fullscreen {
+        ui.slab.Shell.fullscreen(mut shell)
+        w.fullscreen = false
+    }
+    if build {
+        build_view(mut w, app)
+        w.motion.start_sizes(w.slab.v.decl, w.slab.shown, w.now_ns, kind, mut w.slab.sizes)
+        w.slab.ran.push(ui.slab.Phase.Build)
+    }
+    if layout {
+        if !build || w.motion.sizing || !w.slab.v.place_regions_with(text, mut w.slab.laid) {
+            place_frame_with(w.slab.v.decl, w.slab.v.vw, w.slab.v.vh, text,
+                w.motion, w.now_ns, mut w.slab.sizes, mut w.slab.laid)
+        }
+        w.slab.ran.push(ui.slab.Phase.Layout)
+    }
+    w.surfaces_dirty = false
+    if paint {
+        w.slab.swap_shown()
+        ui.slab.commit(w.slab.v.decl, w.slab.laid, w.eph, w.slab.prev, mut w.motion, kind, w.now_ns, mut w.slab.shown)
+        w.surfaces_dirty = surfaces_differ(w.slab.prev.surfaces.view_of(), w.slab.shown.surfaces.view_of())
+        if w.auto_confirm && w.release_occluded() {
+            let keep_bits: u8 = 255u8 ^ ui.slab.FOCUS
+            for i: u64 in 0..w.slab.shown.state.len() {
+                w.slab.shown.state[i] = w.slab.shown.state[i] & keep_bits
+            }
+            w.slab.shown.focus_anchor = ui.NO_NODE
+            w.slab.shown.cancel_ime = w.slab.shown.cancel_ime || w.eph.cancel_ime
+        }
+        ui.slab.ensure_field_text(w.slab.v.fields.view_of(), w.eph, mut w.slab.shown)
+        ui.slab.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
+        let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
+        w.scroll_moved = false
+        let repick = scrolled && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0
+        project(w.slab.v.decl, w.slab.shown, S.projects_paint(), mut w.slab.out)
+        let picked_hover = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
+            w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, repick, w.eph.pointer_x, w.eph.pointer_y)
+        if repick && w.routing.prepared is .Some(_) {
+            let next_hover = match picked_hover {
+                .Some(p) => if ui_authority.admit(w.authority, p) is .Some(_) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+                .None => ui.Id.none()
+            }
+            if w.eph.hover_to(next_hover) {
+                sync_hover_state(mut w.slab.shown, mut w.slab.out, S.projects_paint(), next_hover)
+            }
+        }
+        w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, layout)
+        w.slab.ran.push(ui.slab.Phase.Paint)
+        ui.slab.Shell.present(mut shell, w.slab.v.decl, w.slab.shown, w.slab.out, kind)
+        w.eph.cancel_ime = false
+        if w.auto_confirm { w.routing.publish(mut w.latch) }
+        if !w.a11y.update.is_empty() { ui.slab.Shell.access(mut shell, w.a11y) }
+        w.slab.ran.push(ui.slab.Phase.Present)
+        w.motion.sweep(w.now_ns)
+        w.shown_ns = w.now_ns
+    }
+    w.frames = w.frames + 1
+    kind
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_if(moved: bool) -> ui.slab.FrameKind {
+    if moved { ui.slab.FrameKind.Paint } else { ui.slab.FrameKind.Idle }
+}
+
+priv fn run_effect<A: ui.slab.App<Msg>, Msg: std.Clone>(mut w: ui.slab.Window<Msg>, mut app: A, move effect: ui.Effect<Msg>) {
+    match effect {
+        ui.Effect.Send { msg } => ui.slab.dispatch(mut w, mut app, msg)
+        ui.Effect.After { delay_ns, msg } => {
+            let due_ns: u64 = if delay_ns > 18446744073709551615u64 - w.now_ns { 18446744073709551615u64 } else { w.now_ns + delay_ns }
+            w.later.push(ui.slab.Later<Msg> { due_ns, msg: move msg })
+        }
+        ui.Effect.Focus { key } => {
+            let target = if key.is_none() || w.control(key) is .Some(_) { key } else { ui.Id.none() }
+            let moved = focus_button(mut w.eph, target)
+            let field_moved = if target.is_none() { false } else { place_field_focus(mut w, target) }
+            if moved || field_moved { w.pending = w.pending.join(.Paint) }
+        }
+        ui.Effect.Animate { key, prop, to, token } => {
+            let from = if w.motion.has_track(key, prop) { w.motion.at(key, prop, w.now_ns) }
+                else { shown_prop_pose(w.slab.shown, key, prop) }
+            w.motion.animate(key, prop, from, to, w.now_ns, .Some(token.enter))
+            w.pending = w.pending.join(if prop is .Width | .Height { .Relayout } else { .Paint })
+        }
+        ui.Effect.Quit => { w.quit = true }
+        ui.Effect.Fullscreen => { w.fullscreen = !w.fullscreen }
+        ui.Effect.Authority(change) => { let _ = w.authorize(change) }
+    }
+}
+
+/// Hands `msg` to `App.on` and runs the effects it returns; the next frame rebuilds.
+pub fn dispatch<A: ui.slab.App<Msg>, Msg: std.Clone>(mut w: ui.slab.Window<Msg>, mut app: A, msg: Msg) {
+    w.pending = w.pending.join(ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Msg })
+    let command = ui.slab.App.on(mut app, msg)
+    refresh_live(mut w, app)
+    match command {
+        ui.Cmd.None => ()
+        ui.Cmd.One { effect } => run_effect(mut w, mut app, move effect)
+        ui.Cmd.Batch { items } => {
+            let batch = move items
+            batch.reverse()
+            loop {
+                if batch.len() == 0u64 { break }
+                let eff = try { batch.pop()? } catch { std.NotFound {} => { break } }
+                run_effect(mut w, mut app, move eff)
+            }
+        }
+    }
+}
+
+/// Giving a button keyboard focus ends text editing, even when the previous
+/// pointer focus happened to name the same button.
+@budget(max_heap_allocs: 0)
+priv fn focus_button(mut eph: ui.slab.Ephemera, id: ui.Id) -> bool {
+    let editing = eph.caret is Option.Some || eph.selection is Option.Some
+    if editing {
+        eph.caret = .None
+        eph.selection = .None
+    }
+    let moved = eph.focus_to(id)
+    editing || moved
+}
+
+/// Dispatch only a confirmed declaration's message, after live admission.
+/// No lookup ever interprets a displayed node in the current declaration.
+pub fn Window.dispatch_pick<A: App<Msg>, Msg: std.Clone>(mut w: Window<Msg>, mut app: A, p: ui_authority.Pick) {
+    if w.latch.routes().stamp != p.stamp { return }
+    let .Some(t) = ui_authority.admit(w.authority, p) else { return }
+    let .Some(b) = w.routing.displayed.block else { return }
+    let slot = for action in w.bindings[b].actions {
+        if action.key == t.owner.key { break Option<u32>.Some(action.msg) }
+    } else { Option<u32>.None }
+    let .Some(i) = slot else { return }
+    let _ = w.eph.press_to(ui.Id.none())
+    let msg: Msg = w.bindings[b].msgs[i.to_u64()]
+    dispatch(mut w, mut app, msg)
+}
+
+/// Bridge a single-line field constructor in the current image. The request
+/// is data only, already admitted by owner and epoch. Scratch owns its answer;
+/// it cannot change the frame's declaration, geometry, messages or focus.
+pub fn Window.edit_field<A: App<Msg>, Msg: std.Clone>(mut w: Window<Msg>, mut app: A, id: ui.Id, change: ui.FieldChange) -> bool {
+    let .Some(route) = w.field_route(id) else { return false }
+    if !(route.kind is .SingleLine) { return false }
+    begin_draft(mut w)
+    w.draft.request = .Some(FieldRequest { route, change: change.clone() })
+    App.draw(app, mut w.draft)
+    w.draft.finish_build()
+    w.draft.request = .None
+    let reply = move w.draft.reply
+    w.draft.reply = .None
+    let .Some(msg) = reply else { return false }
+    dispatch(mut w, mut app, msg)
+    true
+}
+
+/// Cycle confirmed, still-admitted controls, wrapping in either direction.
+@budget(max_heap_allocs: 0)
+fn tab_focus<Msg>(w: Window<Msg>, reverse: bool) -> ui.Id {
+    let table = w.latch.routes()
+    let n = w.routing.displayed.tabs.len()
+    let first = ui.Id.none()
+    let seen = w.eph.focus.is_none()
+    for k in 0..n {
+        let i = if reverse { n - k - 1 } else { k }
+        let target = w.routing.displayed.tabs[i]
+        let p = ui_authority.Pick { stamp: table.stamp, target }
+        if ui_authority.admit(w.authority, p) is .None { continue }
+        let id = ui.Id { bits: target.owner.key }
+        if first.is_none() { first = id }
+        if seen { return id }
+        if id == w.eph.focus { seen = true }
+    }
+    first
+}
+
+/// Initial pose for an `Effect.Animate` track that has no prior motion track yet: reads the
+/// node's current displayed value from `shown` so size/style springs leave from what is on screen.
+@budget(max_heap_allocs: 0)
+priv fn shown_prop_pose(shown: ui.slab.Shown, id: ui.Id, prop: ui.slab.Prop) -> ui.motion.Pose {
+    let x: f32 = match shown.find(id) {
+        .Some(row) => match prop {
+            .Width => shown.presented[row].w
+            .Height => shown.presented[row].h
+            .Alpha => ui.clamp01(shown.style[row].opacity)
+            .Radius => ui.nonneg_f32(shown.style[row].radius)
+            .Border => ui.nonneg_f32(shown.style[row].border_w)
+            .Red => (shown.style[row].fill_color ?? ui.Color.clear()).r
+            .Green => (shown.style[row].fill_color ?? ui.Color.clear()).g
+            .Blue => (shown.style[row].fill_color ?? ui.Color.clear()).b
+            .FillAlpha => (shown.style[row].fill_color ?? ui.Color.clear()).a
+            _ => prop.rest()
+        }
+        .None => prop.rest()
+    }
+    ui.motion.Pose { x, v: 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+fn bound_key_slot<Msg>(w: Window<Msg>, key: KeyIn, mods: Mods) -> Option<(u64, u32)> {
+    let .Some(b) = w.routing.displayed.block else { return .None }
+    for k in w.bindings[b].keys {
+        if k.binding.key != key || k.binding.mods != mods { continue }
+        // A disabled binding never shadows a later enabled one or the default.
+        let .Some(target) = k.target else { continue }
+        let p = ui_authority.Pick { stamp: w.latch.routes().stamp, target }
+        if ui_authority.admit(w.authority, p) is .Some(_) { return .Some((b, k.binding.msg)) }
+    }
+    .None
+}
+
+/// Key bindings are message data in the same confirmed declaration as buttons.
+fn on_key<A: App<Msg>, Msg: std.Clone>(mut w: Window<Msg>, mut app: A, key: KeyIn, mods: Mods) -> FrameKind {
+    if bound_key_slot(w, key, mods) is .Some((b, i)) {
+        let msg: Msg = w.bindings[b].msgs[i.to_u64()]
+        dispatch(mut w, mut app, msg)
+        return .Idle
+    }
+    own_key(mut w, mut app, key, mods)
+}
+
+/// Editing chords decode once through `ui.edit_key`, the table `TextField.key` reads too: arrows
+/// step graphemes, Option (Control off macOS) words and Command line edges, Home/End jump to the
+/// edges, Shift extends, and Backspace/Delete remove the same units in the focused field.
+/// Tab / Shift+Tab cycle focus across visible enabled buttons, plain Enter or Space presses the
+/// focused one, Up/Down jump a single-line field to its edges on macOS, and Escape collapses a
+/// field's selection.
+priv fn own_key<A: ui.slab.App<Msg>, Msg: std.Clone>(mut w: ui.slab.Window<Msg>, mut app: A, key: ui.slab.KeyIn, mods: ui.slab.Mods) -> ui.slab.FrameKind {
+    let edit = ui.edit_key(key, mods)
+    if !(edit is .Pass) { return own_edit(mut w, mut app, edit) }
+    if mods.cmd || mods.ctrl || mods.opt { return ui.slab.FrameKind.Idle }
+    match key {
+        ui.slab.KeyIn.Tab => {
+            let target = tab_focus(w, mods.shift)
+            let moved = focus_button(mut w.eph, target)
+            let field_moved = place_field_focus(mut w, target)
+            paint_if(moved || field_moved)
+        }
+        ui.slab.KeyIn.Enter | ui.slab.KeyIn.Space => {
+            if key is ui.slab.KeyIn.Space && focused_single_field(w) is .Some {
+                let field = w.eph.focus
+                let _ = field_type(mut w, mut app, field, " ")
+                return .Idle
+            }
+            if !mods.shift && !(key is ui.slab.KeyIn.Space && w.eph.caret is Option.Some) {
+                if w.control(w.eph.focus) is .Some(p) { w.dispatch_pick(mut app, p) }
+            }
+            ui.slab.FrameKind.Idle
+        }
+        ui.slab.KeyIn.Char { ch } => {
+            if focused_single_field(w) is .Some {
+                let field = w.eph.focus
+                let text = std.text.from_scalar(ch)
+                let _ = field_type(mut w, mut app, field, move text)
+            }
+            ui.slab.FrameKind.Idle
+        }
+        ui.slab.KeyIn.Up | ui.slab.KeyIn.Down => {
+            if !std.os.macos() || focused_single_field(w) is .None { return .Idle }
+            step_caret_key(mut w, .Line, key is ui.slab.KeyIn.Down, mods.shift)
+        }
+        ui.slab.KeyIn.Escape => collapse_field_selection(mut w)
+        _ => ui.slab.FrameKind.Idle
+    }
+}
+
+/// Applies one decoded editing chord to the focused single-line field. Clipboard, history and
+/// deletion need an editable field; caret moves also walk a read-only field's caret.
+priv fn own_edit<A: ui.slab.App<Msg>, Msg: std.Clone>(mut w: ui.slab.Window<Msg>, mut app: A, edit: ui.EditKey) -> ui.slab.FrameKind {
+    if edit is ui.EditKey.Move { unit, right, extend } { return step_caret_key(mut w, unit, right, extend) }
+    let .Some(f) = focused_single_field(w) else {
+        // Backspace with no editable field keeps its old meaning: step the caret left.
+        let back = match edit {
+            ui.EditKey.Delete { unit, right } => unit is .Grapheme && !right
+            _ => false
+        }
+        return if back { step_caret_key(mut w, .Grapheme, false, false) } else { .Idle }
+    }
+    let field = f.id
+    match edit {
+        ui.EditKey.SelectAll => { let _ = field_select_all(mut w, mut app, field) }
+        ui.EditKey.Undo => { let _ = field_undo(mut w, mut app, field, false) }
+        ui.EditKey.Redo => { let _ = field_undo(mut w, mut app, field, true) }
+        ui.EditKey.Copy => { let _ = field_copy(mut w, field) }
+        ui.EditKey.Cut => { let _ = field_cut(mut w, mut app, field) }
+        ui.EditKey.Paste => { let _ = field_paste(mut w, mut app, field) }
+        ui.EditKey.Delete { unit, right } => { let _ = field_delete(mut w, mut app, field, right, unit) }
+        _ => ()
+    }
+    ui.slab.FrameKind.Idle
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > 18446744073709551615u64 - a { 18446744073709551615u64 } else { a + b }
+}
+
+/// Anchors timers and active springs started while `w.now_ns == 0` onto the first monotonic host
+/// timestamp `now_ns` so they run their full duration instead of firing or snapping on tick 1.
+@budget(max_heap_allocs: 0)
+pub fn Window.rebase_clock<Msg>(mut w: ui.slab.Window<Msg>, now_ns: u64) {
+    if w.now_ns != 0u64 || now_ns == 0u64 { return () }
+    for item in mut w.later { item.due_ns = sat_add_u64(item.due_ns, now_ns) }
+    for it in mut w.motion.items {
+        if it.s.start_ns == 0u64 && it.s.end_ns > 0u64 && !(it.pin is .Pinned { settled: true }) {
+            it.s.start_ns = now_ns
+            it.s.end_ns = sat_add_u64(it.s.end_ns, now_ns)
+        }
+    }
+    for sc in mut w.eph.scroll {
+        if sc.y.start_ns == 0u64 && sc.y.end_ns > 0u64 {
+            sc.y.start_ns = now_ns
+            sc.y.end_ns = sat_add_u64(sc.y.end_ns, now_ns)
+        }
+    }
+    w.now_ns = now_ns
+    if w.shown_ns == 0u64 { w.shown_ns = now_ns }
+    if w.staged && w.draft.now_ns == 0u64 { w.draft.now_ns = now_ns }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sync_hover_state(mut shown: ui.slab.Shown, mut out: ui.slab.Projected, paint: bool, hover: ui.Id) {
+    let clear_hover: u8 = 255u8 ^ ui.slab.HOVER
+    let live_end = shown.exiting_from.to_u64()
+    let qi: u64 = 0u64
+    for i: u64 in 0..shown.id.len() {
+        let is_hover = !hover.is_none() && i < live_end && shown.id[i] == hover
+        let st = (shown.state[i] & clear_hover) | (if is_hover { ui.slab.HOVER } else { 0u8 })
+        shown.state[i] = st
+        if paint {
+            let k = shown.kind[i]
+            if !(k is ui.slab.Kind.Text | ui.slab.Kind.Spacer | ui.slab.Kind.Icon | ui.slab.Kind.Surface { slot: _ }) {
+                if qi < out.quads.len() { out.quads[qi].state = st }
+                qi += 1u64
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn on_wheel<Msg>(mut w: Window<Msg>, x: f32, y: f32, dy: f32) -> FrameKind {
+    w.eph.pointer_x = x
+    w.eph.pointer_y = y
+    if !std.f32.is_finite(dy) || dy == 0.0 { return .Idle }
+    let cursor = w.latch.routes().rows.len()
+    let moved = false
+    loop {
+        let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
+        if s.most > 0.0 && w.eph.scroll_by(ui.Id { bits: s.key }, dy, s.most, w.now_ns) {
+            moved = true
+            break ()
+        }
+        cursor = idx
+    }
+    if moved { w.scroll_moved = true }
+    paint_if(moved)
+}
+
+@budget(max_heap_allocs: 0)
+fn on_pan<Msg>(mut w: Window<Msg>, x: f32, y: f32, dy: f32) -> FrameKind {
+    w.eph.pointer_x = x
+    w.eph.pointer_y = y
+    let .Some(s) = w.scroll_range(x, y) else { return .Idle }
+    let moved = w.eph.pan(ui.Id { bits: s.key }, dy, s.most, s.height, w.now_ns, w.motion.spring(.Scroll))
+    if moved { w.scroll_moved = true }
+    paint_if(moved)
+}
+
+/// Fires every `Cmd.after` message due by `now_ns`, in FIFO order, without cloning non-due or
+/// newly queued timers (`Vec.swap` compacts in place with zero heap allocations).
+priv fn on_tick<A: ui.slab.App<Msg>, Msg: std.Clone>(mut w: ui.slab.Window<Msg>, mut app: A, now_ns: u64) {
+    w.now_ns = now_ns
+    let n = w.later.len()
+    let any_due = false
+    for i: u64 in 0..n {
+        if w.later[i].due_ns <= now_ns { any_due = true; break }
+    }
+    if !any_due { return () }
+    let i: u64 = 0u64
+    let rem: u64 = n
+    loop {
+        if i >= rem || i >= w.later.len() { break }
+        if w.later[i].due_ns <= now_ns {
+            let entry = try { w.later.remove(i)? } catch { std.NotFound {} => { break } }
+            rem = rem - 1u64
+            dispatch(mut w, mut app, entry.msg)
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+/// Routes one input from an ordered source: `Ephemera` moves ask for a `Paint`, a resize for a `Relayout` (or a
+/// `Rebuild` when `draw` read the viewport), a message for a `Rebuild`, and a tick for a
+/// `Relayout` for a live size spring or `Paint` for other motion.
+pub fn Window.input<A: ui.slab.App<Msg>, Msg: std.Clone>(mut w: ui.slab.Window<Msg>, mut app: A, ev: ui.slab.Input) {
+    w.input_serial(mut app, ev, 0)
+}
+
+/// Sources that can reorder releases supply the same nonzero serial on both
+/// sides of a press. An obsolete Up cannot consume a different capture.
+pub fn Window.input_serial<A: App<Msg>, Msg: std.Clone>(mut w: Window<Msg>, mut app: A, ev: Input, serial: u64) {
+    let need = match ev {
+        ui.slab.Input.Move { x, y } => {
+            w.eph.pointer_x = x
+            w.eph.pointer_y = y
+            let id = if w.pick(.Control, x, y) is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+            paint_if(w.eph.hover_to(id))
+        }
+        ui.slab.Input.Down { x, y } => {
+            w.eph.pointer_x = x
+            w.eph.pointer_y = y
+            let picked = w.pick(.Control, x, y)
+            let id = if picked is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+            let keep = prior_field_sel(w, id)
+            w.eph.grip = picked
+            w.eph.grip_serial = serial
+            let pressed = w.eph.press_to(id)
+            let focused = focus_button(mut w.eph, id)
+            w.eph.pointer_focus = !id.is_none()
+            let placed = if id.is_none() { false } else { place_field_hit(mut w, id, x, keep) }
+            paint_if(pressed || focused || placed)
+        }
+        ui.slab.Input.Up { x, y } => {
+            if serial != w.eph.grip_serial { return }
+            w.eph.pointer_x = x
+            w.eph.pointer_y = y
+            let held = w.eph.grip
+            let released = w.eph.press_to(ui.Id.none())
+            if held is .Some(down) && w.pick(.Control, x, y) is .Some(up) && down.target == up.target {
+                w.dispatch_pick(mut app, up)
+            }
+            paint_if(released)
+        }
+        ui.slab.Input.Cancel => {
+            let released = w.eph.press_to(ui.Id.none())
+            let left = w.eph.hover_to(ui.Id.none())
+            paint_if(released || left)
+        }
+        ui.slab.Input.Focus { id } => {
+            if id.is_none() || w.control(id) is .Some(_) {
+                let moved = focus_button(mut w.eph, id)
+                let field_moved = if id.is_none() { false } else { place_field_focus(mut w, id) }
+                paint_if(moved || field_moved)
+            } else { ui.slab.FrameKind.Idle }
+        }
+        ui.slab.Input.Activate { id } => {
+            if w.control(id) is .Some(p) { w.dispatch_pick(mut app, p) }
+            ui.slab.FrameKind.Idle
+        }
+        ui.slab.Input.Wheel { x, y, dy } => on_wheel(mut w, x, y, dy)
+        ui.slab.Input.Pan { x, y, dy } => on_pan(mut w, x, y, dy)
+        ui.slab.Input.Key { key, mods } => {
+            let reveal = w.eph.pointer_focus
+            w.eph.pointer_focus = false
+            on_key(mut w, mut app, key, mods).join(paint_if(reveal))
+        }
+        ui.slab.Input.Preedit { text, cursor_start, cursor_end } => {
+            paint_if(field_preedit(mut w, text.clone(), cursor_start, cursor_end))
+        }
+        ui.slab.Input.Commit { text, composed } => {
+            paint_if(field_commit(mut w, mut app, text.clone(), composed))
+        }
+        ui.slab.Input.Voice { id } => paint_if(w.eph.voice_to(id))
+        ui.slab.Input.Resize { width, height } => {
+            w.slab.v.vw = ui.nonneg_f32(width)
+            w.slab.v.vh = ui.nonneg_f32(height)
+            if w.slab.v.reads_viewport { ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport } } else { ui.slab.FrameKind.Relayout }
+        }
+        ui.slab.Input.Tick { now_ns } => {
+            on_tick(mut w, mut app, now_ns)
+            if w.motion.sizing_busy(w.shown_ns) { FrameKind.Relayout } else { paint_if(moving(w)) }
+        }
+    }
+    w.host_clip = .Local
+    w.pending = w.pending.join(need)
+}

@@ -1,0 +1,293 @@
+/// System Monitor: three live trends above two quiet level indicators on open glass.
+namespace switchblade
+
+priv const SYSMON_BAND_GAP: f32 = 28.0
+
+@budget(max_heap_allocs: 0)
+priv fn sysmon_chart_rect(idx: u64) -> ui.Rect {
+    let w = (PANEL_W - SPINE_X * 2.0 - SYSMON_BAND_GAP * 2.0) / 3.0
+    let y = LIST_TOP + INSET_OUTER
+    ui.Rect.new(SPINE_X + idx.to_f32() * (w + SYSMON_BAND_GAP), y, w, sysmon_stat_rect(0, true).y - ROW_H - y)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sysmon_stat_rect(idx: u64, battery: bool) -> ui.Rect {
+    let width = PANEL_W - SPINE_X * 2.0
+    let w = if battery { (width - SYSMON_BAND_GAP) * 0.5 } else { width }
+    let h: f32 = 76.0
+    ui.Rect.new(SPINE_X + idx.to_f32() * (w + SYSMON_BAND_GAP), PANEL_H - FOOTER_H - SYSMON_BAND_GAP - h, w, h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sysmon_alpha(c: ui.Color, a: f32) -> ui.Color {
+    ui.Color { r: c.r, g: c.g, b: c.b, a }
+}
+
+/// Emit one midpoint-quadratic sparkline segment from `(ax, ay)` through sample `yi` toward `y_next`.
+priv fn sysmon_emit_spark_seg(
+    mut vs: LauncherViewState, r: ui.Rect, i: u64, last: bool, step: f32,
+    ax: f32, ay: f32, yi: f32, y_next: f32, col: ui.Color, fill: bool, half_w: f32,
+) -> (f32, f32) {
+    let base = r.bottom()
+    let alpha: f32 = if vs.th.mode is Theme.Dark { 0.24 } else { 0.18 }
+    let clear = sysmon_alpha(col, 0.0)
+    let sharp = ui.TRI_SHARP_AB | ui.TRI_SHARP_BC | ui.TRI_SHARP_CA
+    let bx = if last { r.right() } else { r.x + (i.to_f32() + 0.5) * step }
+    let by = if last { yi } else { (yi + y_next) * 0.5 }
+    // End half-segments are straight. Everywhere else the control is centered in x.
+    let bend = if i == 0 || last { 0.0 } else { yi - (ay + by) * 0.5 }
+    let count = std.num.clamp((bend.abs() / 0.6).sqrt().ceil().to_u64(), 1, 11)
+    let sub_bend = bend / (count * count).to_f32()
+    let x = ax
+    let y = ay
+    for j: u64 in 1..(count + 1) {
+        let t = j.to_f32() / count.to_f32()
+        let nx = if j == count { bx } else { ax + t * (bx - ax) }
+        let ny = if j == count { by } else { ay + t * (by - ay) + 2.0 * t * (1.0 - t) * bend }
+        // Use identical vertices and exact top-left coverage under the antialiased stroke.
+        // Absolute-height alpha keeps both triangles on one gradient, even at a vertical rise.
+        if fill {
+            let left = sysmon_alpha(col, alpha * (base - y) / r.h)
+            let right = sysmon_alpha(col, alpha * (base - ny) / r.h)
+            if ny < base {
+                vs.buffers.tris.push(ui.tri_inst(x, y, nx, ny, nx, base, left, right, clear, vs.fade, ui.NO_CLIP, sharp))
+            }
+            if y < base {
+                vs.buffers.tris.push(ui.tri_inst(x, y, nx, base, x, base, left, clear, clear, vs.fade, ui.NO_CLIP, sharp))
+            }
+        }
+        // Short exact subcurves also keep the shader's nearest-point search local at tight turns.
+        let dx = nx - x
+        let dy = ny - y
+        let len = (dx * dx + dy * dy).sqrt()
+        vs.buffers.strokes.push(ui.stroke_inst(x, y, (x + nx) * 0.5, (y + ny) * 0.5 + sub_bend, nx, ny, half_w, len, 0.0, 1.0, 0.0, 0.0, 0u32, ui.STROKE_BEZIER, ui.CAP_ROUND, col, vs.fade, ui.NO_CLIP))
+        x = nx
+        y = ny
+    }
+    (x, y)
+}
+
+/// A midpoint quadratic's maximum deviation from its chord is half the control offset.
+/// With k equal intervals that falls by k². At most 3 × 60 × 11 × 2 = 3960 triangles
+/// (4096 available), with ≤0.3 pt error even at a full-height reversal.
+priv fn sysmon_emit_spark(mut vs: LauncherViewState, r: ui.Rect, vals: Vec<f32>, col: ui.Color, fill: bool, half_w: f32) {
+    let n = vals.len()
+    if n < 2 || r.h <= 0.0 || r.w <= 0.0 { return () }
+    let step = r.w / (n - 1).to_f32()
+    let base = r.bottom()
+    let yi = base - clamp_unit(vals[0]) * r.h
+    let x = r.x
+    let y = yi
+    for i: u64 in 0..n {
+        let last = i == n - 1
+        let y_next = if last { yi } else { base - clamp_unit(vals[i + 1]) * r.h }
+        let (nx, ny) = sysmon_emit_spark_seg(mut vs, r, i, last, step, x, y, yi, y_next, col, fill, half_w)
+        x = nx
+        y = ny
+        yi = y_next
+    }
+}
+
+/// Emit a sparkline of tenths-of-a-percent samples scaled against `scale` without an intermediate `Vec<f32>`.
+priv fn sysmon_emit_spark_x10(mut vs: LauncherViewState, r: ui.Rect, h: Vec<u32>, scale: u32, col: ui.Color, fill: bool, half_w: f32) {
+    let n = h.len()
+    if n < 2 || r.h <= 0.0 || r.w <= 0.0 { return () }
+    let s = std.num.max(scale, 1).to_f32()
+    let step = r.w / (n - 1).to_f32()
+    let base = r.bottom()
+    let yi = base - clamp_unit(h[0].to_f32() / s) * r.h
+    let x = r.x
+    let y = yi
+    for i: u64 in 0..n {
+        let last = i == n - 1
+        let y_next = if last { yi } else { base - clamp_unit(h[i + 1].to_f32() / s) * r.h }
+        let (nx, ny) = sysmon_emit_spark_seg(mut vs, r, i, last, step, x, y, yi, y_next, col, fill, half_w)
+        x = nx
+        y = ny
+        yi = y_next
+    }
+}
+
+/// A CPU chart's full height: a quarter above the busiest sample, between 25% and 100%, so a quiet
+/// machine still draws a readable curve.
+@budget(max_heap_allocs: 0)
+priv fn sysmon_cpu_scale(peak_x10: u32) -> u32 {
+    std.num.clamp(peak_x10 + peak_x10 / 4, 250, 1000)
+}
+
+priv fn sysmon_hist_peak(h: Vec<u32>) -> u32 {
+    let m: u32 = 0
+    for v in h { if v > m { m = v } }
+    m
+}
+
+/// Emit a sparkline of byte-rate samples scaled against `peak` without an intermediate `Vec<f32>`.
+priv fn sysmon_emit_spark_rate(mut vs: LauncherViewState, r: ui.Rect, h: Vec<u64>, peak: u64, col: ui.Color, fill: bool, half_w: f32) {
+    let n = h.len()
+    if n < 2 || r.h <= 0.0 || r.w <= 0.0 { return () }
+    let p = std.num.max(peak, 1).to_f32()
+    let step = r.w / (n - 1).to_f32()
+    let base = r.bottom()
+    let yi = base - clamp_unit(h[0].to_f32() / p) * r.h
+    let x = r.x
+    let y = yi
+    for i: u64 in 0..n {
+        let last = i == n - 1
+        let y_next = if last { yi } else { base - clamp_unit(h[i + 1].to_f32() / p) * r.h }
+        let (nx, ny) = sysmon_emit_spark_seg(mut vs, r, i, last, step, x, y, yi, y_next, col, fill, half_w)
+        x = nx
+        y = ny
+        yi = y_next
+    }
+}
+
+priv fn sysmon_peak(a: Vec<u64>, b: Vec<u64>) -> u64 {
+    let m: u64 = 16_384
+    for v in a { if v > m { m = v } }
+    for v in b { if v > m { m = v } }
+    m + m / 8
+}
+
+/// A thin level track filled to `x10` tenths of a percent in `ink`.
+priv fn sysmon_emit_level(mut vs: LauncherViewState, r: ui.Rect, x10: u32, ink: Ink, full_clip: ui.Rect) {
+    view_fill(mut vs, r, full_clip, r.h * 0.5, view_glass_themed(vs.th, GlassTone.Track))
+    let w = (r.w * std.num.min(x10, 1000).to_f32() / 1000.0).round()
+    if w > 0.0 {
+        view_fill(mut vs, r.with_w(w), full_clip, std.num.min(w, r.h) * 0.5, vs.th.ink_color(ink, State.Rest, 0.92))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sysmon_pressure_ink(p: MemPressure) -> Ink {
+    match p {
+        MemPressure.Normal => Ink.Accent
+        MemPressure.Warn => Ink.Warn
+        MemPressure.Critical => Ink.Danger
+    }
+}
+
+/// The first sample establishes the baseline; leave rates blank until the next sample.
+priv fn sysmon_cpu_value(m: SysMonState) -> str {
+    if m.cpu_hist.len() > 0 { sysmon_fmt_pct(m.cpu_x10) } else { "—" }
+}
+
+priv fn sysmon_download_value(m: SysMonState) -> str {
+    if m.rx_hist.len() > 0 { "↓ ${sysmon_fmt_rate(m.rx_bps)}" } else { "—" }
+}
+
+priv fn sysmon_upload_value(m: SysMonState) -> str {
+    if m.tx_hist.len() > 0 { "↑ ${sysmon_fmt_rate(m.tx_bps)}" } else { "" }
+}
+
+/// Readings are shared with inspection. Keep totals and battery estimates in the
+/// accessible description rather than adding a third line of text.
+pub struct SysMonStat {
+    pub label: str
+    pub value: str
+    pub note: str = ""
+    pub ink: Ink = Ink.Accent
+    pub level: Option<u32> = .None
+}
+
+priv fn sysmon_memory(m: SysMonState) -> SysMonStat {
+    if m.mem_total == 0 { return SysMonStat { label: "Memory", value: "—" } }
+    SysMonStat {
+        label: "Memory", value: sysmon_fmt_mem(m.mem_used),
+        note: "of ${sysmon_fmt_mem(m.mem_total)} · ${sysmon_pressure_label(m.pressure)} pressure",
+        ink: sysmon_pressure_ink(m.pressure),
+    }
+}
+
+priv fn sysmon_disk(m: SysMonState) -> SysMonStat {
+    if m.disk_total == 0 { return SysMonStat { label: "Disk Available", value: "—" } }
+    SysMonStat {
+        label: "Disk Available", value: sysmon_fmt_disk(m.disk_free),
+        note: "${sysmon_fmt_disk(m.disk_total)} total",
+        level: .Some(sysmon_pct_x10(m.disk_free, m.disk_total)),
+    }
+}
+
+priv fn sysmon_battery(b: BatteryInfo) -> SysMonStat {
+    let note = if b.time_min >= 0 && b.state is BatState.Charging { "Charging · ${sysmon_fmt_minutes(b.time_min)} to full" }
+        else if b.time_min >= 0 && b.state is BatState.Discharging { "${sysmon_fmt_minutes(b.time_min)} left" }
+        else { sysmon_battery_label(b) }
+    let known = b.pct >= 0
+    SysMonStat {
+        label: "Battery",
+        value: if known { "${b.pct}%" } else { "—" },
+        note,
+        ink: if known && b.state is BatState.Discharging && b.pct < 20 { Ink.Danger } else { Ink.Ok },
+        level: if known { .Some(b.pct.to_u32() * 10) } else { .None },
+    }
+}
+
+priv fn sysmon_emit_reading(mut vs: LauncherViewState, r: ui.Rect, label: str, value: str, secondary: str, ink: Ink, clip: ui.Rect) needs { TextMeasure } {
+    let (title, trailing) = r.with_h(20.0).split_left(76.0, 6.0)
+    view_text(mut vs, if secondary.len() > 0 { title } else { r.with_h(20.0) }, clip, label, size: TYPE_ROW, weight: 1, ink: Ink.Quiet)
+    if secondary.len() > 0 {
+        view_text(mut vs, trailing, clip, secondary, size: TYPE_ROW, weight: WEIGHT_TABULAR, align: 2, ink: ink)
+    }
+    let size: f32 = 28.0
+    while size > TYPE_HERO && view_text_w(value, size, WEIGHT_TABULAR_LIGHT.to_u64()) > r.w - 2.0 { size = size - 1.0 }
+    view_text(mut vs, r.offset(0.0, 24.0).with_h(ROW_H), clip, value, size: size, weight: WEIGHT_TABULAR_LIGHT, ink: Ink.Title, state: State.Selected)
+}
+
+priv fn sysmon_plot(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect) -> ui.Rect {
+    let y = r.y + 24.0 + ROW_H + INSET_OUTER
+    view_fill(mut vs, ui.Rect.new(r.x, r.bottom(), r.w, RULE_W), clip, 0.0, view_glass_themed(vs.th, GlassTone.Track))
+    ui.Rect.new(r.x, y, r.w, r.bottom() - y)
+}
+
+priv fn sysmon_emit_charts(mut vs: LauncherViewState, m: SysMonState, clip: ui.Rect) needs { TextMeasure } {
+    let cpu = sysmon_chart_rect(0)
+    let mem = sysmon_chart_rect(1)
+    let net = sysmon_chart_rect(2)
+    let memory = sysmon_memory(m)
+    let warning = if memory.ink is Ink.Warn | Ink.Danger { "${sysmon_pressure_label(m.pressure)} pressure" } else { "" }
+    sysmon_emit_reading(mut vs, cpu, "CPU", sysmon_cpu_value(m), "", Ink.Quiet, clip)
+    sysmon_emit_reading(mut vs, mem, memory.label, memory.value, warning, memory.ink, clip)
+    sysmon_emit_reading(mut vs, net, "Network", sysmon_download_value(m), sysmon_upload_value(m), Ink.Quiet, clip)
+    let accent = vs.th.ink_color(Ink.Accent, State.Rest, 0.95)
+    let scale = sysmon_cpu_scale(sysmon_hist_peak(m.cpu_hist))
+    let cpu_plot = sysmon_plot(mut vs, cpu, clip)
+    let mem_plot = sysmon_plot(mut vs, mem, clip)
+    let net_plot = sysmon_plot(mut vs, net, clip)
+    sysmon_emit_spark_x10(mut vs, cpu_plot, m.cpu_hist, scale, accent, true, 1.1)
+    sysmon_emit_spark_x10(mut vs, mem_plot, m.mem_hist, 1000, vs.th.ink_color(memory.ink, State.Rest, 0.95), true, 1.1)
+    let peak = sysmon_peak(m.rx_hist, m.tx_hist)
+    sysmon_emit_spark_rate(mut vs, net_plot, m.rx_hist, peak, accent, true, 1.1)
+    sysmon_emit_spark_rate(mut vs, net_plot, m.tx_hist, peak, vs.th.ink_color(Ink.Quiet, State.Rest, 0.85), false, 0.9)
+}
+
+priv fn sysmon_emit_stat(mut vs: LauncherViewState, r: ui.Rect, stat: SysMonStat, clip: ui.Rect) needs { TextMeasure } {
+    sysmon_emit_reading(mut vs, r, stat.label, stat.value, "", Ink.Quiet, clip)
+    if stat.level is .Some(lv) {
+        sysmon_emit_level(mut vs, r.offset(0.0, r.h - 4.0).with_h(4.0), lv, stat.ink, clip)
+    }
+}
+
+priv fn sysmon_empty() -> EmptyState {
+    EmptyState { symbol: "cpu", headline: "Reading system activity…", message: "CPU, memory, disk, battery and network" }
+}
+
+priv fn render_system_monitor_view(mut vs: LauncherViewState, m: SysMonState, toast: str, full_clip: ui.Rect) needs { TextMeasure } {
+    view_emit_back_btn(mut vs, full_clip)
+    view_text(mut vs, ui.Rect.new(MODE_SEARCH_X, 17.0, 280.0, 22.0), full_clip, "System Monitor", size: TYPE_HEADLINE, weight: 1, ink: Ink.Title, state: State.Selected)
+    if !m.ready {
+        view_emit_empty_state(mut vs, sysmon_empty(), full_clip)
+    } else {
+        sysmon_emit_charts(mut vs, m, full_clip)
+        let battery = !(m.bat.state is BatState.Absent)
+        sysmon_emit_stat(mut vs, sysmon_stat_rect(0, battery), sysmon_disk(m), full_clip)
+        if battery {
+            let r = sysmon_stat_rect(1, true)
+            sysmon_emit_stat(mut vs, r, sysmon_battery(m.bat), full_clip)
+            if m.bat.state is BatState.Charging {
+                let x = r.x + view_text_w("Battery", TYPE_ROW, 1) + 4.0
+                view_emit_icon(mut vs, ui.Rect.new(x, r.y + 3.0, 14.0, 14.0), full_clip, "bolt.fill", ICON_SF_SYMBOL, 1, 12.0, IconTint.Role { ink: Ink.Ok, state: State.Rest })
+            }
+        }
+    }
+    let hints: Vec<FooterHint> = [FooterHint { label: "Processes", keys: ["⌘", "O"], primary: true }, footer_actions_hint()]
+    view_emit_footer(mut vs, FooterLeft { symbol: "cpu", label: "System Monitor" }, toast, hints, full_clip)
+}

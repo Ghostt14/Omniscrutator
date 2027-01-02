@@ -1,0 +1,358 @@
+/// Pure-Blood unwrapping, decryption, and decoding for Raycast `.rayconfig` exports.
+///
+/// Supports Raycast 2.x `RAYCFG3\n` containers and Raycast X v1/v2 JSON envelopes (both
+/// unencrypted and passphrase-encrypted with scrypt + AES-256-GCM), unencrypted gzipped JSON
+/// (including Raycast 1.x `builtin_package_*` exports), and plain JSON. Legacy encrypted formats
+/// (OpenSSL `Salted__` and classic Raycast 1.x `IV(16) || AES-256-CBC`) fail closed with an
+/// actionable message pointing to Raycast's plain-JSON Export Snippets / Export Quicklinks commands.
+namespace switchblade
+
+priv const RAYCONFIG_MAX_HEADER_BYTES: u64 = 1_048_576
+priv const RAYCONFIG_V3_FIXED_HEADER_BYTES: u64 = 12
+priv const RAYCONFIG_AES_BLOCK_BYTES: u64 = 16
+
+priv const RAYCONFIG_PASSWORD_REQUIRED_ISSUE: str = "Encrypted .rayconfig. Enter its passphrase (or pass --password-stdin)."
+priv const RAYCONFIG_WRONG_PASSWORD_ISSUE: str = "Incorrect passphrase for .rayconfig backup."
+priv const RAYCONFIG_ENCRYPTED_ISSUE: str = "Encrypted Raycast 1.x .rayconfig isn't supported. Use Export Snippets or Quicklinks."
+priv const RAYCONFIG_TOO_LARGE_ISSUE: str = ".rayconfig is too large. Use Export Snippets or Export Quicklinks."
+priv const RAYCONFIG_UNSUPPORTED_ISSUE: str = "Unsupported .rayconfig. Use Export Snippets or Export Quicklinks."
+priv const RAYCONFIG_INVALID_ISSUE: str = "Couldn't read .rayconfig. Use Export Snippets or Export Quicklinks."
+
+priv fn import_is_gzip_magic(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b
+}
+
+priv fn import_is_raycfg3_magic(data: [u8]) -> bool {
+    let magic: [u8; 8] = ['R', 'A', 'Y', 'C', 'F', 'G', '3', '\n']
+    data.len() >= 8 && std.bytes.eq(data[0..8], magic)
+}
+
+priv fn rc_is_salted_magic(data: [u8]) -> bool {
+    let magic: [u8; 8] = ['S', 'a', 'l', 't', 'e', 'd', '_', '_']
+    data.len() >= 8 && std.bytes.eq(data[0..8], magic)
+}
+
+/// True when `data` begins with a binary `.rayconfig` container header (`RAYCFG3\n` or gzip).
+priv fn import_is_rayconfig_container(data: [u8]) -> bool {
+    import_is_raycfg3_magic(data) || import_is_gzip_magic(data)
+}
+
+priv fn rc_looks_like_json_bytes(data: [u8]) -> bool {
+    let i = li_strip_bom_off(data)
+    while i < data.len() && li_json_is_ws(data[i]) { i += 1 }
+    i < data.len() && (data[i] == '{' || data[i] == '[')
+}
+
+priv fn rc_get_encryption(obj: std.json.Value) -> Option<std.json.Value> {
+    match json_get(obj, "encryption") {
+        .None | .Some(std.json.Value.Null) => .None
+        .Some(v) => .Some(v)
+    }
+}
+
+priv fn rc_hex_field(obj: std.json.Value, key: str) -> Option<Vec<u8>> {
+    let s = match json_get(obj, key) {
+        .Some(std.json.Value.Str { value }) => value.clone()
+        _ => return .None
+    }
+    if s.len() == 0 { return .None }
+    (try std.enc.hex_decode_vec(s)).ok()
+}
+
+priv fn rc_gunzip(data: [u8], max_out: u64) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    match try std.compress.gzip.decompress_into(data, max_out, mut out) {
+        .Ok(_) => .Ok(out)
+        .Err(std.compress.gzip.Error.OutputTooLarge) => .Err(RAYCONFIG_TOO_LARGE_ISSUE)
+        .Err(_) => .Err(RAYCONFIG_INVALID_ISSUE)
+    }
+}
+
+priv fn rc_validate_json_bytes(data: [u8], max_bytes: u64) -> Result<str, str> {
+    if data.len() == 0 { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    if data.len() > max_bytes { return .Err(RAYCONFIG_TOO_LARGE_ISSUE) }
+    if std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    let text = (try std.bytes.to_str(data)).ok() ?? return .Err(RAYCONFIG_INVALID_ISSUE)
+    let body = data[li_strip_bom_off(data)..data.len()]
+    let ws: u64 = 0
+    while ws < body.len() && li_json_is_ws(body[ws]) { ws += 1 }
+    if ws >= body.len() || (body[ws] != '{' && body[ws] != '[') { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    if !li_validate_json_doc(body) { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    .Ok(text)
+}
+
+priv fn rc_decode_maybe_gzip_json(data: [u8], max_out: u64) -> Result<str, str> {
+    if import_is_gzip_magic(data) {
+        let out = match rc_gunzip(data, max_out) {
+            .Ok(v) => v
+            .Err(msg) => return .Err(msg)
+        }
+        rc_validate_json_bytes(out.view_of(), max_out)
+    } else {
+        rc_validate_json_bytes(data, max_out)
+    }
+}
+
+priv fn rc_unwrap_v3(data: [u8], password: Option<[u8]>) -> Result<str, str> {
+    if data.len() < RAYCONFIG_V3_FIXED_HEADER_BYTES { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    let hdr_len = std.bytes.load_u32_le(data, 8).to_u64()
+    if hdr_len == 0 || hdr_len > RAYCONFIG_MAX_HEADER_BYTES
+        || hdr_len > data.len() - RAYCONFIG_V3_FIXED_HEADER_BYTES {
+        return .Err(RAYCONFIG_INVALID_ISSUE)
+    }
+    let payload_off = RAYCONFIG_V3_FIXED_HEADER_BYTES + hdr_len
+    let hdr_text = match rc_decode_maybe_gzip_json(data[RAYCONFIG_V3_FIXED_HEADER_BYTES..payload_off], RAYCONFIG_MAX_HEADER_BYTES) {
+        .Ok(s) => s
+        .Err(_) => return .Err(RAYCONFIG_INVALID_ISSUE)
+    }
+    let hdr_b = std.bytes.of_str(hdr_text)
+    let hdr_body = hdr_b.view_range(li_strip_bom_off(hdr_b.view_of()), hdr_b.len())
+    let hdr = (try std.json.decode_value_bytes(hdr_body, LAUNCHER_IMPORT_MAX_JSON_DEPTH)).ok()
+        ?? return .Err(RAYCONFIG_INVALID_ISSUE)
+    if !(hdr is std.json.Value.Object { .. }) { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    if !json_has(hdr, "schemaVersion") { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    if json_u64(hdr, "schemaVersion", 0) != 3 { return .Err(RAYCONFIG_UNSUPPORTED_ISSUE) }
+    let payload = data[payload_off..data.len()]
+    if payload.len() == 0 { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    if rc_get_encryption(hdr) is .Some(enc) {
+        if !(enc is std.json.Value.Object { .. }) { return .Err(RAYCONFIG_INVALID_ISSUE) }
+        let iv = rc_hex_field(enc, "iv") ?? return .Err(RAYCONFIG_INVALID_ISSUE)
+        let salt = rc_hex_field(enc, "salt") ?? return .Err(RAYCONFIG_INVALID_ISSUE)
+        if payload.len() <= RC_GCM_TAG_BYTES { return .Err(RAYCONFIG_INVALID_ISSUE) }
+        let pw = match password {
+            .Some(p) => p
+            .None => return .Err(RAYCONFIG_PASSWORD_REQUIRED_ISSUE)
+        }
+        let ct_end = payload.len() - RC_GCM_TAG_BYTES
+        let plain = match rc_decrypt_rayconfig(payload[0..ct_end], payload[ct_end..payload.len()], iv.view_of(), salt.view_of(), pw) {
+            .Ok(v) => v
+            .Err(msg) => return .Err(msg)
+        }
+        defer std.crypto.Wipe.wipe_in_place(mut plain)
+        return rc_decode_maybe_gzip_json(plain.view_of(), LAUNCHER_IMPORT_MAX_UNCOMP_BYTES)
+    }
+    rc_decode_maybe_gzip_json(payload, LAUNCHER_IMPORT_MAX_UNCOMP_BYTES)
+}
+
+/// Unwrap a Raycast X v1/v2 `{ schemaVersion, data, encryption? }` JSON envelope when present;
+/// otherwise return `text` unchanged.
+priv fn rc_unwrap_envelope(text: str, password: Option<[u8]>) -> Result<str, str> {
+    if !text.contains("\"schemaVersion\"") || !text.contains("\"data\"") {
+        return .Ok(text.clone())
+    }
+    let b = std.bytes.of_str(text)
+    let body = b.view_range(li_strip_bom_off(b.view_of()), b.len())
+    let root = (try std.json.decode_value_bytes(body, LAUNCHER_IMPORT_MAX_JSON_DEPTH)).ok()
+        ?? return .Err(RAYCONFIG_INVALID_ISSUE)
+    if !(root is std.json.Value.Object { .. }) || !json_has(root, "schemaVersion") || !json_has(root, "data") {
+        return .Ok(text.clone())
+    }
+    let ver = json_u64(root, "schemaVersion", 0)
+    if ver != 1 && ver != 2 { return .Err(RAYCONFIG_UNSUPPORTED_ISSUE) }
+    let hex_str = match json_get(root, "data") {
+        .Some(std.json.Value.Str { value }) => value.clone()
+        _ => return .Err(RAYCONFIG_INVALID_ISSUE)
+    }
+    let decoded = (try std.enc.hex_decode_vec(hex_str)).ok() ?? return .Err(RAYCONFIG_INVALID_ISSUE)
+    let inner = if rc_get_encryption(root) is .Some(enc) {
+        if !(enc is std.json.Value.Object { .. }) { return .Err(RAYCONFIG_INVALID_ISSUE) }
+        let iv = rc_hex_field(enc, "iv") ?? return .Err(RAYCONFIG_INVALID_ISSUE)
+        let salt = rc_hex_field(enc, "salt") ?? return .Err(RAYCONFIG_INVALID_ISSUE)
+        let tag = rc_hex_field(enc, "authTag") ?? return .Err(RAYCONFIG_INVALID_ISSUE)
+        let pw = match password {
+            .Some(p) => p
+            .None => return .Err(RAYCONFIG_PASSWORD_REQUIRED_ISSUE)
+        }
+        match rc_decrypt_rayconfig(decoded.view_of(), tag.view_of(), iv.view_of(), salt.view_of(), pw) {
+            .Ok(v) => v
+            .Err(msg) => return .Err(msg)
+        }
+    } else {
+        decoded
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut inner)
+    if ver == 2 || import_is_gzip_magic(inner.view_of()) {
+        let out = match rc_gunzip(inner.view_of(), LAUNCHER_IMPORT_MAX_UNCOMP_BYTES) {
+            .Ok(v) => v
+            .Err(msg) => return .Err(msg)
+        }
+        rc_validate_json_bytes(out.view_of(), LAUNCHER_IMPORT_MAX_UNCOMP_BYTES)
+    } else {
+        rc_validate_json_bytes(inner.view_of(), LAUNCHER_IMPORT_MAX_UNCOMP_BYTES)
+    }
+}
+
+/// Unwrap (and optionally decrypt) raw `.rayconfig` bytes into validated UTF-8 JSON text in memory.
+priv fn import_rayconfig_unwrap_with_password(data: [u8], password: Option<[u8]>) -> Result<str, str> {
+    if data.len() == 0 { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    if data.len() > LAUNCHER_IMPORT_MAX_INPUT_BYTES { return .Err(RAYCONFIG_TOO_LARGE_ISSUE) }
+    if import_is_raycfg3_magic(data) { return rc_unwrap_v3(data, password) }
+    if import_is_gzip_magic(data) {
+        let text = match rc_decode_maybe_gzip_json(data, LAUNCHER_IMPORT_MAX_UNCOMP_BYTES) {
+            .Ok(s) => s
+            .Err(msg) => return .Err(msg)
+        }
+        return rc_unwrap_envelope(text, password)
+    }
+    if rc_is_salted_magic(data) { return .Err(RAYCONFIG_ENCRYPTED_ISSUE) }
+    if rc_looks_like_json_bytes(data) {
+        let text = match rc_validate_json_bytes(data, LAUNCHER_IMPORT_MAX_UNCOMP_BYTES) {
+            .Ok(s) => s
+            .Err(msg) => return .Err(msg)
+        }
+        return rc_unwrap_envelope(text, password)
+    }
+    // Classic Raycast 1.x encrypted `.rayconfig` is bare `IV(16) || AES-256-CBC(gzip(JSON))`.
+    if data.len() > RAYCONFIG_AES_BLOCK_BYTES && (data.len() - RAYCONFIG_AES_BLOCK_BYTES) % RAYCONFIG_AES_BLOCK_BYTES == 0 {
+        return .Err(RAYCONFIG_ENCRYPTED_ISSUE)
+    }
+    .Err(RAYCONFIG_INVALID_ISSUE)
+}
+
+/// Unwrap raw `.rayconfig` bytes without a passphrase, returning `RAYCONFIG_PASSWORD_REQUIRED_ISSUE`
+/// for supported encrypted Raycast 2.x / Raycast X backups.
+priv fn import_rayconfig_unwrap(data: [u8]) -> Result<str, str> {
+    import_rayconfig_unwrap_with_password(data, .None)
+}
+
+priv fn rc_nested_list(obj: std.json.Value, key: str) -> Result<Option<std.json.Value>, ()> {
+    match json_get(obj, key) {
+        .None | .Some(std.json.Value.Null) => .Ok(.None)
+        .Some(v) => if v is std.json.Value.List { .. } { .Ok(.Some(v)) } else { .Err(()) }
+    }
+}
+
+priv fn rc_pick_category_list(root: std.json.Value, key: str, classic_key: str) -> Result<Option<std.json.Value>, ()> {
+    match json_get(root, key) {
+        .Some(std.json.Value.Null) => .Ok(.None)
+        .Some(v) => match v {
+            std.json.Value.List { .. } => .Ok(.Some(v))
+            std.json.Value.Object { .. } => rc_nested_list(v, key)
+            _ => .Err(())
+        }
+        .None => match json_get(root, classic_key) {
+            .None | .Some(std.json.Value.Null) => .Ok(.None)
+            .Some(v) => if v is std.json.Value.Object { .. } { rc_nested_list(v, key) } else { .Err(()) }
+        }
+    }
+}
+
+priv fn rc_list_len(opt: Option<std.json.Value>) -> u64 {
+    match opt {
+        .Some(std.json.Value.List { items }) => items.len()
+        _ => 0
+    }
+}
+
+/// Parse one snippet entry from a `.rayconfig` archive, accepting classic Raycast 1.x's `alias`
+/// field as a fallback when `keyword` is absent or null.
+priv fn rc_parse_snippet_entry(obj: std.json.Value, mut skips: Vec<str>) -> Option<MigrationItem> {
+    if !mig_obj_within_key_limit(obj) { return .None }
+    let has_kw = match mig_opt_str(obj, "keyword") {
+        MigOptStr.Missing => false
+        _ => true
+    }
+    if has_kw || !json_has(obj, "alias") {
+        return mig_parse_entry(obj, MigEntryMode.SnippetOnly, mut skips)
+    }
+    match (mig_pick_str(obj, "text", "content"), mig_pick_str(obj, "link", "url")) {
+        (MigOptStr.Present { value: text }, MigOptStr.Missing) => {
+            let name = mig_clean_name(mig_pick_str(obj, "name", "title"))
+            let kw = mig_clean_keyword(mig_opt_str(obj, "alias"))
+            let item = match (name, kw) {
+                (.Some(n), .Some(k)) => mig_build_snippet(n, k, text)
+                _ => .None
+            }
+            if item is .None {
+                let label = mig_clean_name(mig_pick_str(obj, "name", "title")) ?? "Snippet"
+                let reason = if mig_clean_keyword(mig_opt_str(obj, "alias")) is .None {
+                    "Invalid snippet keyword"
+                } else { "Missing or invalid snippet fields" }
+                skips.push("Skip   ${import_line(label)}   ·   $reason")
+            }
+            item
+        }
+        _ => .None
+    }
+}
+
+priv fn rc_append_snippets(mut out: Vec<MigrationItem>, v: std.json.Value, mut skips: Vec<str>) {
+    if v is std.json.Value.List { items } {
+        for i: u64 in 0..items.len() {
+            if rc_parse_snippet_entry(items[i], mut skips) is .Some(item) {
+                out.push(item)
+            }
+        }
+    }
+}
+
+/// Decode unwrapped `.rayconfig` JSON (Raycast 2.x nested categories including `clipboardHistory`,
+/// Raycast 1.x `builtin_package_*`, or plain snippet/quicklink JSON) into a `MigrationBatch`.
+priv fn import_rayconfig_decode_json(raw: str) -> MigrationBatch {
+    if raw.len() > LAUNCHER_IMPORT_MAX_UNCOMP_BYTES {
+        return MigrationBatch { issue: RAYCONFIG_TOO_LARGE_ISSUE }
+    }
+    let raw_b = std.bytes.of_str(raw)
+    let body = raw_b.view_range(li_strip_bom_off(raw_b.view_of()), raw_b.len())
+    if !li_validate_json_doc(body) { return MigrationBatch { issue: RAYCONFIG_INVALID_ISSUE } }
+    let root = (try std.json.decode_value_bytes(body, LAUNCHER_IMPORT_MAX_JSON_DEPTH)).ok()
+        ?? return MigrationBatch { issue: RAYCONFIG_INVALID_ISSUE }
+    let skips: Vec<str> = []
+    let out: Vec<MigrationItem> = []
+    match root {
+        std.json.Value.List { items } => {
+            if items.len() > MIGRATION_MAX_ITEMS {
+                return MigrationBatch { issue: "Choose at most 2,000 entries" }
+            }
+            mig_append_list(mut out, root, MigEntryMode.Any, mut skips)
+            let rejected = if items.len() > out.len() { items.len() - out.len() } else { skips.len() }
+            MigrationBatch { items: out, rejected, skips }
+        }
+        std.json.Value.Object { .. } => {
+            let clips = match rc_parse_clipboard_entries(root) {
+                .Ok(v) => v
+                .Err(issue) => return MigrationBatch { issue }
+            }
+            let has_cat = json_has(root, "snippets") || json_has(root, "quicklinks")
+                || json_has(root, "builtin_package_snippets") || json_has(root, "builtin_package_quicklinks")
+                || json_has(root, "clipboardHistory")
+            if !has_cat {
+                if mig_parse_entry(root, MigEntryMode.Any, mut skips) is .Some(item) {
+                    out.push(item)
+                }
+                let rejected = skips.len()
+                return MigrationBatch { items: out, rejected, skips }
+            }
+            let sn = match rc_pick_category_list(root, "snippets", "builtin_package_snippets") {
+                .Ok(v) => v
+                .Err(_) => return MigrationBatch {}
+            }
+            let ql = match rc_pick_category_list(root, "quicklinks", "builtin_package_quicklinks") {
+                .Ok(v) => v
+                .Err(_) => return MigrationBatch {}
+            }
+            let count = rc_list_len(sn) + rc_list_len(ql)
+            if count > MIGRATION_MAX_ITEMS {
+                return MigrationBatch { issue: "Choose at most 2,000 entries" }
+            }
+            if sn is .Some(sv) { rc_append_snippets(mut out, sv, mut skips) }
+            if ql is .Some(qv) { mig_append_list(mut out, qv, MigEntryMode.QuicklinkOnly, mut skips) }
+            let rejected = if count > out.len() { count - out.len() } else { skips.len() }
+            MigrationBatch { items: out, clips, rejected, skips }
+        }
+        _ => MigrationBatch { issue: RAYCONFIG_INVALID_ISSUE }
+    }
+}
+
+/// Unwrap (and optionally decrypt) and decode raw `.rayconfig` bytes into a `MigrationBatch`.
+priv fn import_rayconfig_decode_bytes_with_password(data: [u8], password: Option<[u8]>) -> MigrationBatch {
+    match import_rayconfig_unwrap_with_password(data, password) {
+        .Ok(text) => import_rayconfig_decode_json(text)
+        .Err(issue) => MigrationBatch { issue }
+    }
+}
+
+/// Unwrap and decode raw `.rayconfig` bytes without a passphrase into a `MigrationBatch`.
+priv fn import_rayconfig_decode_bytes(data: [u8]) -> MigrationBatch {
+    import_rayconfig_decode_bytes_with_password(data, .None)
+}

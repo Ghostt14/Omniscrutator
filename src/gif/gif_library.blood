@@ -1,0 +1,329 @@
+/// The GIF library: a folder of `.gif` files, either flat or a folder with `gifs/*.gif` and `gifs.tsv`
+/// (an index with `file`, `tags` and `source` columns). Parsing, merging,
+/// search and naming are pure; `app_gif.blood` lists the folder and reads the index.
+namespace switchblade
+
+/// The GIF settings file in the config folder (mode 0600): `library`, `max_kb`, `provider`,
+/// `klipy_key`, and `giphy_key` lines separated by a tab.
+priv const GIF_CONFIG_FILE: str = "gif.tsv"
+priv const GIF_MIN_MAX_KB: u64 = 64
+priv const GIF_MAX_MAX_KB: u64 = 1_048_576
+
+/// Parse a `--max-kb` CLI value, rejecting empty, non-numeric, negative, overflowing, or out-of-range inputs.
+priv fn gif_parse_max_kb(raw: str) -> Result<u64, str> {
+    let .Some(kb) = parse_u64(raw) else {
+        return .Err("invalid --max-kb value '$raw': expected an integer from $GIF_MIN_MAX_KB to $GIF_MAX_MAX_KB")
+    }
+    if kb < GIF_MIN_MAX_KB {
+        return .Err("--max-kb must be at least $GIF_MIN_MAX_KB (got $kb)")
+    }
+    if kb > GIF_MAX_MAX_KB {
+        return .Err("--max-kb must be at most $GIF_MAX_MAX_KB (got $kb)")
+    }
+    .Ok(kb)
+}
+priv const GIF_INDEX_FILE: str = "gifs.tsv"
+priv const GIF_INDEX_HEADER: str = "file\ttags\tsource"
+priv const GIF_CONFIG_SEED: str = "# Switchblade GIF settings (stored 0600): one key, a tab, then its value.\n# library: the GIF folder (a flat folder of .gif files, or a folder with gifs/*.gif and gifs.tsv).\n# max_kb: the size each conversion shrinks under (2048 keeps GIFs inline in Slack).\n# provider: off, klipy, or giphy (bring your own API key from klipy.com or developers.giphy.com).\n#library\t~/code/gifs\n#max_kb\t2048\n#provider\tklipy\n#klipy_key\tYOUR_KLIPY_APP_KEY\n#giphy_key\tYOUR_GIPHY_API_KEY\n"
+
+@derive(Eq)
+pub struct GifConfig {
+    /// Empty: the default `~/.config/switchblade/gifs`.
+    pub library: str = ""
+    pub max_bytes: u64 = GIF_DEFAULT_MAX_BYTES
+    pub provider: GifProvider = GifProvider.Off
+    pub klipy_key: str = ""
+    pub giphy_key: str = ""
+}
+
+pub fn GifConfig.active_key(c: GifConfig) -> str {
+    match c.provider {
+        GifProvider.Off => ""
+        GifProvider.Klipy => c.klipy_key.clone()
+        GifProvider.Giphy => c.giphy_key.clone()
+    }
+}
+
+pub fn GifConfig.online_ready(c: GifConfig) -> bool {
+    !(c.provider is GifProvider.Off) && c.active_key().len() > 0
+}
+
+priv fn gif_config_parse(raw: str) -> GifConfig {
+    let cfg = GifConfig {}
+    for line_raw in std.text.split(raw, "\n") {
+        let line = strip_cr(line_raw)
+        if line.starts_with("#") { continue }
+        let pair = (try std.text.split_once(line, "\t")).ok() ?? continue
+        let key = std.text.lower(std.text.trim(pair.before))
+        let val = std.text.trim(pair.after)
+        if key == "library" && val.len() > 0 {
+            cfg.library = val.clone()
+        } else if key == "max_kb" {
+            if parse_u64(val) is .Some(kb) { if kb >= GIF_MIN_MAX_KB && kb <= GIF_MAX_MAX_KB { cfg.max_bytes = kb * 1024 } }
+        } else if key == "provider" {
+            if GifProvider.parse(val) is .Some(p) { cfg.provider = p }
+        } else if key == "klipy_key" {
+            if gif_api_key_valid(val) { cfg.klipy_key = val.clone() }
+        } else if key == "giphy_key" {
+            if gif_api_key_valid(val) { cfg.giphy_key = val.clone() }
+        }
+    }
+    cfg
+}
+
+priv const GIF_CONFIG_KEYS: [str; 5] = ["library", "max_kb", "provider", "klipy_key", "giphy_key"]
+
+priv fn gif_config_row_value(cfg: GifConfig, key: str) -> Option<str> {
+    match key {
+        "library" => if cfg.library.len() > 0 { .Some(gif_index_field(cfg.library)) } else { .None }
+        "max_kb" => if cfg.max_bytes != GIF_DEFAULT_MAX_BYTES { .Some("${cfg.max_bytes / 1024}") } else { .None }
+        "provider" => if !(cfg.provider is GifProvider.Off) { .Some(cfg.provider.slug()) } else { .None }
+        "klipy_key" => if cfg.klipy_key.len() > 0 && gif_api_key_valid(cfg.klipy_key) { .Some(cfg.klipy_key.clone()) } else { .None }
+        "giphy_key" => if cfg.giphy_key.len() > 0 && gif_api_key_valid(cfg.giphy_key) { .Some(cfg.giphy_key.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn gif_config_line_key(line: str) -> Option<str> {
+    if line.starts_with("#") { return .None }
+    let pair = (try std.text.split_once(line, "\t")).ok() ?? return .None
+    .Some(std.text.lower(std.text.trim(pair.before)))
+}
+
+/// Encode `cfg` to `gif.tsv` text, omitting empty/default rows.
+priv fn gif_config_encode(cfg: GifConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("# Switchblade GIF settings (stored 0600): one key, a tab, then its value.\n")
+    for k in GIF_CONFIG_KEYS {
+        if gif_config_row_value(cfg, k) is .Some(val) { out.push_str("$k\t$val\n") }
+    }
+    bytes_into_str(out)
+}
+
+/// Update `existing` `gif.tsv` text for the fields that changed between `before` and `next`,
+/// keeping `#` comments, blank lines, unknown lines, and unchanged settings byte-for-byte.
+/// Rewrites the last active row of each changed key in place, drops shadowed duplicates,
+/// removes rows reset to empty/default, and appends newly set keys.
+priv fn gif_config_encode_over(existing: Option<str>, before: GifConfig, next: GifConfig) -> str {
+    let .Some(raw) = existing else { return gif_config_encode(next) }
+    if raw.len() == 0 { return gif_config_encode(next) }
+    let changed: Vec<str> = []
+    for k in GIF_CONFIG_KEYS {
+        if gif_config_row_value(before, k) != gif_config_row_value(next, k) {
+            changed.push(k.clone())
+        }
+    }
+    if changed.len() == 0 { return raw.clone() }
+    let last: Map<str, u64> = Map.new()
+    let scan: u64 = 0
+    while scan < raw.len() {
+        let stop = for i: u64 in scan..raw.len() { if raw.byte(i) == '\n' { break i + 1 } } else { raw.len() }
+        if gif_config_line_key(raw[scan..stop]) is .Some(key) {
+            if changed.contains(key) { last.insert(key, scan) }
+        }
+        scan = stop
+    }
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 64)
+    let written: Vec<str> = []
+    let start: u64 = 0
+    while start < raw.len() {
+        let stop = for i: u64 in start..raw.len() { if raw.byte(i) == '\n' { break i + 1 } } else { raw.len() }
+        let line = raw[start..stop]
+        let pos = start
+        start = stop
+        if gif_config_line_key(line) is .Some(key) {
+            if changed.contains(key) {
+                if (last.get(key) ?? raw.len()) == pos {
+                    if gif_config_row_value(next, key) is .Some(val) {
+                        out.push_str("$key\t$val$eol")
+                        written.push(key)
+                    }
+                }
+                continue
+            }
+        }
+        out.push_str(line)
+    }
+    let patch: Vec<str> = []
+    for k in changed {
+        if !written.contains(k) {
+            if gif_config_row_value(next, k) is .Some(val) {
+                patch.push("$k\t$val")
+            }
+        }
+    }
+    let keep = bytes_into_str(out)
+    if patch.len() == 0 { return keep }
+    let sep = if keep.len() > 0 && !keep.ends_with("\n") { eol } else { "" }
+    "$keep$sep${std.text.join(patch, eol)}$eol"
+}
+
+/// One row of `gifs.tsv`.
+@derive(Eq)
+pub struct GifIndexRow {
+    pub file: str
+    pub tags: str
+    pub source: str
+}
+
+/// Rows of a `gifs.tsv` index; the `file\ttags\tsource` header, blank lines and `#` comments are skipped.
+priv fn gif_index_parse(raw: str) -> Vec<GifIndexRow> {
+    let out: Vec<GifIndexRow> = []
+    for line_raw in std.text.split(raw, "\n") {
+        let line = strip_cr(line_raw)
+        if std.text.trim(line).len() == 0 || line.starts_with("#") { continue }
+        let f = std.text.split(line, "\t")
+        let file = std.text.trim(f[0])
+        if file.len() == 0 || (out.len() == 0 && std.text.lower(file) == "file") { continue }
+        out.push(GifIndexRow { file, tags: if f.len() > 1 { std.text.trim(f[1]) } else { "" }, source: if f.len() > 2 { std.text.trim(f[2]) } else { "" } })
+    }
+    out
+}
+
+priv fn gif_index_field(s: str) -> str {
+    std.text.trim(std.text.replace(std.text.replace(std.text.replace(s, "\t", " "), "\r", " "), "\n", " "))
+}
+
+/// One `gifs.tsv` line (newline included) for a GIF added to the library.
+priv fn gif_index_line(file: str, tags: str, source: str) -> str {
+    "${gif_index_field(file)}\t${gif_index_field(tags)}\t${gif_index_field(source)}\n"
+}
+
+/// Where a new GIF's index row points and its file goes: `gifs/<name>.gif` in a repo-style library.
+priv fn gif_library_rel(repo_layout: bool, name: str) -> str {
+    if repo_layout { "gifs/$name.gif" } else { "$name.gif" }
+}
+
+/// `name`, or `name-2`, `name-3`… when that is taken in `taken` (lowercase file names).
+priv fn gif_unique_name(name: str, taken: Vec<str>) -> str {
+    let low = std.text.lower(name)
+    if !gif_name_taken(taken, "$low.gif") { return name.clone() }
+    let n: u64 = 2
+    while gif_name_taken(taken, "$low-$n.gif") { n = n + 1 }
+    "$name-$n"
+}
+
+priv fn gif_name_taken(taken: Vec<str>, file: str) -> bool {
+    for t in taken { if t == file { return true } }
+    false
+}
+
+/// A GIF in the local library or returned by an online search provider.
+@derive(Eq)
+pub struct GifItem {
+    /// Local file path, or cached preview `.gif` path for online items (empty while downloading).
+    pub path: str
+    /// Display name: the file stem with `-`/`_` as spaces, or the online title.
+    pub name: str
+    pub tags: str
+    pub source: str
+    /// Lowercase name, tags and file name for search.
+    pub hay: str
+    /// Logical screen dimensions probed from the 10-byte GIF header or API metadata (0 when unknown).
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Online provider (`Off` for local library GIFs).
+    pub provider: GifProvider = GifProvider.Off
+    pub remote_id: str = ""
+    pub preview_url: str = ""
+    pub full_url: str = ""
+    pub page_url: str = ""
+    pub preview_failed: bool = false
+}
+
+pub fn GifItem.is_online(it: GifItem) -> bool {
+    !(it.provider is GifProvider.Off)
+}
+
+pub fn GifItem.link_url(it: GifItem) -> str {
+    if it.page_url.len() > 0 { it.page_url.clone() }
+    else if it.full_url.len() > 0 { it.full_url.clone() }
+    else { it.source.clone() }
+}
+
+priv fn gif_display_name(file: str) -> str {
+    std.text.replace(std.text.replace(gif_file_stem(file), "-", " "), "_", " ")
+}
+
+priv fn gif_is_gif_name(name: str) -> bool {
+    name.len() > 4 && !name.starts_with(".") && std.text.lower(name).ends_with(".gif")
+}
+
+/// The library's items: every `.gif` directly in `root` (`top`) and in `root/gifs` (`sub`), with
+/// tags and source from the index rows that name them. Index rows whose file is missing are left out.
+priv fn gif_library_merge(root: str, top: Vec<str>, sub: Vec<str>, rows: Vec<GifIndexRow>) -> Vec<GifItem> {
+    let base = trim_trailing_slash(root)
+    let by_rel: Map<str, u64> = Map.new()
+    for i: u64 in 0..rows.len() {
+        let rel = std.text.trim_matches(rows[i].file, "/")
+        let key = std.text.lower(if rel.starts_with("./") { rel[2..rel.len()].clone() } else { rel.clone() })
+        by_rel.insert(key, i)
+    }
+    let out: Vec<GifItem> = []
+    gif_merge_folder(mut out, base, "", top, rows, by_rel)
+    gif_merge_folder(mut out, base, "gifs/", sub, rows, by_rel)
+    out
+}
+
+priv fn gif_merge_folder(mut out: Vec<GifItem>, base: str, prefix: str, names: Vec<str>, rows: Vec<GifIndexRow>, by_rel: Map<str, u64>) {
+    let sorted = names.clone()
+    sorted.sort_by(|a: str, b: str| -> std.Ordering { std.text.lower(a).cmp(std.text.lower(b)) })
+    for name in sorted {
+        if !gif_is_gif_name(name) { continue }
+        let rel = "$prefix$name"
+        let lname = std.text.lower(name)
+        let row_ix = (try by_rel.get(std.text.lower(rel))).ok() ?? (if prefix.len() > 0 { (try by_rel.get(lname)).ok() } else { Option<u64>.None }) ?? 0xffff_ffff_ffff_ffff
+        let (tags, source) = if row_ix < rows.len() { (rows[row_ix].tags.clone(), rows[row_ix].source.clone()) } else { ("", "") }
+        let disp = gif_display_name(name)
+        out.push(GifItem { path: "$base/$rel", name: disp.clone(), tags: tags.clone(), source, hay: std.text.lower("$disp $tags $name") })
+    }
+}
+
+/// Indices of the items matching every word of `query`, best first: name starts with the first
+/// word, then name contains it, then tags or file name only. An empty query keeps library order.
+priv fn gif_library_filter(items: Vec<GifItem>, query: str) -> Vec<u64> {
+    let words = std.text.split_whitespace(std.text.lower(query))
+    let out: Vec<u64> = []
+    if words.len() == 0 {
+        for i: u64 in 0..items.len() { out.push(i) }
+        return out
+    }
+    let ranked: Vec<(u64, u64)> = []
+    for i: u64 in 0..items.len() {
+        let it = items[i]
+        let all = for w in words { if !it.hay.contains(w) { break false } } else { true }
+        if !all { continue }
+        let lname = std.text.lower(it.name)
+        let rank: u64 = if lname.starts_with(words[0]) { 0 } else if lname.contains(words[0]) { 1 } else { 2 }
+        ranked.push((rank, i))
+    }
+    ranked.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        if a.0 != b.0 { std.Ord.cmp(a.0, b.0) } else { std.Ord.cmp(a.1, b.1) }
+    })
+    for r in ranked { out.push(r.1) }
+    out
+}
+
+/// Synthetic library for `--demo` and headless proofs; thumbnails reuse the demo link artwork.
+priv fn gif_demo_library(scenario: str) -> Vec<GifItem> {
+    if scenario == "gif-empty" { return [] }
+    let thumbs = ["assets/demo-links/tweet-aurora.png", "assets/demo-links/yt-shader.png", "assets/demo-links/og-metal.png"]
+    let base: Vec<(str, str)> = [
+        ("ship-it", "launch deploy celebrate"), ("this-is-fine", "fire incident calm"), ("cat-typing", "work busy keyboard"),
+        ("mind-blown", "wow amazed explode"), ("thumbs-up", "approve lgtm yes"), ("facepalm", "oops mistake ugh"),
+        ("party-parrot", "dance party celebrate"), ("deal-with-it", "sunglasses cool"), ("slow-clap", "applause sarcastic"),
+        ("nodding", "agree yes ok"), ("shrug", "dunno whatever"), ("mic-drop", "done finished boom"),
+    ]
+    let dims: Vec<(u32, u32)> = [(480, 270), (360, 360), (400, 300), (320, 420), (480, 240), (360, 270)]
+    let n = if scenario == "gif-long" { 40 } else { base.len() }
+    let out: Vec<GifItem> = []
+    for i: u64 in 0..n {
+        let (stem, tags) = base[i % base.len()]
+        let (w, h) = dims[i % dims.len()]
+        let file = if scenario == "gif-long" && i % 3 == 0 { "when-the-release-build-finally-goes-green-after-three-days-of-flaky-tests-$i" } else if i >= base.len() { "$stem-${i / base.len() + 1}" } else { stem.clone() }
+        let disp = gif_display_name(file)
+        out.push(GifItem { path: thumbs[i % 3].clone(), name: disp.clone(), tags: tags.clone(), source: "https://x.com/anomaly/status/${1800000000000000000 + i}", hay: std.text.lower("$disp $tags $file.gif"), width: w, height: h })
+    }
+    out
+}

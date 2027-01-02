@@ -1,0 +1,510 @@
+/// Regression tests for link-preview HTML parsing, redirect base hosts, npm version URLs, and count labels.
+namespace switchblade
+
+priv fn lp_head_roundtrip(url: str, head: str) -> LinkPreview {
+    let meta = lp_parse_og_html("<html><head>$head</head></html>", "example.com") ?? LpMeta {}
+    match link_parse_wire_record(lp_format_wire_ok(url, meta), 100) {
+        .Some((_, preview)) => preview
+        .None => LinkPreview {}
+    }
+}
+
+priv fn lp_preview_after_redirect(url: str, location: str, html: str) -> LpMeta {
+    let (dom, provider) = lp_classify_url(url)
+    let job = LpJob {
+        id: 1,
+        url: url.clone(),
+        cache_dir: "/tmp/example",
+        key_hex: link_cache_key_hex(url),
+        dom,
+        provider,
+        phase: LpPhase.FetchPrimary,
+        req_id: 1,
+        current_url: url.clone(),
+    }
+    let lp = LinkPreviewNetState {}
+    if location.len() > 0 {
+        let hop = lp_test_resp(301, "", "location=$location\n", HTTP_RFLAG_METRICS_PRESENT)
+        assert lp_net_decide(mut job, mut lp, hop, 0, 100) is LpAction.Send { .. }
+        assert job.current_url == location
+    }
+    let page = lp_test_resp(200, html, "content-type=text/html\n", HTTP_RFLAG_METRICS_PRESENT)
+    assert lp_net_decide(mut job, mut lp, page, 0, 100) is LpAction.StartMedia
+    job.meta.clone()
+}
+
+priv fn lp_npm_mock_reply(url: str) -> HttpEvent {
+    if url == "https://registry.npmjs.org/react/latest" {
+        lp_test_resp(200, "{\"name\":\"react\",\"version\":\"19.2.0\",\"description\":\"React UI library.\",\"license\":\"MIT\"}", "content-type=application/json\n", HTTP_RFLAG_METRICS_PRESENT)
+    } else if url == "https://registry.npmjs.org/@types/node/latest" {
+        lp_test_resp(200, "{\"name\":\"@types/node\",\"version\":\"22.0.0\",\"description\":\"TypeScript definitions for node.\",\"license\":\"MIT\"}", "content-type=application/json\n", HTTP_RFLAG_METRICS_PRESENT)
+    } else if url.starts_with("https://registry.npmjs.org/") {
+        lp_test_resp(404, "{\"code\":\"ResourceNotFound\"}", "content-type=application/json\n", HTTP_RFLAG_METRICS_PRESENT)
+    } else {
+        lp_test_resp(403, "", "content-type=text/html\n", HTTP_RFLAG_METRICS_PRESENT)
+    }
+}
+
+priv fn lp_run_npm_preview(url: str) -> str {
+    let (dom, provider) = lp_classify_url(url)
+    let (first, _, _) = lp_provider_primary_url(provider, url)
+    let job = LpJob {
+        id: 1,
+        url: url.clone(),
+        cache_dir: "/tmp/example",
+        key_hex: link_cache_key_hex(url),
+        dom,
+        provider,
+        phase: LpPhase.FetchPrimary,
+        req_id: 1,
+        current_url: first.clone(),
+    }
+    let lp = LinkPreviewNetState {}
+    let next = first
+    for _ in 0..4 {
+        match lp_net_decide(mut job, mut lp, lp_npm_mock_reply(next), 0, 100) {
+            LpAction.Send { spec } => { next = spec.url.clone() }
+            LpAction.StartMedia => return job.meta.body.clone()
+            _ => return "failed"
+        }
+    }
+    "failed"
+}
+
+test "quoted > inside meta title and description attributes is preserved" {
+    let url = "https://example.com/p/1"
+    let p = lp_head_roundtrip(url, "<meta property=\"og:title\" content=\"Home > Shoes > Boots\">")
+    assert p.title == "Home > Shoes > Boots"
+    assert link_format_markdown(url, p) == "[Home > Shoes > Boots](https://example.com/p/1)"
+
+    let sq = lp_head_roundtrip(url, "<meta property='og:title' content='A > \"B\" > C'>")
+    assert sq.title == "A > \"B\" > C"
+
+    let mixed = lp_head_roundtrip(url, "<!-- don't stop --><meta property=\"og:title\" content=\"It's a > b\">")
+    assert mixed.title == "It's a > b"
+
+    let desc = lp_head_roundtrip(url, "<title>Sorting</title><meta name=\"description\" content=\"Sorts when a > b and stops.\">")
+    assert desc.body == "Sorts when a > b and stops."
+
+    let ctrl = lp_head_roundtrip(url, "<meta property=\"og:title\" content=\"Home &gt; Shoes &gt; Boots\">")
+    assert ctrl.title == "Home > Shoes > Boots"
+}
+
+test "OG images and fallback site names use the final redirected host and keep www for images" {
+    let html = "<head><title>Winter sale</title><meta property=\"og:image\" content=\"/img/card.png\"></head>"
+    let redir = lp_preview_after_redirect("https://bit.ly/3example", "https://shop.example.com/sale", html)
+    assert redir.thumb_url == "https://shop.example.com/img/card.png"
+    assert redir.site_name == "shop.example.com"
+
+    let www = lp_preview_after_redirect("https://www.example.com/sale", "", html)
+    assert www.thumb_url == "https://www.example.com/img/card.png"
+    assert www.site_name == "example.com"
+
+    let redir_www = lp_preview_after_redirect("https://bit.ly/3example", "https://www.example.com/sale", html)
+    assert redir_www.thumb_url == "https://www.example.com/img/card.png"
+    assert redir_www.site_name == "example.com"
+
+    let direct = lp_preview_after_redirect("https://shop.example.com/sale", "", html)
+    assert direct.thumb_url == "https://shop.example.com/img/card.png"
+    assert direct.site_name == "shop.example.com"
+
+    let abs_html = "<head><title>Sale</title><meta property=\"og:site_name\" content=\"Shop\"><meta property=\"og:image\" content=\"https://cdn.example.com/c.png\"></head>"
+    let abs_m = lp_preview_after_redirect("https://bit.ly/3example", "https://shop.example.com/sale", abs_html)
+    assert abs_m.thumb_url == "https://cdn.example.com/c.png"
+    assert abs_m.site_name == "Shop"
+
+    // OG fallback after a failed provider fetch also uses the final redirected host.
+    let fb_job = lp_test_job(2, 2, "https://www.npmjs.com/package/demo")
+    let lp = LinkPreviewNetState {}
+    assert lp_net_decide(mut fb_job, mut lp, lp_test_resp(500, "", "", HTTP_RFLAG_METRICS_PRESENT), 0, 100) is LpAction.Send { .. }
+    assert fb_job.phase == LpPhase.FetchOgFallback
+    assert lp_net_decide(mut fb_job, mut lp, lp_test_resp(302, "", "location=https://docs.example.com/demo\n", HTTP_RFLAG_METRICS_PRESENT), 0, 100) is LpAction.Send { .. }
+    assert lp_net_decide(mut fb_job, mut lp, lp_test_resp(200, html, "content-type=text/html\n", HTTP_RFLAG_METRICS_PRESENT), 0, 100) is LpAction.StartMedia
+    assert fb_job.meta.thumb_url == "https://docs.example.com/img/card.png"
+    assert fb_job.meta.site_name == "docs.example.com"
+
+    // Unsafe redirect targets remain blocked.
+    let blocked = lp_test_job(3, 3, "https://bit.ly/3example")
+    assert lp_net_decide(mut blocked, mut lp, lp_test_resp(302, "", "location=https://127.0.0.1/secret\n", HTTP_RFLAG_METRICS_PRESENT), 0, 100) is LpAction.FinishError
+}
+
+test "named HTML entities decode accents, typography, and symbols in a single pass" {
+    let mw_url = "https://mathworld.wolfram.com/PoincareConjecture.html"
+    let mw = lp_head_roundtrip(mw_url, "<meta property=\"og:title\" content=\"Poincar&eacute; Conjecture -- from Wolfram MathWorld\">")
+    assert mw.title == "Poincar\u{00e9} Conjecture -- from Wolfram MathWorld"
+    assert link_format_markdown(mw_url, mw) == "[Poincar\u{00e9} Conjecture -- from Wolfram MathWorld]($mw_url)"
+
+    let fr = lp_head_roundtrip("https://example.com/", "<meta property=\"og:title\" content=\"Minist&egrave;re &laquo;Culture&raquo;\">")
+    assert fr.title == "Minist\u{00e8}re \u{00ab}Culture\u{00bb}"
+
+    let typ = lp_head_roundtrip("https://example.com/", "<title>It&rsquo;s &ldquo;here&rdquo;&hellip; &copy; 2026 &euro;5 &rarr; &alpha;</title>")
+    assert typ.title == "It\u{2019}s \u{201c}here\u{201d}\u{2026} \u{00a9} 2026 \u{20ac}5 \u{2192} \u{03b1}"
+
+    // Single-pass decoding, unknown/unclosed entities, and numeric controls.
+    assert lp_html_decode("AT&amp;amp;T &amp;eacute; &unknown; &eacute", 100) == "AT&amp;T &eacute; &unknown; &eacute"
+    assert lp_html_decode("Poincar&#233; &mdash; It&#8217;s here&#x2026;", 100) == "Poincar\u{00e9} \u{2014} It\u{2019}s here\u{2026}"
+    assert lp_html_decode("A &AMP; B &COPY; &TRADE; &OElig; &szlig; &ntilde;", 100) == "A & B \u{00a9} \u{2122} \u{0152} \u{00df} \u{00f1}"
+}
+
+test "npm version links resolve to the package name for unscoped and scoped packages" {
+    assert lp_run_npm_preview("https://www.npmjs.com/package/react/v/18.2.0") == "React UI library."
+    assert lp_run_npm_preview("https://www.npmjs.com/package/react") == "React UI library."
+    assert lp_run_npm_preview("https://www.npmjs.com/package/@types/node/v/20.0.0?activeTab=code") == "TypeScript definitions for node."
+    assert lp_run_npm_preview("https://www.npmjs.com/package/@types/node") == "TypeScript definitions for node."
+
+    assert lp_classify_url("https://www.npmjs.com/package/react/").1 == LpProvider.Npm { pkg: "react" }
+    assert lp_classify_url("https://www.npmjs.com/package/@types").1 == LpProvider.GenericOg
+    assert lp_classify_url("https://www.npmjs.com/package/@types/").1 == LpProvider.GenericOg
+    assert lp_classify_url("https://www.npmjs.com/package/@/node").1 == LpProvider.GenericOg
+    assert lp_classify_url("https://www.npmjs.com/package/@types/..").1 == LpProvider.GenericOg
+    assert lp_classify_url("https://www.npmjs.com/package/@types/.").1 == LpProvider.GenericOg
+
+    let (_, cr_prov) = lp_classify_url("https://crates.io/crates/serde/1.0.0")
+    let (cr_first, _, _) = lp_provider_primary_url(cr_prov, "https://crates.io/crates/serde/1.0.0")
+    assert cr_first == "https://crates.io/api/v1/crates/serde"
+}
+
+test "GitHub and Hacker News cards use singular labels for a count of one" {
+    let i0 = lp_parse_github_json("{\"title\":\"Crash\",\"state\":\"open\",\"comments\":0,\"user\":{\"login\":\"dana\"}}", "a", "b", LP_CARD_GH_ISSUE, "11") ?? { assert false; LpMeta {} }
+    let i1 = lp_parse_github_json("{\"title\":\"Crash\",\"state\":\"open\",\"comments\":1,\"user\":{\"login\":\"dana\"}}", "a", "b", LP_CARD_GH_ISSUE, "12") ?? { assert false; LpMeta {} }
+    let i2 = lp_parse_github_json("{\"title\":\"Crash\",\"state\":\"open\",\"comments\":2,\"user\":{\"login\":\"dana\"}}", "a", "b", LP_CARD_GH_ISSUE, "13") ?? { assert false; LpMeta {} }
+    assert i0.stat_a == "0 comments"
+    assert i1.stat_a == "1 comment"
+    assert i2.stat_a == "2 comments"
+
+    let p0 = lp_parse_github_json("{\"title\":\"Fix\",\"state\":\"open\",\"additions\":0,\"deletions\":0,\"changed_files\":0,\"user\":{\"login\":\"dana\"}}", "a", "b", LP_CARD_GH_PR, "14") ?? { assert false; LpMeta {} }
+    let p1 = lp_parse_github_json("{\"title\":\"Fix\",\"state\":\"open\",\"additions\":1,\"deletions\":1,\"changed_files\":1,\"user\":{\"login\":\"dana\"}}", "a", "b", LP_CARD_GH_PR, "15") ?? { assert false; LpMeta {} }
+    let p2 = lp_parse_github_json("{\"title\":\"Fix\",\"state\":\"open\",\"additions\":1,\"deletions\":1,\"changed_files\":2,\"user\":{\"login\":\"dana\"}}", "a", "b", LP_CARD_GH_PR, "16") ?? { assert false; LpMeta {} }
+    assert p0.stat_c == "0 files"
+    assert p1.stat_c == "1 file"
+    assert p2.stat_c == "2 files"
+
+    let h0 = lp_parse_hn_json("{\"title\":\"Post\",\"by\":\"pg\",\"score\":5,\"descendants\":0}") ?? { assert false; LpMeta {} }
+    let h1 = lp_parse_hn_json("{\"title\":\"Post\",\"by\":\"pg\",\"score\":5,\"descendants\":1}") ?? { assert false; LpMeta {} }
+    let h2 = lp_parse_hn_json("{\"title\":\"Post\",\"by\":\"pg\",\"score\":5,\"descendants\":2}") ?? { assert false; LpMeta {} }
+    assert h0.stat_b == "0 comments"
+    assert h1.stat_b == "1 comment"
+    assert h2.stat_b == "2 comments"
+}
+
+priv fn lp_head_picture(head: str) -> str {
+    (lp_parse_og_html("<html><head><title>Shop</title>$head</head></html>", "theme-dawn-demo.myshopify.com") ?? LpMeta {}).thumb_url
+}
+
+test "OG image keeps HTTPS secure_url or fallback when an HTTP og:image comes first" {
+    let http_tag = "<meta property=\"og:image\" content=\"http://theme-dawn-demo.myshopify.com/cdn/shop/files/Dawn_logo.png?width=1200\">"
+    let https_tag = "<meta property=\"og:image:secure_url\" content=\"https://theme-dawn-demo.myshopify.com/cdn/shop/files/Dawn_logo.png?width=1200\">"
+    let want = "https://theme-dawn-demo.myshopify.com/cdn/shop/files/Dawn_logo.png?width=1200"
+    assert lp_head_picture("$http_tag$https_tag") == want
+    assert lp_head_picture("$https_tag$http_tag") == want
+    assert lp_head_picture(https_tag) == want
+    assert lp_head_picture(http_tag) == ""
+
+    // An HTTP og:image must not mask a usable HTTPS twitter:image or a later HTTPS og:image.
+    let tw_https = "<meta name=\"twitter:image\" content=\"https://cdn.example.com/tw.png\">"
+    assert lp_head_picture("$http_tag$tw_https") == "https://cdn.example.com/tw.png"
+    let og_https = "<meta property=\"og:image\" content=\"https://cdn.example.com/og.png\">"
+    assert lp_head_picture("$http_tag$og_https") == "https://cdn.example.com/og.png"
+}
+
+priv fn lp_charset_title(content_type: str, meta: str, title: Vec<u8>) -> str {
+    let url = "https://example.com/"
+    let (dom, provider) = lp_classify_url(url)
+    let job = LpJob {
+        id: 1, url: url.clone(), cache_dir: "/tmp/example", key_hex: link_cache_key_hex(url),
+        dom, provider, phase: LpPhase.FetchPrimary, req_id: 1, current_url: url.clone(),
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_str("<html><head>$meta<title>")
+    for b in title { body.push_byte(b) }
+    body.push_str("</title></head></html>")
+    let ev = lp_test_resp(200, "", "content-type=$content_type\n", HTTP_RFLAG_METRICS_PRESENT)
+    ev.body = body
+    let lp = LinkPreviewNetState {}
+    let _ = lp_net_decide(mut job, mut lp, ev, 0, 100)
+    job.meta.title.clone()
+}
+
+test "non-UTF-8 HTML pages decode using BOM, Content-Type charset, or meta prescan" {
+    // Shift_JIS via <meta charset> (kakaku.com title) and half-width katakana.
+    assert lp_charset_title("text/html", "<meta charset=\"shift_jis\">", [0x89, 0xbf, 0x8a, 0x69, 0x2e, 0x63, 0x6f, 0x6d]) == "\u{4fa1}\u{683c}.com"
+    assert lp_charset_title("text/html; charset=Shift_JIS", "", [0xb1, 0xb2]) == "\u{ff71}\u{ff72}"
+    // EUC-JP via <meta http-equiv="Content-Type">.
+    assert lp_charset_title("text/html", "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=euc-jp\">", [0xb2, 0xc1, 0xb3, 0xca]) == "\u{4fa1}\u{683c}"
+    // ISO-8859-15 via header (including Euro sign at 0xa4).
+    assert lp_charset_title("text/html; charset=iso-8859-15", "", [0x65, 0x73, 0x70, 0x61, 0xf1, 0x6f, 0x6c, 0x20, 0xa4]) == "espa\u{00f1}ol \u{20ac}"
+    // Windows-1252 / ISO-8859-1 (WHATWG alias).
+    assert lp_charset_title("text/html; charset=\"iso-8859-1\"", "", [0x49, 0x74, 0x92, 0x73, 0x20, 0xe9]) == "It\u{2019}s \u{00e9}"
+    // Windows-1251 and KOI8-R / KOI8-U (including 0xd6 = U+0436 in KOI8-R).
+    assert lp_charset_title("text/html; charset=windows-1251", "", [0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]) == "\u{041f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}"
+    assert lp_charset_title("text/html", "<meta charset='koi8-r'>", [0xf0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4, 0x20, 0xd6]) == "\u{041f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442} \u{0436}"
+    assert lp_charset_title("text/html; charset=koi8-u", "", [0xa4, 0xa6, 0xa7, 0xad]) == "\u{0454}\u{0456}\u{0457}\u{0491}"
+    // Header wins over <meta>; <meta charset="utf-16"> maps to UTF-8; UTF-8 control.
+    assert lp_charset_title("text/html; charset=utf-8", "<meta charset=\"iso-8859-15\">", [0x65, 0x73, 0x70, 0x61, 0xc3, 0xb1, 0x6f, 0x6c]) == "espa\u{00f1}ol"
+    assert lp_charset_title("text/html", "<meta charset=\"utf-16\">", [0x65, 0x73, 0x70, 0x61, 0xc3, 0xb1, 0x6f, 0x6c]) == "espa\u{00f1}ol"
+    // UTF-16LE BOM overrides header charset.
+    let u16_buf = std.bytes.Bytes.new()
+    u16_buf.push_byte(0xff)
+    u16_buf.push_byte(0xfe)
+    let u16_src = std.bytes.of_str("<title>Hi</title>")
+    for b in u16_src.view_of() {
+        u16_buf.push_byte(b)
+        u16_buf.push_byte(0)
+    }
+    assert lp_decode_html_bytes(u16_buf.view_of(), "text/html; charset=iso-8859-1") == "<title>Hi</title>"
+    // OG fallback path also honors declared charset.
+    let fb_job = lp_test_job(9, 9, "https://www.npmjs.com/package/demo")
+    let lp = LinkPreviewNetState {}
+    assert lp_net_decide(mut fb_job, mut lp, lp_test_resp(500, "", "", HTTP_RFLAG_METRICS_PRESENT), 0, 100) is LpAction.Send { .. }
+    let fb_body = std.bytes.Bytes.new()
+    fb_body.push_str("<head><title>")
+    for b in [0x65u8, 0x73, 0x70, 0x61, 0xf1, 0x6f, 0x6c] { fb_body.push_byte(b) }
+    fb_body.push_str("</title></head>")
+    let fb_ev = lp_test_resp(200, "", "content-type=text/html; charset=iso-8859-15\n", HTTP_RFLAG_METRICS_PRESENT)
+    fb_ev.body = fb_body
+    assert lp_net_decide(mut fb_job, mut lp, fb_ev, 0, 100) is LpAction.StartMedia
+    assert fb_job.meta.title == "espa\u{00f1}ol"
+}
+
+test "GBK, GB18030, Big5, EUC-KR, ISO-8859-2, Windows-1250, and Windows-1254 HTML titles decode" {
+    // GBK, GB2312, and GB18030 (2-byte, 0x80 Euro, 4-byte BMP/PUA/non-BMP, and invalid 4-byte recovery).
+    assert lp_charset_title("text/html; charset=gbk", "", [0xd6, 0xd0, 0xb9, 0xd8, 0xb4, 0xe5, 0xd4, 0xda, 0xcf, 0xdf]) == "\u{4e2d}\u{5173}\u{6751}\u{5728}\u{7ebf}"
+    assert lp_charset_title("text/html", "<meta charset=\"gb2312\">", [0xd6, 0xd0, 0xce, 0xc4]) == "\u{4e2d}\u{6587}"
+    assert lp_charset_title("text/html; charset=gb18030", "", [0x80, 0xd6, 0xd0, 0x94, 0x39, 0xda, 0x33]) == "\u{20ac}\u{4e2d}\u{1f4a9}"
+    let gb_pua: Vec<u8> = [0x81, 0x35, 0xf4, 0x37]
+    assert lp_decode_html_bytes(gb_pua.view_of(), "text/html; charset=gb18030") == "\u{e7c7}"
+    let gb_bad: Vec<u8> = [0x81, 0x30, 0x41]
+    assert lp_decode_html_bytes(gb_bad.view_of(), "text/html; charset=gb18030") == "\u{fffd}0A"
+    // EUC-KR (including ks_c_5601-1987 alias and Unified Hangul Code).
+    assert lp_charset_title("text/html; charset=euc-kr", "", [0xc7, 0xd1, 0xb1, 0xdb]) == "\u{d55c}\u{ae00}"
+    assert lp_charset_title("text/html", "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=ks_c_5601-1987\">", [0x81, 0x41, 0xc7, 0xd1]) == "\u{ac02}\u{d55c}"
+    // Big5 (standard, HKSCS Plane 2, and HKSCS two-code-point sequence).
+    assert lp_charset_title("text/html; charset=big5", "", [0xa4, 0xa4, 0xa4, 0xe5]) == "\u{4e2d}\u{6587}"
+    assert lp_charset_title("text/html; charset=big5-hkscs", "", [0x8a, 0x40, 0x88, 0x62]) == "\u{27d84}\u{00ca}\u{0304}"
+    // Central European and Turkish single-byte encodings.
+    assert lp_charset_title("text/html; charset=iso-8859-2", "", [0xa3, 0xf3, 0x64, 0xbc]) == "\u{0141}\u{00f3}d\u{017a}"
+    assert lp_charset_title("text/html; charset=windows-1250", "", [0xa3, 0xf3, 0x64, 0x9f]) == "\u{0141}\u{00f3}d\u{017a}"
+    assert lp_charset_title("text/html; charset=windows-1254", "", [0xdd, 0x73, 0x74, 0x61, 0x6e, 0x62, 0x75, 0x6c]) == "\u{0130}stanbul"
+    assert lp_charset_title("text/html; charset=iso-8859-9", "", [0xd0, 0xde, 0xf0, 0xfd, 0xfe]) == "\u{011e}\u{015e}\u{011f}\u{0131}\u{015f}"
+    let tr_c1: Vec<u8> = [0x8e, 0x9e]
+    assert lp_decode_html_bytes(tr_c1.view_of(), "text/html; charset=windows-1254") == "\u{008e}\u{009e}"
+}
+
+test "Greek, Hebrew, Arabic, Thai, and Baltic single-byte HTML titles decode" {
+    // Greek: windows-1253 and iso-8859-7 (plus WHATWG aliases and differing 0xa2 slot).
+    assert lp_charset_title("text/html; charset=windows-1253", "", [0xc5, 0xeb, 0xeb, 0xdc, 0xe4, 0xe1, 0x20, 0x80]) == "\u{0395}\u{03bb}\u{03bb}\u{03ac}\u{03b4}\u{03b1} \u{20ac}"
+    assert lp_charset_title("text/html", "<meta charset=\"cp1253\">", [0xa2]) == "\u{0386}"
+    assert lp_charset_title("text/html; charset=x-cp1253", "", [0xa2]) == "\u{0386}"
+    assert lp_charset_title("text/html; charset=iso-8859-7", "", [0xc5, 0xeb, 0xeb, 0xdc, 0xe4, 0xe1, 0x20, 0xa4, 0xa5, 0xaa]) == "\u{0395}\u{03bb}\u{03bb}\u{03ac}\u{03b4}\u{03b1} \u{20ac}\u{20af}\u{037a}"
+    assert lp_charset_title("text/html", "<meta charset=\"elot_928\">", [0xa2]) == "\u{2019}"
+    assert lp_charset_title("text/html; charset=greek", "", [0xa4]) == "\u{20ac}"
+    assert lp_charset_title("text/html; charset=sun_eu_greek", "", [0xa5]) == "\u{20af}"
+    let el_bad: Vec<u8> = [0x81, 0xaa, 0xd2, 0xff]
+    assert lp_decode_html_bytes(el_bad.view_of(), "text/html; charset=windows-1253") == "\u{0081}\u{fffd}\u{fffd}\u{fffd}"
+    let iso7_bad: Vec<u8> = [0x80, 0xae, 0xd2, 0xff]
+    assert lp_decode_html_bytes(iso7_bad.view_of(), "text/html; charset=iso-8859-7") == "\u{0080}\u{fffd}\u{fffd}\u{fffd}"
+
+    // Hebrew: windows-1255 (including WHATWG 0xca -> U+05BA and unmapped slots).
+    assert lp_charset_title("text/html; charset=windows-1255", "", [0xf9, 0xec, 0xe5, 0xed, 0x20, 0xa4]) == "\u{05e9}\u{05dc}\u{05d5}\u{05dd} \u{20aa}"
+    assert lp_charset_title("text/html", "<meta charset=\"cp1255\">", [0xf9, 0xec, 0xe5, 0xed, 0x20, 0xa4]) == "\u{05e9}\u{05dc}\u{05d5}\u{05dd} \u{20aa}"
+    let he_edge: Vec<u8> = [0xca, 0xd9, 0xfb, 0xff]
+    assert lp_decode_html_bytes(he_edge.view_of(), "text/html; charset=windows-1255") == "\u{05ba}\u{fffd}\u{fffd}\u{fffd}"
+
+    // Arabic: windows-1256 (all 128 high bytes mapped, including Persian extensions).
+    assert lp_charset_title("text/html; charset=windows-1256", "", [0xe3, 0xd1, 0xcd, 0xc8, 0xc7, 0x20, 0x81, 0x98]) == "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{067e}\u{06a9}"
+    assert lp_charset_title("text/html", "<meta charset=\"x-cp1256\">", [0xe3, 0xd1, 0xcd, 0xc8, 0xc7, 0x20, 0x81, 0x98]) == "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{067e}\u{06a9}"
+
+    // Thai: windows-874 and WHATWG aliases (tis-620, iso-8859-11, dos-874).
+    assert lp_charset_title("text/html; charset=windows-874", "", [0xca, 0xc7, 0xd1, 0xca, 0xb4, 0xd5, 0x20, 0xdf, 0x80]) == "\u{0e2a}\u{0e27}\u{0e31}\u{0e2a}\u{0e14}\u{0e35} \u{0e3f}\u{20ac}"
+    assert lp_charset_title("text/html; charset=tis-620", "", [0xca, 0xc7, 0xd1, 0xca, 0xb4, 0xd5, 0x20, 0xdf, 0x80]) == "\u{0e2a}\u{0e27}\u{0e31}\u{0e2a}\u{0e14}\u{0e35} \u{0e3f}\u{20ac}"
+    assert lp_charset_title("text/html", "<meta charset=\"iso-8859-11\">", [0xca, 0xc7, 0xd1, 0xca, 0xb4, 0xd5, 0x20, 0xdf, 0x80]) == "\u{0e2a}\u{0e27}\u{0e31}\u{0e2a}\u{0e14}\u{0e35} \u{0e3f}\u{20ac}"
+    assert lp_charset_title("text/html; charset=dos-874", "", [0xca, 0xc7, 0xd1, 0xca, 0xb4, 0xd5, 0x20, 0xdf, 0x80]) == "\u{0e2a}\u{0e27}\u{0e31}\u{0e2a}\u{0e14}\u{0e35} \u{0e3f}\u{20ac}"
+    let th_bad: Vec<u8> = [0x81, 0xdb, 0xfc, 0xff]
+    assert lp_decode_html_bytes(th_bad.view_of(), "text/html; charset=windows-874") == "\u{0081}\u{fffd}\u{fffd}\u{fffd}"
+
+    // Baltic: windows-1257 and aliases.
+    assert lp_charset_title("text/html; charset=windows-1257", "", [0x4b, 0x6c, 0x61, 0x69, 0x70, 0xeb, 0x64, 0x61, 0x20, 0x52, 0xee, 0x67, 0x61, 0x20, 0xde]) == "Klaip\u{0117}da R\u{012b}ga \u{017d}"
+    assert lp_charset_title("text/html", "<meta charset=\"cp1257\">", [0x4b, 0x6c, 0x61, 0x69, 0x70, 0xeb, 0x64, 0x61, 0x20, 0x52, 0xee, 0x67, 0x61, 0x20, 0xde]) == "Klaip\u{0117}da R\u{012b}ga \u{017d}"
+    let lt_bad: Vec<u8> = [0x80, 0xa1, 0xa5]
+    assert lp_decode_html_bytes(lt_bad.view_of(), "text/html; charset=windows-1257") == "\u{20ac}\u{fffd}\u{fffd}"
+}
+
+test "numeric character references 0x80..0x9f map through HTML5 Windows-1252 table" {
+    let t = (lp_parse_og_html("<html><head><title>It&#146;s here &#150; &#147;now&#148;&#133; &#128;5 &#x97; &#153;</title></head></html>", "example.com") ?? LpMeta {}).title
+    assert t == "It\u{2019}s here \u{2013} \u{201c}now\u{201d}\u{2026} \u{20ac}5 \u{2014} \u{2122}"
+    let ctrl = (lp_parse_og_html("<html><head><title>It&#8217;s here &#8211; &#8220;now&#8221;&#8230;</title></head></html>", "example.com") ?? LpMeta {}).title
+    assert ctrl == "It\u{2019}s here \u{2013} \u{201c}now\u{201d}\u{2026}"
+}
+
+test "meta tags without whitespace between attributes are parsed without matching inside quotes" {
+    let m = lp_parse_og_html("<html><head><meta property=\"og:title\"content=\"Release notes\"><meta property=\"og:image\"content=\"https://example.com/a.png\"></head></html>", "example.com") ?? LpMeta {}
+    assert m.title == "Release notes"
+    assert m.thumb_url == "https://example.com/a.png"
+
+    let sq = lp_parse_og_html("<html><head><meta data-x=\"content='fake'\"property='og:title'content='Real'></head></html>", "example.com") ?? LpMeta {}
+    assert sq.title == "Real"
+
+    let ctrl = lp_parse_og_html("<html><head><meta property=\"og:title\" content=\"Release notes\"><meta property=\"og:image\" content=\"https://example.com/a.png\"></head></html>", "example.com") ?? LpMeta {}
+    assert ctrl.title == "Release notes"
+    assert ctrl.thumb_url == "https://example.com/a.png"
+}
+
+priv fn lp_stored_issue(json_title: str, json_body: str) -> LinkPreview {
+    let url = "https://github.com/a/b/issues/12"
+    let meta = lp_parse_github_json("{\"title\":\"$json_title\",\"body\":\"$json_body\",\"state\":\"open\",\"comments\":2,\"user\":{\"login\":\"dana\"}}", "a", "b", LP_CARD_GH_ISSUE, "12") ?? LpMeta {}
+    match link_parse_wire_record(lp_format_wire_ok(url, meta), 100) {
+        .Some((_, p)) => p
+        .None => LinkPreview {}
+    }
+}
+
+test "wire and LP1 round-trips preserve backslashes in titles, bodies, and Markdown links" {
+    let p = lp_stored_issue("Search for C:\\\\Users\\\\dana finds nothing", "See C:\\\\new\\\\test\\\\")
+    assert p.title == "Search for C:\\Users\\dana finds nothing"
+    assert p.body == "See C:\\new\\test\\"
+
+    let rx = lp_stored_issue("Regex \\\\d+ is ignored", "")
+    assert link_format_markdown("https://github.com/a/b/issues/12", rx).contains("\\d+ is ignored")
+
+    let ctrl = lp_stored_issue("Search for C:/Users/dana finds nothing", "")
+    assert ctrl.title == "Search for C:/Users/dana finds nothing"
+
+    // Tabs and newlines in titles still stay sanitized to spaces.
+    let ws = lp_stored_issue("A\\tB\\nC", "")
+    assert ws.title == "A B C"
+
+    // Full ClipboardHistory TSV/LP1 persistence round-trip preserves backslashes.
+    let h = ClipboardHistory.new()
+    h.recording = true
+    let url = "https://github.com/a/b/issues/12"
+    assert ClipboardHistory.record(mut h, url, 100)
+    assert ClipboardHistory.set_link_preview(mut h, url, p)
+    let h2 = ClipboardHistory.decode_tsv(ClipboardHistory.encode_tsv(h))
+    assert h2.items.len() == 1
+    assert h2.items[0].link_meta().title == "Search for C:\\Users\\dana finds nothing"
+    assert h2.items[0].link_meta().body == "See C:\\new\\test\\"
+}
+
+test "copied link tier-0 titles percent-decode path slugs cleanly" {
+    assert clip_make_entry(ClipId { raw: 1 }, "https://fr.wikipedia.org/wiki/Caf%C3%A9_au_lait", 100).link_meta().title == "Caf\u{00e9} au lait"
+    assert clip_make_entry(ClipId { raw: 2 }, "https://example.com/files/Annual%20Report.pdf", 100).link_meta().title == "Annual Report.pdf"
+    assert clip_make_entry(ClipId { raw: 3 }, "https://en.wikipedia.org/wiki/C%2B%2B", 100).link_meta().title == "C++"
+    assert clip_make_entry(ClipId { raw: 4 }, "https://ja.wikipedia.org/wiki/%E6%9D%B1%E4%BA%AC", 100).link_meta().title == "\u{6771}\u{4eac}"
+    assert clip_make_entry(ClipId { raw: 5 }, "https://example.com/a%0Ab%20%20c", 100).link_meta().title == "a b c"
+    assert clip_make_entry(ClipId { raw: 6 }, "https://example.com/bad%ZZ", 100).link_meta().title == "bad%ZZ"
+    assert clip_make_entry(ClipId { raw: 7 }, "https://fr.wikipedia.org/wiki/Tour_Eiffel", 100).link_meta().title == "Tour Eiffel"
+}
+
+test "X non-profile routes do not get an @handle account name" {
+    for url in [
+        "https://x.com/i/spaces/1eaKbrPAqbwKX",
+        "https://x.com/i/lists/1234567890",
+        "https://x.com/search?q=blood",
+        "https://x.com/home",
+        "https://x.com/explore",
+        "https://x.com/settings/account",
+        "https://x.com/intent/post?text=hi",
+        "https://twitter.com/I/spaces/1eaKbrPAqbwKX",
+    ] {
+        let m = clip_make_entry(ClipId { raw: 1 }, url, 100).link_meta()
+        assert m.handle == ""
+        assert !m.title.starts_with("@")
+    }
+    assert clip_make_entry(ClipId { raw: 2 }, "https://x.com/i/spaces/1eaKbrPAqbwKX", 100).link_meta().title == "X Space"
+    assert clip_make_entry(ClipId { raw: 3 }, "https://x.com/i/lists/1234567890", 100).link_meta().title == "X List"
+    assert clip_make_entry(ClipId { raw: 4 }, "https://x.com/search?q=blood", 100).link_meta().title == "X Search"
+    assert clip_make_entry(ClipId { raw: 5 }, "https://x.com/nasa", 100).link_meta().handle == "@nasa"
+}
+
+priv fn lp_test_fx_verified(ver_json: str) -> bool {
+    let raw = "{\"tweet\":{\"text\":\"hello\",\"author\":{\"name\":\"Alex\",\"screen_name\":\"alex\",\"verification\":$ver_json}}}"
+    let m = lp_parse_x_fxtwitter_json(raw) ?? { assert false; LpMeta {} }
+    m.verified
+}
+
+priv fn lp_test_gh_commit(msg: str) -> LpMeta {
+    let raw = "{\"commit\":{\"message\":\"$msg\"},\"stats\":{\"additions\":4,\"deletions\":2},\"author\":{\"login\":\"octo\"}}"
+    lp_parse_github_json(raw, "org", "repo", LP_CARD_GH_COMMIT, "0123456789abcdef") ?? { assert false; LpMeta {} }
+}
+
+test "fxtwitter verification reads the object's verified boolean instead of treating any object as true" {
+    assert lp_test_fx_verified("{\"verified\":true,\"verified_at\":\"2024-01-01\",\"type\":\"blue\"}")
+    assert !lp_test_fx_verified("{\"verified\":false,\"verified_at\":null,\"type\":null}")
+    assert !lp_test_fx_verified("{\"verified\":null}")
+    assert !lp_test_fx_verified("{}")
+    assert !lp_test_fx_verified("null")
+    assert lp_test_fx_verified("true")
+    assert !lp_test_fx_verified("false")
+    assert !lp_test_fx_verified("\"blue\"")
+    let omitted = lp_parse_x_fxtwitter_json("{\"tweet\":{\"text\":\"hello\",\"author\":{\"name\":\"Alex\",\"screen_name\":\"alex\"}}}") ?? { assert false; LpMeta {} }
+    assert !omitted.verified
+}
+
+test "GitHub commit cards keep only the subject line as title and place the rest in body" {
+    let single = lp_test_gh_commit("Keep trailing slash")
+    assert single.title == "Keep trailing slash" && single.body == ""
+
+    let multi = lp_test_gh_commit("Keep trailing slash\\n\\nPreserve query parameters on redirect.\\n\\nSigned-off-by: Pat")
+    assert multi.title == "Keep trailing slash"
+    assert multi.body == "Preserve query parameters on redirect. Signed-off-by: Pat"
+    let md = link_format_markdown("https://github.com/org/repo/commit/0123456789abcdef", LinkPreview { title: multi.title.clone() })
+    assert md == "[Keep trailing slash](https://github.com/org/repo/commit/0123456789abcdef)"
+
+    let crlf = lp_test_gh_commit("\\n  Tighten parser  \\r\\n\\r\\nSecond line\\r\\nThird line")
+    assert crlf.title == "Tighten parser"
+    assert crlf.body == "Second line Third line"
+}
+
+test "GitHub reserved top-level routes are not classified as repositories (#1894)" {
+    let reserved = [
+        "https://github.com/topics/switchblade-plugin",
+        "https://github.com/orgs/example/repositories",
+        "https://github.com/organizations/new",
+        "https://github.com/settings/tokens",
+        "https://github.com/marketplace/actions",
+        "https://github.com/sponsors/octocat",
+        "https://github.com/features/copilot",
+        "https://github.com/trending/rust",
+        "https://github.com/users/octocat/projects/1",
+        "https://github.com/Topics/cli",
+    ]
+    for url in reserved {
+        let m = link_parse_tier0(url)
+        assert m.card is LinkCardKind.Article
+        assert m.subtitle == "github.com"
+        assert link_row_tag(m) == ""
+        let (_, provider) = lp_classify_url(url)
+        assert provider is LpProvider.GenericOg
+    }
+
+    // Real repositories, PRs, issues, and commits keep their GitHub classifications.
+    let repo = link_parse_tier0("https://github.com/anomalyco/switchblade")
+    assert repo.card is LinkCardKind.GitHubRepo && repo.subtitle == "github.com · Repository"
+    assert lp_classify_url("https://github.com/anomalyco/switchblade").1 is LpProvider.GitHub
+    assert link_parse_tier0("https://github.com/anomalyco/switchblade/pull/42").card is LinkCardKind.GitHubPr
+    assert link_parse_tier0("https://github.com/anomalyco/switchblade/issues/7").card is LinkCardKind.GitHubIssue
+    assert link_parse_tier0("https://github.com/anomalyco/switchblade/commit/abcdef0").card is LinkCardKind.GitHubCommit
+}
+
+test "GitHub blob and tree titles percent-decode safely while keeping punctuation (#1895)" {
+    let file = link_parse_tier0("https://github.com/acme/app/blob/main/docs/User%20Guide.md")
+    assert file.title == "User Guide.md · acme/app"
+
+    let folder = link_parse_tier0("https://github.com/acme/app/tree/main/Caf%C3%A9")
+    assert folder.title == "Café · acme/app"
+
+    let punct = link_parse_tier0("https://github.com/acme/app/blob/main/my_file-v2+rc1.txt")
+    assert punct.title == "my_file-v2+rc1.txt · acme/app"
+
+    // Invalid UTF-8 and control characters (ASCII and C1) fall back to the raw segment.
+    let bad_utf8 = link_parse_tier0("https://github.com/acme/app/blob/main/bad%FFname.md")
+    assert bad_utf8.title == "bad%FFname.md · acme/app"
+    let ctrl_lf = link_parse_tier0("https://github.com/acme/app/blob/main/a%0Ab.md")
+    assert ctrl_lf.title == "a%0Ab.md · acme/app"
+    let ctrl_del = link_parse_tier0("https://github.com/acme/app/blob/main/a%7Fb.md")
+    assert ctrl_del.title == "a%7Fb.md · acme/app"
+    let ctrl_c1 = link_parse_tier0("https://github.com/acme/app/blob/main/a%C2%9Bb.md")
+    assert ctrl_c1.title == "a%C2%9Bb.md · acme/app"
+    let blank = link_parse_tier0("https://github.com/acme/app/blob/main/%20%20")
+    assert blank.title == "%20%20 · acme/app"
+}

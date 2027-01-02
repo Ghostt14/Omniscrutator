@@ -1,0 +1,356 @@
+/// Tests for the same-user control-socket `clipboard.ingest` op (#2193).
+namespace switchblade
+
+priv fn ci_live_state(home: str) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.home = home.clone()
+    st.overrides.clip_enabled = true
+    ClipboardHistory.set_recording(mut st.clipboard, true)
+    st
+}
+
+priv fn ci_data(resp: str) -> std.json.Value {
+    json_get(json_parse(resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+}
+
+priv fn ci_assert_skip(resp: str, expected_reason: str, canary: str) {
+    assert ctl_response_is_ok(resp)
+    if canary.len() > 0 { assert !resp.contains(canary) }
+    let d = ci_data(resp)
+    assert !json_bool(d, "recorded", true)
+    assert json_str(d, "reason") == expected_reason
+}
+
+priv fn ci_assert_err(resp: str, canary: str) {
+    assert !ctl_response_is_ok(resp)
+    if canary.len() > 0 { assert !resp.contains(canary) }
+}
+
+priv fn ci_repeat_byte(ch: u8, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { b.push_byte(ch) }
+    bytes_into_str(b)
+}
+
+test "clipboard.ingest parses op, records, persists 0600, dedups, and never echoes text" {
+    assert control_parse_op("clipboard.ingest") == ControlOp.ClipboardIngest
+    assert control_parse_op("clipboard_ingest") == ControlOp.Unknown
+
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_clip_ingest_ok")?
+            let iso_home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ci_live_state(iso_home)
+
+            let r1 = ctl_dispatch_live(
+                mut st, mut vs, host,
+                "{\"op\":\"clipboard.ingest\",\"text\":\"canary-alpha-1\",\"source_app\":\"Firefox\",\"source_id\":\"firefox.desktop\",\"mime_types\":[\"text/plain;charset=utf-8\",\"UTF8_STRING\"],\"sensitive\":false,\"password_hint\":\"\"}",
+                10,
+            )
+            assert r1 == "{\"ok\":true,\"data\":{\"recorded\":true}}"
+            assert !r1.contains("canary-alpha-1")
+            assert st.clipboard.items.len() == 1
+            assert st.clipboard.items[0].text == "canary-alpha-1"
+            assert st.clipboard.items[0].src_name == "Firefox"
+
+            let r2 = ctl_dispatch_live(
+                mut st, mut vs, host,
+                "{\"op\":\"clipboard.ingest\",\"text\":\"canary-beta-2\",\"source_app\":null,\"source_id\":null,\"mime_types\":null,\"sensitive\":null,\"password_hint\":null}",
+                20,
+            )
+            assert r2 == "{\"ok\":true,\"data\":{\"recorded\":true}}"
+            assert st.clipboard.items.len() == 2
+            assert st.clipboard.items[0].text == "canary-beta-2"
+
+            // Re-ingesting an existing clip promotes it without duplicating.
+            let r3 = ctl_dispatch_live(
+                mut st, mut vs, host,
+                "{\"op\":\"clipboard.ingest\",\"text\":\"canary-alpha-1\",\"source_app\":\"Firefox\",\"source_id\":\"firefox.desktop\"}",
+                30,
+            )
+            assert r3 == "{\"ok\":true,\"data\":{\"recorded\":true}}"
+            assert st.clipboard.items.len() == 2
+            assert st.clipboard.items[0].text == "canary-alpha-1"
+            assert st.clipboard.items[1].text == "canary-beta-2"
+
+            // Persisted atomically with 0600 permissions and reloads cleanly.
+            let clip_path = host_data_path(iso_home, "clipboard.tsv")
+            if !std.os.windows() {
+                assert (std.sys.Fs.lstat(clip_path)?.mode & 0o777) == 0o600
+            }
+            let raw_tsv = std.sys.Fs.read_text(clip_path)?
+            assert raw_tsv.contains("firefox.desktop")
+            let disk = load_clipboard_history(iso_home)
+            assert !disk.read_failed && disk.skipped_rows == 0
+            assert disk.items.len() == 2
+            assert disk.items[0].text == "canary-alpha-1"
+            assert disk.items[0].src_name == "Firefox"
+            assert disk.items[1].text == "canary-beta-2"
+
+            // Logs never contain ingested text.
+            let logs = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"logs.tail\",\"limit\":50}", 40)
+            assert !logs.contains("canary-alpha-1") && !logs.contains("canary-beta-2")
+
+            let _ = try std.sys.Fs.remove_tree(tmp)
+        }
+    }
+}
+
+test "clipboard.ingest rejects malformed payloads and skips empty or oversized text" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = ci_live_state("")
+        let canary = "canary-malformed-77"
+
+        let bad_reqs: Vec<str> = [
+            "{\"op\":\"clipboard.ingest\"",
+            "{\"op\":\"clipboard.ingest\"}",
+            "{\"op\":\"clipboard.ingest\",\"text\":123}",
+            "{\"op\":\"clipboard.ingest\",\"text\":null}",
+            "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"concealed\":true}",
+            "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"sensitive\":\"true\"}",
+            "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"source_app\":42}",
+            "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"source_id\":false}",
+            "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"password_hint\":[]}",
+            "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"mime_types\":\"text/plain\"}",
+            "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"mime_types\":[\"text/plain\",9]}",
+        ]
+        for req in bad_reqs {
+            ci_assert_err(ctl_dispatch_live(mut st, mut vs, host, req, 10), canary)
+        }
+
+        let long_src = ci_repeat_byte('s', CTL_CLIP_SOURCE_MAX_BYTES + 1)
+        ci_assert_err(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"source_app\":\"$long_src\"}", 11), canary)
+        ci_assert_err(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"source_id\":\"$long_src\"}", 12), canary)
+
+        let long_hint = ci_repeat_byte('h', CTL_CLIP_HINT_MAX_BYTES + 1)
+        ci_assert_err(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"password_hint\":\"$long_hint\"}", 13), canary)
+
+        let long_mime = ci_repeat_byte('m', CTL_CLIP_MIME_MAX_BYTES + 1)
+        ci_assert_err(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"mime_types\":[\"$long_mime\"]}", 14), canary)
+
+        let many = std.bytes.Bytes.with_capacity(4096)
+        many.push_str("{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"mime_types\":[")
+        for i: u64 in 0..(CTL_CLIP_MIME_MAX_COUNT + 1) {
+            if i > 0 { many.push_byte(',') }
+            many.push_str("\"text/plain\"")
+        }
+        many.push_str("]}")
+        ci_assert_err(ctl_dispatch_live(mut st, mut vs, host, bytes_into_str(many), 15), canary)
+
+        // Empty and ASCII-whitespace-only clips are skipped.
+        ci_assert_skip(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"\"}", 20), "empty", "")
+        ci_assert_skip(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"  \\t\\r\\n \"}", 21), "empty", "")
+
+        // Oversized clip is skipped; exact CLIP_MAX_BYTES is accepted.
+        let over = ci_repeat_byte('z', CLIP_MAX_BYTES + 1)
+        let r_over = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$over\"}", 22)
+        ci_assert_skip(r_over, "too_large", "zzzz")
+        assert st.clipboard.items.len() == 0
+
+        provide { std.os.Libc, switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_clip_ingest_max")?
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let exact = ci_repeat_byte('a', CLIP_MAX_BYTES)
+            let r_exact = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$exact\"}", 23)
+            assert r_exact == "{\"ok\":true,\"data\":{\"recorded\":true}}"
+            assert st.clipboard.items.len() == 1 && st.clipboard.items[0].text.len() == CLIP_MAX_BYTES
+            let _ = try std.sys.Fs.remove_tree(tmp)
+        }
+    }
+}
+
+test "clipboard.ingest respects demo, onboarding, disabled, and paused gates" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let canary = "canary-gated-33"
+        let req = "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\"}"
+
+        let demo_st = test_launcher(ViewMode.Root, true)
+        demo_st.overrides.clip_enabled = true
+        ClipboardHistory.set_recording(mut demo_st.clipboard, true)
+        ci_assert_skip(ctl_dispatch_live(mut demo_st, mut vs, host, req, 1), "demo", canary)
+        assert demo_st.clipboard.items.len() == 0
+
+        let st = ci_live_state("")
+        st.mode = ViewMode.Onboarding
+        ci_assert_skip(ctl_dispatch_live(mut st, mut vs, host, req, 2), "onboarding", canary)
+
+        st.mode = ViewMode.Root
+        st.overrides.clip_enabled = false
+        ci_assert_skip(ctl_dispatch_live(mut st, mut vs, host, req, 3), "disabled", canary)
+
+        st.overrides.clip_enabled = true
+        ClipboardHistory.set_recording(mut st.clipboard, false)
+        ci_assert_skip(ctl_dispatch_live(mut st, mut vs, host, req, 4), "paused", canary)
+        assert st.clipboard.items.len() == 0
+    }
+}
+
+test "clipboard.ingest skips sensitive flags, concealed MIME markers, secrets, and ignored patterns" {
+    provide { std.sys.Host, AppTest } {
+        // Keep the marker table aligned with the native Linux clipboard classifier.
+        let hdr = std.sys.Fs.read_text("libs/gui2/linux/wl_clip_offer.h")?
+        for i: u64 in 0..CLIP_CONCEALED_MIME_MARKERS.len() {
+            assert hdr.contains(CLIP_CONCEALED_MIME_MARKERS[i])
+        }
+
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = ci_live_state("")
+        let canary = "canary-secret-91"
+
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"sensitive\":true}", 1),
+            "sensitive", canary,
+        )
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"password_hint\":\" SECRET \"}", 2),
+            "sensitive", canary,
+        )
+        for i: u64 in 0..CLIP_CONCEALED_MIME_MARKERS.len() {
+            let m = CLIP_CONCEALED_MIME_MARKERS[i]
+            let req = "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"mime_types\":[\"text/plain\",${jstr(m)}]}"
+            ci_assert_skip(ctl_dispatch_live(mut st, mut vs, host, req, 10 + i), "sensitive", canary)
+        }
+        // Mixed case, application/ prefix, and fail-closed even when password_hint says public.
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"mime_types\":[\"APPLICATION/X-KDE-PASSWORDMANAGERHINT\"],\"password_hint\":\"public\"}", 30),
+            "sensitive", canary,
+        )
+
+        // Built-in ignore_secrets and ignored_patterns apply.
+        let gh = cs_tok("gh", "p_", cs_alnum(36, 77))
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":${jstr(gh)}}", 40),
+            "sensitive", gh,
+        )
+        st.overrides.ignored_patterns = ["Bearer *"]
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"Bearer $canary\"}", 41),
+            "ignored_pattern", canary,
+        )
+        assert st.clipboard.items.len() == 0
+
+        let logs = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"logs.tail\",\"limit\":50}", 42)
+        assert !logs.contains(canary) && !logs.contains(gh)
+
+        // Turning ignore_secrets off allows the token through (matching app_poll_clipboard).
+        provide { std.os.Libc, switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_clip_ingest_sec")?
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.overrides.ignore_secrets = false
+            let r_ok = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":${jstr(gh)}}", 43)
+            assert r_ok == "{\"ok\":true,\"data\":{\"recorded\":true}}"
+            assert st.clipboard.items.len() == 1
+            let _ = try std.sys.Fs.remove_tree(tmp)
+        }
+    }
+}
+
+test "clipboard.ingest skips ignored apps (including .desktop IDs) and self copies" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = ci_live_state("")
+        let _ = OverrideStore.ignore_clip_source(mut st.overrides, "org.keepassxc.keepassxc")
+        let _ = OverrideStore.ignore_clip_source(mut st.overrides, "com.bitwarden.desktop")
+        let _ = OverrideStore.ignore_clip_source(mut st.overrides, "Vault App")
+        let canary = "canary-app-55"
+
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"source_id\":\"org.keepassxc.KeePassXC.desktop\"}", 1),
+            "ignored_app", canary,
+        )
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"source_id\":\"com.bitwarden.desktop\"}", 2),
+            "ignored_app", canary,
+        )
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"source_app\":\"vault app\"}", 3),
+            "ignored_app", canary,
+        )
+
+        // Self copies from Switchblade are skipped.
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"source_id\":\"switchblade.desktop\"}", 4),
+            "self", canary,
+        )
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"source_id\":\"anomaly.switchblade\"}", 5),
+            "self", canary,
+        )
+        ci_assert_skip(
+            ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\",\"source_app\":\"Switchblade\"}", 6),
+            "self", canary,
+        )
+        assert st.clipboard.items.len() == 0
+    }
+}
+
+test "clipboard.ingest fails closed on unreadable, partial, or locked store and refuses offline" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_clip_ingest_closed")?
+            let iso_home = resolve_store_home("/Users/demo", tmp)
+            let sentinel = "CORRUPT_SENTINEL_KEEP\n"
+            assert save_clipboard_tsv_raw(iso_home, sentinel)
+            let clip_path = host_data_path(iso_home, "clipboard.tsv")
+
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let canary = "canary-closed-12"
+            let req = "{\"op\":\"clipboard.ingest\",\"text\":\"$canary\"}"
+
+            let st = ci_live_state(iso_home)
+            st.clipboard.read_failed = true
+            ci_assert_skip(ctl_dispatch_live(mut st, mut vs, host, req, 1), "store_unavailable", canary)
+
+            st.clipboard.read_failed = false
+            st.clipboard.skipped_rows = 1
+            ci_assert_skip(ctl_dispatch_live(mut st, mut vs, host, req, 2), "store_unavailable", canary)
+
+            st.clipboard.skipped_rows = 0
+            st.overrides.clip_encrypt = true
+            st.rt.clip_enc_key = []
+            ci_assert_skip(ctl_dispatch_live(mut st, mut vs, host, req, 3), "store_unavailable", canary)
+
+            assert st.clipboard.items.len() == 0
+            assert std.sys.Fs.read_text(clip_path)? == sentinel
+
+            // Offline dispatch rejects clipboard.ingest without touching disk.
+            ci_assert_err(ctl_dispatch_offline(iso_home, req), canary)
+            assert std.sys.Fs.read_text(clip_path)? == sentinel
+
+            let _ = try std.sys.Fs.remove_tree(tmp)
+        }
+    }
+}
+
+test "clipboard.ingest is not exposed via MCP or switchblade:// deep links" {
+    let tools_json = mcp_tools_list_json()
+    assert !tools_json.contains("clipboard.ingest")
+    assert !tools_json.contains("clipboard_ingest")
+    let args = json_parse("{\"text\":\"canary-mcp\"}") ?? std.json.Value.Null
+    assert mcp_build_ctl_request("switchblade_clipboard_ingest", args) is .None
+    assert mcp_build_ctl_request("clipboard.ingest", args) is .None
+    assert mcp_build_ctl_request("clipboard_ingest", args) is .None
+
+    let opts = DeepLinkParseOptions { allow_dev_scheme: true }
+    assert deep_link_parse("switchblade://clipboard/ingest?text=hi", opts) is .Err
+    assert deep_link_parse("switchblade://clipboard.ingest?text=hi", opts) is .Err
+    assert deep_link_parse("switchblade://command/clipboard.ingest", opts) is .Err
+    assert deep_link_parse("switchblade://command/clipboard_ingest", opts) is .Err
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = ci_live_state("")
+        app_handle_os_url_request(mut st, mut vs, host, "{\"op\":\"clipboard.ingest\",\"text\":\"canary-os-url\"}", 1, false)
+        assert st.clipboard.items.len() == 0
+    }
+}

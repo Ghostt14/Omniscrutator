@@ -1,0 +1,350 @@
+/// Unit tests for `ctl import` CLI parsing, offline locked imports, dry-run previews,
+/// live/demo dispatch, file-safety guards, and MCP `switchblade_import`.
+namespace switchblade
+
+test "ctl_parse_import_cli handles flags in any order and rejects invalid inputs" {
+    let posix = std.path.PathFlavor.Posix
+    let r1 = ctl_parse_import_cli(["import", "/tmp/a.yml", "--dry-run", "--format", "espanso"], posix, "/tmp/work", "/tmp/home")
+    assert r1 is .Ok
+    if r1 is .Ok(raw) {
+        let v = json_parse(raw) ?? std.json.Value.Null
+        assert json_str(v, "op") == "import"
+        assert json_str(v, "path") == "/tmp/a.yml"
+        assert json_str(v, "format") == "espanso"
+        assert json_bool(v, "dry_run", false)
+    }
+
+    let r2 = ctl_parse_import_cli(["import", "--format=csv", "/tmp/b.txt"], posix, "/tmp/work", "/tmp/home")
+    assert r2 is .Ok
+    if r2 is .Ok(raw) {
+        let v = json_parse(raw) ?? std.json.Value.Null
+        assert json_str(v, "path") == "/tmp/b.txt"
+        assert json_str(v, "format") == "csv"
+        assert !json_bool(v, "dry_run", true)
+    }
+
+    let r3 = ctl_parse_import_cli(["import", "snippets.json", "--dry-run"], posix, "/tmp/work", "/tmp/home")
+    assert r3 is .Ok
+    if r3 is .Ok(raw) {
+        let v = json_parse(raw) ?? std.json.Value.Null
+        assert json_str(v, "path") == "/tmp/work/snippets.json"
+    }
+
+    let r4 = ctl_parse_import_cli(["import", "~/export.json"], posix, "/tmp/work", "/tmp/home")
+    assert r4 is .Ok
+    if r4 is .Ok(raw) {
+        let v = json_parse(raw) ?? std.json.Value.Null
+        assert json_str(v, "path") == "/tmp/home/export.json"
+    }
+
+    assert ctl_parse_import_cli(["import"], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "   "], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "/tmp/a", "/tmp/b"], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "/tmp/a", "--format"], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "/tmp/a", "--format="], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "/tmp/a", "--format", "nope"], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "/tmp/a", "--unknown"], posix, "/tmp/work", "/tmp/home") is .Err
+    assert cli_is_subcommand_word("import")
+    assert control_parse_op("import") == ControlOp.Import
+}
+
+test "offline ctl import supports dry-run, mixed JSON, Espanso warnings, dedup, locks, and MCP" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ctl_imp")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            // 1. Espanso dry-run does not create snippets.tsv.
+            let esp_path = "$tmp/base.yml"
+            std.sys.write_text(esp_path, "matches:\n  - trigger: \":sbhi\"\n    replace: \"Hello $|$\"\n  - trigger: \":sbsh\"\n    replace: \"{{out}}\"\n    vars:\n      - name: out\n        type: shell\n")?
+            let dry_req = ctl_req_json("import", CtlImportArgs { path: esp_path.clone(), format: "auto", dry_run: true })
+            let dry_resp = ctl_dispatch_offline(home, dry_req)
+            assert ctl_response_is_ok(dry_resp)
+            let dry_data = json_get(json_parse(dry_resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_str(dry_data, "format") == "espanso"
+            assert json_bool(dry_data, "dry_run", false)
+            assert json_u64(dry_data, "imported", 99) == 1
+            assert json_u64(dry_data, "skipped", 99) == 1
+            assert host_read_config(home, "snippets.tsv") is ConfigRead.Missing
+
+            // 2. Real Espanso import writes snippets.tsv and creates the advisory lock file.
+            let run_req = ctl_req_json("import", CtlImportArgs { path: esp_path, format: "auto", dry_run: false })
+            let run_resp = ctl_dispatch_offline(home, run_req)
+            assert ctl_response_is_ok(run_resp)
+            let snip_lock = "${host_cache_dir(home, "locks")}/snippets.tsv.lock"
+            assert (try std.sys.Fs.lstat(snip_lock)).is_ok()
+            let saved = load_snippet_store(home)
+            assert !saved.read_failed
+            assert ctl_find_snippet_by_kw(saved, ":sbhi") is .Ok
+
+            // 3. Re-importing deduplicates the already-saved snippet.
+            let dup_resp = ctl_dispatch_offline(home, run_req)
+            let dup_data = json_get(json_parse(dup_resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(dup_data, "imported", 99) == 0
+            assert json_u64(dup_data, "skipped", 99) == 2
+
+            // 4. Mixed snippets + quicklinks JSON via MCP switchblade_import.
+            let mix_path = "$tmp/mixed.json"
+            std.sys.write_text(mix_path, "{\"snippets\":[{\"name\":\"Note\",\"keyword\":\";sbnote\",\"text\":\"Body\"}],\"quicklinks\":[{\"name\":\"Example Docs\",\"keyword\":\"sbdocs\",\"link\":\"https://example.invalid/docs?q={query}\"}]}")?
+            let mcp_line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_import\",\"arguments\":{\"path\":${jstr(mix_path)}}}}"
+            let mcp_resp = mcp_handle_line(home, "", mcp_line) ?? ""
+            assert mcp_resp.contains("\"isError\":false")
+            assert ctl_find_snippet_by_kw(load_snippet_store(home), ";sbnote") is .Ok
+            assert ctl_find_quicklink(merge_quicklinks_tsv(load_quicklinks_tsv_raw(home)), "sbdocs") is .Some
+            let ql_lock = "${host_cache_dir(home, "locks")}/quicklinks.tsv.lock"
+            assert (try std.sys.Fs.lstat(ql_lock)).is_ok()
+
+            // 5. Missing file, directory, empty file, malformed JSON, and symlink are rejected.
+            let miss = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs { path: "$tmp/nope.json" }))
+            assert !ctl_response_is_ok(miss) && miss.contains("not found")
+            let dir_r = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs { path: tmp.clone() }))
+            assert !ctl_response_is_ok(dir_r) && dir_r.contains("regular file")
+            let empty_p = "$tmp/empty.csv"
+            std.sys.write_text(empty_p, "")?
+            let empty_r = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs { path: empty_p }))
+            assert !ctl_response_is_ok(empty_r) && empty_r.contains("empty")
+            let bad_p = "$tmp/bad.json"
+            std.sys.write_text(bad_p, "not valid json")?
+            let bad_r = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs { path: bad_p }))
+            assert !ctl_response_is_ok(bad_r) && bad_r.contains("malformed")
+            if !std.os.windows() {
+                let link_p = "$tmp/link.json"
+                std.sys.Fs.symlink(mix_path, link_p)?
+                let sym_r = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs { path: link_p }))
+                assert !ctl_response_is_ok(sym_r) && sym_r.contains("symlink")
+            }
+
+            // 6. Unreadable (invalid UTF-8) snippets.tsv fails closed instead of overwriting.
+            let bad_utf8: Vec<u8> = [0xff, 0xfe, 0xfd]
+            std.sys.Fs.write(host_config_path(home, "snippets.tsv"), bad_utf8)?
+            let fail_r = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs { path: mix_path.clone() }))
+            assert !ctl_response_is_ok(fail_r) && fail_r.contains("Could not read snippets")
+
+            // 7. Live demo/headless dispatch updates in-memory state without touching disk.
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            let live_dry = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("import", CtlImportArgs { path: mix_path.clone(), dry_run: true }), 1000)
+            assert ctl_response_is_ok(live_dry) && st.catalog.snippets.items.len() == 0
+            let live_ok = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("import", CtlImportArgs { path: mix_path }), 2000)
+            assert ctl_response_is_ok(live_ok)
+            assert ctl_find_snippet_by_kw(st.catalog.snippets, ";sbnote") is .Ok
+            assert ctl_find_quicklink(st.catalog.quicklinks, "sbdocs") is .Some
+
+            // 8. Relative import resolves against the caller's work folder, not a same-named file
+            // in the app's folder, and keeps rejecting missing files and symlinks (#783).
+            let app_dir = "$tmp/app"
+            let work_dir = "$tmp/work"
+            std.sys.Fs.make_dir_all(app_dir)?
+            std.sys.Fs.make_dir_all(work_dir)?
+            std.sys.write_text("$app_dir/snippets.json", "[{\"name\":\"A\",\"text\":\"a\",\"keyword\":\";a\"},{\"name\":\"B\",\"text\":\"b\",\"keyword\":\";b\"}]")?
+            std.sys.write_text("$work_dir/snippets.json", "[{\"name\":\"Test\",\"text\":\"hello\",\"keyword\":\";test\"}]")?
+            let flavor = std.path.host_flavor()
+            let rel_req = match ctl_parse_import_cli(["import", "snippets.json", "--dry-run"], flavor, work_dir, tmp) {
+                .Ok(raw) => raw
+                .Err(_) => ""
+            }
+            let rel_resp = ctl_dispatch_live(mut st, mut vs, host, rel_req, 2100)
+            assert ctl_response_is_ok(rel_resp)
+            let rel_data = json_get(json_parse(rel_resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(rel_data, "imported", 99) == 1
+
+            let miss_req = match ctl_parse_import_cli(["import", "missing.json", "--dry-run"], flavor, work_dir, tmp) {
+                .Ok(raw) => raw
+                .Err(_) => ""
+            }
+            let miss_resp = ctl_dispatch_live(mut st, mut vs, host, miss_req, 2200)
+            assert !ctl_response_is_ok(miss_resp) && miss_resp.contains("import file not found")
+
+            if !std.os.windows() {
+                std.sys.Fs.symlink("$work_dir/snippets.json", "$work_dir/link.json")?
+                let sym_req = match ctl_parse_import_cli(["import", "./link.json", "--dry-run"], flavor, work_dir, tmp) {
+                    .Ok(raw) => raw
+                    .Err(_) => ""
+                }
+                let sym_resp = ctl_dispatch_live(mut st, mut vs, host, sym_req, 2300)
+                assert !ctl_response_is_ok(sym_resp) && sym_resp.contains("symlink")
+            }
+        }
+    }
+}
+
+test "ctl import supports --clipboard-only, --password-stdin, encrypted RAYCFG3, 0600 writes, and rejects argv/MCP passwords" {
+    let posix = std.path.PathFlavor.Posix
+    let opts = ctl_parse_import_cli_opts(["import", "/tmp/b.rayconfig", "--clipboard-only", "--password-stdin", "--dry-run"], posix, "/tmp", "/tmp")
+    assert opts is .Ok
+    if opts is .Ok(o) {
+        assert o.path == "/tmp/b.rayconfig" && o.clipboard_only && o.password_stdin && o.dry_run
+    }
+    let bad_pw = ctl_parse_import_cli_opts(["import", "/tmp/b.rayconfig", "--password", "secret"], posix, "/tmp", "/tmp")
+    assert bad_pw is .Err
+    if bad_pw is .Err(msg) { assert msg.contains("--password-stdin") }
+    assert ctl_parse_import_cli_opts(["import", "/tmp/b.rayconfig", "--password=secret"], posix, "/tmp", "/tmp") is .Err
+    assert ctl_import_strip_eol("  keep spaces  \r\n") == "  keep spaces  "
+    assert ctl_import_strip_eol("abc\n") == "abc"
+    assert ctl_import_strip_eol("abc") == "abc"
+
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ctl_rc")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let rc_path = "$tmp/backup.rayconfig"
+            let rc_bytes = std.enc.hex_decode_vec(RC_TEST_V3_IV16_HEX)?
+            std.sys.Fs.write(rc_path, rc_bytes)?
+
+            // Missing passphrase fails closed with actionable message.
+            let no_pw = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs { path: rc_path.clone() }))
+            assert !ctl_response_is_ok(no_pw) && no_pw.contains("--password-stdin")
+
+            // Wrong passphrase fails closed and never echoes the passphrase.
+            let wrong = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: rc_path.clone(),
+                password: "never-echo-this-secret",
+            }))
+            assert !ctl_response_is_ok(wrong) && wrong.contains("Incorrect passphrase")
+            assert !wrong.contains("never-echo-this-secret")
+
+            // MCP switchblade_import refuses `password` so secrets stay out of tool calls.
+            let mcp_pw = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_import\",\"arguments\":{\"path\":${jstr(rc_path)},\"password\":\"secret\"}}}"
+            let mcp_resp = mcp_handle_line(home, "", mcp_pw) ?? ""
+            assert mcp_resp.contains("\"error\"") && mcp_resp.contains("-32602") && !mcp_resp.contains("secret")
+
+            // Dry-run clipboard-only previews counts without writing files or leaking clip text/passphrase.
+            let dry = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: rc_path.clone(),
+                dry_run: true,
+                clipboard_only: true,
+                password: "correct-horse-99",
+            }))
+            assert ctl_response_is_ok(dry)
+            assert !dry.contains("correct-horse-99") && !dry.contains("Meet at the north entrance")
+            let dd = json_get(json_parse(dry) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(dd, "imported", 99) == 2
+            assert json_u64(dd, "imported_snippets", 99) == 0
+            assert json_u64(dd, "imported_quicklinks", 99) == 0
+            assert json_u64(dd, "imported_clipboard", 99) == 2
+            assert json_u64(dd, "imported_clipboard_pinned", 99) == 1
+            assert json_u64(dd, "imported_clipboard_unpinned", 99) == 1
+            assert json_u64(dd, "clipboard_unavailable_images", 99) == 1
+            assert host_read_data(home, "clipboard.tsv") is ConfigRead.Missing
+            assert host_read_config(home, "snippets.tsv") is ConfigRead.Missing
+
+            // Real clipboard-only import writes 0600 clipboard.tsv and leaves snippets/quicklinks untouched.
+            let run = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: rc_path.clone(),
+                clipboard_only: true,
+                password: "correct-horse-99",
+            }))
+            assert ctl_response_is_ok(run)
+            assert !run.contains("correct-horse-99") && !run.contains("Meet at the north entrance")
+            assert host_read_config(home, "snippets.tsv") is ConfigRead.Missing
+            assert host_read_config(home, "quicklinks.tsv") is ConfigRead.Missing
+            let clip_lock = "${host_cache_dir(home, "locks")}/clipboard.tsv.lock"
+            assert (try std.sys.Fs.lstat(clip_lock)).is_ok()
+            let clip_path = host_data_path(home, "clipboard.tsv")
+            if !std.os.windows() {
+                let meta = std.sys.Fs.lstat(clip_path)?
+                assert (meta.mode & 0o777) == 0o600
+            }
+            let saved = load_clipboard_history(home)
+            assert !saved.read_failed
+            assert saved.items.len() == 2
+            assert ClipboardHistory.filter_by(saved, "", ClipFilter.Pinned).len() == 1
+
+            // Re-import is idempotent.
+            let again = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: rc_path.clone(),
+                clipboard_only: true,
+                password: "correct-horse-99",
+            }))
+            assert ctl_response_is_ok(again)
+            let ad = json_get(json_parse(again) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(ad, "imported", 99) == 0
+            assert json_u64(ad, "clipboard_duplicates", 99) == 2
+
+            // Unreadable clipboard.tsv fails closed instead of overwriting.
+            let bad_utf8: Vec<u8> = [0xff, 0xfe, 0xfd]
+            std.sys.Fs.write(clip_path, bad_utf8)?
+            let bad_r = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: rc_path.clone(),
+                clipboard_only: true,
+                password: "correct-horse-99",
+            }))
+            assert !ctl_response_is_ok(bad_r) && bad_r.contains("Could not read clipboard history")
+
+            // Live demo dispatch updates in-memory clipboard without touching disk.
+            let st = test_launcher(ViewMode.Clipboard, true)
+            st.clipboard = ClipboardHistory.new()
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            let live_r = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("import", CtlImportArgs {
+                path: rc_path,
+                clipboard_only: true,
+                password: "correct-horse-99",
+            }), 3000)
+            assert ctl_response_is_ok(live_r)
+            assert st.clipboard.items.len() == 2
+            assert st.catalog.snippets.items.len() == 0
+        }
+    }
+}
+
+test "relative import and screenshot paths keep POSIX .. across directory symlinks (#2134)" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let tmp = std.os.temp_dir("/tmp", "sb_ctl_sym_parent")?
+        defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+        let base = std.sys.Fs.resolve(tmp)?
+        std.sys.Fs.make_dir_all("$base/outer")?
+        std.sys.Fs.make_dir_all("$base/target/nested")?
+        std.sys.Fs.symlink("../target/nested", "$base/outer/cur")?
+        std.sys.write_text("$base/target/items.csv", "keyword,text\n;one,first\n")?
+        std.sys.write_text("$base/outer/items.csv", "keyword,text\n;two,second\n;three,third\n")?
+
+        let flavor = std.path.PathFlavor.Posix
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+
+        for raw in ["outer/cur/../items.csv", "$base/outer/cur/../items.csv", "~/outer/cur/../items.csv"] {
+            let req = match ctl_parse_import_cli(["import", raw.clone(), "--format", "csv", "--dry-run"], flavor, base, base) {
+                .Ok(r) => r
+                .Err(_) => ""
+            }
+            let resp = ctl_dispatch_live(mut st, mut vs, host, req, 100)
+            assert ctl_response_is_ok(resp)
+            let data = json_get(json_parse(resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(data, "imported_snippets", 99) == 1
+        }
+
+        let mcp_imp_args = json_parse("{\"path\":\"outer/cur/../items.csv\",\"format\":\"csv\",\"dry_run\":true}") ?? std.json.Value.Null
+        let mcp_imp_req = mcp_build_ctl_request_in("switchblade_import", mcp_imp_args, flavor, base, base) ?? ""
+        let mcp_imp_resp = ctl_dispatch_live(mut st, mut vs, host, mcp_imp_req, 200)
+        assert ctl_response_is_ok(mcp_imp_resp)
+        let mcp_data = json_get(json_parse(mcp_imp_resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+        assert json_u64(mcp_data, "imported_snippets", 99) == 1
+
+        let cli_shot = ctl_resolve_cli_path_in(flavor, "outer/cur/../cli.png", base, base)
+        std.sys.write_text(cli_shot, "png")?
+        assert std.sys.Fs.exists("$base/target/cli.png")?
+        assert !std.sys.Fs.exists("$base/outer/cli.png")?
+
+        let mcp_shot_args = json_parse("{\"path\":\"outer/cur/../mcp.png\"}") ?? std.json.Value.Null
+        let mcp_shot_req = mcp_build_ctl_request_in("switchblade_screenshot", mcp_shot_args, flavor, base, base) ?? ""
+        let mcp_shot = json_str(json_parse(mcp_shot_req) ?? std.json.Value.Null, "path")
+        std.sys.write_text(mcp_shot, "png")?
+        assert std.sys.Fs.exists("$base/target/mcp.png")?
+        assert !std.sys.Fs.exists("$base/outer/mcp.png")?
+
+        // A symlink at the final import component is still rejected after traversing the directory link.
+        std.sys.Fs.symlink("$base/target/items.csv", "$base/target/alias.csv")?
+        let sym_req = match ctl_parse_import_cli(["import", "outer/cur/../alias.csv", "--format", "csv", "--dry-run"], flavor, base, base) {
+            .Ok(r) => r
+            .Err(_) => ""
+        }
+        let sym_resp = ctl_dispatch_live(mut st, mut vs, host, sym_req, 300)
+        assert !ctl_response_is_ok(sym_resp) && sym_resp.contains("symlink")
+    }
+}

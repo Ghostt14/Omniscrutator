@@ -1,0 +1,787 @@
+/// Strict parser, fail-closed security policy, discovery catalog, and live dispatcher for
+/// `switchblade://` deep links (and `switchblade-dev://` in isolated dev runs).
+///
+/// Any webpage or email can open a `switchblade://` URL, so every `ViewMode` and `SystemAction`
+/// is classified by an exhaustive match with no wildcard fallback.
+namespace switchblade
+
+/// Maximum raw UTF-8 byte length accepted for a `switchblade://` URL.
+pub const DEEP_LINK_MAX_BYTES: u64 = 4096
+
+/// Maximum decoded UTF-8 byte length accepted for a `?q=` query parameter.
+pub const DEEP_LINK_MAX_QUERY_BYTES: u64 = 1024
+
+priv const DEEP_LINK_SCHEME: str = "switchblade"
+priv const DEEP_LINK_DEV_SCHEME: str = "switchblade-dev"
+priv const ASCII_DEL: u8 = 0x7f
+priv const C1_CTRL_END: u32 = 0x9f
+
+/// Options controlling `deep_link_parse`.
+@derive(Eq, Copy)
+pub struct DeepLinkParseOptions {
+    /// Allow `switchblade-dev://` in addition to `switchblade://` (enabled only in dev mode).
+    pub allow_dev_scheme: bool = false
+}
+
+/// Security policy for a built-in `SystemAction` invoked from an untrusted URL.
+@derive(Eq, Copy)
+pub enum DeepLinkPolicy {
+    /// Reveal the panel and open a built-in view, scope, or empty editor.
+    Open,
+    /// Run immediately without showing the panel or stealing frontmost app focus.
+    RunBackground,
+    /// Reveal Root with the command selected (never executed, never pre-armed).
+    Stage,
+    /// Refuse from URLs; callers must use the `switchblade` CLI or the UI directly.
+    Deny,
+}
+
+pub fn DeepLinkPolicy.name(p: DeepLinkPolicy) -> str {
+    match p {
+        .Open => "open"
+        .RunBackground => "run"
+        .Stage => "stage"
+        .Deny => "deny"
+    }
+}
+
+/// Security and parameter policy for a `ViewMode` opened via `switchblade://mode/<view>`.
+@derive(Eq, Copy)
+pub enum DeepLinkViewPolicy {
+    Open {
+        accepts_query: bool,
+        accepts_tab: bool,
+    },
+    Deny,
+}
+
+/// A validated `switchblade://` deep link. Denied views and commands are unrepresentable here.
+@derive(Eq)
+pub enum DeepLink {
+    /// Show `mode`, optionally pre-filling `query` (never auto-submitted) or selecting `settings_tab`.
+    OpenView {
+        mode: ViewMode,
+        query: str,
+        settings_tab: Option<SettingsSection>,
+        settings_group: Option<SettingsGroup> = .None,
+        dict_tab: Option<DictTab> = .None,
+    },
+    /// Reveal the panel and run a view/editor-opening `SystemAction` (`DeepLinkPolicy.Open`).
+    OpenCommand {
+        action: SystemAction,
+    },
+    /// Run a safe, reversible `SystemAction` in the background (`DeepLinkPolicy.RunBackground`).
+    RunCommand {
+        action: SystemAction,
+    },
+    /// Reveal Root with a sensitive `SystemAction` selected (`DeepLinkPolicy.Stage`).
+    StageCommand {
+        action: SystemAction,
+    },
+}
+
+/// True when dispatching `link` shows the launcher panel.
+@budget(max_heap_allocs: 0)
+pub fn DeepLink.needs_panel(link: DeepLink) -> bool {
+    !(link is DeepLink.RunCommand { .. })
+}
+
+/// Result of dispatching a valid `DeepLink`.
+@derive(Eq, Copy)
+pub enum DeepLinkOutcome {
+    Opened,
+    Ran,
+    Staged,
+}
+
+pub fn DeepLinkOutcome.name(o: DeepLinkOutcome) -> str {
+    match o {
+        .Opened => "opened"
+        .Ran => "ran"
+        .Staged => "staged"
+    }
+}
+
+/// Why a `switchblade://` URL was refused at parse or dispatch time.
+@derive(Eq)
+pub enum DeepLinkError {
+    Empty,
+    TooLong,
+    ControlChar,
+    UnsupportedScheme { scheme: str },
+    Malformed { detail: str },
+    BadEncoding,
+    UnknownRoute { route: str },
+    UnknownView { view: str },
+    UnknownCommand { id: str },
+    UnknownParam { key: str },
+    DuplicateParam { key: str },
+    InvalidTab { tab: str },
+    QueryTooLong,
+    Blocked { target: str },
+    Disabled { reason: str },
+    UnsupportedPlatform { target: str, reason: str },
+}
+
+/// Human-readable message for CLI stderr, control-socket replies, and diagnostic logs.
+pub fn deep_link_error_text(err: DeepLinkError) -> str {
+    match err {
+        .Empty => "empty URL"
+        .TooLong => "URL exceeds $DEEP_LINK_MAX_BYTES bytes"
+        .ControlChar => "URL contains whitespace or control characters"
+        .UnsupportedScheme { scheme } => "unsupported URL scheme '$scheme'"
+        .Malformed { detail } => "malformed URL: $detail"
+        .BadEncoding => "invalid percent-encoding or UTF-8 in URL"
+        .UnknownRoute { route } => "unknown deep link route '$route' (expected search, mode, or command)"
+        .UnknownView { view } => "unknown mode '$view'"
+        .UnknownCommand { id } => "unknown command '$id'"
+        .UnknownParam { key } => "unexpected query parameter '$key'"
+        .DuplicateParam { key } => "duplicate query parameter '$key'"
+        .InvalidTab { tab } => "unknown settings tab '$tab'"
+        .QueryTooLong => "query parameter 'q' exceeds $DEEP_LINK_MAX_QUERY_BYTES bytes"
+        .Blocked { target } => "'$target' cannot be opened from a URL (use the `switchblade` CLI instead)"
+        .Disabled { reason } => reason.clone()
+        .UnsupportedPlatform { target, reason } => "'$target': $reason"
+    }
+}
+
+/// True when `raw` begins with `switchblade:` or `switchblade-dev:` (ASCII case-insensitive),
+/// so CLI parsing catches both valid deep links and malformed ones missing `//`.
+pub fn deep_link_has_scheme(raw: str) -> bool {
+    let colon = find_sub_from(raw, ":", 0) ?? return false
+    let scheme = raw[0..colon]
+    std.text.eq_ignore_ascii_case(scheme, DEEP_LINK_SCHEME)
+        || std.text.eq_ignore_ascii_case(scheme, DEEP_LINK_DEV_SCHEME)
+}
+
+/// All `ViewMode` variants in canonical discovery order (exhaustive check enforced by `deep_link_view_policy`).
+priv const DEEP_LINK_ALL_VIEWS: [ViewMode; 30] = [
+    ViewMode.Root, ViewMode.Clipboard, ViewMode.Emoji, ViewMode.Gif, ViewMode.Camera,
+    ViewMode.Processes, ViewMode.Weather, ViewMode.Schedule, ViewMode.Widgets,
+    ViewMode.Audio, ViewMode.Bluetooth, ViewMode.Snippets, ViewMode.Quicklinks, ViewMode.Dictionary,
+    ViewMode.Timers, ViewMode.Tabs, ViewMode.Windows, ViewMode.MenuItems, ViewMode.CalcHistory,
+    ViewMode.Storage, ViewMode.Settings, ViewMode.AppIcon, ViewMode.Contacts, ViewMode.SystemMonitor,
+    ViewMode.Translate, ViewMode.Scratchpad, ViewMode.Onboarding, ViewMode.Speedtest, ViewMode.Uninstall, ViewMode.Plugin,
+]
+
+/// Exhaustive, fail-closed policy for every `ViewMode`. Never add a wildcard arm.
+@budget(max_heap_allocs: 0)
+pub fn deep_link_view_policy(mode: ViewMode) -> DeepLinkViewPolicy {
+    match mode {
+        ViewMode.Root | ViewMode.Clipboard | ViewMode.Emoji | ViewMode.Gif
+        | ViewMode.Processes | ViewMode.Weather | ViewMode.Schedule
+        | ViewMode.Audio | ViewMode.Bluetooth | ViewMode.Snippets | ViewMode.Quicklinks
+        | ViewMode.Dictionary | ViewMode.Tabs | ViewMode.Windows | ViewMode.MenuItems
+        | ViewMode.CalcHistory | ViewMode.Storage | ViewMode.Contacts | ViewMode.Translate => {
+            DeepLinkViewPolicy.Open { accepts_query: true, accepts_tab: false }
+        }
+        ViewMode.Camera | ViewMode.Widgets | ViewMode.Timers | ViewMode.AppIcon
+        | ViewMode.SystemMonitor | ViewMode.Scratchpad | ViewMode.Onboarding | ViewMode.Speedtest => {
+            DeepLinkViewPolicy.Open { accepts_query: false, accepts_tab: false }
+        }
+        ViewMode.Settings => DeepLinkViewPolicy.Open { accepts_query: false, accepts_tab: true }
+        ViewMode.Uninstall | ViewMode.Plugin => DeepLinkViewPolicy.Deny
+    }
+}
+
+/// Platform support for every `ViewMode`, mirroring `BUILTIN_CMD_SPECS`. Never add a wildcard arm.
+@budget(max_heap_allocs: 0)
+priv fn deep_link_view_support(mode: ViewMode) -> PlatformSupport {
+    match mode {
+        ViewMode.Root | ViewMode.Clipboard | ViewMode.Emoji | ViewMode.Gif
+        | ViewMode.Processes | ViewMode.Weather | ViewMode.Widgets
+        | ViewMode.Audio | ViewMode.Snippets | ViewMode.Quicklinks | ViewMode.Dictionary
+        | ViewMode.Timers | ViewMode.CalcHistory | ViewMode.Settings | ViewMode.SystemMonitor
+        | ViewMode.Translate | ViewMode.Scratchpad | ViewMode.Onboarding | ViewMode.Speedtest | ViewMode.Plugin => PlatformSupport.All
+        ViewMode.Camera | ViewMode.Schedule | ViewMode.Bluetooth | ViewMode.Tabs
+        | ViewMode.Windows | ViewMode.MenuItems | ViewMode.AppIcon | ViewMode.Contacts => PlatformSupport.MacAndWindows
+        ViewMode.Storage | ViewMode.Uninstall => PlatformSupport.MacOnly
+    }
+}
+
+/// Exhaustive, fail-closed policy for every built-in `SystemAction`. Never add a wildcard arm.
+@budget(max_heap_allocs: 0)
+pub fn deep_link_action_policy(action: SystemAction) -> DeepLinkPolicy {
+    match action {
+        // Views, scopes, and empty editors: show the panel without running external or destructive work.
+        SystemAction.OpenClipboard | SystemAction.OpenPasteDeck | SystemAction.OpenEmoji
+        | SystemAction.OpenGif | SystemAction.OpenCamera | SystemAction.OpenProcesses
+        | SystemAction.OpenWeather | SystemAction.OpenSchedule | SystemAction.SearchFiles
+        | SystemAction.SearchScreenshots | SystemAction.OpenGlassSettings
+        | SystemAction.OpenWidgets | SystemAction.OpenAudio | SystemAction.OpenBluetooth
+        | SystemAction.OpenSnippets | SystemAction.CreateSnippet | SystemAction.EditQuicklinks
+        | SystemAction.OpenDictionary | SystemAction.OpenTimers | SystemAction.OpenTabs
+        | SystemAction.OpenWindows | SystemAction.OpenMenuItems | SystemAction.CreateEvent
+        | SystemAction.OpenCalcHistory | SystemAction.OpenContacts | SystemAction.OpenSystemMonitor
+        | SystemAction.OpenTranslator | SystemAction.OpenScratchpad | SystemAction.OpenStorage | SystemAction.OpenSettings
+        | SystemAction.OpenAppIconStudio | SystemAction.OpenOnboarding | SystemAction.OpenWhatsNew => {
+            DeepLinkPolicy.Open
+        }
+
+        // Safe, reversible background commands: no data loss, no clipboard write, no external launch.
+        SystemAction.WindowLeftHalf | SystemAction.WindowRightHalf
+        | SystemAction.WindowTopHalf | SystemAction.WindowBottomHalf
+        | SystemAction.WindowFirstThird | SystemAction.WindowCenterThird | SystemAction.WindowLastThird
+        | SystemAction.WindowFirstTwoThirds | SystemAction.WindowCenterTwoThirds | SystemAction.WindowLastTwoThirds
+        | SystemAction.WindowTopLeftQuarter | SystemAction.WindowTopRightQuarter
+        | SystemAction.WindowBottomLeftQuarter | SystemAction.WindowBottomRightQuarter
+        | SystemAction.WindowMaximize | SystemAction.WindowAlmostMaximize
+        | SystemAction.WindowMaximizeWidth | SystemAction.WindowMaximizeHeight
+        | SystemAction.WindowCenter | SystemAction.WindowReasonableSize | SystemAction.WindowRestore
+        | SystemAction.WindowNextDisplay | SystemAction.WindowPreviousDisplay | SystemAction.WindowDisplayAbove | SystemAction.WindowDisplayBelow
+        | SystemAction.WindowMakeLarger | SystemAction.WindowMakeSmaller
+        | SystemAction.WindowMoveUp | SystemAction.WindowMoveDown
+        | SystemAction.WindowMoveLeft | SystemAction.WindowMoveRight
+        | SystemAction.WindowCenterHalf | SystemAction.WindowFirstFourth | SystemAction.WindowSecondFourth | SystemAction.WindowThirdFourth | SystemAction.WindowLastFourth | SystemAction.WindowFirstThreeFourths
+        | SystemAction.WindowCenterThreeFourths | SystemAction.WindowLastThreeFourths | SystemAction.WindowTopLeftSixth | SystemAction.WindowTopCenterSixth | SystemAction.WindowTopRightSixth | SystemAction.WindowBottomLeftSixth | SystemAction.WindowBottomCenterSixth | SystemAction.WindowBottomRightSixth
+        | SystemAction.WindowMoveToLeftEdge | SystemAction.WindowMoveToRightEdge
+        | SystemAction.WindowMoveToTopEdge | SystemAction.WindowMoveToBottomEdge
+        | SystemAction.WindowToggleFullscreen
+        | SystemAction.ToggleDarkMode | SystemAction.ShowDesktop
+        | SystemAction.HideOtherApps | SystemAction.UnhideAllApps
+        | SystemAction.KeepAwake | SystemAction.ToggleHiddenFiles | SystemAction.Confetti
+        | SystemAction.AudioToggleMute | SystemAction.AudioVolumeUp | SystemAction.AudioVolumeDown
+        | SystemAction.AudioNextOutput | SystemAction.AudioNextInput
+        | SystemAction.MediaPlayPause | SystemAction.MediaNext | SystemAction.MediaPrev
+        | SystemAction.ReindexFiles | SystemAction.ReloadApps | SystemAction.ResetWindowPosition => {
+            DeepLinkPolicy.RunBackground
+        }
+
+        // Power, session, destructive, mic, clipboard, capture, external-launch, and persistent-setting
+        // commands: reveal Root with the command selected so the user must press Return.
+        SystemAction.Sleep | SystemAction.SleepDisplays | SystemAction.LockScreen
+        | SystemAction.StartScreenSaver | SystemAction.Restart | SystemAction.ShutDown
+        | SystemAction.LogOut | SystemAction.EmptyTrash | SystemAction.EjectAllDisks
+        | SystemAction.QuitFrontmostApp | SystemAction.RestartFrontmostApp | SystemAction.ResetAllRanking | SystemAction.UnhideItems
+        | SystemAction.QuitSwitchblade | SystemAction.DismissNotifications
+        | SystemAction.ToggleMicMute | SystemAction.MediaCopyTrack | SystemAction.CopyLatestDownload
+        | SystemAction.PickColor | SystemAction.ScreenOcr | SystemAction.SaveCurrentPage
+        | SystemAction.ImportLauncher | SystemAction.JoinNextMeeting | SystemAction.SendFeedback
+        | SystemAction.OpenTrash | SystemAction.OpenScriptsFolder | SystemAction.ReloadScripts
+        | SystemAction.ToggleSummonHotkey | SystemAction.RestoreSpotlightHotkey
+        | SystemAction.ToggleDockIcon | SystemAction.ToggleMenuBarIcon | SystemAction.CheckUpdates => {
+            DeepLinkPolicy.Stage
+        }
+
+        // Refused outright: software installation and download-then-open are drive-by browser vectors.
+        SystemAction.InstallUpdate | SystemAction.OpenLatestDownload => DeepLinkPolicy.Deny
+    }
+}
+
+/// Canonical command ID for `action`, derived directly from `cmd_slug` by stripping `"cmd:"`.
+pub fn deep_link_cmd_id(action: SystemAction) -> str {
+    let slug = cmd_slug(action)
+    if slug.starts_with("cmd:") { slug[4..slug.len()].clone() } else { slug }
+}
+
+/// Resolve a lowercase command ID against the single `cmd_slug` table.
+/// Synthetic `quit_scope` and per-device commands are intentionally excluded so they can never
+/// alias onto `OpenProcesses` or another `SystemAction`.
+priv fn deep_link_find_action(id_lower: str) -> Option<SystemAction> {
+    if id_lower == deep_link_cmd_id(SystemAction.InstallUpdate) {
+        return .Some(SystemAction.InstallUpdate)
+    }
+    for s in BUILTIN_CMD_SPECS {
+        if deep_link_cmd_id(s.action) == id_lower {
+            return .Some(s.action)
+        }
+    }
+    .None
+}
+
+priv fn deep_link_is_blocked_extra_cmd(id_lower: str) -> bool {
+    let slug = "cmd:$id_lower"
+    slug == CMD_SLUG_QUIT_ALL_APPS || slug == CMD_SLUG_QUIT_ALL_OTHER_APPS
+}
+
+priv fn deep_link_has_raw_ctrl_or_space(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b == ASCII_DEL { return true }
+    }
+    false
+}
+
+priv fn deep_link_has_decoded_ctrl(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 0x20 || (u >= ASCII_DEL.to_u32() && u <= C1_CTRL_END) { return true }
+    }
+    false
+}
+
+/// True when a route or ID segment contains only ASCII `[A-Za-z0-9_-]` (blocks `.`, `..`, `%`, `/`,
+/// `\`, `:`, `@`, and any percent-encoded traversal).
+priv fn deep_link_is_slug_segment(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Strict RFC 3986 percent-decode (`%20` is space; `+` stays literal so `2+2` and `c++` survive).
+/// Rejects truncated/non-hex `%` escapes, invalid UTF-8, and decoded ASCII/C1 control characters.
+priv fn deep_link_decode_component(raw: str) -> Result<str, DeepLinkError> {
+    let decoded: str = ""
+    if !(try std.enc.push_percent_decode(mut decoded, raw)).is_ok() {
+        return .Err(DeepLinkError.BadEncoding)
+    }
+    if deep_link_has_decoded_ctrl(decoded) {
+        return .Err(DeepLinkError.ControlChar)
+    }
+    .Ok(decoded)
+}
+
+priv struct DeepLinkQuery {
+    query: str = ""
+    tab: Option<SettingsSection> = .None
+    group: Option<SettingsGroup> = .None
+}
+
+priv fn deep_link_parse_query(raw_q: str, allow_q: bool, allow_tab: bool) -> Result<DeepLinkQuery, DeepLinkError> {
+    let out = DeepLinkQuery {}
+    if raw_q.len() == 0 { return .Ok(out) }
+    let seen_q = false
+    let seen_tab = false
+    let pos: u64 = 0
+    while pos <= raw_q.len() {
+        let end = find_sub_from(raw_q, "&", pos) ?? raw_q.len()
+        let pair = raw_q[pos..end]
+        if pair.len() == 0 {
+            return .Err(DeepLinkError.Malformed { detail: "empty query parameter" })
+        }
+        let eq = find_sub_from(pair, "=", 0) ?? return .Err(DeepLinkError.Malformed { detail: "query parameter missing '='" })
+        let raw_key = pair[0..eq]
+        let raw_val = pair[(eq + 1)..pair.len()]
+        if raw_key.len() == 0 {
+            return .Err(DeepLinkError.Malformed { detail: "empty query parameter name" })
+        }
+        if raw_key == "q" && allow_q {
+            if seen_q { return .Err(DeepLinkError.DuplicateParam { key: "q" }) }
+            let val = match deep_link_decode_component(raw_val) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if val.len() > DEEP_LINK_MAX_QUERY_BYTES { return .Err(DeepLinkError.QueryTooLong) }
+            out.query = val
+            seen_q = true
+        } else if raw_key == "tab" && allow_tab {
+            if seen_tab { return .Err(DeepLinkError.DuplicateParam { key: "tab" }) }
+            let val = match deep_link_decode_component(raw_val) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if !deep_link_is_slug_segment(val) {
+                return .Err(DeepLinkError.InvalidTab { tab: val })
+            }
+            if settings_section_from_slug(val) is .Some(sec) {
+                out.tab = .Some(sec)
+            } else if settings_group_from_slug(val) is .Some(grp) {
+                out.tab = .Some(grp.section())
+                out.group = .Some(grp)
+            } else {
+                return .Err(DeepLinkError.InvalidTab { tab: val })
+            }
+            seen_tab = true
+        } else {
+            return .Err(DeepLinkError.UnknownParam { key: raw_key.clone() })
+        }
+        if end == raw_q.len() { break () }
+        pos = end + 1
+    }
+    .Ok(out)
+}
+
+/// Split `host_and_path` into `(route_lower, optional_single_segment_lower)`.
+/// Allows at most one trailing slash; rejects empty hosts, extra segments, and non-slug bytes.
+priv fn deep_link_split_route(raw_path: str) -> Result<(str, Option<str>), DeepLinkError> {
+    if raw_path.len() == 0 {
+        return .Err(DeepLinkError.Malformed { detail: "missing route" })
+    }
+    let trimmed = if raw_path.ends_with("/") { raw_path[0..(raw_path.len() - 1)] } else { raw_path }
+    if trimmed.len() == 0 {
+        return .Err(DeepLinkError.Malformed { detail: "missing route" })
+    }
+    if trimmed.ends_with("/") {
+        return .Err(DeepLinkError.Malformed { detail: "unexpected trailing slash" })
+    }
+    match find_sub_from(trimmed, "/", 0) {
+        .None => {
+            if !deep_link_is_slug_segment(trimmed) {
+                return .Err(DeepLinkError.Malformed { detail: "invalid route segment" })
+            }
+            .Ok((std.text.lower(trimmed), .None))
+        }
+        .Some(slash) => {
+            let route = trimmed[0..slash]
+            let rest = trimmed[(slash + 1)..trimmed.len()]
+            if route.len() == 0 {
+                return .Err(DeepLinkError.Malformed { detail: "empty route" })
+            }
+            if find_sub_from(rest, "/", 0) is .Some {
+                return .Err(DeepLinkError.Malformed { detail: "unexpected extra path segment" })
+            }
+            if !deep_link_is_slug_segment(route) || !deep_link_is_slug_segment(rest) {
+                return .Err(DeepLinkError.Malformed { detail: "invalid path segment" })
+            }
+            .Ok((std.text.lower(route), .Some(std.text.lower(rest))))
+        }
+    }
+}
+
+/// Parse and authorize a raw `switchblade://` URL into a `DeepLink`.
+///
+/// Canonical grammar:
+/// - `switchblade://search[?q=<text>]`
+/// - `switchblade://mode/<view>[?q=<text>]`
+/// - `switchblade://mode/settings[?tab=<section>]`
+/// - `switchblade://command/<id>`
+pub fn deep_link_parse(raw: str, options: DeepLinkParseOptions) -> Result<DeepLink, DeepLinkError> {
+    if raw.len() == 0 { return .Err(DeepLinkError.Empty) }
+    if raw.len() > DEEP_LINK_MAX_BYTES { return .Err(DeepLinkError.TooLong) }
+    if deep_link_has_raw_ctrl_or_space(raw) { return .Err(DeepLinkError.ControlChar) }
+    if find_sub_from(raw, "#", 0) is .Some {
+        return .Err(DeepLinkError.Malformed { detail: "URL fragments are not supported (encode '#' as %23)" })
+    }
+    let sep = find_sub_from(raw, "://", 0) ?? return .Err(DeepLinkError.Malformed { detail: "expected 'switchblade://'" })
+    let scheme = raw[0..sep]
+    if scheme.len() == 0 {
+        return .Err(DeepLinkError.Malformed { detail: "missing URL scheme" })
+    }
+    let scheme_ok = std.text.eq_ignore_ascii_case(scheme, DEEP_LINK_SCHEME)
+        || (options.allow_dev_scheme && std.text.eq_ignore_ascii_case(scheme, DEEP_LINK_DEV_SCHEME))
+    if !scheme_ok {
+        return .Err(DeepLinkError.UnsupportedScheme { scheme: std.text.lower(scheme) })
+    }
+    let after = raw[(sep + 3)..raw.len()]
+    let (raw_path, raw_query) = match find_sub_from(after, "?", 0) {
+        .Some(qm) => (after[0..qm].clone(), after[(qm + 1)..after.len()].clone())
+        .None => (after.clone(), "")
+    }
+    let (route, seg_opt) = match deep_link_split_route(raw_path) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    match route {
+        "search" => {
+            if seg_opt is .Some {
+                return .Err(DeepLinkError.Malformed { detail: "'search' does not take a path segment; use ?q=" })
+            }
+            let qp = match deep_link_parse_query(raw_query, true, false) {
+                .Ok(q) => q
+                .Err(e) => return .Err(e)
+            }
+            .Ok(DeepLink.OpenView { mode: ViewMode.Root, query: qp.query, settings_tab: .None })
+        }
+        "mode" => {
+            let view_slug = seg_opt ?? return .Err(DeepLinkError.Malformed { detail: "missing mode name" })
+            if view_slug == "uninstall" {
+                return .Err(DeepLinkError.Blocked { target: "mode/uninstall" })
+            }
+            let mode = ViewMode.parse(view_slug) ?? return .Err(DeepLinkError.UnknownView { view: view_slug })
+            let (allow_q, allow_tab) = match deep_link_view_policy(mode) {
+                DeepLinkViewPolicy.Open { accepts_query, accepts_tab } => (accepts_query, accepts_tab)
+                DeepLinkViewPolicy.Deny => return .Err(DeepLinkError.Blocked { target: "mode/${ctl_mode_name(mode)}" })
+            }
+            let qp = match deep_link_parse_query(raw_query, allow_q, allow_tab) {
+                .Ok(q) => q
+                .Err(e) => return .Err(e)
+            }
+            .Ok(DeepLink.OpenView { mode, query: qp.query, settings_tab: qp.tab, settings_group: qp.group, dict_tab: dict_tab_for_mode_alias(view_slug) })
+        }
+        "command" => {
+            let id = seg_opt ?? return .Err(DeepLinkError.Malformed { detail: "missing command id" })
+            if raw_query.len() > 0 {
+                let _ = match deep_link_parse_query(raw_query, false, false) {
+                    .Ok(q) => q
+                    .Err(e) => return .Err(e)
+                }
+            }
+            if deep_link_is_blocked_extra_cmd(id) {
+                return .Err(DeepLinkError.Blocked { target: "command/$id" })
+            }
+            let action = deep_link_find_action(id) ?? return .Err(DeepLinkError.UnknownCommand { id })
+            match deep_link_action_policy(action) {
+                DeepLinkPolicy.Open => .Ok(DeepLink.OpenCommand { action })
+                DeepLinkPolicy.RunBackground => .Ok(DeepLink.RunCommand { action })
+                DeepLinkPolicy.Stage => .Ok(DeepLink.StageCommand { action })
+                DeepLinkPolicy.Deny => .Err(DeepLinkError.Blocked { target: "command/${deep_link_cmd_id(action)}" })
+            }
+        }
+        _ => .Err(DeepLinkError.UnknownRoute { route })
+    }
+}
+
+@derive(std.Json)
+priv struct DeepLinkViewWire {
+    id: str
+    url: str
+    accepts_query: bool
+    accepts_tab: bool
+}
+
+@derive(std.Json)
+priv struct DeepLinkCmdWire {
+    id: str
+    slug: str
+    title: str
+    url: str
+    policy: str
+}
+
+@derive(std.Json)
+priv struct DeepLinkCatalogWire {
+    views: Vec<DeepLinkViewWire>
+    commands: Vec<DeepLinkCmdWire>
+    settings_tabs: Vec<str>
+}
+
+/// JSON catalog of supported views, built-in commands, and Settings tabs for `platform`,
+/// derived from the same tables that `deep_link_parse` and `ctl` use.
+pub fn deep_link_catalog_json(platform: Platform) -> str {
+    deep_link_catalog_json_for_scheme(platform, SWITCHBLADE_URL_SCHEME)
+}
+
+priv fn deep_link_catalog_json_for_scheme(platform: Platform, scheme: str) -> str {
+    let views: Vec<DeepLinkViewWire> = []
+    for mode in DEEP_LINK_ALL_VIEWS {
+        if !deep_link_view_support(mode).supports(platform) { continue }
+        if deep_link_view_policy(mode) is DeepLinkViewPolicy.Open { accepts_query, accepts_tab } {
+            let id = ctl_mode_name(mode)
+            views.push(DeepLinkViewWire { id: id.clone(), url: "$scheme://mode/$id", accepts_query, accepts_tab })
+        }
+    }
+    let builtins = builtin_commands_for(platform)
+    let commands: Vec<DeepLinkCmdWire> = Vec.with_capacity(builtins.len())
+    for c in builtins {
+        if c.bt_target is .Some { continue }
+        let id = if c.slug.starts_with("cmd:") { c.slug[4..c.slug.len()].clone() } else { c.slug.clone() }
+        let policy = if c.quit_scope is .Some { DeepLinkPolicy.Deny } else { deep_link_action_policy(c.action) }
+        let url = if policy is DeepLinkPolicy.Deny { "" } else { "$scheme://command/$id" }
+        commands.push(DeepLinkCmdWire {
+            id,
+            slug: c.slug.clone(),
+            title: c.title.clone(),
+            url,
+            policy: policy.name(),
+        })
+    }
+    let tabs: Vec<str> = []
+    for sec in settings_sections_for(platform) {
+        tabs.push(sec.slug())
+    }
+    std.json.encode<DeepLinkCatalogWire>(DeepLinkCatalogWire { views, commands, settings_tabs: tabs })
+}
+
+/// Rebuild Root rows locally for a deep-link `?q=` without triggering HTTP prefetches (stocks,
+/// exchange rates), or inline plugin queries.
+priv fn app_deep_link_rebuild_root_local(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    app_sync_query_metrics(mut st, host)
+    dt_sync_memo(mut st.input.dt_memo, st.query)
+    let now_s = now_epoch_s()
+    let _ = app_clip_prune_expired(mut st, now_s)
+    let ctx = app_build_root_query_ctx(st, st.query, SearchScope.Root, MAX_RESULTS, now_s, st.input.dt_memo)
+    st.live.stocks.quote = ctx.stock_quote.clone()
+    st.rows = build_root_rows_borrowed(
+        st.catalog.cat, st.idx, st.catalog.cmds, st.catalog.emojis, st.catalog.quicklinks,
+        st.catalog.snippets.items, st.catalog.scripts.items, st.live.procs, st.catalog.panes,
+        st.catalog.exts.items, st.live.rates.table, st.catalog.usage,
+        st.overrides, st.query, SearchScope.Root, ctx,
+    )
+    inject_root_clipboard_hits(mut st.rows, st.clipboard, st.overrides.clip_in_search, st.query, now_s, MAX_RESULTS)
+    inject_root_contact_hits(mut st.rows, st.live.contacts, st.overrides.contacts_opened, st.platform, st.query, MAX_RESULTS)
+    inject_root_bookmark_hits(mut st.rows, st.live.bookmarks, st.catalog.usage, st.query, now_s, MAX_RESULTS)
+    inject_root_ssh_hits(mut st.rows, st.live.ssh_hosts, st.catalog.usage, st.query, now_s, MAX_RESULTS)
+    inject_root_project_hits(mut st.rows, st.live.projects, st.catalog.usage, st.query, now_s, MAX_RESULTS)
+    st.live.plugin_root.inline_pending_query = ""
+    st.live.plugin_root.inline_due_ns = 0
+    app_sync_live_widgets(mut st, now_s)
+    st.live.strip_sel = .None
+    st.selected = 0
+    st.scroll_y = 0.0
+    vs.hover_row = .None
+    vs.row_flip = RootRowFlip {}
+    app_dev_inspect_sync(mut st, now_s)
+    st.dirty = true
+}
+
+/// Pre-fill `query` in the newly entered view without auto-submitting or firing network/AI/plugin work.
+priv fn app_deep_link_apply_query(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, query: str, now_ns: u64) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if query.len() == 0 { return () }
+    app_set_query_plain(mut st, query)
+    match st.mode {
+        ViewMode.Root => app_deep_link_rebuild_root_local(mut st, mut vs, host)
+        ViewMode.Translate => {
+            app_tr_sync(mut st, host, now_ns)
+            st.live.translator.due_ns = 0
+            st.live.translator.awaiting_submit = true
+            st.live.translator.awaiting_context = false
+            st.dirty = true
+        }
+        ViewMode.Weather => {
+            // Mark the trimmed query as already seen with no timer so the next frame's
+            // `weather_suggest_tick` does not issue an HTTP lookup from an untrusted URL.
+            app_sync_query_metrics(mut st, host)
+            st.suggest.query = std.text.trim(query)
+            st.suggest.due_ns = 0
+            st.suggest.status = WeatherSuggestStatus.Idle
+            st.dirty = true
+        }
+        _ => app_refresh_results(mut st, mut vs, host)
+    }
+}
+
+priv fn deep_link_action_available(action: SystemAction, platform: Platform) -> bool {
+    let sup = cmd_support(action)
+    if platform.is_windows() { windows_command_available(action, sup) } else { sup.supports(platform) }
+}
+
+priv fn deep_link_find_cmd_title(cmds: Vec<SystemCmd>, slug: str) -> str {
+    for c in cmds {
+        if c.slug == slug && c.quit_scope is .None && c.bt_target is .None {
+            return c.title.clone()
+        }
+    }
+    slug.clone()
+}
+
+/// Reveal Root with `action` selected, clearing any prior confirmation arm so repeated URLs can
+/// never execute a sensitive or destructive command.
+priv fn app_deep_link_stage_command(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, action: SystemAction, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let slug = cmd_slug(action)
+    let title = deep_link_find_cmd_title(st.catalog.cmds, slug)
+    app_show_confirm_command(mut st, mut vs, host, action, slug, title, now_ns)
+    let _ = app_clear_system_confirm(mut st)
+    st.overlay.reset_all_armed_ns = 0
+    app_set_toast(mut st, "Press ↵ to run $title", now_ns)
+    LauncherViewState.settle_motion(mut vs)
+}
+
+/// Execute a validated `DeepLink` against `st`.
+pub fn app_dispatch_deep_link(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    link: DeepLink,
+    now_ns: u64,
+) -> Result<DeepLinkOutcome, DeepLinkError> needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match link {
+        DeepLink.OpenView { mode, query, settings_tab, settings_group, dict_tab } => {
+            if !deep_link_view_support(mode).supports(st.platform) {
+                return .Err(DeepLinkError.UnsupportedPlatform {
+                    target: "mode/${ctl_mode_name(mode)}",
+                    reason: st.platform.unavailable(),
+                })
+            }
+            if settings_group is .Some(grp) && !grp.support().supports(st.platform) {
+                return .Err(DeepLinkError.UnsupportedPlatform {
+                    target: "settings?tab=${grp.slug()}",
+                    reason: st.platform.unavailable(),
+                })
+            }
+            if settings_tab is .Some(sec) && !sec.support().supports(st.platform) {
+                return .Err(DeepLinkError.UnsupportedPlatform {
+                    target: "settings?tab=${sec.slug()}",
+                    reason: st.platform.unavailable(),
+                })
+            }
+            if !(st.overlay.card is PanelCard.None) { app_close_card(mut st) }
+            if !st.visible { app_summon_mode(mut st, mut vs, host, mode, now_ns) }
+            else { app_enter_mode(mut st, mut vs, host, mode) }
+            app_clear_root_back(mut st)
+            if mode is ViewMode.Settings {
+                if settings_group is .Some(grp) {
+                    app_open_settings_group_on_tab(mut st, grp, 0)
+                } else if settings_tab is .Some(sec) {
+                    st.panel.settings.tab = settings_effective_tab(sec, st.platform)
+                    st.selected = 0
+                    st.scroll_y = 0.0
+                    st.dirty = true
+                }
+            } else if mode is ViewMode.Dictionary && dict_tab is .Some(tab) { app_dict_select_tab(mut st, tab) }
+            if st.mode == mode { app_deep_link_apply_query(mut st, mut vs, host, query, now_ns) }
+            LauncherViewState.settle_motion(mut vs)
+            .Ok(DeepLinkOutcome.Opened)
+        }
+        DeepLink.OpenCommand { action } => {
+            let id = deep_link_cmd_id(action)
+            if !deep_link_action_available(action, st.platform) {
+                return .Err(DeepLinkError.UnsupportedPlatform {
+                    target: "command/$id",
+                    reason: st.platform.unavailable(),
+                })
+            }
+            if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            if !(st.overlay.card is PanelCard.None) { app_close_card(mut st) }
+            if action is SystemAction.CreateEvent {
+                // `open` deep links always open an empty editor, even from a stale Root query.
+                let _ = app_clear_system_confirm(mut st)
+                app_stage_create_event_text(mut st, mut vs, host, "", now_ns)
+            } else {
+                app_run_system_action(mut st, mut vs, host, action, now_ns)
+            }
+            app_clear_root_back(mut st)
+            LauncherViewState.settle_motion(mut vs)
+            .Ok(DeepLinkOutcome.Opened)
+        }
+        DeepLink.RunCommand { action } => {
+            let id = deep_link_cmd_id(action)
+            if !deep_link_action_available(action, st.platform) {
+                return .Err(DeepLinkError.UnsupportedPlatform {
+                    target: "command/$id",
+                    reason: st.platform.unavailable(),
+                })
+            }
+            app_run_system_action(mut st, mut vs, host, action, now_ns)
+            .Ok(DeepLinkOutcome.Ran)
+        }
+        DeepLink.StageCommand { action } => {
+            let id = deep_link_cmd_id(action)
+            if !deep_link_action_available(action, st.platform) {
+                return .Err(DeepLinkError.UnsupportedPlatform {
+                    target: "command/$id",
+                    reason: st.platform.unavailable(),
+                })
+            }
+            if !(st.overlay.card is PanelCard.None) { app_close_card(mut st) }
+            app_deep_link_stage_command(mut st, mut vs, host, action, now_ns)
+            .Ok(DeepLinkOutcome.Staged)
+        }
+    }
+}
+
+/// Parse and dispatch a raw deep-link URL against `st`.
+pub fn app_handle_deep_link_url(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    raw: str,
+    now_ns: u64,
+) -> Result<DeepLinkOutcome, DeepLinkError> needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let link = match deep_link_parse(raw, DeepLinkParseOptions { allow_dev_scheme: st.rt.dev_mode }) {
+        .Ok(l) => l
+        .Err(e) => return .Err(e)
+    }
+    app_dispatch_deep_link(mut st, mut vs, host, link, now_ns)
+}
+
+/// Handle a `ControlOp.OpenUrl` request and return its JSON control envelope.
+priv fn ctl_open_url_reply(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    raw: str,
+    now_ns: u64,
+) -> str needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match app_handle_deep_link_url(mut st, mut vs, host, raw, now_ns) {
+        .Ok(outcome) => {
+            let mode = ctl_mode_name(st.mode)
+            ctl_ok_json("{\"outcome\":${jstr(outcome.name())},\"mode\":${jstr(mode)},\"visible\":${jbool(st.visible)}}")
+        }
+        .Err(err) => ctl_err_json(deep_link_error_text(err))
+    }
+}

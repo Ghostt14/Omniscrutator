@@ -1,0 +1,441 @@
+/// First-run walkthrough (`ViewMode.Onboarding`): the step model, the live try-it evaluator, the
+/// first-run rule, and the actions behind every key, click and tick. Drawing, rects and hit-testing
+/// live in `view_onboarding.blood`.
+namespace switchblade
+
+/// One page of the walkthrough. Non-macOS hosts skip `Permissions` (there is no Accessibility grant to ask for).
+@derive(Eq, Copy)
+pub enum OnbStep { Deploy, TryIt, Permissions, Personalize }
+
+priv const ONB_SAMPLE_COUNT: u64 = 4
+
+/// The try-it chips: a date span, a percentage, a feeling, and a base conversion.
+priv const ONB_SAMPLES: [str; 4] = ["today - nov 2024", "15% of 240", "awkward silence", "255 in hex"]
+
+/// Most emoji the try-it answer shows in its row.
+priv const ONB_EMOJI_MAX: u64 = 6
+
+/// Longest query the try-it field accepts, in bytes.
+priv const ONB_QUERY_MAX: u64 = 64
+
+/// Try-it chip `i` (0..4), clamped to the first.
+@budget(max_heap_allocs: 0)
+priv fn onb_sample(i: u64) -> str {
+    ONB_SAMPLES[if i < ONB_SAMPLE_COUNT { i } else { 0 }]
+}
+
+/// One live answer under the try-it field: its kind (`Calculator`, `Date`, `Emoji`, ...), the answer,
+/// a quiet detail line, and the emoji glyphs when the query read as a feeling.
+pub struct OnbAnswer {
+    pub kind: str = ""
+    pub title: str = ""
+    pub detail: str = ""
+    pub emoji: Vec<str> = []
+}
+
+pub struct OnboardingState {
+    /// Index into `onb_steps` for the running platform.
+    pub ix: u64 = 0
+    pub query: str = ""
+    /// The chip whose text the field holds, until the user edits it.
+    pub sample: Option<u64> = Option<u64>.None
+    pub answer: OnbAnswer = OnbAnswer {}
+    pub dt_memo: DevToolMemo = DevToolMemo {}
+    /// How long the last evaluation took, shown as the latency readout.
+    pub eval_ns: u64 = 0
+    /// Set when Accessibility arrived on the Permissions step; the next tick plays the haptic.
+    pub haptic_pending: bool = false
+    /// Set when Accessibility arrived on the Permissions step while visible; raises a buried panel once.
+    pub raise_pending: bool = false
+    /// Set once the user opens Accessibility Settings or asks to re-check on the Permissions step.
+    pub ax_requested: bool = false
+}
+
+priv fn onb_steps(linux: bool) -> Vec<OnbStep> {
+    if linux {
+        [OnbStep.Deploy, OnbStep.TryIt, OnbStep.Personalize]
+    } else {
+        [OnbStep.Deploy, OnbStep.TryIt, OnbStep.Permissions, OnbStep.Personalize]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn onb_step_count(linux: bool) -> u64 {
+    if linux { 3 } else { 4 }
+}
+
+/// The step at `ix`, clamped to the last.
+@budget(max_heap_allocs: 0)
+priv fn onb_step_at(ix: u64, linux: bool) -> OnbStep {
+    if ix == 0 { OnbStep.Deploy }
+    else if ix == 1 { OnbStep.TryIt }
+    else if !linux && ix == 2 { OnbStep.Permissions }
+    else { OnbStep.Personalize }
+}
+
+/// The step the walkthrough shows now.
+@budget(max_heap_allocs: 0)
+pub fn LauncherState.onb_step(st: LauncherState) -> OnbStep {
+    onb_step_at(st.onboarding.ix, !st.platform.is_macos())
+}
+
+/// The footer's left label: `Step 2 of 4`.
+priv fn onb_step_label(ix: u64, linux: bool) -> str {
+    "Step ${ix + 1} of ${onb_step_count(linux)}"
+}
+
+@derive(Eq, Copy)
+pub enum OnbPagePos {
+    Step,
+    Final,
+}
+
+/// The footer's primary action: `Open Switchblade` on the last page, `Skip for Now` while
+/// Accessibility is still off, else `Continue`.
+priv fn onb_primary_label(step: OnbStep, pos: OnbPagePos, ax_trusted: bool) -> str {
+    if pos is OnbPagePos.Final { "Open Switchblade" } else if step is OnbStep.Permissions && !ax_trusted { "Skip for Now" } else { "Continue" }
+}
+
+@derive(Copy)
+pub struct FirstRunCheck {
+    pub offscreen: bool = false
+    pub dev_mode: bool = false
+    pub explicit_mode: bool = false
+    pub overrides_raw_len: u64 = 0
+    pub usage_raw_len: u64 = 0
+    pub done: bool = false
+}
+
+/// Whether boot opens the walkthrough by itself: only a brand-new interactive install, one with no
+/// `overrides.tsv` and no `usage.tsv`, that never finished it. Demo, headless, dev and explicit
+/// `--mode` runs never auto-open it; `--onboarding` opens it on purpose instead.
+@budget(max_heap_allocs: 0)
+priv fn onboarding_first_run(chk: FirstRunCheck) -> bool {
+    !chk.offscreen && !chk.dev_mode && !chk.explicit_mode && chk.overrides_raw_len == 0 && chk.usage_raw_len == 0 && !chk.done
+}
+
+/// Defer initial home-folder indexing and the filesystem watcher while a live launch opens into
+/// onboarding, so macOS does not raise Desktop, Documents, or Downloads prompts before the walkthrough.
+@budget(max_heap_allocs: 0)
+priv fn onboarding_defers_file_index(offscreen: bool, start_mode: ViewMode) -> bool {
+    !offscreen && start_mode is ViewMode.Onboarding
+}
+
+/// Enable the menu bar icon on brand-new macOS installs, and the tray icon on Windows whenever
+/// the user has not explicitly opted out (Windows has no taskbar icon and Alt+F4 hides the panel).
+@budget(max_heap_allocs: 0)
+priv fn apply_first_run_defaults(mut overrides: OverrideStore, platform: Platform, first_run: bool) {
+    if !overrides.show_menu_bar_icon_set && (platform.is_windows() || (first_run && platform.is_macos())) {
+        overrides.show_menu_bar_icon = true
+        overrides.show_menu_bar_icon_set = true
+    }
+}
+
+/// `ctl mode onboarding-3`: the walkthrough opened on step 3 (zero-based 2), or `.None` for any other name.
+priv fn onb_parse_mode_step(raw: str) -> Option<u64> {
+    let low = std.text.lower(std.text.trim(raw))
+    let prefix: u64 = if low.starts_with("onboarding-") { 11 } else if low.starts_with("welcome-") { 8 } else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(low[prefix..low.len()])
+    let n = parsed ?? return .None
+    if n >= 1 && n <= 4 { .Some(n - 1) } else { .None }
+}
+
+/// Evaluate a try-it query with the same engines Root uses: color, date, math, units and developer
+/// conversions first, then emoji by name, keyword or vibe.
+priv fn onb_eval_memo(query: str, emojis: Vec<EmojiEntry>, usage: UsageStore, now_s: i64, tz_offset_s: i64, memo: DevToolMemo) -> OnbAnswer {
+    let q = std.text.trim(query)
+    if q.len() == 0 { return OnbAnswer {} }
+    match eval_color(q) {
+        .Some(c) => return OnbAnswer { kind: "Color", title: c.hex, detail: c.oklch_str },
+        .None => ()
+    }
+    match eval_datetime(q, now_s, tz_offset_s) {
+        .Some(dt) => return OnbAnswer { kind: dt.category, title: dt.title, detail: dt.subtitle },
+        .None => ()
+    }
+    match eval_calc(q) {
+        .Some(a) => return OnbAnswer { kind: "Calculator", title: calc_display_in(a.formatted, LocaleFormat {}), detail: a.expr },
+        .None => ()
+    }
+    match eval_convert(q) {
+        .Some(cv) => return OnbAnswer { kind: cv.category, title: cv.title, detail: cv.subtitle },
+        .None => ()
+    }
+    match eval_devtools_memo(q, now_s, memo) {
+        .Some(dv) => return OnbAnswer { kind: dv.category, title: dv.title, detail: dv.subtitle },
+        .None => ()
+    }
+    let hits = search_emojis(emojis, q, usage, now_s, ONB_EMOJI_MAX)
+    if hits.len() > 0 {
+        let glyphs: Vec<str> = []
+        let names: Vec<str> = []
+        for h in hits {
+            glyphs.push(emojis[h.emoji_idx].glyph.clone())
+            names.push(emojis[h.emoji_idx].name.clone())
+        }
+        let top = names[0].clone()
+        return OnbAnswer { kind: "Emoji", title: top, detail: std.text.join(names, " · "), emoji: glyphs }
+    }
+    OnbAnswer { kind: "", title: "No instant answer", detail: "Try math, a date, a unit, or a feeling" }
+}
+
+priv fn onb_eval(query: str, emojis: Vec<EmojiEntry>, usage: UsageStore, now_s: i64, tz_offset_s: i64) -> OnbAnswer {
+    onb_eval_memo(query, emojis, usage, now_s, tz_offset_s, DevToolMemo {})
+}
+
+/// The latency readout beside an answer: `< 1 ms` under a millisecond, else whole milliseconds.
+priv fn onb_latency_label(eval_ns: u64) -> str {
+    if eval_ns < 1_000_000 { "< 1 ms" } else { "${eval_ns / 1_000_000} ms" }
+}
+
+/// Fresh walkthrough state.
+priv fn app_onboarding_enter(mut st: LauncherState) {
+    st.onboarding = OnboardingState {}
+}
+
+/// Put `q` in the try-it field and answer it, timing the evaluation for the latency readout.
+priv fn app_onboarding_set_query(mut st: LauncherState, move q: str, sample: Option<u64>) needs { std.sys.Clock, std.sys.Random } {
+    let t0 = std.sys.Clock.now()
+    dt_sync_memo(mut st.onboarding.dt_memo, q)
+    let ans = if st.onboarding.dt_memo.value.len() > 0 {
+        onb_eval_memo(q, st.catalog.emojis, st.catalog.usage, now_epoch_s(), st.rt.tz_offset_s, st.onboarding.dt_memo)
+    } else {
+        onb_eval(q, st.catalog.emojis, st.catalog.usage, now_epoch_s(), st.rt.tz_offset_s)
+    }
+    st.onboarding.eval_ns = std.sys.Clock.now() - t0
+    st.onboarding.query = q
+    st.onboarding.sample = sample
+    st.onboarding.answer = ans
+    st.dirty = true
+}
+
+/// Show step `ix` (clamped); the try-it page arrives already answering its first chip.
+priv fn app_onboarding_go(mut st: LauncherState, ix: u64) needs { std.sys.Clock, std.sys.Random } {
+    let n = onb_step_count(!st.platform.is_macos())
+    st.onboarding.ix = std.num.min(ix, n - 1)
+    if st.onb_step() is OnbStep.TryIt && st.onboarding.query.len() == 0 {
+        app_onboarding_set_query(mut st, onb_sample(0), .Some(0))
+    }
+    st.dirty = true
+}
+
+/// Mark the walkthrough done (`W\t1` in `overrides.tsv`), release the 3D stage and land on Root.
+priv fn app_onboarding_finish(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, completed: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.overrides.onboarding_done = true
+    st.overrides.onboarding_done_set = true
+    let saved = !st.is_live() || try_save_override_store(st.home, st.overrides)
+    app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+    if st.is_live() {
+        app_watch_start(mut st, host)
+    }
+    if !saved {
+        app_set_toast(mut st, "Couldn't save settings", now_ns)
+    } else if completed {
+        let msg = if !st.panel.active_hotkey_registered {
+            if st.platform.is_linux() { "All set — bind switchblade --toggle to open" } else { "All set" }
+        } else {
+            "All set — ${summon_hotkey_settings_label(st)} opens Switchblade"
+        }
+        app_set_toast(mut st, msg, now_ns)
+    }
+}
+
+/// Continue: the next step, or finish from the last.
+priv fn app_onboarding_next(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if st.onboarding.ix + 1 >= onb_step_count(!st.platform.is_macos()) {
+        app_onboarding_finish(mut st, mut vs, host, true, now_ns)
+    } else {
+        app_onboarding_go(mut st, st.onboarding.ix + 1)
+    }
+}
+
+/// Choose the primary (`⌘ Space` / `Ctrl+Space`) or alternate (`⌥ Space` / `Alt+Space`) summon
+/// shortcut, handing ⌘ Space over from Spotlight on macOS when needed.
+priv fn app_onboarding_pick_hotkey(mut st: LauncherState, host: HostHandle, cmd: bool, now_ns: u64) needs { AppServices } {
+    let want = if cmd { SummonHotkey.CmdSpace } else { SummonHotkey.OptSpace }
+    if st.panel.active_summon_hotkey != want || (st.platform.is_linux() && !st.panel.active_hotkey_registered) {
+        app_set_summon_hotkey(mut st, host, want, now_ns)
+    }
+    host_haptic(host, HapticKind.Alignment)
+    st.dirty = true
+}
+
+/// Interface Size, applied to the live panel at once.
+priv fn app_onboarding_set_scale(mut st: LauncherState, host: HostHandle, slug: str, now_ns: u64) needs { AppServices } {
+    let next = normalize_ui_scale(slug)
+    if next == normalize_ui_scale(st.overrides.ui_scale) { return () }
+    st.overrides.ui_scale = next
+    if st.is_live() { let _ = host_set_ui_scale(host, ui_scale_milli(st.overrides.ui_scale)) }
+    host_haptic(host, HapticKind.Alignment)
+    app_save_overrides_toast(mut st, "", now_ns)
+    st.dirty = true
+}
+
+/// Default Panel: compact (`F\t1`, the focused search bar) or expanded.
+priv fn app_onboarding_set_compact(mut st: LauncherState, host: HostHandle, compact: bool, now_ns: u64) needs { AppServices } {
+    if compact == st.overrides.labs_focused_search { return () }
+    st.overrides.labs_focused_search = compact
+    st.overrides.labs_focused_search_set = true
+    host_haptic(host, HapticKind.Alignment)
+    app_save_overrides_toast(mut st, "", now_ns)
+    st.dirty = true
+}
+
+/// Accessibility just arrived: on the Permissions step, confirm it and move on to the last step.
+priv fn onb_on_ax_granted(mut st: LauncherState, now_ns: u64) {
+    if st.mode is ViewMode.Onboarding && st.onb_step() is OnbStep.Permissions {
+        st.onboarding.haptic_pending = true
+        st.onboarding.raise_pending = st.visible && !st.headless
+        st.onboarding.ax_requested = false
+        st.onboarding.ix = st.onboarding.ix + 1
+        app_set_toast(mut st, "Accessibility enabled", now_ns)
+    }
+}
+
+/// Per-tick upkeep: re-read cached Accessibility trust on the Permissions step, play a pending
+/// haptic, and raise a buried onboarding panel once after a grant arrives.
+priv fn app_onboarding_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.mode is ViewMode.Onboarding && st.onb_step() is OnbStep.Permissions && st.is_live() && st.platform.is_macos() {
+        app_check_ax_primer(mut st, host, now_ns)
+    }
+    if st.onboarding.haptic_pending {
+        st.onboarding.haptic_pending = false
+        host_haptic(host, HapticKind.LevelChange)
+        st.dirty = true
+    }
+    if st.onboarding.raise_pending {
+        st.onboarding.raise_pending = false
+        if st.mode is ViewMode.Onboarding && st.visible && !st.headless && !host_panel_has_key_focus(host) {
+            app_show_panel(mut st, host)
+            st.dirty = true
+        }
+    }
+}
+
+/// Trigger a non-blocking Accessibility re-check from the Permissions step.
+priv fn app_onboarding_recheck_ax(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.onboarding.ax_requested = true
+    app_onboarding_tick(mut st, host, now_ns)
+    if !st.panel.ax_trusted {
+        app_set_toast(mut st, "Checking Accessibility…", now_ns)
+    }
+    st.dirty = true
+}
+
+/// Keys while the walkthrough shows; returns false for the few it leaves alone (⌘Q).
+priv fn app_onboarding_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Clock, std.sys.Random } {
+    let m = KeyMods.from_bits(mods)
+    if m.cmd && key == 'q' { return false }
+    let step = st.onb_step()
+    let typing = step is OnbStep.TryIt
+    let arrow = key == KEY_LEFT || key == KEY_RIGHT
+    if key == KEY_ESCAPE {
+        app_onboarding_finish(mut st, mut vs, host, false, now_ns)
+    } else if onb_is_back_key(key, m, typing) {
+        if st.onboarding.ix > 0 { app_onboarding_go(mut st, st.onboarding.ix - 1) }
+    } else if key == KEY_RETURN || key == KEY_TAB || (m.cmd && key == ']') || (key == KEY_RIGHT && !typing) {
+        app_onboarding_next(mut st, mut vs, host, now_ns)
+    } else if key == KEY_BACKSPACE && typing {
+        let q = st.onboarding.query.clone()
+        let cut: u64 = if m.cmd || st.onboarding.sample is .Some { 0 } else { ti_prev_char(q, q.len()) }
+        app_onboarding_set_query(mut st, q[0..cut].clone(), .None)
+    } else if arrow && typing {
+        // The field's caret lives at the end of its text: an arrow collapses a chip's selection so
+        // the next keystroke extends the text instead of replacing it, as in any text field.
+        st.onboarding.sample = .None
+        st.dirty = true
+    } else if (key == KEY_UP || key == KEY_DOWN) && step is OnbStep.Deploy {
+        app_onboarding_pick_hotkey(mut st, host, key == KEY_UP, now_ns)
+    } else if m.only_cmd() && key == 'r' && step is OnbStep.Permissions && !st.panel.ax_trusted {
+        app_onboarding_recheck_ax(mut st, host, now_ns)
+    }
+    true
+}
+
+/// Back is `⌘[`, `⇧⇥` or, off the try-it field (where arrows edit text), `←`.
+@budget(max_heap_allocs: 0)
+priv fn onb_is_back_key(key: u32, m: KeyMods, typing: bool) -> bool {
+    (m.cmd && key == '[') || (key == KEY_TAB && m.shift) || (key == KEY_LEFT && !typing)
+}
+
+/// Typed text: Space flicks the blade on the first page; on the try-it page every character edits
+/// the field (replacing a chip's text) and answers at once.
+priv fn app_onboarding_text(mut st: LauncherState, host: HostHandle, ch: i32) needs { std.sys.Clock, std.sys.Random } {
+    let step = st.onb_step()
+    if step is OnbStep.TryIt {
+        let base = if st.onboarding.sample is .Some { "" } else { st.onboarding.query.clone() }
+        if base.len() < ONB_QUERY_MAX {
+            app_onboarding_set_query(mut st, "$base${std.text.from_scalar(ch.to_u32())}", .None)
+        }
+    }
+}
+
+/// A click anywhere on the walkthrough: the step dots, Skip, the footer, and the active step's controls.
+/// Returns true when a control (or the try-it input field) handled the press, false on empty background.
+priv fn app_onboarding_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let linux = !st.platform.is_macos()
+    let last = st.onboarding.ix + 1 >= onb_step_count(linux)
+    if hit_test_onb_dot(px, py, onb_step_count(linux)) is .Some(di) {
+        app_onboarding_go(mut st, di)
+        return true
+    }
+    if !last && hit_test_onb_skip(px, py) {
+        app_onboarding_finish(mut st, mut vs, host, false, now_ns)
+        return true
+    }
+    if hit_test_footer_hint(vs, px, py) is .Some(lbl) {
+        if lbl == "Back" {
+            if st.onboarding.ix > 0 { app_onboarding_go(mut st, st.onboarding.ix - 1) }
+        } else {
+            app_onboarding_next(mut st, mut vs, host, now_ns)
+        }
+        return true
+    }
+    match st.onb_step() {
+        OnbStep.Deploy => if hit_test_onb_hotkey(px, py) is .Some(hi) {
+            app_onboarding_pick_hotkey(mut st, host, hi == 0, now_ns)
+            true
+        } else {
+            false
+        }
+        OnbStep.TryIt => if hit_test_onb_chip(px, py) is .Some(ci) {
+            app_onboarding_set_query(mut st, onb_sample(ci), .Some(ci))
+            true
+        } else {
+            hit_test_rect(onb_field_rect(), 0.0, px, py)
+        }
+        OnbStep.Permissions => if !st.panel.ax_trusted && hit_test_onb_ax_btn(px, py) {
+            st.onboarding.ax_requested = true
+            st.dirty = true
+            host_request_permission(host, PermissionKind.Accessibility)
+            true
+        } else if !st.panel.ax_trusted && hit_test_onb_ax_check(px, py) {
+            app_onboarding_recheck_ax(mut st, host, now_ns)
+            true
+        } else {
+            false
+        }
+        OnbStep.Personalize => app_onboarding_personalize_click(mut st, mut vs, host, px, py, now_ns)
+    }
+}
+
+/// A click on one of the `Set your feel` rows or the optional Raycast/Alfred import link.
+/// Returns true when a control handled the press.
+priv fn app_onboarding_personalize_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.platform.is_macos() && hit_test_onb_import(px, py) {
+        if !st.is_live() {
+            app_set_toast(mut st, "Import disabled in demo", now_ns)
+        } else {
+            app_import(mut st, mut vs, host, false, now_ns)
+            if st.mode is ViewMode.Onboarding { app_sync_window_level(st, host) }
+        }
+        return true
+    }
+    match hit_test_onb_feel(px, py, st.platform.is_linux()) {
+        .Some(OnbFeelHit.Accent { ix }) => { app_settings_set_accent(mut st, host, AccentPreset.from_ix(ix), now_ns); true }
+        .Some(OnbFeelHit.Size { ix }) => { app_onboarding_set_scale(mut st, host, ui_scale_slug(ix), now_ns); true }
+        .Some(OnbFeelHit.Panel { compact }) => { app_onboarding_set_compact(mut st, host, compact, now_ns); true }
+        .Some(OnbFeelHit.Finish { ix }) => { app_settings_set_app_icon(mut st, host, app_icon_slug(ix), now_ns); true }
+        .None => false
+    }
+}

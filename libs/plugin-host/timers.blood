@@ -1,0 +1,248 @@
+/// Bounded per-instance timer scheduler and sanitized diagnostic log ring.
+namespace plugin.host
+
+pub const MAX_ACTIVE_TIMERS: u64 = 64
+priv const MAX_TIMER_DT_MS: u64 = 1000
+priv const MAX_LOG_ENTRIES: u64 = 128
+priv const MAX_LOG_MESSAGE_BYTES: u64 = 512
+
+@derive(Copy, Eq)
+priv struct TimerSlot {
+    id: plugin.TimerId
+    deadline_ms: u64
+    last_ms: u64
+    interval_ms: u32
+    repeating: bool
+}
+
+/// Per-instance timer table with monotonic, never-reused IDs (starting at 1) and a 64-timer cap.
+@derive(Eq)
+pub struct PluginTimers {
+    priv slots: Vec<TimerSlot>
+    priv next_id: u64
+}
+
+/// Create an empty timer table.
+pub fn PluginTimers.new() -> PluginTimers {
+    PluginTimers { slots: [], next_id: 1 }
+}
+
+/// Schedule a one-shot timer firing at least `max(ms, MIN_TIMER_MS)` after `now_mono_ms`.
+pub fn PluginTimers.after(
+    mut timers: PluginTimers,
+    now_mono_ms: u64,
+    ms: u32,
+) -> Result<plugin.TimerId, plugin.Error> {
+    schedule_timer(mut timers, now_mono_ms, ms, false)
+}
+
+/// Schedule a repeating timer with period `max(ms, MIN_TIMER_MS)` starting after `now_mono_ms`.
+pub fn PluginTimers.every(
+    mut timers: PluginTimers,
+    now_mono_ms: u64,
+    ms: u32,
+) -> Result<plugin.TimerId, plugin.Error> {
+    schedule_timer(mut timers, now_mono_ms, ms, true)
+}
+
+priv fn schedule_timer(
+    mut timers: PluginTimers,
+    now_mono_ms: u64,
+    ms: u32,
+    repeating: bool,
+) -> Result<plugin.TimerId, plugin.Error> {
+    if timers.slots.len() >= MAX_ACTIVE_TIMERS {
+        return .Err(plugin.Error {
+            kind: .Quota,
+            detail: "too many active timers (max 64)",
+        })
+    }
+    let clamped: u32 = if ms < plugin.MIN_TIMER_MS { plugin.MIN_TIMER_MS } else { ms }
+    let id = plugin.TimerId { raw: timers.next_id }
+    timers.next_id += 1
+    let deadline: u64 = saturating_add_u64(now_mono_ms, clamped.to_u64())
+    timers.slots.push(TimerSlot {
+        id: id,
+        deadline_ms: deadline,
+        last_ms: now_mono_ms,
+        interval_ms: clamped,
+        repeating: repeating,
+    })
+    .Ok(id)
+}
+
+/// Cancel an active timer by ID. Cancelling an unknown or already-fired timer is a no-op.
+pub fn PluginTimers.cancel(mut timers: PluginTimers, id: plugin.TimerId) {
+    let kept: Vec<TimerSlot> = Vec.with_capacity<TimerSlot>(timers.slots.len())
+    for i in 0..timers.slots.len() {
+        let slot = timers.slots[i]
+        if slot.id.raw != id.raw {
+            kept.push(slot)
+        }
+    }
+    timers.slots = move kept
+}
+
+/// Remove all active timers without resetting the monotonic ID counter.
+pub fn PluginTimers.clear(mut timers: PluginTimers) {
+    timers.slots.clear()
+}
+
+/// Return the number of active timers.
+pub fn PluginTimers.len(timers: PluginTimers) -> u64 {
+    timers.slots.len()
+}
+
+/// Pop and fire the earliest timer whose deadline is `<= now_mono_ms`, if any.
+/// Ties preserve registration order. Repeating timers reschedule to
+/// `now_mono_ms + interval_ms` (no catch-up burst). `dt_ms` is clamped to `<= 1000`.
+pub fn PluginTimers.pop_due(mut timers: PluginTimers, now_mono_ms: u64) -> Option<(plugin.TimerId, u32)> {
+    let best_idx: Option<u64> = .None
+    let best_deadline: u64 = 0
+    for i in 0..timers.slots.len() {
+        let d = timers.slots[i].deadline_ms
+        if d <= now_mono_ms && (best_idx is .None || d < best_deadline) {
+            best_idx = .Some(i)
+            best_deadline = d
+        }
+    }
+    let idx = best_idx ?? return .None
+    let slot = timers.slots[idx]
+    let elapsed: u64 = if now_mono_ms >= slot.last_ms { now_mono_ms - slot.last_ms } else { 0 }
+    let dt_ms: u32 = if elapsed > MAX_TIMER_DT_MS { MAX_TIMER_DT_MS.to_u32() } else { elapsed.to_u32() }
+    if slot.repeating {
+        timers.slots[idx] = TimerSlot {
+            id: slot.id,
+            deadline_ms: saturating_add_u64(now_mono_ms, slot.interval_ms.to_u64()),
+            last_ms: now_mono_ms,
+            interval_ms: slot.interval_ms,
+            repeating: true,
+        }
+    } else {
+        let remaining: Vec<TimerSlot> = Vec.with_capacity<TimerSlot>(timers.slots.len() - 1)
+        for i in 0..timers.slots.len() {
+            if i != idx { remaining.push(timers.slots[i]) }
+        }
+        timers.slots = move remaining
+    }
+    .Some((slot.id, dt_ms))
+}
+
+/// Collect and fire all timers whose deadline is `<= now_mono_ms`.
+/// Repeating timers reschedule to `now_mono_ms + interval_ms` (no catch-up burst).
+/// Each returned `dt_ms` is clamped to `<= 1000`.
+pub fn PluginTimers.due(mut timers: PluginTimers, now_mono_ms: u64) -> Vec<(plugin.TimerId, u32)> {
+    let fired: Vec<(plugin.TimerId, u32)> = []
+    let cap = timers.slots.len()
+    for _ in 0..cap {
+        let .Some(pair) = timers.pop_due(now_mono_ms) else { break }
+        fired.push(pair)
+    }
+    fired
+}
+
+/// Return the earliest active timer deadline in monotonic milliseconds, if any.
+pub fn PluginTimers.next_deadline_ms(timers: PluginTimers) -> Option<u64> {
+    if timers.slots.is_empty() {
+        return .None
+    }
+    let best: u64 = timers.slots[0].deadline_ms
+    for i in 1..timers.slots.len() {
+        let candidate: u64 = timers.slots[i].deadline_ms
+        if candidate < best {
+            best = candidate
+        }
+    }
+    .Some(best)
+}
+
+/// A single sanitized plugin log record.
+@derive(Eq)
+pub struct LogEntry {
+    pub level: plugin.LogLevel
+    pub message: str
+    pub at_ms: i64
+}
+
+/// Bounded 128-entry ring buffer of sanitized, UTF-8-truncated (512-byte max) plugin log entries.
+@derive(Eq)
+pub struct LogRing {
+    priv items: Vec<LogEntry>
+    priv start: u64
+    priv seq: u64
+}
+
+/// Create an empty log ring.
+pub fn LogRing.new() -> LogRing {
+    LogRing { items: [], start: 0, seq: 0 }
+}
+
+/// Sanitize (stripping controls/newlines/bidi spoofs), truncate to 512 UTF-8 bytes, and append.
+pub fn LogRing.push(mut ring: LogRing, level: plugin.LogLevel, message: str, at_ms: i64) {
+    let clean = plugin.sanitize_text(message, false)
+    let bounded = truncate_utf8(clean, MAX_LOG_MESSAGE_BYTES)
+    let entry = LogEntry {
+        level: level,
+        message: move bounded,
+        at_ms: at_ms,
+    }
+    if ring.items.len() < MAX_LOG_ENTRIES {
+        ring.items.push(move entry)
+    } else {
+        ring.items[ring.start] = move entry
+        ring.start = (ring.start + 1) % MAX_LOG_ENTRIES
+    }
+    ring.seq += 1
+}
+
+/// Return all retained log entries ordered from oldest to newest.
+pub fn LogRing.entries(ring: LogRing) -> Vec<LogEntry> {
+    let count: u64 = ring.items.len()
+    let out: Vec<LogEntry> = Vec.with_capacity<LogEntry>(count)
+    for i in 0..count {
+        let index: u64 = (ring.start + i) % count
+        let item = ring.items[index]
+        out.push(LogEntry {
+            level: item.level,
+            message: item.message.clone(),
+            at_ms: item.at_ms,
+        })
+    }
+    out
+}
+
+/// Discard all retained log entries.
+pub fn LogRing.clear(mut ring: LogRing) {
+    ring.items.clear()
+    ring.start = 0
+    ring.seq = 0
+}
+
+/// Return the total number of log entries pushed since creation or the last clear.
+pub fn LogRing.seq(ring: LogRing) -> u64 {
+    ring.seq
+}
+
+/// Return the number of retained log entries.
+pub fn LogRing.len(ring: LogRing) -> u64 {
+    ring.items.len()
+}
+
+/// Truncate `text` to at most `max_bytes` without splitting a UTF-8 codepoint.
+priv fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let end: u64 = text.floor_char_boundary(max_bytes)
+    let out: str = ""
+    out.push(text[0..end])
+    out
+}
+
+priv fn saturating_add_u64(left: u64, right: u64) -> u64 {
+    if right > std.u64.MAX - left {
+        std.u64.MAX
+    } else {
+        left + right
+    }
+}

@@ -1,0 +1,378 @@
+/// Live camera preview state: status, connected devices, mirror preference, shutter flash, last saved photo,
+/// and live QR/barcode auto-scanner state.
+namespace switchblade
+
+/// One linear pass of the shutter flash: 220 ms from full white back to clear.
+priv const CAMERA_FLASH_NS: u64 = 220_000_000
+
+/// Auto-clear threshold when a QR or barcode leaves the camera frame.
+priv const CAMERA_SCAN_STALE_MS: i64 = 1500
+
+@derive(Eq, Copy)
+pub enum CameraStatus {
+    Idle,
+    Live,
+    PermissionNeeded,
+    Denied,
+    NoCamera,
+    Starting,
+    NeedsPermission,
+}
+
+/// Raw `blood_mac_camera_*` status code for access not yet determined: Switchblade shows its own primer
+/// before macOS asks, so the TCC prompt never ambushes a view entry.
+priv const CAMERA_CODE_NEEDS_PERMISSION: u64 = 6
+
+/// Parsed wire record from `DesktopHost.camera_scan_read` (`<kind>\t<payload>\t<x>\t<y>\t<w>\t<h>`).
+pub struct CameraScanHit {
+    pub kind: str
+    pub payload: str
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Mirroring affects the preview only; a captured photo is always written unmirrored.
+pub struct CameraState {
+    pub status: CameraStatus = CameraStatus.Idle
+    pub mirrored: bool = true
+    pub device_name: str = ""
+    pub devices: Vec<str> = []
+    pub frame_w: u32 = 1280
+    pub frame_h: u32 = 720
+    pub view_w: f32 = PANEL_W
+    pub view_h: f32 = PANEL_H
+    pub last_photo_path: str = ""
+    pub shutter_flash: f32 = 0.0
+    pub flash_start_ns: u64 = 0
+    pub photos_taken: u64 = 0
+    pub scan_kind: str = ""
+    pub scan_payload: str = ""
+    pub scan_x: f32 = 0.0
+    pub scan_y: f32 = 0.0
+    pub scan_w: f32 = 0.0
+    pub scan_h: f32 = 0.0
+    pub scan_seen_ms: i64 = 0
+    pub scan_raw: str = ""
+    pub scan_last_copied: str = ""
+}
+
+/// Whether Camera mode may call the desktop host. Demo runs never touch real hardware; a headless
+/// demo still asks the host for its deterministic synthetic preview.
+@budget(max_heap_allocs: 0)
+pub fn LauncherState.uses_camera_host(st: LauncherState) -> bool {
+    st.headless || !st.demo
+}
+
+@budget(max_heap_allocs: 0)
+priv fn camera_status_from_code(code: u64) -> CameraStatus {
+    match code {
+        0 => CameraStatus.Idle,
+        1 => CameraStatus.Live,
+        2 => CameraStatus.PermissionNeeded,
+        3 => CameraStatus.Denied,
+        4 => CameraStatus.NoCamera,
+        5 => CameraStatus.Starting,
+        c => if c == CAMERA_CODE_NEEDS_PERMISSION { CameraStatus.NeedsPermission } else { CameraStatus.Idle },
+    }
+}
+
+pub fn CameraState.new() -> CameraState {
+    CameraState {}
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CameraState.toggle_mirror(mut c: CameraState) {
+    c.mirrored = !c.mirrored
+}
+
+pub fn CameraState.set_status(mut c: CameraState, status: CameraStatus, device_name: str) {
+    c.status = status
+    c.device_name = device_name.clone()
+}
+
+pub fn CameraState.set_devices(mut c: CameraState, devices: Vec<str>) {
+    c.devices = devices.clone()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CameraState.set_frame_size(mut c: CameraState, w: u32, h: u32) {
+    c.frame_w = if w > 0 { w } else { 1280 }
+    c.frame_h = if h > 0 { h } else { 720 }
+}
+
+/// Record the active logical Camera viewport size in points, clamped to at least `PANEL_W x PANEL_H`.
+/// Returns true when either dimension changed noticeably.
+@budget(max_heap_allocs: 0)
+pub fn CameraState.set_view_size(mut c: CameraState, w: f32, h: f32) -> bool {
+    let nw = if w >= PANEL_W { std.num.min(w, 16384.0) } else { PANEL_W }
+    let nh = if h >= PANEL_H { std.num.min(h, 16384.0) } else { PANEL_H }
+    let changed = (nw - c.view_w).abs() > 0.25 || (nh - c.view_h).abs() > 0.25
+    c.view_w = nw
+    c.view_h = nh
+    changed
+}
+
+/// Active logical panel dimensions: expanded only while `ViewMode.Camera` owns the surface.
+@budget(max_heap_allocs: 0)
+priv fn app_panel_size(st: LauncherState) -> (f32, f32) {
+    if st.mode is ViewMode.Camera && !template_form_open(st) && !script_output_open(st) && !whats_new_open(st) {
+        (std.num.max(st.live.cam.view_w, PANEL_W), std.num.max(st.live.cam.view_h, PANEL_H))
+    } else {
+        (PANEL_W, PANEL_H)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CameraState.has_scan(c: CameraState) -> bool {
+    c.scan_payload.len() > 0
+}
+
+pub fn CameraState.clear_scan(mut c: CameraState) {
+    c.scan_kind = ""
+    c.scan_payload = ""
+    c.scan_x = 0.0
+    c.scan_y = 0.0
+    c.scan_w = 0.0
+    c.scan_h = 0.0
+    c.scan_seen_ms = 0
+    c.scan_raw = ""
+}
+
+/// Parse a finite float token and clamp it into `[0.0, 1.0]` normalized coordinates.
+priv fn parse_unit_f32(raw: str) -> Option<f32> {
+    let v = (try std.num.parse_f64(std.text.trim(raw))).ok() ?? return .None
+    if v != v { return .None }
+    .Some(std.num.clamp(v.to_f32(), 0.0, 1.0))
+}
+
+/// Parse `<kind>\t<escaped_payload>\t<x>\t<y>\t<w>\t<h>` into normalized `[0..1]` sensor coordinates.
+priv fn camera_scan_parse_tsv(raw: str) -> Option<CameraScanHit> {
+    let line = strip_cr(raw)
+    if line.len() == 0 { return .None }
+    let cols = std.text.split(line, "\t")
+    if cols.len() < 6 { return .None }
+    let kind = std.text.trim(tsv_unescape(cols[0]))
+    let payload = tsv_unescape(cols[1])
+    if kind.len() == 0 || clip_is_blank(payload) { return .None }
+    let x = parse_unit_f32(cols[2]) ?? return .None
+    let y = parse_unit_f32(cols[3]) ?? return .None
+    let w = parse_unit_f32(cols[4]) ?? return .None
+    let h = parse_unit_f32(cols[5]) ?? return .None
+    .Some(CameraScanHit { kind, payload, x, y, w, h })
+}
+
+@derive(Eq, Copy)
+pub struct CameraScanUpdate {
+    pub changed: bool = false
+    pub payload_changed: bool = false
+}
+
+/// Update `CameraState` from a `camera_scan_read` TSV line; reports overlay and non-empty payload changes separately.
+pub fn CameraState.apply_scan_tsv(mut c: CameraState, raw: str, now_ms: i64) -> CameraScanUpdate {
+    if raw.len() > 0 && raw == c.scan_raw && CameraState.has_scan(c) {
+        c.scan_seen_ms = now_ms
+        return CameraScanUpdate {}
+    }
+    if camera_scan_parse_tsv(raw) is .Some(hit) {
+        let moved = (c.scan_x - hit.x).abs() > 0.004 || (c.scan_y - hit.y).abs() > 0.004 || (c.scan_w - hit.w).abs() > 0.004 || (c.scan_h - hit.h).abs() > 0.004
+        let payload_changed = hit.payload.len() > 0 && c.scan_payload != hit.payload
+        let changed = !CameraState.has_scan(c) || c.scan_kind != hit.kind || payload_changed || moved
+        c.scan_kind = hit.kind
+        c.scan_payload = hit.payload
+        c.scan_x = hit.x
+        c.scan_y = hit.y
+        c.scan_w = hit.w
+        c.scan_h = hit.h
+        c.scan_seen_ms = now_ms
+        c.scan_raw = raw.clone()
+        CameraScanUpdate { changed, payload_changed }
+    } else if CameraState.has_scan(c) {
+        CameraState.clear_scan(mut c)
+        CameraScanUpdate { changed: true, payload_changed: false }
+    } else {
+        CameraScanUpdate {}
+    }
+}
+
+/// Expire a cached detection once `CAMERA_SCAN_STALE_MS` elapses without refreshing `scan_seen_ms`.
+pub fn CameraState.expire_stale_scan(mut c: CameraState, now_ms: i64) -> bool {
+    if CameraState.has_scan(c) && c.scan_seen_ms > 0 && now_ms - c.scan_seen_ms >= CAMERA_SCAN_STALE_MS {
+        CameraState.clear_scan(mut c)
+        true
+    } else {
+        false
+    }
+}
+
+/// Apply a deterministic synthetic QR or barcode fixture for `--demo` / `--headless-camera-scan` proofs.
+pub fn CameraState.apply_demo_scan(mut c: CameraState, spec: str, now_ms: i64) {
+    let tsv = if spec.contains("\t") {
+        spec.clone()
+    } else {
+        let low = std.text.lower(std.text.trim(spec))
+        if low == "barcode" || low == "ean13" || low == "ean-13" {
+            "EAN-13\t9780201616224\t0.30\t0.34\t0.40\t0.20"
+        } else {
+            "QR\thttps://github.com/anomalyco/switchblade\t0.35\t0.22\t0.30\t0.44"
+        }
+    }
+    let _ = CameraState.apply_scan_tsv(mut c, tsv, now_ms)
+}
+
+/// True when the scanned payload starts with `http://` or `https://` (case-insensitive).
+priv fn camera_scan_is_http_url(payload: str) -> bool {
+    let low = std.text.lower(std.text.trim(payload))
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+/// Right-hand action hint inside the frosted Camera scan pill for `platform`.
+priv fn camera_scan_hint(payload: str, platform: Platform) -> str {
+    if camera_scan_is_http_url(payload) { "↵ Open URL · ${platform.mod_symbol()}C Copy" } else { "↵ Copy" }
+}
+
+/// Single-line truncated preview of a scanned QR/barcode payload.
+priv fn camera_scan_preview(payload: str, max_bytes: u64) -> str {
+    let clean = clip_single_line(payload)
+    if max_bytes == 0 || clean.len() <= max_bytes {
+        clean
+    } else {
+        let cut = utf8_floor(clean, max_bytes)
+        "${clean[0..cut]}…"
+    }
+}
+
+/// Map normalized sensor bounds `(scan_x..scan_h)` through the exact aspect-fill + mirror crop of
+/// `encode_camera_feed` onto `viewport`, clamped inside safe viewfinder margins.
+@budget(max_heap_allocs: 0)
+priv fn camera_scan_panel_rect(c: CameraState, viewport: ui.Rect) -> ui.Rect {
+    let cw: f32 = if c.frame_w > 0 { c.frame_w.to_f32() } else { 1280.0 }
+    let ch: f32 = if c.frame_h > 0 { c.frame_h.to_f32() } else { 720.0 }
+    let rw = std.num.max(viewport.w, 1.0)
+    let rh = std.num.max(viewport.h, 1.0)
+    let ratio = (cw / ch) / (rw / rh)
+    let u0: f32 = if ratio > 1.0 { 0.5 - 0.5 / ratio } else { 0.0 }
+    let u1: f32 = if ratio > 1.0 { 0.5 + 0.5 / ratio } else { 1.0 }
+    let v0: f32 = if ratio < 1.0 { 0.5 - 0.5 * ratio } else { 0.0 }
+    let v1: f32 = if ratio < 1.0 { 0.5 + 0.5 * ratio } else { 1.0 }
+    let uspan = std.num.max(u1 - u0, 0.001)
+    let vspan = std.num.max(v1 - v0, 0.001)
+    let tx = if c.mirrored { (u1 - (c.scan_x + c.scan_w)) / uspan } else { (c.scan_x - u0) / uspan }
+    let ty = (c.scan_y - v0) / vspan
+    let tw = c.scan_w / uspan
+    let th = c.scan_h / vspan
+    let min_x = viewport.x + 20.0
+    let max_r = std.num.max(min_x + 36.0, viewport.right() - 20.0)
+    let min_y = viewport.y + 52.0
+    let max_b = std.num.max(min_y + 36.0, viewport.bottom() - 94.0)
+    let w = std.num.clamp(tw * rw, 36.0, max_r - min_x)
+    let h = std.num.clamp(th * rh, 36.0, max_b - min_y)
+    let x = std.num.clamp(viewport.x + tx * rw, min_x, max_r - w)
+    let y = std.num.clamp(viewport.y + ty * rh, min_y, max_b - h)
+    ui.Rect { x: snap_half_pt(x), y: snap_half_pt(y), w: snap_half_pt(w), h: snap_half_pt(h) }
+}
+
+/// Record a finished capture and start the flash at full white.
+pub fn CameraState.trigger_shutter(mut c: CameraState, saved_path: str, now_ns: u64) {
+    c.last_photo_path = saved_path.clone()
+    c.flash_start_ns = now_ns
+    c.shutter_flash = 1.0
+    c.photos_taken = c.photos_taken + 1
+}
+
+/// Step the flash toward clear; true while it still animates, so the display link
+/// stays active only for this 220 ms and returns to zero idle wakeups afterwards.
+@budget(max_heap_allocs: 0)
+pub fn CameraState.advance_flash(mut c: CameraState, now_ns: u64) -> bool {
+    if c.shutter_flash <= 0.0 { return false }
+    let level = cam_flash_level(cam_flash_elapsed(c.flash_start_ns, now_ns))
+    c.shutter_flash = level
+    level > 0.0
+}
+
+/// Stop session state while preserving the user mirror preference across visits.
+pub fn CameraState.reset(mut c: CameraState) {
+    c.status = CameraStatus.Idle
+    c.device_name = ""
+    c.frame_w = 1280
+    c.frame_h = 720
+    c.view_w = PANEL_W
+    c.view_h = PANEL_H
+    c.last_photo_path = ""
+    c.shutter_flash = 0.0
+    c.flash_start_ns = 0
+    c.photos_taken = 0
+    CameraState.clear_scan(mut c)
+    c.scan_last_copied = ""
+}
+
+priv fn camera_mirror_label(mirrored: bool) -> str {
+    if mirrored { "Mirrored" } else { "True" }
+}
+
+priv fn camera_status_headline(status: CameraStatus) -> str {
+    match status {
+        CameraStatus.Idle => "Camera ready",
+        CameraStatus.Starting => "Starting camera…",
+        CameraStatus.Live => "Camera live",
+        CameraStatus.PermissionNeeded => "Camera access needed",
+        CameraStatus.Denied => "Camera access denied",
+        CameraStatus.NoCamera => "No camera found",
+        CameraStatus.NeedsPermission => "Camera Access Needed",
+    }
+}
+
+priv fn camera_status_hint(status: CameraStatus, platform: Platform) -> str {
+    let windows = platform.is_windows()
+    match status {
+        CameraStatus.Idle => if windows { "Press Enter to start the camera" } else { "Press ↩ to start the camera" },
+        CameraStatus.Starting => "Waiting for video feed",
+        CameraStatus.Live => if windows { "Press Enter to take a photo" } else { "Press ↩ to take a photo" },
+        CameraStatus.PermissionNeeded => if windows { "Allow camera access in Windows Settings → Privacy & security → Camera" } else { "Allow Switchblade in the macOS camera prompt" },
+        CameraStatus.Denied => if windows { "Enable camera access in Windows Settings → Privacy & security → Camera" } else { "Enable Switchblade under Privacy & Security → Camera" },
+        CameraStatus.NoCamera => if windows { "Connect a camera and press Ctrl+K to switch" } else { "Connect a camera and press ⌘K to switch" },
+        CameraStatus.NeedsPermission => if windows { "Switchblade shows a live preview and snaps photos locally. Windows uses Privacy & security → Camera." } else { "Switchblade shows a live preview and snaps photos locally. macOS will ask once." },
+    }
+}
+
+/// Whether the view shows the permission primer (with its button) instead of the feed and pills.
+@budget(max_heap_allocs: 0)
+priv fn camera_shows_primer(status: CameraStatus) -> bool {
+    status is CameraStatus.NeedsPermission || status is CameraStatus.Denied
+}
+
+/// Primer copy for the two permission states: (headline, subline, button).
+priv fn camera_perm_copy(denied: bool, platform: Platform) -> (str, str, str) {
+    if platform.is_windows() {
+        if denied {
+            ("Camera Access Denied", "Enable camera access in Windows Settings → Privacy & security → Camera", "Open Camera Settings  ↵")
+        } else {
+            ("Camera Access Needed", "Allow desktop apps to access your camera in Windows Settings → Privacy & security → Camera.", "Open Camera Settings  ↵")
+        }
+    } else if denied {
+        ("Camera Access Denied", "Enable Switchblade in System Settings → Privacy & Security → Camera", "Open Camera Settings  ↵")
+    } else {
+        ("Camera Access Needed", "Switchblade shows a live preview and snaps photos locally. macOS will ask once.", "Continue  ↵")
+    }
+}
+
+/// Absolute folder for captured photos; an empty home has none.
+priv fn camera_save_dir(home: str, platform: Platform) -> str {
+    if home.len() == 0 { return "" }
+    match store_custom_root(home) {
+        .Some(root) => if platform.is_windows() { "$root\\share\\photos" } else { "$root/share/photos" }
+        .None => if platform.is_windows() { "$home\\Pictures\\Switchblade" } else { "$home/Pictures/Switchblade" }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cam_flash_elapsed(start_ns: u64, now_ns: u64) -> u64 {
+    if now_ns > start_ns { now_ns - start_ns } else { 0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cam_flash_level(elapsed_ns: u64) -> f32 {
+    if elapsed_ns >= CAMERA_FLASH_NS { 0.0 }
+    else { (CAMERA_FLASH_NS - elapsed_ns).to_f32() / CAMERA_FLASH_NS.to_f32() }
+}

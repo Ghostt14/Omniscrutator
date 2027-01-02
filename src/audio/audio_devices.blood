@@ -1,0 +1,566 @@
+/// macOS named audio input/output switching domain helpers: stable slugs (without ephemeral
+/// CoreAudio object IDs), duplicate-label disambiguation, Root dynamic `SystemCmd` generation,
+/// cache freshness, feedback channel selection, and concise status messages.
+namespace switchblade
+
+priv const AUDIO_CMD_PREFIX: str = "audio:"
+/// Tag segment marking an opaque UID-hash slug (`audio:<dir>:<transport>:h:<32hex>:<name>`).
+priv const AUDIO_UID_TAG: str = "h"
+/// Reuse the cached CoreAudio snapshot across rapid commands and hotkeys before re-reading.
+priv const AUDIO_CACHE_TTL_NS: u64 = 5_000_000_000
+/// How long the floating HUD toast stays visible after a switch while the panel is hidden.
+priv const AUDIO_TOAST_TTL_MS: u64 = 2400
+
+/// Stable target for a per-device audio command or custom hotkey: direction, transport, 1-based
+/// legacy occurrence within matching `(direction, transport, name_lower)` (0 when `uid_hash` is
+/// set), display name, and optional opaque UID fingerprint.
+@derive(Eq)
+pub struct AudioDeviceTarget {
+    pub direction: AudioDirection
+    pub transport: AudioTransport
+    pub occurrence: u32
+    pub name: str
+    pub name_lower: str
+    pub uid_hash: str = ""
+}
+
+@derive(Eq, Copy)
+pub enum AudioFeedbackTarget {
+    PanelToast,
+    FloatingToast,
+}
+
+@derive(Eq, Copy)
+pub enum AudioSwitchOutcome {
+    Switched,
+    AlreadyDefault,
+    Unavailable,
+    Failed,
+}
+
+/// True when `slug` names a per-device audio switch command or custom hotkey.
+@budget(max_heap_allocs: 0)
+priv fn audio_is_cmd_slug(slug: str) -> bool {
+    std.text.starts_with(slug, AUDIO_CMD_PREFIX)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audio_dir_wire(d: AudioDirection) -> str {
+    if d is AudioDirection.Input { "in" } else { "out" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audio_dir_title(d: AudioDirection) -> str {
+    if d is AudioDirection.Input { "Input" } else { "Output" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audio_dir_lower(d: AudioDirection) -> str {
+    if d is AudioDirection.Input { "input" } else { "output" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audio_transport_wire(t: AudioTransport) -> str {
+    match t {
+        AudioTransport.BuiltIn => "builtin"
+        AudioTransport.Bluetooth => "bluetooth"
+        AudioTransport.Usb => "usb"
+        AudioTransport.AirPlay => "airplay"
+        AudioTransport.Virtual => "virtual"
+        AudioTransport.Other => "other"
+    }
+}
+
+priv fn audio_transport_parse_strict(w: str) -> Option<AudioTransport> {
+    if w == "builtin" { Option<AudioTransport>.Some(AudioTransport.BuiltIn) }
+    else if w == "bluetooth" { Option<AudioTransport>.Some(AudioTransport.Bluetooth) }
+    else if w == "usb" { Option<AudioTransport>.Some(AudioTransport.Usb) }
+    else if w == "airplay" { Option<AudioTransport>.Some(AudioTransport.AirPlay) }
+    else if w == "virtual" { Option<AudioTransport>.Some(AudioTransport.Virtual) }
+    else if w == "other" { Option<AudioTransport>.Some(AudioTransport.Other) }
+    else { Option<AudioTransport>.None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audio_transport_label(t: AudioTransport) -> str {
+    match t {
+        AudioTransport.BuiltIn => "Built-in"
+        AudioTransport.Bluetooth => "Bluetooth"
+        AudioTransport.Usb => "USB"
+        AudioTransport.AirPlay => "AirPlay"
+        AudioTransport.Virtual => "Virtual"
+        AudioTransport.Other => ""
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audio_transport_tag(t: AudioTransport) -> str {
+    let lbl = audio_transport_label(t)
+    if lbl.len() > 0 { lbl } else { "Other" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audio_transport_keywords(t: AudioTransport) -> str {
+    match t {
+        AudioTransport.BuiltIn => "built-in builtin internal"
+        AudioTransport.Bluetooth => "bluetooth wireless"
+        AudioTransport.Usb => "usb"
+        AudioTransport.AirPlay => "airplay"
+        AudioTransport.Virtual => "virtual"
+        AudioTransport.Other => ""
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audio_has_control_byte(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b == 0x7f { return true }
+    }
+    false
+}
+
+priv fn audio_device_target_at(devs: Vec<AudioDevice>, idx: u64) -> AudioDeviceTarget {
+    let d = devs[idx]
+    if audio_is_uid_hash(d.uid_hash) {
+        return AudioDeviceTarget {
+            direction: d.direction,
+            transport: d.transport,
+            occurrence: 0,
+            name: d.name.clone(),
+            name_lower: d.name_lower.clone(),
+            uid_hash: d.uid_hash.clone(),
+        }
+    }
+    let occ: u32 = 0
+    for j: u64 in 0..(idx + 1) {
+        if devs[j].direction == d.direction && devs[j].transport == d.transport && devs[j].name_lower == d.name_lower {
+            occ = occ + 1
+        }
+    }
+    AudioDeviceTarget {
+        direction: d.direction,
+        transport: d.transport,
+        occurrence: occ,
+        name: d.name.clone(),
+        name_lower: d.name_lower.clone(),
+    }
+}
+
+/// Encode `target` as `audio:<dir>:<transport>:h:<uid-hash>:<percent-encoded-name>`, or the legacy
+/// `audio:<dir>:<transport>:<occ>:<percent-encoded-name>` form when no valid UID hash is present.
+priv fn audio_device_cmd_slug(target: AudioDeviceTarget) -> str {
+    let enc: str = ""
+    std.enc.push_percent(mut enc, target.name, std.enc.PercentSet.Component)
+    if audio_is_uid_hash(target.uid_hash) {
+        "audio:${audio_dir_wire(target.direction)}:${audio_transport_wire(target.transport)}:${AUDIO_UID_TAG}:${target.uid_hash}:$enc"
+    } else {
+        "audio:${audio_dir_wire(target.direction)}:${audio_transport_wire(target.transport)}:${target.occurrence}:$enc"
+    }
+}
+
+/// Parse a per-device audio command slug (UID-hashed or legacy) back into its target, rejecting
+/// malformed escapes, non-hex UID tokens, or out-of-range IDs.
+priv fn audio_parse_cmd_slug(slug: str) -> Option<AudioDeviceTarget> {
+    if !audio_is_cmd_slug(slug) { return Option<AudioDeviceTarget>.None }
+    let parts: Vec<str> = std.text.split(slug, ":")
+    let n = parts.len()
+    if (n != 5 && n != 6) || parts[0] != "audio" || parts[n - 1].len() == 0 {
+        return Option<AudioDeviceTarget>.None
+    }
+    let dir = if parts[1] == "out" {
+        AudioDirection.Output
+    } else if parts[1] == "in" {
+        AudioDirection.Input
+    } else {
+        return Option<AudioDeviceTarget>.None
+    }
+    let transport = audio_transport_parse_strict(parts[2]) ?? return Option<AudioDeviceTarget>.None
+    let occ: u32 = 0
+    let uid_hash: str = ""
+    if n == 6 {
+        if parts[3] != AUDIO_UID_TAG || !audio_is_uid_hash(parts[4]) {
+            return Option<AudioDeviceTarget>.None
+        }
+        uid_hash = parts[4].clone()
+    } else {
+        // Only canonical ordinals belong in this slot. A decimal-looking UID needs the h: tag.
+        if parts[3].len() > 10 || parts[3].starts_with("0") { return .None }
+        let parsed_occ = parse_u64(parts[3]) ?? return Option<AudioDeviceTarget>.None
+        if parsed_occ == 0 || parsed_occ > 4294967295 { return Option<AudioDeviceTarget>.None }
+        occ = parsed_occ.to_u32()
+    }
+    let name: str = ""
+    if !(try std.enc.push_percent_decode(mut name, parts[n - 1])).is_ok() {
+        return Option<AudioDeviceTarget>.None
+    }
+    if name.len() == 0 || audio_has_control_byte(name) {
+        return Option<AudioDeviceTarget>.None
+    }
+    Option<AudioDeviceTarget>.Some(AudioDeviceTarget {
+            direction: dir,
+            transport,
+            occurrence: occ,
+            name: name.clone(),
+            name_lower: std.text.lower(name),
+            uid_hash,
+        })
+}
+
+/// Resolve `target` to its current index in `devs` without trusting ephemeral CoreAudio IDs.
+/// UID-hashed targets match only a unique device with that direction and hash (never falling back
+/// to name or order). Legacy ordinal targets match `(direction, transport, name_lower)` only when
+/// no UID-bearing twin makes the ordinal ambiguous.
+priv fn audio_target_resolve(devs: Vec<AudioDevice>, target: AudioDeviceTarget) -> Option<u64> {
+    if target.uid_hash.len() > 0 {
+        if !audio_is_uid_hash(target.uid_hash) { return Option<u64>.None }
+        let found: Option<u64> = Option<u64>.None
+        for i: u64 in 0..devs.len() {
+            if devs[i].direction == target.direction && devs[i].uid_hash == target.uid_hash {
+                if found is .Some { return Option<u64>.None }
+                found = Option<u64>.Some(i)
+            }
+        }
+        return found
+    }
+    if target.occurrence == 0 { return Option<u64>.None }
+    let seen: u32 = 0
+    let any_uid: bool = false
+    let hit: Option<u64> = Option<u64>.None
+    for i: u64 in 0..devs.len() {
+        if devs[i].direction == target.direction && devs[i].transport == target.transport && devs[i].name_lower == target.name_lower {
+            if audio_is_uid_hash(devs[i].uid_hash) { any_uid = true }
+            seen = seen + 1
+            if seen == target.occurrence { hit = Option<u64>.Some(i) }
+        }
+    }
+    if any_uid && seen > 1 { Option<u64>.None } else { hit }
+}
+
+/// Differentiate same-direction devices sharing a name by transport when transports differ, and by
+/// 1-based ordinal (matching the Audio view) when they share a transport too.
+priv fn audio_device_display_label(devs: Vec<AudioDevice>, idx: u64) -> str {
+    if idx >= devs.len() { return "" }
+    let d = devs[idx]
+    let same_name: u32 = 0
+    let same_tr: u32 = 0
+    let same_tr_upto: u32 = 0
+    let other_tr: bool = false
+    for j: u64 in 0..devs.len() {
+        if devs[j].direction == d.direction && devs[j].name_lower == d.name_lower {
+            same_name = same_name + 1
+            if devs[j].transport == d.transport {
+                same_tr = same_tr + 1
+                if j <= idx { same_tr_upto = same_tr_upto + 1 }
+            } else {
+                other_tr = true
+            }
+        }
+    }
+    if same_name <= 1 {
+        d.name.clone()
+    } else if !other_tr {
+        "${d.name} $same_tr_upto"
+    } else if same_tr <= 1 {
+        "${d.name} (${audio_transport_tag(d.transport)})"
+    } else {
+        "${d.name} (${audio_transport_tag(d.transport)} $same_tr_upto)"
+    }
+}
+
+/// Label for a disconnected target, adding its transport when a same-name peer on another transport
+/// is connected and its ordinal when it targets the second or later identical device.
+priv fn audio_target_label(devs: Vec<AudioDevice>, target: AudioDeviceTarget) -> str {
+    let other_tr = for d in devs {
+        if d.direction == target.direction && d.name_lower == target.name_lower && d.transport != target.transport {
+            break true
+        }
+    } else {
+        false
+    }
+    if other_tr {
+        let tag = audio_transport_tag(target.transport)
+        if target.occurrence > 1 { "${target.name} ($tag ${target.occurrence})" } else { "${target.name} ($tag)" }
+    } else if target.occurrence > 1 {
+        "${target.name} ${target.occurrence}"
+    } else {
+        target.name.clone()
+    }
+}
+
+priv fn audio_cmd_title(dir: AudioDirection, label: str) -> str {
+    "${audio_dir_title(dir)}: $label"
+}
+
+priv fn audio_cmd_subtitle(d: AudioDevice) -> str {
+    let base = "Audio ${audio_dir_title(d.direction)}"
+    let tr = audio_transport_label(d.transport)
+    let with_tr = if tr.len() > 0 { "$base · $tr" } else { base }
+    if d.is_default { "$with_tr · Current" } else { with_tr }
+}
+
+priv fn audio_cmd_keywords(d: AudioDevice) -> str {
+    let dir_kw = if d.direction is AudioDirection.Input { "input mic microphone" } else { "output speaker speakers" }
+    "audio sound switch use ${d.name} $dir_kw ${audio_transport_keywords(d.transport)}"
+}
+
+/// Build macOS Root commands for every cached device, outputs first then inputs in CoreAudio order.
+/// Keeps "audio" in keywords (not the title) so "audio" still ranks `Audio & Volume` first.
+priv fn audio_device_commands(a: AudioState) -> Vec<SystemCmd> {
+    let out: Vec<SystemCmd> = []
+    for pass: u64 in 0..2 {
+        let want_input = pass == 1
+        for i: u64 in 0..a.devices.len() {
+            if (a.devices[i].direction is AudioDirection.Input) != want_input { continue }
+            if AudioState.is_ignored(a, a.devices[i]) { continue }
+            let d = a.devices[i].clone()
+            let target = audio_device_target_at(a.devices, i)
+            let label = audio_device_display_label(a.devices, i)
+            let title = audio_cmd_title(d.direction, label)
+            let title_lower = std.text.lower(title)
+            let ws_mask = compute_word_starts(title)
+            let keywords_lower = std.text.lower(audio_cmd_keywords(d))
+            let kws = split_query_terms(keywords_lower)
+            let ws: Vec<u64> = []
+            for kw in kws { ws.push(compute_word_starts(kw)) }
+            out.push(SystemCmd {
+                action: SystemAction.OpenAudio,
+                support: PlatformSupport.MacOnly,
+                slug: audio_device_cmd_slug(target),
+                title,
+                title_lower,
+                run_label: "Switch",
+                ws_mask,
+                subtitle: audio_cmd_subtitle(d),
+                keywords_lower,
+                kws_lower: kws,
+                kws_ws: ws,
+                symbol: audio_device_symbol(d),
+            })
+        }
+    }
+    out
+}
+
+/// True when `cmds` already carries the exact `desired` audio device commands in the same order.
+priv fn audio_device_cmds_match(cmds: Vec<SystemCmd>, desired: Vec<SystemCmd>) -> bool {
+    let seen: u64 = 0
+    for c in cmds {
+        if !audio_is_cmd_slug(c.slug) { continue }
+        if seen >= desired.len() { return false }
+        let d = desired[seen]
+        if c.slug != d.slug || c.title != d.title || c.subtitle != d.subtitle || c.symbol != d.symbol {
+            return false
+        }
+        seen = seen + 1
+    }
+    seen == desired.len()
+}
+
+/// Display title and SF Symbol for an `audio:` hotkey in Settings › Hotkeys, even when disconnected.
+priv fn audio_device_hotkey_label(a: AudioState, key: str) -> Option<(str, str)> {
+    let target = audio_parse_cmd_slug(key) ?? return Option<(str, str)>.None
+    match audio_target_resolve(a.devices, target) {
+        .Some(idx) => {
+            let d = a.devices[idx]
+            let label = audio_device_display_label(a.devices, idx)
+            Option<(str, str)>.Some((audio_cmd_title(d.direction, label), audio_device_symbol(d)))
+        }
+        .None => {
+            let label = audio_target_label(a.devices, target)
+            let sym = audio_device_symbol(AudioDevice {
+                id: AudioDeviceId { raw: 0 },
+                direction: target.direction,
+                is_default: false,
+                transport: target.transport,
+                name: target.name.clone(),
+                name_lower: target.name_lower.clone(),
+            })
+            Option<(str, str)>.Some((audio_cmd_title(target.direction, label), sym))
+        }
+    }
+}
+
+/// Status toast for a device switch attempt.
+priv fn audio_switch_toast(outcome: AudioSwitchOutcome, dir: AudioDirection, label: str) -> str {
+    match outcome {
+        AudioSwitchOutcome.Switched => "${audio_dir_title(dir)}: $label"
+        AudioSwitchOutcome.AlreadyDefault => "Already ${audio_dir_lower(dir)}: $label"
+        AudioSwitchOutcome.Unavailable => "${audio_dir_title(dir)} unavailable: $label"
+        AudioSwitchOutcome.Failed => "Couldn't switch ${audio_dir_lower(dir)} to $label"
+    }
+}
+
+/// True when the cached CoreAudio snapshot has not been loaded yet or has aged past the TTL.
+@budget(max_heap_allocs: 0)
+priv fn audio_cache_is_stale(loaded: bool, fetched_ns: u64, now_ns: u64) -> bool {
+    !loaded || (now_ns > fetched_ns && (now_ns - fetched_ns) >= AUDIO_CACHE_TTL_NS)
+}
+
+/// Route switch feedback to the floating HUD toast while a live run's panel is hidden.
+@budget(max_heap_allocs: 0)
+priv fn audio_feedback_target(visible: bool, run: RunMode) -> AudioFeedbackTarget {
+    if run is RunMode.Live && !visible { AudioFeedbackTarget.FloatingToast } else { AudioFeedbackTarget.PanelToast }
+}
+
+/// Matching pinned favorite key in `pins` for device `idx` (exact slug or resolving `audio:` slug).
+priv fn audio_pinned_key(devs: Vec<AudioDevice>, idx: u64, pins: Vec<str>) -> Option<str> {
+    if idx >= devs.len() || pins.len() == 0 { return .None }
+    let slug = audio_device_cmd_slug(audio_device_target_at(devs, idx))
+    for p in pins {
+        if p == slug { return .Some(p.clone()) }
+    }
+    for p in pins {
+        if !audio_is_cmd_slug(p) { continue }
+        if audio_parse_cmd_slug(p) is .Some(target) {
+            if audio_target_resolve(devs, target) is .Some(ri) && ri == idx {
+                return .Some(p.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Next non-ignored device index for `dir` in CoreAudio order. Cycles only through currently
+/// connected non-ignored pinned favorites when at least one is pinned for `dir`; otherwise cycles
+/// every connected non-ignored device. When the active device is ignored, moves to the first
+/// non-ignored device in the pool.
+priv fn audio_next_device_index(devs: Vec<AudioDevice>, dir: AudioDirection, pins: Vec<str>, ignored: AudioIgnoredStore) -> Option<u64> {
+    let all: Vec<u64> = []
+    let favs: Vec<u64> = []
+    for i: u64 in 0..devs.len() {
+        if devs[i].direction != dir { continue }
+        if AudioIgnoredStore.contains(ignored, devs[i].uid_hash) { continue }
+        all.push(i)
+        if audio_pinned_key(devs, i, pins) is .Some { favs.push(i) }
+    }
+    let pool = if favs.len() > 0 { favs } else { all }
+    if pool.len() == 0 { return .None }
+    let cur = for k: u64 in 0..pool.len() {
+        if devs[pool[k]].is_default { break Option<u64>.Some(k) }
+    } else {
+        Option<u64>.None
+    }
+    match cur {
+        .Some(k) => .Some(pool[(k + 1) % pool.len()])
+        .None => .Some(pool[0])
+    }
+}
+
+/// Extract the trailing balanced parenthetical adapter name from a Windows-style endpoint name
+/// such as `"speakers (xyz headset)"` or `"speakers (realtek(r) audio)"`.
+priv fn audio_adapter_name(name_lower: str) -> Option<str> {
+    let n = name_lower.len()
+    if n < 4 || name_lower.byte(n - 1) != ')' { return .None }
+    let depth: u64 = 0
+    let i = n
+    while i > 0 {
+        i = i - 1
+        let b = name_lower.byte(i)
+        if b == ')' {
+            depth = depth + 1
+        } else if b == '(' {
+            depth = depth - 1
+            if depth == 0 {
+                if i < 2 || name_lower.byte(i - 1) != ' ' { return .None }
+                if std.text.trim(name_lower[0..(i - 1)]).len() == 0 { return .None }
+                let inner = std.text.trim(name_lower[(i + 1)..(n - 1)])
+                if inner.len() == 0 { return .None }
+                return .Some(inner.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Opposite-direction counterpart for a dual-direction device (same unique `uid_hash`, else unique
+/// 1-to-1 `group_hash`, else matching `(transport, name_lower)` when unambiguous, else a unique
+/// 1-to-1 trailing `(adapter)` suffix for hosts without UID/container hashes). Split-UID devices
+/// (such as Bluetooth headsets on macOS) fall back to `(transport, name_lower)` only when exactly
+/// one device matches in each direction and the peer has no exact UID partner.
+priv fn audio_paired_device_index(devs: Vec<AudioDevice>, idx: u64) -> Option<u64> {
+    if idx >= devs.len() { return .None }
+    let d = devs[idx]
+    let want_dir = if d.direction is AudioDirection.Input { AudioDirection.Output } else { AudioDirection.Input }
+    let has_uid = audio_is_uid_hash(d.uid_hash)
+    let matches: Vec<u64> = []
+    if has_uid {
+        for j: u64 in 0..devs.len() {
+            if devs[j].direction == want_dir && devs[j].uid_hash == d.uid_hash { matches.push(j) }
+        }
+        if matches.len() == 1 { return .Some(matches[0]) }
+        if matches.len() > 1 { return .None }
+    }
+    if audio_is_uid_hash(d.group_hash) {
+        let same_group: u64 = 0
+        for j: u64 in 0..devs.len() {
+            if devs[j].group_hash != d.group_hash { continue }
+            if devs[j].direction == want_dir {
+                matches.push(j)
+            } else if devs[j].direction == d.direction {
+                same_group = same_group + 1
+            }
+        }
+        return if same_group == 1 && matches.len() == 1 { .Some(matches[0]) } else { .None }
+    }
+    let same_total: u64 = 0
+    let same_pos: u64 = 0
+    for j: u64 in 0..devs.len() {
+        let o = devs[j]
+        if audio_is_uid_hash(o.group_hash) { continue }
+        if o.transport != d.transport || o.name_lower != d.name_lower { continue }
+        if o.direction == want_dir {
+            matches.push(j)
+        } else if o.direction == d.direction {
+            if j == idx { same_pos = same_total }
+            same_total = same_total + 1
+        }
+    }
+    if has_uid {
+        if same_total != 1 || matches.len() != 1 { return .None }
+        let peer = devs[matches[0]]
+        if audio_is_uid_hash(peer.uid_hash) {
+            for j: u64 in 0..devs.len() {
+                if devs[j].direction == d.direction && devs[j].uid_hash == peer.uid_hash { return .None }
+            }
+        }
+        return .Some(matches[0])
+    }
+    if same_total > 0 && same_total == matches.len() { return .Some(matches[same_pos]) }
+    if matches.len() > 0 { return .None }
+    let adapter = audio_adapter_name(d.name_lower) ?? return .None
+    let ad_same: u64 = 0
+    let ad_peers: u64 = 0
+    let ad_peer = Option<u64>.None
+    for j: u64 in 0..devs.len() {
+        let o = devs[j]
+        if o.transport != d.transport { continue }
+        if audio_is_uid_hash(o.uid_hash) || audio_is_uid_hash(o.group_hash) { continue }
+        let .Some(oa) = audio_adapter_name(o.name_lower) else { continue }
+        if oa != adapter { continue }
+        if o.direction == want_dir {
+            ad_peer = .Some(j)
+            ad_peers = ad_peers + 1
+        } else if o.direction == d.direction {
+            ad_same = ad_same + 1
+        }
+    }
+    if ad_same == 1 && ad_peers == 1 { ad_peer } else { .None }
+}
+
+/// Status toast for a combined output + input device switch.
+priv fn audio_switch_both_toast(out_o: AudioSwitchOutcome, in_o: AudioSwitchOutcome, label: str) -> str {
+    let out_ok = out_o is AudioSwitchOutcome.Switched | AudioSwitchOutcome.AlreadyDefault
+    let in_ok = in_o is AudioSwitchOutcome.Switched | AudioSwitchOutcome.AlreadyDefault
+    if (out_o is AudioSwitchOutcome.AlreadyDefault) && (in_o is AudioSwitchOutcome.AlreadyDefault) {
+        "Already output & input: $label"
+    } else if out_ok && in_ok {
+        "Output & Input: $label"
+    } else if out_o is AudioSwitchOutcome.Switched {
+        "Output: $label (couldn't switch input)"
+    } else if in_o is AudioSwitchOutcome.Switched {
+        "Input: $label (couldn't switch output)"
+    } else {
+        "Couldn't switch output & input to $label"
+    }
+}

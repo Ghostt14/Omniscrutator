@@ -1,0 +1,163 @@
+/// Unit tests for the shared HTTP spec encoder, binary frame decoder, metadata lookup, router,
+/// and fail-closed null-host seam guards.
+namespace switchblade
+
+/// Keep the shared HTTP flag ABI constants next to their behavior tests.
+priv fn http_abi_codes() -> Vec<AbiCode> {
+    [
+        AbiCode { name: "SWITCHBLADE_HTTP_NO_REDIRECT", code: switchblade_host.HTTP_NO_REDIRECT.to_i32() },
+        AbiCode { name: "SWITCHBLADE_HTTP_STREAM", code: switchblade_host.HTTP_STREAM.to_i32() },
+        AbiCode { name: "SWITCHBLADE_HTTP_STOP_HEAD", code: switchblade_host.HTTP_STOP_HEAD.to_i32() },
+        AbiCode { name: "SWITCHBLADE_HTTP_PUBLIC_ONLY", code: switchblade_host.HTTP_PUBLIC_ONLY.to_i32() },
+        AbiCode { name: "SWITCHBLADE_HTTP_RETAIN_METRICS", code: switchblade_host.HTTP_RETAIN_METRICS.to_i32() },
+    ]
+}
+
+priv fn http_test_frame(kind: u8, rflags: u8, status: u16, req_id: u64, meta: [u8], body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(HTTP_FRAME_HEADER_LEN + meta.len() + body.len())
+    b.push_byte(kind)
+    b.push_byte(rflags)
+    b.push_u16_le(status)
+    b.push_u64_le(req_id)
+    b.push_u32_le(meta.len().to_u32())
+    b.push_u32_le(body.len().to_u32())
+    if meta.len() > 0 { b.push_bytes(meta) }
+    if body.len() > 0 { b.push_bytes(body) }
+    b
+}
+
+test "http_encode_spec formats valid requests and rejects malformed specs and CRLF injection" {
+    let spec = HttpSpec {
+        method: "POST",
+        url: "https://example.com/v1/items?a=1",
+        flags: HTTP_NO_REDIRECT | HTTP_RETAIN_METRICS,
+        timeout_ms: 5_000,
+        max_bytes: 65_536,
+        headers: [
+            HttpHeader { name: "User-Agent", value: "Switchblade/2.0" },
+            HttpHeader { name: "X-Custom-1", value: "ok" },
+        ],
+    }
+    let want = "POST\thttps://example.com/v1/items?a=1\t17\t5000\t65536\nUser-Agent: Switchblade/2.0\nX-Custom-1: ok\n"
+    assert http_encode_spec(spec) == Option<str>.Some(want)
+
+    // All allowed methods pass.
+    for m in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] {
+        assert http_encode_spec(HttpSpec { method: m.clone(), url: "http://127.0.0.1:4096/" }) is .Some
+    }
+
+    // Bad methods, schemes, whitespace/control, and CRLF/NUL injection fail closed.
+    assert http_encode_spec(HttpSpec { method: "TRACE", url: "https://example.com/" }) is .None
+    assert http_encode_spec(HttpSpec { method: "GET\n", url: "https://example.com/" }) is .None
+    assert http_encode_spec(HttpSpec { url: "ftp://example.com/" }) is .None
+    assert http_encode_spec(HttpSpec { url: "https://example.com/ bad" }) is .None
+    assert http_encode_spec(HttpSpec { url: "https://example.com/\r\nX-Evil: 1" }) is .None
+    assert http_encode_spec(HttpSpec { url: "https://example.com/\t1" }) is .None
+    assert http_encode_spec(HttpSpec { url: "https://example.com/", headers: [HttpHeader { name: "", value: "x" }] }) is .None
+    assert http_encode_spec(HttpSpec { url: "https://example.com/", headers: [HttpHeader { name: "Bad_Name", value: "x" }] }) is .None
+    assert http_encode_spec(HttpSpec { url: "https://example.com/", headers: [HttpHeader { name: "X-A", value: "a\r\nX-B: b" }] }) is .None
+    assert http_encode_spec(HttpSpec { url: "https://example.com/", headers: [HttpHeader { name: "X-A", value: "a\nb" }] }) is .None
+
+    // Embedded NUL in header value and URL are rejected.
+    let nul_b = std.bytes.Bytes.with_capacity(3)
+    nul_b.push_byte('a')
+    nul_b.push_byte(0)
+    nul_b.push_byte('b')
+    let nul_s = bytes_into_str(nul_b)
+    assert http_encode_spec(HttpSpec { url: "https://example.com/$nul_s" }) is .None
+    assert http_encode_spec(HttpSpec { url: "https://example.com/", headers: [HttpHeader { name: "X-A", value: nul_s }] }) is .None
+
+    // Oversized URL (> 8192) and too many headers (> 32) are rejected.
+    let long_b = std.bytes.Bytes.with_capacity(HTTP_MAX_URL_LEN + 2)
+    long_b.push_str("https://example.com/")
+    while long_b.len() <= HTTP_MAX_URL_LEN { long_b.push_byte('a') }
+    assert http_encode_spec(HttpSpec { url: bytes_into_str(long_b) }) is .None
+    let many: Vec<HttpHeader> = []
+    for i in 0..33 { many.push(HttpHeader { name: "X-H$i", value: "v" }) }
+    assert http_encode_spec(HttpSpec { url: "https://example.com/", headers: many }) is .None
+}
+
+test "http_decode_frame decodes all five kinds, LE fields, flags, meta, and binary NUL bodies" {
+    let rid: u64 = 0x0102_0304_0506_0708
+    let raw_bin: [u8; 5] = [0, 0xff, 0, 0x41, 0x7f]
+    let meta = "content-type=application/octet-stream\netag=\"abc=123\"\npeers=1.1.1.1\n"
+    let mb = std.bytes.of_str(meta)
+    let rf = HTTP_RFLAG_TRUNCATED | HTTP_RFLAG_FROM_CACHE | HTTP_RFLAG_METRICS_PRESENT
+    let f_r = http_test_frame('R', rf, 206, rid, mb.view_of(), raw_bin)
+    let ev_r = http_decode_frame(f_r.view_of()) ?? { assert false; HttpEvent { kind: HttpEventKind.Error } }
+    assert ev_r.kind == HttpEventKind.Response
+    assert ev_r.rflags == rf && ev_r.status == 206 && ev_r.req_id == rid
+    assert ev_r.meta == meta
+    assert ev_r.body.len() == 5 && std.bytes.eq(ev_r.body.view_of(), raw_bin)
+
+    let empty: Vec<u8> = []
+    let f_h = http_test_frame('H', 0, 200, 11, std.bytes.of_str("content-type=text/event-stream\n").view_of(), empty.view_of())
+    let f_c = http_test_frame('C', 0, 200, 11, empty.view_of(), std.bytes.of_str("data: hi\n\n").view_of())
+    let f_d = http_test_frame('D', HTTP_RFLAG_METRICS_PRESENT, 200, 11, empty.view_of(), empty.view_of())
+    let f_e = http_test_frame('E', 0, 0, 12, std.bytes.of_str("ssrf_blocked").view_of(), empty.view_of())
+    assert (http_decode_frame(f_h.view_of()) ?? HttpEvent { kind: HttpEventKind.Error }).kind == HttpEventKind.Headers
+    let ev_c = http_decode_frame(f_c.view_of()) ?? HttpEvent { kind: HttpEventKind.Error }
+    assert ev_c.kind == HttpEventKind.Chunk && bytes_into_str(ev_c.body) == "data: hi\n\n"
+    assert (http_decode_frame(f_d.view_of()) ?? HttpEvent { kind: HttpEventKind.Error }).kind == HttpEventKind.Done
+    let ev_e = http_decode_frame(f_e.view_of()) ?? HttpEvent { kind: HttpEventKind.Done }
+    assert ev_e.kind == HttpEventKind.Error && ev_e.status == 0 && ev_e.meta == "ssrf_blocked" && ev_e.body.len() == 0
+
+    // Truncated header, unknown kind, and overflowing declared lengths return None safely.
+    assert http_decode_frame(empty.view_of()) is .None
+    assert http_decode_frame(f_r.view_range(0, 19)) is .None
+    assert http_decode_frame(f_r.view_range(0, f_r.len() - 1)) is .None
+    let f_bad = http_test_frame('X', 0, 200, 1, empty.view_of(), empty.view_of())
+    assert http_decode_frame(f_bad.view_of()) is .None
+
+    let ovf = std.bytes.Bytes.with_capacity(HTTP_FRAME_HEADER_LEN)
+    ovf.push_byte('R')
+    ovf.push_byte(0)
+    ovf.push_u16_le(200)
+    ovf.push_u64_le(1)
+    ovf.push_u32_le(0xffff_ffff)
+    ovf.push_u32_le(0xffff_ffff)
+    assert http_decode_frame(ovf.view_of()) is .None
+}
+
+test "http_meta_get extracts exact keys, keeps equals signs, and handles CRLF" {
+    let meta = "location=https://example.com/a?x=1&y=2\r\netag2=wrong\netag=W/\"42\"\nempty=\n"
+    assert http_meta_get(meta, "location") == "https://example.com/a?x=1&y=2"
+    assert http_meta_get(meta, "etag") == "W/\"42\""
+    assert http_meta_get(meta, "etag2") == "wrong"
+    assert http_meta_get(meta, "empty") == ""
+    assert http_meta_get(meta, "missing") == ""
+    assert http_meta_get("", "etag") == ""
+    assert http_meta_get(meta, "") == ""
+}
+
+test "HttpRouter allocates monotonic non-zero IDs and routes find, take, and remove" {
+    let r = HttpRouter {}
+    let id1 = HttpRouter.alloc_id(mut r)
+    let id2 = HttpRouter.alloc_id(mut r)
+    assert id1 == 1 && id2 == 2
+    HttpRouter.register(mut r, id1, HttpOwner.RatesFiatPrimary)
+    HttpRouter.register(mut r, id2, HttpOwner.RatesCryptoPrimary)
+    assert HttpRouter.find(r, id1) == Option<HttpOwner>.Some(HttpOwner.RatesFiatPrimary)
+    assert HttpRouter.find(r, 999) is .None
+    assert HttpRouter.take(mut r, id1) == Option<HttpOwner>.Some(HttpOwner.RatesFiatPrimary)
+    assert HttpRouter.find(r, id1) is .None
+    assert HttpRouter.take(mut r, id1) is .None
+    HttpRouter.remove(mut r, id2)
+    assert r.active.len() == 0
+}
+
+test "host_http and host_image_to_png fail closed on null host and empty inputs" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, Http.Live, Shell.Demo } {
+        let null_host = HostHandle { raw: 0 }
+        let empty: Vec<u8> = []
+        assert !host_http_send(null_host, 1, HttpSpec { url: "https://example.com/" }, empty.view_of())
+        assert !host_http_cancel(null_host, 1)
+        assert host_http_drain(null_host).len() == 0
+        assert !host_image_to_png(null_host, 1, empty.view_of(), 64, 64, "/tmp/sb-empty.png")
+        let sample: Vec<u8> = [0x89u8, 0x50u8]
+        assert !host_image_to_png(null_host, 1, sample.view_of(), 64, 64, "/tmp/sb-empty.png")
+        assert !host_image_to_png(HostHandle { raw: 1 }, 0, sample.view_of(), 64, 64, "/tmp/sb-empty.png")
+    }
+    assert http_url_encode("San Francisco, CA&x=1#2~_") == "San%20Francisco%2C%20CA%26x%3D1%232~_"
+    assert http_url_encode("abc-123.XYZ") == "abc-123.XYZ"
+}

@@ -1,0 +1,416 @@
+/// Headless runner proof: native-build failure and safe restart.
+/// Run in a disposable worktree; the native fixture edit is restored on exit.
+namespace sb_hot_runner
+
+priv const NS_PER_SEC: u64 = 1_000_000_000
+priv const SIGTERM: i32 = 15
+
+priv struct ToolError {
+    priv msg: str,
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let b = std.bytes.of_str(line)
+    let _ = std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+priv fn parent_dir(path: str) -> str {
+    if path.len() <= 1 { return path.clone() }
+    let end: u64 = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i: u64 = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 { return "/" }
+            return path[0..i].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn find_root() -> str needs { std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let env_root = std.os.env("SWITCHBLADE_ROOT") ?? ""
+    let start = if env_root.len() > 0 { env_root } else { "." }
+    let cur = try {
+        std.sys.Fs.resolve(start)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_runner: cannot resolve repo root from $start" }
+    }
+    loop (steps: u64 = 0) {
+        if std.sys.Fs.exists("$cur/scripts/toolchain.sh") ?? false {
+            return cur
+        }
+        let up = parent_dir(cur)
+        if up == cur || steps >= 64 {
+            fail ToolError { msg: "hot_runner: could not locate repo root (scripts/toolchain.sh)" }
+        }
+        cur = up
+        continue(steps + 1)
+    }
+}
+
+priv fn make_temp_dir() -> str needs { std.sys.Env, std.sys.Process } fails { ToolError } {
+    let base = std.os.env("TMPDIR") ?? ""
+    if base.len() == 0 { base = "/tmp" }
+    while base.len() > 1 && base.byte(base.len() - 1) == '/' {
+        base = base[0..base.len() - 1].clone()
+    }
+    let cmd = std.sys.command("/usr/bin/mktemp")
+    std.sys.arg(mut cmd, "-d")
+    std.sys.arg(mut cmd, "$base/h2-XXXXXX")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_runner: mktemp failed" }
+    }
+    if out.timed_out || !(out.status == std.sys.Exit.Code { code: 0 }) {
+        fail ToolError { msg: "hot_runner: mktemp exited non-zero: ${out.stderr}" }
+    }
+    let dir = std.text.trim(out.stdout)
+    if dir.len() == 0 {
+        fail ToolError { msg: "hot_runner: mktemp returned empty path" }
+    }
+    dir
+}
+
+priv fn build_env(sb_home: str) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 1)
+    let replaced = false
+    for i in 0..vars.len() {
+        let k = vars[i].0.clone()
+        let v = vars[i].1.clone()
+        if k == "SWITCHBLADE_HOME" {
+            out.push("SWITCHBLADE_HOME=$sb_home")
+            replaced = true
+        } else {
+            out.push("$k=$v")
+        }
+    }
+    if !replaced {
+        out.push("SWITCHBLADE_HOME=$sb_home")
+    }
+    out
+}
+
+priv fn json_u64(raw: str, key: str) -> u64 fails { ToolError } {
+    let b = std.bytes.of_str(raw)
+    try {
+        std.json.Cursor.new(b.view_of()).field(key)?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail ToolError { msg: "hot_runner: missing u64 field '$key' in $raw" }
+    }
+}
+
+priv fn json_str(raw: str, key: str) -> str fails { ToolError } {
+    let b = std.bytes.of_str(raw)
+    try {
+        std.json.Cursor.new(b.view_of()).field(key)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail ToolError { msg: "hot_runner: missing str field '$key' in $raw" }
+    }
+}
+
+priv fn json_bool(raw: str, key: str) -> bool fails { ToolError } {
+    let b = std.bytes.of_str(raw)
+    try {
+        std.json.Cursor.new(b.view_of()).field(key)?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fail ToolError { msg: "hot_runner: missing bool field '$key' in $raw" }
+    }
+}
+
+priv fn ctl(root: str, tmp: str, env: Vec<str>, args: Vec<str>) -> str needs { std.sys.Process } fails { ToolError } {
+    let cmd = std.sys.command("$root/.build/switchblade-dev")
+    std.sys.arg(mut cmd, "ctl")
+    std.sys.arg(mut cmd, "--socket")
+    std.sys.arg(mut cmd, "$tmp/s")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, 20 * NS_PER_SEC)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_runner: ctl failed to run" }
+    }
+    if out.timed_out || !(out.status == std.sys.Exit.Code { code: 0 }) {
+        fail ToolError { msg: "hot_runner: ctl failed: ${out.stdout}${out.stderr}" }
+    }
+    let b = std.bytes.of_str(out.stdout)
+    try {
+        let data_raw = std.json.Cursor.new(b.view_of()).field("data")?.raw()?
+        std.text.from_utf8_lossy(data_raw)
+    } catch {
+        std.json.Bad { .. } => fail ToolError { msg: "hot_runner: invalid ctl JSON: ${out.stdout}" }
+    }
+}
+
+priv fn try_wait_opt(mut c: std.sys.IoChild) -> Option<std.sys.Exit> {
+    try {
+        std.sys.IoChild.try_wait(mut c)?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn stop_child(move c: std.sys.IoChild, timeout_s: u64) needs { std.sys.Process, std.sys.Clock } {
+    let exited = try_wait_opt(mut c) is .Some
+    if !exited {
+        let _ = std.sys.Process.kill(c.pid().to_u64(), SIGTERM) ?? ()
+        let deadline = std.sys.Clock.now() + timeout_s * NS_PER_SEC
+        while std.sys.Clock.now() < deadline {
+            if try_wait_opt(mut c) is .Some {
+                exited = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+    if exited {
+        let _ = std.sys.IoChild.wait(move c) ?? std.sys.Exit.Unknown
+    } else {
+        std.sys.IoChild.abort(move c)
+    }
+}
+
+priv fn got_stop_signal(sw: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let sig: Option<std.sys.Signal> = try {
+        std.sys.Signals.try_recv(sw)?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    sig is .Some
+}
+
+priv fn scan_until_marker(log_path: str, mut off: u64, marker: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = match (try std.sys.Fs.read(log_path)).ok() {
+        .Some(b) => b
+        .None => return .None
+    }
+    if bytes.len() <= off { return .None }
+    let start: u64 = off
+    let i: u64 = off
+    while i < bytes.len() {
+        if bytes[i] == '\n' {
+            let chunk = bytes.slice(start, i)
+            let text = std.text.from_utf8_lossy(chunk.view_of())
+            start = i + 1
+            off = start
+            println(text)
+            if text.contains(marker) {
+                return .Some(text)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn wait_until(
+    mut proc: std.sys.IoChild,
+    log_path: str,
+    mut off: u64,
+    marker: str,
+    sw: std.sys.SignalWatcher,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { ToolError } {
+    let deadline = std.sys.Clock.now() + 90 * NS_PER_SEC
+    while std.sys.Clock.now() < deadline {
+        if got_stop_signal(sw) {
+            fail ToolError { msg: "hot_runner: interrupted" }
+        }
+        if scan_until_marker(log_path, mut off, marker) is .Some(line) {
+            return line
+        }
+        if try_wait_opt(mut proc) is .Some {
+            if scan_until_marker(log_path, mut off, marker) is .Some(line) {
+                return line
+            }
+            fail ToolError { msg: "hot_runner: dev runner exited while waiting for: $marker" }
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail ToolError { msg: "hot_runner: timed out waiting for: $marker" }
+}
+
+priv fn write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { ToolError } {
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_runner: failed to write $path" }
+    }
+}
+
+priv fn run_with_proc(
+    mut proc: std.sys.IoChild,
+    root: str,
+    tmp: str,
+    log_path: str,
+    source: str,
+    original: Vec<u8>,
+    env: Vec<str>,
+    sw: std.sys.SignalWatcher,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { ToolError } {
+    let off: u64 = 0
+    let first = wait_until(mut proc, log_path, mut off, "\"ready\":true", sw)?
+    let first_pid = json_u64(first, "pid")?
+
+    let _ = ctl(root, tmp, env, ["{\"op\":\"dev.set\",\"mode\":\"settings\",\"query\":\"a\",\"selected\":2}"])?
+    let status = ctl(root, tmp, env, ["status"])?
+    let files = json_u64(status, "files")?
+    if files != 40000 {
+        fail ToolError { msg: "hot_runner: expected 40000 files, got $files" }
+    }
+
+    let broken = original.clone()
+    let suffix = std.bytes.of_str("\n#error HOT_PROOF_NATIVE_ERROR\n")
+    for b in suffix {
+        broken.push(b)
+    }
+    write_bytes(source, broken)?
+
+    let _ = wait_until(mut proc, log_path, mut off, "host build failed; retaining host and pausing dylib publication", sw)?
+    try {
+        std.sys.Process.kill(first_pid, 0)?
+    } catch {
+        std.os.Errno { .. } => fail ToolError { msg: "hot_runner: original host pid $first_pid is no longer alive" }
+    }
+    let inspected = ctl(root, tmp, env, ["inspect"])?
+    if json_str(inspected, "query")? != "a" {
+        fail ToolError { msg: "hot_runner: expected query 'a', got $inspected" }
+    }
+
+    write_bytes(source, original)?
+    let second = wait_until(mut proc, log_path, mut off, "\"ready\":true", sw)?
+    let second_pid = json_u64(second, "pid")?
+    if second_pid == first_pid {
+        fail ToolError { msg: "hot_runner: expected restarted host pid != $first_pid" }
+    }
+
+    let restored = ctl(root, tmp, env, ["inspect"])?
+    if json_str(restored, "mode")? != "settings"
+        || json_str(restored, "query")? != "a"
+        || json_u64(restored, "selected")? != 2 {
+        fail ToolError { msg: "hot_runner: restored state mismatch: $restored" }
+    }
+    let shaders = ctl(root, tmp, env, ["reload-shaders"])?
+    if !json_bool(shaders, "queued")? {
+        fail ToolError { msg: "hot_runner: reload-shaders was not queued: $shaders" }
+    }
+
+    let _ = ctl(root, tmp, env, ["quit"])?
+    let deadline = std.sys.Clock.now() + 30 * NS_PER_SEC
+    let exit_status: Option<std.sys.Exit> = .None
+    while std.sys.Clock.now() < deadline {
+        if try_wait_opt(mut proc) is .Some(ex) {
+            exit_status = .Some(ex)
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    match exit_status {
+        .Some(ex) => {
+            if !(ex == std.sys.Exit.Code { code: 0 }) {
+                fail ToolError { msg: "hot_runner: dev runner exited with $ex" }
+            }
+        }
+        .None => fail ToolError { msg: "hot_runner: timed out waiting for dev runner to exit" }
+    }
+    println("dev runner: failed native build retains host; fix restarts and restores session PASS")
+}
+
+priv fn run_proof(root: str, tmp: str, source: str, original: Vec<u8>, sw: std.sys.SignalWatcher) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let env = build_env("$tmp/home")
+    let log_path = "$tmp/dev.log"
+    let cmd = std.sys.command("$root/scripts/dev.sh")
+    std.sys.arg(mut cmd, "--unsigned")
+    std.sys.arg(mut cmd, "--headless-daemon")
+    std.sys.arg(mut cmd, "--demo")
+    std.sys.arg(mut cmd, "--synthetic-catalog")
+    std.sys.arg(mut cmd, "--socket")
+    std.sys.arg(mut cmd, "$tmp/s")
+    std.sys.arg(mut cmd, "--dev-session")
+    std.sys.arg(mut cmd, "$tmp/session.tsv")
+    std.sys.in_dir(mut cmd, root)
+    cmd.env = .Some(env.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: log_path.clone(), append: false },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try {
+        let proc = std.sys.spawn_io(cmd, opts)?
+        let res: Result<(), str> = try {
+            run_with_proc(mut proc, root, tmp, log_path, source, original, env, sw)?
+            .Ok(())
+        } catch {
+            ToolError { msg } => .Err(msg)
+        }
+        stop_child(move proc, 30)
+        res
+    } catch {
+        std.sys.IoError { .. } => .Err("hot_runner: failed to spawn scripts/dev.sh")
+    }
+}
+
+priv fn run_with_signals(sw: std.sys.SignalWatcher) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let root = try {
+        find_root()?
+    } catch {
+        ToolError { msg } => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let source = "$root/libs/switchblade_host/mac/hot_mac.m"
+    let original = try {
+        std.sys.Fs.read(source)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("hot_runner: failed to read $source")
+            return 1
+        }
+    }
+    let tmp = try {
+        make_temp_dir()?
+    } catch {
+        ToolError { msg } => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let res = run_proof(root, tmp, source, original, sw)
+    let _ = std.sys.Fs.write(source, original) ?? ()
+    let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+    match res {
+        .Ok(_) => 0
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let sigs: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+        try {
+            let sw = std.sys.Signals.open(sigs)?
+            let code = run_with_signals(sw)
+            let _ = std.sys.Signals.close(move sw) ?? ()
+            code
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("hot_runner: failed to open signal watcher")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,123 @@
+/// Regression tests for offline `ctl` advisory locking on `overrides.tsv` (#794).
+namespace switchblade
+
+@derive(Copy)
+priv struct LockProbeState {
+    locked_writes: u64 = 0
+    unlocked_writes: u64 = 0
+}
+
+pub shareable service LockProbeControl {
+    fn record(locked: bool)
+    fn counts() -> (u64, u64)
+}
+
+pub layer LockProbeStore(): LockProbeControl {
+    let state: std.sync.Shared<std.sync.Mutex<LockProbeState>> = std.sync.Shared.new_mutex<LockProbeState>(LockProbeState {})
+
+    fn record(locked: bool) {
+        std.sync.Shared.with_mutex<LockProbeState, ()>(state, { mut s: LockProbeState =>
+            if locked { s.locked_writes = s.locked_writes + 1 } else { s.unlocked_writes = s.unlocked_writes + 1 }
+        })
+    }
+
+    fn counts() -> (u64, u64) {
+        let out: (u64, u64) = (0, 0)
+        std.sync.Shared.with_mutex<LockProbeState, ()>(state, { mut s: LockProbeState =>
+            out = (s.locked_writes, s.unlocked_writes)
+        })
+        out
+    }
+}
+
+priv fn lock_probe_is_held(lock_path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        try {
+            std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.WouldBlock
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub layer Store.LockProbe: Store needs { std.sys.Fs, LockProbeControl } {
+    fn write_config(home: str, name: str, text: str) -> bool {
+        if home.len() == 0 || (host_read_config(home, name) is ConfigRead.Failed) { return false }
+        if name == "overrides.tsv" {
+            let lock_path = "${host_cache_dir(home, "locks")}/overrides.tsv.lock"
+            LockProbeControl.record(lock_probe_is_held(lock_path))
+        }
+        try {
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            let target = host_resolve_config_target(home, name) ?? return false
+            std.sys.Fs.write(target, std.bytes.of_str(text))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn read_private(path: str) -> str {
+        match store_read_private_checked(path) {
+            ConfigRead.Text { text } => text
+            ConfigRead.Missing | ConfigRead.Failed => ""
+        }
+    }
+    fn read_private_checked(path: str) -> ConfigRead { store_read_private_checked(path) }
+    fn read_private_bytes(path: str) -> BytesRead { store_read_private_bytes_checked(path) }
+    fn write_private(path: str, text: str) -> bool {
+        if path.len() == 0 { return false }
+        (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+    }
+    fn write_private_bytes(path: str, data: [u8]) -> bool {
+        if path.len() == 0 { return false }
+        (try std.sys.Fs.write(path, data.to_vec())).is_ok()
+    }
+    fn unlink(path: str) { let _ = path }
+}
+
+test "offline quicklink rename and remove hold overrides.tsv lock during writes" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { LockProbeStore, Store.LockProbe } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ov_lock")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let lock_path = "${host_cache_dir(home, "locks")}/overrides.tsv.lock"
+
+            // Renaming or removing a quicklink with bindings locks overrides.tsv while writing.
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"quicklinks.add\",\"keyword\":\"docs\",\"url\":\"https://example.com/docs\",\"name\":\"Docs\"}"))
+            let seed = OverrideStore.new()
+            OverrideStore.set_alias(mut seed, "dc", "ql:docs")
+            OverrideStore.set_hotkey(mut seed, "ql:docs", 2, MOD_ALT, "⌥D")
+            std.sys.Fs.write(host_config_path(home, "overrides.tsv"), std.bytes.of_str(OverrideStore.encode_tsv(seed)))?
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"quicklinks.add\",\"keyword\":\"manual\",\"orig_keyword\":\"docs\",\"url\":\"https://example.com/docs\",\"name\":\"Docs\"}"))
+            let (locked, unlocked) = LockProbeControl.counts()
+            assert locked == 1 && unlocked == 0
+            assert !lock_probe_is_held(lock_path)
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"quicklinks.remove\",\"keyword\":\"manual\"}"))
+            let (locked2, unlocked2) = LockProbeControl.counts()
+            assert locked2 == 2 && unlocked2 == 0
+            assert !lock_probe_is_held(lock_path)
+            assert !(std.sys.Fs.exists(host_config_path(home, "overrides.tsv.lock"))?)
+        }
+    }
+}
+
+test "offline quicklink remove leaves an unreadable overrides.tsv untouched" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ov_lock_err")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let bad_utf8: Vec<u8> = [0xff, 0xfe, 0x0a]
+            std.sys.Fs.write(host_config_path(home, "overrides.tsv"), bad_utf8)?
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"quicklinks.remove\",\"keyword\":\"g\"}"))
+            assert (std.sys.Fs.read(host_config_path(home, "overrides.tsv")) ?? []) == bad_utf8
+        }
+    }
+}

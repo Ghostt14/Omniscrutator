@@ -1,0 +1,327 @@
+/// Private `SWITCHBLADE_CLIP_V2` TSV persistence for clipboard history: kind codes, the encoder, and a
+/// decoder that validates every row and skips corrupt, oversized and duplicate ones without trapping.
+namespace switchblade
+
+priv const CLIP_TSV_HEADER: str = "SWITCHBLADE_CLIP_V2"
+priv const CLIP_TSV_FIELDS: u64 = 7
+/// Seven fields plus the bundle ID and app name appended for source provenance.
+priv const CLIP_TSV_SOURCE_FIELDS: u64 = 9
+/// Nine fields plus optional on-disk PNG size in bytes for image clips.
+priv const CLIP_TSV_IMAGE_BYTES_FIELDS: u64 = 10
+/// Ten fields plus a text clip's escaped RTF and HTML flavors.
+priv const CLIP_TSV_RICH_FIELDS: u64 = 12
+/// Skip allocating dedup hash maps on tiny histories so single-row decodes stay near zero overhead.
+priv const CLIP_DEDUP_MAP_MIN_ROWS: u64 = 16
+
+/// Per-decode hash index mapping `wyhash` to an index in `h.items`; collisions fall back to exact scan.
+priv struct ClipDedupIndex {
+    enabled: bool
+    text: Map<u64, u32>
+    image: Map<u64, u32>
+}
+
+priv fn clip_dedup_new(est: u64) -> ClipDedupIndex {
+    if est > CLIP_DEDUP_MAP_MIN_ROWS {
+        ClipDedupIndex { enabled: true, text: Map.with_capacity(est), image: Map.new() }
+    } else {
+        ClipDedupIndex { enabled: false, text: Map.new(), image: Map.new() }
+    }
+}
+
+priv fn clip_dedup_has_text(idx: ClipDedupIndex, items: Vec<ClipEntry>, text: str, hash: u64) -> bool {
+    if !idx.enabled { return clip_find_text(items, text) is .Some }
+    match idx.text.get_cloned(hash) {
+        .None => false
+        .Some(pos) => {
+            let i = pos.to_u64()
+            if i < items.len() && !(items[i].kind is ClipKind.Image) && items[i].text == text {
+                true
+            } else {
+                clip_find_text(items, text) is .Some
+            }
+        }
+    }
+}
+
+priv fn clip_dedup_has_image(idx: ClipDedupIndex, items: Vec<ClipEntry>, path: str, hash: u64) -> bool {
+    if !idx.enabled { return clip_find_image(items, path) is .Some }
+    match idx.image.get_cloned(hash) {
+        .None => false
+        .Some(pos) => {
+            let i = pos.to_u64()
+            if i < items.len() && (items[i].kind is ClipKind.Image) && items[i].image_path == path {
+                true
+            } else {
+                clip_find_image(items, path) is .Some
+            }
+        }
+    }
+}
+/// Stable persistence code for a kind; [[clip_kind_from_code]] reads it back.
+priv fn clip_kind_code(k: ClipKind) -> u64 {
+    match k {
+        ClipKind.Text => 0,
+        ClipKind.Link => 1,
+        ClipKind.Code => 2,
+        ClipKind.Color => 3,
+        ClipKind.Image => 4,
+    }
+}
+
+priv fn clip_kind_from_code(code: u64) -> ClipKind {
+    match code {
+        1 => ClipKind.Link,
+        2 => ClipKind.Code,
+        3 => ClipKind.Color,
+        4 => ClipKind.Image,
+        _ => ClipKind.Text,
+    }
+}
+
+priv fn clip_is_u64_field(s: str, max_len: u64) -> bool {
+    if s.len() == 0 || s.len() > max_len {
+        false
+    } else {
+        clip_all_digits(s, 0)
+    }
+}
+
+/// At most 18 digits with an optional `-`, so `std.num.parse_i64` cannot overflow.
+priv fn clip_is_i64_field(s: str) -> bool {
+    if s.len() == 0 {
+        false
+    } else if s.byte(0) == '-' {
+        s.len() > 1 && s.len() <= 19 && clip_all_digits(s, 1)
+    } else {
+        clip_is_u64_field(s, 18)
+    }
+}
+
+priv fn clip_is_kind_field(s: str) -> bool {
+    s == "0" || s == "1" || s == "2" || s == "3" || s == "4"
+}
+
+priv fn clip_row_fields_ok(line: str, ends: [u64; 12]) -> bool {
+    let f0: str = line[0..ends[0]]
+    let pin_ok: bool = f0 == "0" || f0 == "1"
+    let dims_ok: bool = clip_is_u64_field(line[(ends[2] + 1)..ends[3]], 10) && clip_is_u64_field(line[(ends[3] + 1)..ends[4]], 10)
+    pin_ok && clip_is_i64_field(line[(ends[0] + 1)..ends[1]]) && clip_is_kind_field(line[(ends[1] + 1)..ends[2]]) && dims_ok
+}
+
+/// The rich flavor in escaped column `f`, or "" when it is missing or too long.
+priv fn clip_decode_rich(f: str) -> str {
+    if f.len() == 0 || f.len() > 2 * CLIP_RICH_MAX_BYTES { return "" }
+    let data = clip_tsv_unescape(f)
+    if data.len() > CLIP_RICH_MAX_BYTES || clip_is_blank(data) { "" } else { data }
+}
+
+/// Build a decoded non-image entry with its stored `kind`, skipping color/code classification and
+/// decoding any `LP1:` payload before falling back to `link_parse_tier0`.
+priv fn clip_make_decoded_entry(id: ClipId, move text: str, kind: ClipKind, now_s: i64, lp_field: str) -> ClipEntry {
+    let (char_count, line_count) = clip_char_and_line_count(text)
+    let preview = clip_make_preview(text)
+    let e = ClipEntry { id, text, preview, copied_at_s: now_s, char_count, line_count, kind }
+    if (kind is ClipKind.Link) && lp_field.len() > 4 && lp_field.len() <= 8192 && std.text.starts_with(lp_field, "LP1:") {
+        let raw_lp: str = clip_tsv_unescape(lp_field)
+        if link_decode_lp1(raw_lp, e.text) is .Some(lm) {
+            clip_attach_link_meta(mut e, move lm)
+            return e
+        }
+    }
+    if clip_looks_like_link(std.text.trim_view(e.text)) {
+        let meta = link_parse_tier0(e.text)
+        clip_attach_link_meta(mut e, move meta)
+    } else {
+        e.lower = clip_text_lower(e.text)
+    }
+    e
+}
+
+/// Parse and append one TSV row into `h`, ignoring unknown trailing columns (>= 12) for rollback safety.
+priv fn clip_decode_row_into(mut h: ClipboardHistory, mut dedup: ClipDedupIndex, line: str) {
+    let n = line.len()
+    let ends: [u64; 12] = [0; 12]
+    let nf: u64 = 0
+    let pos: u64 = 0
+    for k: u64 in 0..CLIP_TSV_RICH_FIELDS {
+        let tab = std.text.find_byte_in(line, pos, n, '\t')
+        ends[k] = tab
+        nf = k + 1
+        if tab == n { break }
+        pos = tab + 1
+    }
+    let f9: str = if nf >= CLIP_TSV_IMAGE_BYTES_FIELDS { line[(ends[8] + 1)..ends[9]] } else { "" }
+    let img_bytes_ok: bool = nf >= CLIP_TSV_IMAGE_BYTES_FIELDS && (f9.len() == 0 || clip_is_u64_field(f9, 12))
+    let cols_ok: bool = nf == CLIP_TSV_FIELDS || nf == CLIP_TSV_SOURCE_FIELDS || img_bytes_ok
+    if !cols_ok || !clip_row_fields_ok(line, ends) {
+        h.skipped_rows = h.skipped_rows + 1
+        return ()
+    }
+    let f0: str = line[0..ends[0]]
+    let f1: str = line[(ends[0] + 1)..ends[1]]
+    let f2: str = line[(ends[1] + 1)..ends[2]]
+    let f3: str = line[(ends[2] + 1)..ends[3]]
+    let f4: str = line[(ends[3] + 1)..ends[4]]
+    let f5: str = line[(ends[4] + 1)..ends[5]]
+    let f6: str = line[(ends[5] + 1)..ends[6]]
+    let has_src: bool = nf >= CLIP_TSV_SOURCE_FIELDS
+    let f7: str = if has_src { line[(ends[6] + 1)..ends[7]] } else { "" }
+    let f8: str = if has_src { line[(ends[7] + 1)..ends[8]] } else { "" }
+    let src_b: str = if has_src && f7.len() <= 256 { clip_tsv_unescape(f7) } else { "" }
+    let src_n: str = if has_src && f8.len() <= 256 { clip_tsv_unescape(f8) } else { "" }
+    let saved_img_bytes: u64 = if f9.len() > 0 { std.num.parse_u64(f9) ?? 0 } else { 0 }
+    let pinned: bool = f0 == "1"
+    let at: i64 = std.num.parse_i64(f1) ?? 0
+    let kind: ClipKind = clip_kind_from_code((f2.byte(0) - '0').to_u64())
+    let w64: u64 = std.num.parse_u64(f3) ?? 0
+    let h64: u64 = std.num.parse_u64(f4) ?? 0
+    let cap: u64 = std.u32.MAX.to_u64()
+    if w64 > cap || h64 > cap { h.skipped_rows = h.skipped_rows + 1; return () }
+    if (kind == ClipKind.Image) {
+        if w64 == 0 || h64 == 0 || f5.len() == 0 || f5.len() > 2 * CLIP_MAX_BYTES { h.skipped_rows = h.skipped_rows + 1; return () }
+        let path: str = clip_tsv_unescape(f5)
+        if path.len() == 0 || path.len() > CLIP_MAX_BYTES { h.skipped_rows = h.skipped_rows + 1; return () }
+        let hash: u64 = if dedup.enabled { std.hash.wyhash(path, 0) } else { 0 }
+        if !clip_dedup_has_image(dedup, h.items, path, hash) {
+            let id: ClipId = clip_next_id(mut h)
+            let e: ClipEntry = clip_make_image_entry(id, path, w64.to_u32(), h64.to_u32(), saved_img_bytes, at)
+            e.pinned = pinned
+            e.src_bundle = src_b
+            e.src_name = src_n
+            if f6.len() <= 2 * CLIP_MAX_BYTES + "OCR1:".len() && std.text.starts_with(f6, "OCR1:") {
+                let txt: str = clip_tsv_unescape(f6["OCR1:".len()..f6.len()])
+                if txt.len() <= CLIP_MAX_BYTES {
+                    e.ocr_done = true
+                    e.ocr_text = txt
+                    e.lower = clip_image_lower(e.img_w, e.img_h, e.ocr_text)
+                }
+            }
+            let new_idx = h.items.len()
+            h.items.push(e)
+            if dedup.enabled && new_idx <= cap { dedup.image.insert(hash, new_idx.to_u32()) }
+        }
+    } else {
+        if f6.len() == 0 || f6.len() > 2 * CLIP_MAX_BYTES { h.skipped_rows = h.skipped_rows + 1; return () }
+        let text: str = clip_tsv_unescape(f6)
+        if text.len() > CLIP_MAX_BYTES || clip_is_blank(text) { h.skipped_rows = h.skipped_rows + 1; return () }
+        let hash: u64 = if dedup.enabled { std.hash.wyhash(text, 0) } else { 0 }
+        if !clip_dedup_has_text(dedup, h.items, text, hash) {
+            let id: ClipId = clip_next_id(mut h)
+            let e: ClipEntry = clip_make_decoded_entry(id, move text, kind, at, f5)
+            e.pinned = pinned
+            e.src_bundle = src_b
+            e.src_name = src_n
+            if nf >= CLIP_TSV_RICH_FIELDS {
+                e.rtf = clip_decode_rich(line[(ends[9] + 1)..ends[10]])
+                e.html = clip_decode_rich(line[(ends[10] + 1)..ends[11]])
+            }
+            let new_idx = h.items.len()
+            h.items.push(e)
+            if dedup.enabled && new_idx <= cap { dedup.text.insert(hash, new_idx.to_u32()) }
+        }
+    }
+}
+
+/// Minimum encoded byte capacity (plus fixed framing and newline-escape slack) to avoid doubling reallocs.
+priv fn clip_encode_tsv_cap(items: Vec<ClipEntry>) -> u64 {
+    let cap: u64 = CLIP_TSV_HEADER.len() + 1
+    for e in items {
+        cap = clip_sat_add(cap, 64)
+        cap = clip_sat_add(cap, e.image_path.len())
+        if e.kind == ClipKind.Image {
+            if e.ocr_done { cap = clip_sat_add(cap, "OCR1:".len() + e.ocr_text.len()) }
+        } else {
+            cap = clip_sat_add(cap, e.text.len())
+            if e.line_count > 1 { cap = clip_sat_add(cap, e.line_count - 1) }
+        }
+        cap = clip_sat_add(cap, e.src_bundle.len())
+        cap = clip_sat_add(cap, e.src_name.len())
+        if clip_has_rich(e) {
+            cap = clip_sat_add(cap, e.rtf.len())
+            cap = clip_sat_add(cap, e.html.len())
+        }
+    }
+    cap
+}
+
+/// Header `SWITCHBLADE_CLIP_V2`, then one row per entry, newest first (linear O(N) UTF-8 `Builder`):
+/// `pinned  copied_at_s  kind_code  img_w  img_h  image_path  text`, tab-separated with escaped strings, then
+/// the optional `src_bundle  src_name  image_bytes  rtf  html` columns.
+pub fn ClipboardHistory.encode_tsv(h: ClipboardHistory) -> str {
+    let buf = std.text.Builder.with_capacity(clip_encode_tsv_cap(h.items))
+    buf.push_str(CLIP_TSV_HEADER)
+    buf.push_byte('\n')
+    for e in h.items {
+        buf.push_byte(if e.pinned { '1' } else { '0' })
+        buf.push_byte('\t')
+        buf.push_i64(e.copied_at_s)
+        buf.push_byte('\t')
+        buf.push_u64(clip_kind_code(e.kind))
+        buf.push_byte('\t')
+        buf.push_u64(e.img_w.to_u64())
+        buf.push_byte('\t')
+        buf.push_u64(e.img_h.to_u64())
+        buf.push_byte('\t')
+        if (e.kind is ClipKind.Link) && (clip_link_status(e) is LinkPreviewStatus.Ready) {
+            tsv_push_escaped_builder(mut buf, link_encode_lp1(clip_link_meta_or(e, CLIP_NO_LINK_META)))
+        } else {
+            tsv_push_escaped_builder(mut buf, e.image_path)
+        }
+        buf.push_byte('\t')
+        if (e.kind == ClipKind.Image) {
+            if e.ocr_done {
+                buf.push_str("OCR1:")
+                tsv_push_escaped_builder(mut buf, e.ocr_text)
+            }
+        } else {
+            tsv_push_escaped_builder(mut buf, e.text)
+        }
+        let write_img_bytes: bool = (e.kind == ClipKind.Image) && e.image_bytes > 0
+        let write_rich: bool = clip_has_rich(e)
+        if write_img_bytes || write_rich || e.src_bundle.len() > 0 || e.src_name.len() > 0 {
+            buf.push_byte('\t')
+            tsv_push_escaped_builder(mut buf, e.src_bundle)
+            buf.push_byte('\t')
+            tsv_push_escaped_builder(mut buf, e.src_name)
+            if write_img_bytes || write_rich {
+                buf.push_byte('\t')
+                if write_img_bytes { buf.push_u64(e.image_bytes) }
+            }
+            if write_rich {
+                buf.push_byte('\t')
+                tsv_push_escaped_builder(mut buf, e.rtf)
+                buf.push_byte('\t')
+                tsv_push_escaped_builder(mut buf, e.html)
+            }
+        }
+        buf.push_byte('\n')
+    }
+    buf.finish()
+}
+
+/// Reads [[ClipboardHistory.encode_tsv]] back with recording off, skipping header, blank, corrupt,
+/// oversized and duplicate rows without trapping, and renumbering ids from 1. Upfront reservation
+/// stays bounded by `CLIP_DECODE_MAX_ROWS` via `clip_tsv_row_estimate`, while all valid rows load
+/// so Unlimited histories past 20,000 clips stay writable; rejected rows increment `skipped_rows`
+/// so saves and orphan cache sweeps fail closed. Callers apply configured limits with
+/// [[ClipboardHistory.enforce_limits]] (or `app_clip_apply_limits` at startup).
+pub fn ClipboardHistory.decode_tsv(raw: str) -> ClipboardHistory {
+    let h: ClipboardHistory = ClipboardHistory.new()
+    let est = clip_tsv_row_estimate(raw)
+    h.items.reserve(est)
+    let dedup = clip_dedup_new(est)
+    let first_line: bool = true
+    let at: u64 = 0
+    while at < raw.len() {
+        let start = at
+        let end = std.bytes.next_line(raw, mut at)
+        let row: str = raw[start..end]
+        if first_line {
+            first_line = false
+            if row == CLIP_TSV_HEADER || row.len() == 0 { continue }
+        }
+        if row.len() == 0 { continue }
+        clip_decode_row_into(mut h, mut dedup, row)
+    }
+    h
+}

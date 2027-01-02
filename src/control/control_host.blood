@@ -1,0 +1,694 @@
+/// Unix-domain socket host seam for Switchblade's local control API and CLI subcommands.
+namespace switchblade
+
+priv const CTL_USAGE: str = "usage: switchblade [ctl] [--socket PATH] <command> [args...]
+
+commands:
+  status                        JSON health, mode, visibility, summon hotkey, socket, and counts
+  inspect [--mode MODE]         semantic UI tree, exact control rects, and layout audit
+  screenshot <path.png>         offscreen 1500x920 Display-P3 PNG + layout warnings
+  mode <name> [--reveal]        switch active view mode silently (pass --reveal to show)
+  search <query>                ranked Root search results as JSON
+  run <command|app> [--reveal]  invoke a command, app, or quicklink
+  open <switchblade://...>      open a deep link (same policy as OS URL events)
+  commands                      list view, command, and Settings tab IDs as JSON
+  toast <message> [--reveal]    set status toast text
+  logs [--limit N] [--clear]    tail in-memory diagnostic ring buffer
+  show | hide | quit            show/hide panel or cleanly stop daemon
+  pin [toggle|on|off]           toggle or set dev blur-pin state
+  reload [path.dylib]           synchronously swap the resident dev generation
+  reload-shaders [--dir DIR]    live-reload Metal shaders off-thread (0 ms render hitch)
+  config list|get|set|reset ... inspect or change settings (see config --help)
+  ai-model [get|set ID|reset]   default AI command model (see ai-model --help)
+  active-tab                    read active browser tab URL and title
+  quicklinks list|add|remove|save-tab ...
+  snippets list|add|remove ...
+  import <path> [--format FMT] [--dry-run]  import snippets/quicklinks
+  ext new|install|remove|logs ...
+  ext validate <path> | ext list [--demo] [--json] | ext icons [--json]
+  '{...}'                       send raw control JSON request (with `ctl`)
+"
+
+/// Default control socket for `home` (`$SWITCHBLADE_HOME/control.sock` or `~/.local/share/switchblade/control.sock`).
+priv fn ctl_default_socket_for_home(home: str) -> str {
+    if home.len() == 0 {
+        ""
+    } else {
+        let raw = match store_custom_root(home) {
+            .Some(root) => "$root/control.sock"
+            .None => "$home/.local/share/switchblade/control.sock"
+        }
+        win_normalize_fs_path(raw)
+    }
+}
+
+/// Default local control socket path (`SWITCHBLADE_CONTROL_SOCK`, `$SWITCHBLADE_HOME/control.sock`, or `~/.local/share/switchblade/control.sock`).
+priv fn ctl_socket_path(home: str) -> str needs { std.sys.Env } {
+    let custom = std.os.env("SWITCHBLADE_CONTROL_SOCK") ?? ""
+    if custom.len() > 0 { win_normalize_fs_path(custom) } else { ctl_default_socket_for_home(home) }
+}
+
+/// Resolve the Unix socket path a daemon instance should bind: `--socket` wins, then
+/// `SWITCHBLADE_CONTROL_SOCK`, then isolated `/tmp` sockets for `--headless-daemon` and `--demo`,
+/// and finally `ctl_default_socket_for_home(home)` for live `Switchblade.app` / `Switchblade Dev.app`.
+pub fn ctl_resolve_daemon_socket(home: str, explicit_sock: str, flags: SessionFlags, pid: u32) -> str needs { std.sys.Env } {
+    let raw = if explicit_sock.len() > 0 {
+        explicit_sock.clone()
+    } else {
+        let custom = std.os.env("SWITCHBLADE_CONTROL_SOCK") ?? ""
+        if custom.len() > 0 {
+            custom
+        } else if flags.headless || flags.demo {
+            let tag = if flags.headless { "headless" } else { "demo" }
+            if std.os.windows() {
+                let t0 = std.os.env("TEMP") ?? ""
+                let t1 = if t0.len() > 0 { t0 } else { std.os.env("TMP") ?? "" }
+                let t2 = if t1.len() > 0 { t1 } else { std.os.env("LOCALAPPDATA") ?? "" }
+                let t3 = if t2.len() > 0 { t2 } else { std.os.env("USERPROFILE") ?? "" }
+                let base = if t3.len() > 0 {
+                    t3
+                } else {
+                    match store_custom_root(home) {
+                        .Some(root) => root
+                        .None => home.clone()
+                    }
+                }
+                if base.len() == 0 {
+                    ""
+                } else {
+                    let short_tag = if flags.headless { "hl" } else { "dm" }
+                    "$base/sb-$short_tag-$pid.sock"
+                }
+            } else {
+                "/tmp/switchblade-$tag-$pid.sock"
+            }
+        } else {
+            ctl_default_socket_for_home(home)
+        }
+    }
+    win_normalize_fs_path(raw)
+}
+
+priv fn host_ctl_start_at(host: HostHandle, path: str) -> bool needs { ControlSocket } {
+    ControlSocket.start_at(host, path)
+}
+
+priv fn host_ctl_stop(host: HostHandle) needs { ControlSocket } {
+    ControlSocket.stop(host)
+}
+
+priv fn host_ctl_take(host: HostHandle) -> Option<(u64, str)> needs { ControlSocket } {
+    ControlSocket.take(host)
+}
+
+pub fn host_ctl_reply(host: HostHandle, req_id: u64, resp: str) needs { ControlSocket } {
+    ControlSocket.reply(host, req_id, resp)
+}
+
+priv fn host_ctl_call(path: str, req_json: str) -> Option<str> needs { ControlSocket } {
+    ControlSocket.call(path, req_json)
+}
+
+/// Read one newline-terminated line from stdin; None on EOF.
+priv fn host_stdin_readline() -> Option<str> needs { ControlSocket } {
+    ControlSocket.stdin_readline()
+}
+
+/// Send a control request to `explicit_sock` (if non-empty) or the default socket, falling back
+/// to offline config mode only when no explicit `--socket` override was given.
+priv fn ctl_send_to_or_offline(home: str, explicit_sock: str, req_json: str) -> str needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let sock = if explicit_sock.len() > 0 { explicit_sock.clone() } else { ctl_socket_path(home) }
+    match host_ctl_call(sock, req_json) {
+        .Some(resp) => resp
+        .None => if explicit_sock.len() > 0 {
+            ctl_err_json("failed to connect to control socket: $sock")
+        } else {
+            ctl_dispatch_offline(home, req_json)
+        }
+    }
+}
+
+/// Dispatch one OS-delivered fire-and-forget request (`req_id == 0`).
+/// Restricted strictly to `ControlOp.OpenUrl` so an OS URL event can never reach other control ops.
+/// When `suppress_initial_show` is true (cold launch before frame 0), a background or rejected URL
+/// cancels the deferred initial panel show so `open -g` does not flash the launcher open.
+priv fn app_handle_os_url_request(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    body: str,
+    now_ns: u64,
+    suppress_initial_show: bool,
+) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let req = match json_parse(body) {
+        .Some(r) => r
+        .None => {
+            host_log(mut st.logs, "switchblade: ignored malformed OS URL event")
+            return ()
+        }
+    }
+    if !(control_parse_op(json_str(req, "op")) is ControlOp.OpenUrl) {
+        host_log(mut st.logs, "switchblade: refused non-open_url OS event")
+        return ()
+    }
+    let raw_url = json_str(req, "url")
+    let link = match deep_link_parse(raw_url, DeepLinkParseOptions { allow_dev_scheme: st.rt.dev_mode }) {
+        .Ok(l) => l
+        .Err(err) => {
+            if suppress_initial_show && st.panel.pending_show {
+                st.visible = false
+                st.panel.pending_show = false
+            }
+            host_log(mut st.logs, "switchblade: ignored deep link: ${deep_link_error_text(err)}")
+            return ()
+        }
+    }
+    if suppress_initial_show && st.panel.pending_show && !link.needs_panel() {
+        st.visible = false
+        st.panel.pending_show = false
+    }
+    if app_dispatch_deep_link(mut st, mut vs, host, link, now_ns) is .Err(err) {
+        if suppress_initial_show && st.panel.pending_show {
+            st.visible = false
+            st.panel.pending_show = false
+        }
+        host_log(mut st.logs, "switchblade: ignored deep link: ${deep_link_error_text(err)}")
+    }
+}
+
+/// Drain pending control requests from the Unix socket (and OS-delivered URL events with `req_id == 0`).
+priv fn app_drain_control_requests(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    now_ns: u64,
+    suppress_initial_show: bool,
+) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let processed: u64 = 0
+    while processed < 16 {
+        let (req_id, body) = host_ctl_take(host) ?? break ()
+        processed = processed + 1
+        if req_id == 0 {
+            app_handle_os_url_request(mut st, mut vs, host, body, now_ns, suppress_initial_show)
+            continue
+        }
+        if json_parse(body) is .Some(req) && control_parse_op(json_str(req, "op")) is ControlOp.Reload {
+            if ControlSocket.hot_request(req_id, json_str(req, "path")) {
+                break ()
+            }
+        }
+        let resp = ctl_dispatch_live(mut st, mut vs, host, body, now_ns)
+        host_ctl_reply(host, req_id, resp)
+    }
+}
+
+/// Drain pending control requests inside the main event loop.
+priv fn app_handle_control_requests(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    app_drain_control_requests(mut st, mut vs, host, now_ns, false)
+}
+
+/// Forward a validated CLI `switchblade://` URL to an already-running daemon over `control.sock`.
+/// Returns `.Some(exit_code)` when handled (or when an explicit `--socket` could not be reached),
+/// or `.None` when no daemon is running so the caller should start Switchblade and handle it at boot.
+priv fn cli_try_forward_startup_url(home: str, explicit_sock: str, raw_url: str) -> Option<u8> needs { ControlSocket, std.os.Libc, std.sys.Env } {
+    let sock = if explicit_sock.len() > 0 { explicit_sock.clone() } else { ctl_socket_path(home) }
+    let req = ctl_req_json("open_url", CtlOpenUrlArgs { url: raw_url.clone() })
+    match host_ctl_call(sock, req) {
+        .Some(resp) => {
+            if ctl_response_is_ok(resp) {
+                .Some(0)
+            } else {
+                let msg = match json_parse(resp) {
+                    .Some(v) => json_str(v, "error")
+                    .None => "failed to open URL"
+                }
+                let text = if msg.len() > 0 { msg } else { "failed to open URL" }
+                let _ = std.os.eprint("switchblade: $text\n") ?? ()
+                .Some(1)
+            }
+        }
+        .None => if explicit_sock.len() > 0 {
+            let _ = std.os.eprint("switchblade: failed to connect to control socket: $sock\n") ?? ()
+            .Some(1)
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn cli_is_subcommand_word(w: str) -> bool {
+    match w {
+        "mcp" | "ctl" | "config" | "ai-model" | "status" | "state" | "inspect" | "screenshot" | "logs" | "quit" => true,
+        "show" | "hide" | "pin" | "reload" | "reload-shaders" | "active-tab" | "mode" | "toast" | "search" | "run" | "open" | "commands" | "quicklinks" | "snippets" | "import" | "ext" | "extensions" => true,
+        _ => false,
+    }
+}
+
+/// Strip `--socket PATH` before `<command>` (including right after `ctl`, or after `mcp` which
+/// takes no positional arguments) so literal `--socket` tokens inside subcommand arguments such
+/// as `search` queries and `snippets add` bodies stay intact.
+priv fn cli_strip_socket_flag(args: Vec<str>) -> (str, Vec<str>, bool) {
+    let sock = ""
+    let rest: Vec<str> = []
+    let missing = false
+    let accept_flag = true
+    let i: u64 = 0
+    while i < args.len() {
+        if accept_flag && args[i] == "--socket" {
+            if i + 1 < args.len() {
+                if std.text.trim(args[i + 1]).len() == 0 {
+                    sock = ""
+                    missing = true
+                } else {
+                    sock = args[i + 1].clone()
+                }
+                i = i + 2
+            } else {
+                missing = true
+                i = i + 1
+            }
+        } else {
+            let tok = args[i]
+            let keep_open = (rest.len() == 0 && (tok == "ctl" || tok == "mcp"))
+                || (rest.len() == 1 && rest[0] == "ctl" && tok == "mcp")
+            if accept_flag && !keep_open {
+                accept_flag = false
+            }
+            rest.push(tok.clone())
+            i = i + 1
+        }
+    }
+    (sock, rest, missing)
+}
+
+priv fn cli_join_from(args: Vec<str>, start: u64, strip_reveal: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let wrote = false
+    for i in start..args.len() {
+        if strip_reveal && args[i] == "--reveal" { continue }
+        if wrote { out.push_str(" ") }
+        out.push_str(args[i])
+        wrote = true
+    }
+    bytes_into_str(out)
+}
+
+priv fn cli_has_flag(args: Vec<str>, start: u64, flag: str) -> bool {
+    for i in start..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn cli_is_help_flag(arg: str) -> bool {
+    arg == "--help" || arg == "-h"
+}
+
+priv fn cli_wants_help(sub_args: Vec<str>) -> bool {
+    sub_args.len() == 2 && cli_is_help_flag(sub_args[1])
+}
+
+priv fn cli_print_usage(usage: str, code: u8) -> u8 needs { std.os.Libc } {
+    if code == 0 {
+        let _ = std.os.print("$usage\n") ?? ()
+    } else {
+        let _ = std.os.eprint("$usage\n") ?? ()
+    }
+    code
+}
+
+priv fn cli_opt_flag_value(args: Vec<str>, start: u64, flag: str) -> Result<str, str> {
+    let val = ""
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a != flag {
+            return .Err("switchblade: unexpected argument '$a'")
+        }
+        if i + 1 >= args.len() || std.text.trim(args[i + 1]).len() == 0 {
+            return .Err("switchblade: $flag needs a value")
+        }
+        val = args[i + 1].clone()
+        i = i + 2
+    }
+    .Ok(val)
+}
+
+priv fn cli_parse_logs_args(sub_args: Vec<str>) -> Result<CtlLogsArgs, str> {
+    let limit: u32 = 50
+    let clear = false
+    let i: u64 = 1
+    while i < sub_args.len() {
+        let a = sub_args[i]
+        if a == "--clear" {
+            clear = true
+            i = i + 1
+        } else if a == "--limit" {
+            if i + 1 >= sub_args.len() {
+                return .Err("switchblade: --limit needs a value")
+            }
+            let raw = std.text.trim(sub_args[i + 1])
+            let n = (try std.num.parse_u64(raw)).ok() ?? return .Err("switchblade: --limit must be a non-negative integer")
+            if n > std.u32.MAX.to_u64() {
+                return .Err("switchblade: --limit is out of range")
+            }
+            limit = n.to_u32()
+            i = i + 2
+        } else {
+            return .Err("usage: switchblade logs [--limit N] [--clear]")
+        }
+    }
+    .Ok(CtlLogsArgs { limit, clear })
+}
+
+priv fn cli_parse_pin_mode(sub_args: Vec<str>) -> Result<str, str> {
+    if sub_args.len() == 1 { return .Ok("toggle") }
+    if sub_args.len() == 2 {
+        let low = std.text.lower(std.text.trim(sub_args[1]))
+        if low == "toggle" || low == "on" || low == "off" {
+            return .Ok(low)
+        }
+    }
+    .Err("usage: switchblade pin [toggle|on|off]")
+}
+
+priv fn cli_parse_save_tab(sub_args: Vec<str>) -> Result<CtlSaveTabArgs, str> {
+    let keyword = ""
+    let name = ""
+    let i: u64 = 2
+    while i < sub_args.len() {
+        let flag = sub_args[i]
+        if flag != "--keyword" && flag != "--name" {
+            return .Err("switchblade: unknown flag '$flag'")
+        }
+        if i + 1 >= sub_args.len() || std.text.trim(sub_args[i + 1]).len() == 0 {
+            return .Err("switchblade: $flag needs a value")
+        }
+        let val = sub_args[i + 1]
+        if val == "--keyword" || val == "--name" {
+            return .Err("switchblade: $flag needs a value")
+        }
+        if flag == "--keyword" { keyword = val.clone() } else { name = val.clone() }
+        i = i + 2
+    }
+    .Ok(CtlSaveTabArgs { keyword, name })
+}
+
+priv fn cli_parse_quicklink_add(sub_args: Vec<str>) -> Result<CtlQuicklinkAddArgs, str> {
+    let name = ""
+    let symbol = ""
+    let app = ""
+    let i: u64 = 4
+    while i < sub_args.len() {
+        let flag = sub_args[i]
+        if flag != "--name" && flag != "--symbol" && flag != "--app" {
+            return .Err("switchblade: unknown flag '$flag'")
+        }
+        if i + 1 >= sub_args.len() || std.text.trim(sub_args[i + 1]).len() == 0 {
+            return .Err("switchblade: $flag needs a value")
+        }
+        let val = sub_args[i + 1]
+        if val == "--name" || val == "--symbol" || val == "--app" {
+            return .Err("switchblade: $flag needs a value")
+        }
+        if flag == "--name" {
+            name = val.clone()
+        } else if flag == "--symbol" {
+            symbol = val.clone()
+        } else {
+            app = val.clone()
+        }
+        i = i + 2
+    }
+    .Ok(CtlQuicklinkAddArgs { keyword: sub_args[2].clone(), url: sub_args[3].clone(), name, symbol, app })
+}
+
+priv fn ctl_posix_has_parent_seg(p: str) -> bool {
+    let start: u64 = 0
+    for i in 0..=p.len() {
+        if i == p.len() || p.byte(i) == '/' {
+            if i - start == 2 && p.byte(start) == '.' && p.byte(start + 1) == '.' {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+/// Join `base` and `tail`, keeping POSIX `..` segments intact so the OS resolves any preceding
+/// directory symlink before stepping to its parent (matching absolute POSIX paths).
+priv fn ctl_join_cli_path(flavor: std.path.PathFlavor, base: str, tail: str) -> str {
+    let joined = std.path.join_in(flavor, base, tail)
+    if flavor is std.path.PathFlavor.Posix && ctl_posix_has_parent_seg(joined) {
+        return joined
+    }
+    std.path.normalize_in(flavor, joined)
+}
+
+/// Resolve a CLI path argument against the caller's `cwd` and `user_home` before sending it over
+/// the control socket, without dereferencing symlinks on the target (so `ctl import` keeps
+/// rejecting symlinked files) and without lexically collapsing POSIX `..` segments. Empty or
+/// whitespace-only inputs stay empty so handlers report their normal missing-path error.
+priv fn ctl_resolve_cli_path_in(flavor: std.path.PathFlavor, raw: str, cwd: str, user_home: str) -> str {
+    let p = std.text.trim(raw)
+    if p.len() == 0 { return "" }
+    let win = flavor is std.path.PathFlavor.Windows
+    if p == "~" || p.starts_with("~/") || (win && p.starts_with("~\\")) {
+        let h = std.text.trim(user_home)
+        if h.len() == 0 { return p }
+        let base = h[0..path_trimmed_len_on(h, win)].clone()
+        if p.len() == 1 { return base }
+        let start: u64 = 2
+        while start < p.len() && std.path.is_sep_in(flavor, p.byte(start)) { start += 1 }
+        let tail = p[start..p.len()].clone()
+        return ctl_join_cli_path(flavor, base, tail)
+    }
+    if win {
+        if std.path.is_fully_qualified_win(p) || cwd.len() == 0 { return p }
+        let pw = std.path.parse_win_prefix(p)
+        if pw.kind is std.path.WinPrefixKind.DriveRel {
+            let cw = std.path.parse_win_prefix(cwd)
+            if cw.drive != 0 && cw.drive == pw.drive {
+                let tail = p[pw.prefix_end..p.len()].clone()
+                return std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, tail))
+            }
+            return p
+        }
+        if std.path.has_win_prefix(p) { return p }
+        return std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, p))
+    }
+    if std.path.is_abs_in(flavor, p) || cwd.len() == 0 { return p }
+    ctl_join_cli_path(flavor, cwd, p)
+}
+
+priv fn cli_caller_cwd() -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(".") ?? ""
+}
+
+priv fn cli_resolve_path(raw: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    ctl_resolve_cli_path_in(std.path.host_flavor(), raw, cli_caller_cwd(), get_home_dir())
+}
+
+priv fn cli_print_ctl(home: str, explicit_sock: str, req_json: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let resp = ctl_send_to_or_offline(home, explicit_sock, req_json)
+    let _ = std.os.print("$resp\n") ?? ()
+    if ctl_response_is_ok(resp) { 0 } else { 1 }
+}
+
+priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let cmd = sub_args[0]
+    if cmd == "config" {
+        if sub_args.len() == 2 && (sub_args[1] == "help" || sub_args[1] == "--help" || sub_args[1] == "-h") {
+            let _ = std.os.print(ctl_config_cli_help()) ?? ()
+            return 0
+        }
+        match ctl_parse_config_cli(sub_args) {
+            .Ok(value) => return cli_print_ctl(home, sock, value)
+            .Err(error) => {
+                let _ = std.os.eprint("$error\n") ?? ()
+                return 2
+            }
+        }
+    }
+    if cmd == "import" {
+        if sub_args.len() == 2 && (sub_args[1] == "help" || sub_args[1] == "--help" || sub_args[1] == "-h") {
+            let _ = std.os.print(ctl_import_cli_help()) ?? ()
+            return 0
+        }
+        let opts = match ctl_parse_import_cli_opts(sub_args, std.path.host_flavor(), cli_caller_cwd(), get_home_dir()) {
+            .Ok(o) => o
+            .Err(error) => {
+                let _ = std.os.eprint("$error\n") ?? ()
+                return 2
+            }
+        }
+        let pw = if opts.password_stdin {
+            let line = host_stdin_readline() ?? ""
+            let cleaned = ctl_import_strip_eol(line)
+            if cleaned.len() == 0 {
+                let _ = std.os.eprint("switchblade: --password-stdin received an empty passphrase\n") ?? ()
+                return 2
+            }
+            cleaned
+        } else {
+            ""
+        }
+        let req = ctl_req_json("import", CtlImportArgs {
+            path: opts.path,
+            format: opts.format,
+            dry_run: opts.dry_run,
+            clipboard_only: opts.clipboard_only,
+            password: pw,
+        })
+        return cli_print_ctl(home, sock, req)
+    }
+    if cmd == "mcp" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade mcp [--socket PATH]", 0) }
+        if sub_args.len() != 1 { return cli_print_usage("usage: switchblade mcp [--socket PATH]", 2) }
+        return mcp_run_stdio(home, sock)
+    }
+    if cmd == "ext" || cmd == "extensions" { return cli_run_ext_subcommand(sub_args, home) }
+    if cmd == "status" || cmd == "state" || cmd == "quit" || cmd == "show" || cmd == "hide" || cmd == "active-tab" || cmd == "commands" {
+        let usage = "usage: switchblade $cmd"
+        if cli_wants_help(sub_args) { return cli_print_usage(usage, 0) }
+        if sub_args.len() != 1 { return cli_print_usage(usage, 2) }
+        let op = if cmd == "state" { "status" } else if cmd == "active-tab" { "active_tab" } else { cmd }
+        return cli_print_ctl(home, sock, ctl_op_req_json(op))
+    }
+    if cmd == "inspect" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade inspect [--mode MODE]", 0) }
+        match cli_opt_flag_value(sub_args, 1, "--mode") {
+            .Ok(mode) => return cli_print_ctl(home, sock, ctl_req_json("inspect", CtlInspectArgs { mode }))
+            .Err(error) => return cli_print_usage(error, 2)
+        }
+    }
+    if cmd == "screenshot" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade screenshot <path.png>", 0) }
+        if sub_args.len() != 2 { return cli_print_usage("usage: switchblade screenshot <path.png>", 2) }
+        return cli_print_ctl(home, sock, ctl_req_json("screenshot", CtlPathArgs { path: cli_resolve_path(sub_args[1]) }))
+    }
+    if cmd == "logs" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade logs [--limit N] [--clear]", 0) }
+        match cli_parse_logs_args(sub_args) {
+            .Ok(args) => return cli_print_ctl(home, sock, ctl_req_json("logs.tail", args))
+            .Err(error) => return cli_print_usage(error, 2)
+        }
+    }
+    if cmd == "pin" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade pin [toggle|on|off]", 0) }
+        match cli_parse_pin_mode(sub_args) {
+            .Ok(m) => return cli_print_ctl(home, sock, ctl_req_json("pin", CtlPinArgs { mode: m }))
+            .Err(error) => return cli_print_usage(error, 2)
+        }
+    }
+    if cmd == "reload" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade reload [path.dylib]", 0) }
+        if sub_args.len() > 2 || (sub_args.len() == 2 && sub_args[1].starts_with("-")) {
+            return cli_print_usage("usage: switchblade reload [path.dylib]", 2)
+        }
+        let path = if sub_args.len() == 2 { cli_resolve_path(sub_args[1]) } else { "" }
+        return cli_print_ctl(home, sock, ctl_req_json("reload", CtlPathArgs { path }))
+    }
+    if cmd == "reload-shaders" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade reload-shaders [--dir DIR]", 0) }
+        match cli_opt_flag_value(sub_args, 1, "--dir") {
+            .Ok(dir) => return cli_print_ctl(home, sock, ctl_req_json("reload_shaders", CtlReloadShadersArgs { dir: cli_resolve_path(dir) }))
+            .Err(error) => return cli_print_usage(error, 2)
+        }
+    }
+    if cmd == "mode" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade mode <name> [--reveal]", 0) }
+        let valid_len = sub_args.len() == 2 || (sub_args.len() == 3 && sub_args[2] == "--reveal")
+        if !valid_len || sub_args[1].starts_with("-") || std.text.trim(sub_args[1]).len() == 0 {
+            return cli_print_usage("usage: switchblade mode <name> [--reveal]", 2)
+        }
+        return cli_print_ctl(home, sock, ctl_req_json("mode", CtlModeArgs { mode: sub_args[1].clone(), reveal: sub_args.len() == 3 }))
+    }
+    if cmd == "toast" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade toast <message> [--reveal]", 0) }
+        return cli_print_ctl(home, sock, ctl_req_json("toast", CtlToastArgs { message: cli_join_from(sub_args, 1, true), reveal: cli_has_flag(sub_args, 1, "--reveal") }))
+    }
+    if cmd == "search" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade search <query>", 0) }
+        return cli_print_ctl(home, sock, ctl_req_json("search", CtlSearchArgs { query: cli_join_from(sub_args, 1, false), limit: 12 }))
+    }
+    if cmd == "run" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade run <command|app> [--reveal]", 0) }
+        return cli_print_ctl(home, sock, ctl_req_json("run", CtlRunArgs { command: cli_join_from(sub_args, 1, true), reveal: cli_has_flag(sub_args, 1, "--reveal") }))
+    }
+    if cmd == "open" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade open <switchblade://...>", 0) }
+        if sub_args.len() != 2 { return cli_print_usage("usage: switchblade open <switchblade://...>", 2) }
+        return cli_print_ctl(home, sock, ctl_req_json("open_url", CtlOpenUrlArgs { url: sub_args[1].clone() }))
+    }
+    if cmd == "quicklinks" {
+        let usage = "usage: switchblade quicklinks list | add <keyword> <url> [--name N] [--symbol S] [--app A] | remove <keyword> | save-tab [--keyword K] [--name N]"
+        let sub = if sub_args.len() >= 2 { sub_args[1].clone() } else { "list" }
+        if sub_args.len() == 2 && (sub == "help" || cli_is_help_flag(sub)) { return cli_print_usage(usage, 0) }
+        if sub == "list" && sub_args.len() <= 2 { return cli_print_ctl(home, sock, ctl_op_req_json("quicklinks.list")) }
+        if sub == "add" && sub_args.len() >= 4 {
+            match cli_parse_quicklink_add(sub_args) {
+                .Ok(args) => return cli_print_ctl(home, sock, ctl_req_json("quicklinks.add", args))
+                .Err(error) => return cli_print_usage(error, 2)
+            }
+        }
+        if sub == "remove" && sub_args.len() == 3 {
+            return cli_print_ctl(home, sock, ctl_req_json("quicklinks.remove", CtlKeywordArgs { keyword: sub_args[2].clone() }))
+        }
+        if sub == "save-tab" {
+            match cli_parse_save_tab(sub_args) {
+                .Ok(args) => return cli_print_ctl(home, sock, ctl_req_json("quicklinks.save_tab", args))
+                .Err(error) => return cli_print_usage(error, 2)
+            }
+        }
+        return cli_print_usage(usage, 2)
+    }
+    if cmd == "snippets" {
+        let usage = "usage: switchblade snippets list | add <keyword> <name> <content> | remove <keyword>"
+        let sub = if sub_args.len() >= 2 { sub_args[1].clone() } else { "list" }
+        if sub_args.len() == 2 && (sub == "help" || cli_is_help_flag(sub)) { return cli_print_usage(usage, 0) }
+        if sub == "list" && sub_args.len() <= 2 { return cli_print_ctl(home, sock, ctl_op_req_json("snippets.list")) }
+        if sub == "add" && sub_args.len() >= 5 {
+            let args = CtlSnippetAddArgs { keyword: sub_args[2].clone(), name: sub_args[3].clone(), content: cli_join_from(sub_args, 4, false) }
+            return cli_print_ctl(home, sock, ctl_req_json("snippets.add", args))
+        }
+        if sub == "remove" && sub_args.len() == 3 {
+            return cli_print_ctl(home, sock, ctl_req_json("snippets.remove", CtlKeywordArgs { keyword: sub_args[2].clone() }))
+        }
+        return cli_print_usage(usage, 2)
+    }
+    let _ = std.os.eprint("switchblade: unknown command '$cmd' (try `switchblade ctl --help`)\n") ?? ()
+    2
+}
+
+/// Dispatch CLI subcommands (`mcp`, `ctl`, `status`, `inspect`, `screenshot`, `logs`, `quit`, `show`,
+/// `hide`, `mode`, `search`, `run`, `toast`, `active-tab`, `quicklinks ...`, `snippets ...`) before
+/// GUI launch; returns None for GUI or `--headless-daemon` startup.
+pub fn cli_try_run_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    if args.len() == 0 { return .None }
+    if args[0] == "--ocr-worker" {
+        if args.len() != 3 { return .Some(2) }
+        let mode = args[1]
+        if mode != "space" && mode != "newline" { return .Some(2) }
+        return .Some(host_ocr_worker(args[2], mode == "newline"))
+    }
+    let (sock, sub_args, sock_missing) = cli_strip_socket_flag(args)
+    if sub_args.len() == 0 || !cli_is_subcommand_word(sub_args[0]) { return .None }
+    if sock_missing {
+        let _ = std.os.eprint("switchblade: --socket needs a value (try --help)\n") ?? ()
+        return .Some(2)
+    }
+    if sub_args[0] == "ctl" {
+        let _ = (try sub_args.remove(0)).ok()
+        if sub_args.len() == 0 || sub_args[0] == "--help" || sub_args[0] == "-h" || sub_args[0] == "help" {
+            let _ = std.os.print(CTL_USAGE) ?? ()
+            return .Some(0)
+        }
+        if std.text.starts_with(std.text.trim(sub_args[0]), "{") {
+            if sub_args.len() != 1 { return .Some(cli_print_usage("usage: switchblade ctl '{...}'", 2)) }
+            return .Some(cli_print_ctl(home, sock, sub_args[0]))
+        }
+    }
+    .Some(cli_exec_subcommand(sub_args, home, sock))
+}

@@ -1,0 +1,581 @@
+/// Live fiat & crypto exchange rates for conversions: a pure domain (RateTable / RatesState),
+/// the 0600 disk cache, and non-blocking background prefetch over the host_rates.blood seam.
+namespace switchblade
+
+priv const RATES_FIAT_TTL_S: i64 = 86_400
+/// Shorter TTL after a partial fallback fiat reply (e.g. Frankfurter) so missing currencies retry
+/// the primary feed well before 24 hours, while clearing its 20-minute rate-limit window.
+priv const RATES_FIAT_FALLBACK_TTL_S: i64 = 1_800
+priv const RATES_CRYPTO_TTL_S: i64 = 300
+priv const RATES_RETRY_COOLDOWN_S: i64 = 600
+priv const RATES_CACHE_HEADER: str = "SWITCHBLADE_RATES_V1"
+/// Total fiat currencies retained across the 18 core codes and live/cached extra codes.
+priv const RATES_FIAT_MAX: u64 = 256
+
+/// Fiat codes in index order (USD per 1 unit scales).
+priv const RATES_FIAT_CODES: [str; 18] = ["USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "CNY", "KRW", "INR", "MXN", "SEK", "SGD", "HKD", "IDR", "HUF", "BRL", "NGN"]
+/// Currency names, in `RATES_FIAT_CODES` index order.
+priv const RATES_FIAT_NAMES: [str; 18] = [
+    "US Dollar", "Euro", "British Pound", "Japanese Yen", "Canadian Dollar", "Australian Dollar", "Swiss Franc", "Chinese Yuan",
+    "South Korean Won", "Indian Rupee", "Mexican Peso", "Swedish Krona", "Singapore Dollar", "Hong Kong Dollar", "Indonesian Rupiah", "Hungarian Forint",
+    "Brazilian Real", "Nigerian Naira",
+]
+/// Static offline fiat fallback scales (USD per 1 unit), in `RATES_FIAT_CODES` index order.
+priv const RATES_FIAT_FALLBACK_USD: [f64; 18] = [1.0, 1.08, 1.27, 0.0065, 0.72, 0.65, 1.13, 0.138, 0.00072, 0.0118, 0.050, 0.094, 0.74, 0.128, 0.000054, 0.0029, 0.18, 0.00065]
+/// Crypto tickers in index order (USD per 1 coin prices).
+priv const RATES_CRYPTO_CODES: [str; 14] = ["BTC", "ETH", "SOL", "XRP", "BNB", "ADA", "DOGE", "AVAX", "DOT", "LINK", "LTC", "BCH", "USDC", "USDT"]
+priv const RATES_CRYPTO_NAMES: [str; 14] = [
+    "Bitcoin", "Ethereum", "Solana", "XRP", "BNB", "Cardano", "Dogecoin",
+    "Avalanche", "Polkadot", "Chainlink", "Litecoin", "Bitcoin Cash", "USD Coin", "Tether",
+]
+
+/// One extra (non-core) fiat currency scale loaded from a live feed or cache (USD per 1 unit).
+@derive(Eq)
+pub struct ExtraFiatRate {
+    pub code: str,
+    pub usd_per: f64,
+    pub day: i64 = 0,
+}
+
+/// One snapshot of live scales: 18 core fiat codes (USD per 1 unit), sorted extra fiat codes from
+/// the live feed (capped so total fiat <= `RATES_FIAT_MAX`), and 14 crypto tickers (USD per 1 coin),
+/// plus the fiat date and per-kind fetch epochs (0 while using the static offline fallback).
+pub struct RateTable {
+    pub fiat_usd_per: [f64; 18]
+    /// Per-currency quote day for core fiat codes (0 while still on the static offline fallback).
+    pub fiat_updated_day: [i64; 18] = [0; 18]
+    pub extra_fiat: Vec<ExtraFiatRate> = []
+    pub crypto_usd_per: [f64; 14]
+    pub fiat_day: i64 = 0
+    pub fiat_fetched_s: i64 = 0
+    /// True when the latest fiat fetch came from the smaller fallback feed rather than the primary.
+    pub fiat_partial: bool = false
+    pub crypto_fetched_s: i64 = 0
+    /// The batch clock paces requests. Only coins present in a response get a new quote time.
+    pub crypto_updated_s: [i64; 14] = [0; 14]
+}
+
+/// The static offline fiat table, byte-identical to the hard-coded scales convert.blood used before.
+pub fn RateTable.offline() -> RateTable {
+    RateTable {
+        fiat_usd_per: RATES_FIAT_FALLBACK_USD,
+        crypto_usd_per: [0.0; 14],
+        fiat_day: 0,
+        fiat_fetched_s: 0,
+        crypto_fetched_s: 0,
+    }
+}
+
+/// Deterministic demo fixture: fiat dated 2026-12-11 with the offline scales, plus fixed crypto prices.
+pub fn RateTable.demo() -> RateTable {
+    let day: i64 = days_from_civil(2026, 12, 11)
+    let epoch: i64 = day * 86_400 + 43_200
+    RateTable {
+        fiat_usd_per: RATES_FIAT_FALLBACK_USD,
+        fiat_updated_day: [day; 18],
+        crypto_usd_per: [98_425.0, 3_640.0, 215.0, 2.38, 705.0, 1.08, 0.41, 48.5, 8.90, 24.20, 118.0, 540.0, 1.0, 1.0],
+        fiat_day: day,
+        fiat_fetched_s: epoch,
+        crypto_fetched_s: epoch,
+        crypto_updated_s: [epoch; 14],
+    }
+}
+
+/// Mutable live-rates state: the current table plus in-flight/cooldown bookkeeping for the host seam.
+pub struct RatesState {
+    pub table: RateTable = RateTable.offline()
+    pub fiat_in_flight: bool = false
+    pub crypto_in_flight: bool = false
+    pub fiat_attempt_s: i64 = 0
+    pub crypto_attempt_s: i64 = 0
+}
+
+/// Fiat code index (0..18) for a code or common name, else None.
+@budget(max_heap_allocs: 0)
+priv fn rates_fiat_index(word: str) -> Option<u64> {
+    match word {
+        "usd" | "dollar" => .Some(0)
+        "eur" | "euro" => .Some(1)
+        "gbp" | "sterling" => .Some(2)
+        "jpy" | "yen" => .Some(3)
+        "cad" => .Some(4)
+        "aud" => .Some(5)
+        "chf" => .Some(6)
+        "cny" | "rmb" => .Some(7)
+        "krw" => .Some(8)
+        "inr" => .Some(9)
+        "mxn" => .Some(10)
+        "sek" => .Some(11)
+        "sgd" => .Some(12)
+        "hkd" => .Some(13)
+        "idr" | "rupiah" | "rp" => .Some(14)
+        "huf" | "forint" | "forints" => .Some(15)
+        "brl" | "reais" => .Some(16)
+        "ngn" | "naira" => .Some(17)
+        _ => .None
+    }
+}
+
+/// Crypto ticker index (0..14) for a ticker or common name, else None.
+@budget(max_heap_allocs: 0)
+priv fn rates_crypto_index(word: str) -> Option<u64> {
+    match word {
+        "btc" | "bitcoin" => .Some(0)
+        "eth" | "ethereum" => .Some(1)
+        "sol" | "solana" => .Some(2)
+        "xrp" | "ripple" => .Some(3)
+        "bnb" | "binancecoin" => .Some(4)
+        "ada" | "cardano" => .Some(5)
+        "doge" | "dogecoin" => .Some(6)
+        "avax" | "avalanche" => .Some(7)
+        "dot" | "polkadot" => .Some(8)
+        "link" | "chainlink" => .Some(9)
+        "ltc" | "litecoin" => .Some(10)
+        "bch" => .Some(11)
+        "usdc" => .Some(12)
+        "usdt" | "tether" => .Some(13)
+        _ => .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rates_fiat_code(idx: u64) -> str {
+    RATES_FIAT_CODES[if idx < RATES_FIAT_CODES.len() { idx } else { 0 }]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rates_fiat_fallback_usd(i: u64) -> f64 {
+    RATES_FIAT_FALLBACK_USD[if i < RATES_FIAT_FALLBACK_USD.len() { i } else { 0 }]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rates_crypto_code(idx: u64) -> str {
+    RATES_CRYPTO_CODES[if idx < 14 { idx } else { 0 }]
+}
+
+/// Exact cashtags only. Names and plurals are conversion syntax; pairs like $BTC-USD are stocks.
+@budget(max_heap_allocs: 0)
+priv fn rates_cashtag(trimmed: str) -> Option<u64> {
+    if trimmed.len() < 2 || trimmed.byte(0) != '$' { return .None }
+    rates_crypto_ticker(trimmed[1..trimmed.len()])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rates_crypto_ticker(symbol: str) -> Option<u64> {
+    for i: u64 in 0..RATES_CRYPTO_CODES.len() {
+        if std.text.eq_ignore_ascii_case(symbol, RATES_CRYPTO_CODES[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rates_fiat_is_fresh(t: RateTable, now_s: i64) -> bool {
+    let ttl = if t.fiat_partial { RATES_FIAT_FALLBACK_TTL_S } else { RATES_FIAT_TTL_S }
+    t.fiat_fetched_s > 0 && now_s >= t.fiat_fetched_s && now_s - t.fiat_fetched_s < ttl
+}
+
+/// Quote day for one non-USD fiat code, or 0 when still on the built-in reference rate.
+@budget(max_heap_allocs: 0)
+priv fn rates_fiat_code_day(t: RateTable, code: str) -> i64 {
+    if rates_core_fiat_index(code) is .Some(idx) { return t.fiat_updated_day[idx] }
+    if rates_extra_fiat_index(t, code) is .Some(idx) { return t.extra_fiat[idx].day }
+    0
+}
+
+/// Oldest quote day across the non-USD legs of a fiat pair, or 0 when either leg is a built-in rate.
+@budget(max_heap_allocs: 0)
+priv fn rates_fiat_pair_day(t: RateTable, from_code: str, to_code: str) -> i64 {
+    let from_usd = from_code == "USD"
+    let to_usd = to_code == "USD"
+    if from_usd && to_usd { return t.fiat_day }
+    if from_usd { return rates_fiat_code_day(t, to_code) }
+    if to_usd { return rates_fiat_code_day(t, from_code) }
+    std.num.min(rates_fiat_code_day(t, from_code), rates_fiat_code_day(t, to_code))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rates_crypto_is_fresh(t: RateTable, now_s: i64) -> bool {
+    t.crypto_fetched_s > 0 && now_s >= t.crypto_fetched_s && now_s - t.crypto_fetched_s < RATES_CRYPTO_TTL_S
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rates_cooldown_elapsed(attempt_s: i64, now_s: i64) -> bool {
+    attempt_s == 0 || now_s < attempt_s || now_s - attempt_s >= RATES_RETRY_COOLDOWN_S
+}
+
+/// A finite strictly-positive f64 from a field string, else None.
+priv fn rates_positive_f64(s: str) -> Option<f64> {
+    let v = (try std.num.parse_f64(s)).ok() ?? return .None
+    if v <= 0.0 || v != v || v == (1.0 / 0.0) || v == (-1.0 / 0.0) { return .None }
+    .Some(v)
+}
+
+/// True when both `d` (units per USD) and its inverse `1 / d` (USD per unit) are finite and positive.
+@budget(max_heap_allocs: 0)
+priv fn rates_is_usable_fiat_rate(d: f64) -> bool {
+    if d <= 0.0 || d != d || d == (1.0 / 0.0) { return false }
+    let inv = 1.0 / d
+    inv > 0.0 && inv == inv && inv != (1.0 / 0.0)
+}
+
+/// The inverted (USD-per-unit) scale of a positive finite units-per-USD rate, else None.
+priv fn rates_inverse_f64(s: str) -> Option<f64> {
+    let v = rates_positive_f64(s) ?? return .None
+    if !rates_is_usable_fiat_rate(v) { return .None }
+    .Some(1.0 / v)
+}
+
+/// True for a 3-letter ASCII uppercase fiat code, excluding ISO 4217 non-currency (`XXX`) and test (`XTS`).
+@budget(max_heap_allocs: 0)
+priv fn rates_is_fiat_code(code: str) -> bool {
+    if code.len() != 3 { return false }
+    if !std.text.is_ascii_upper(code.byte(0)) || !std.text.is_ascii_upper(code.byte(1)) || !std.text.is_ascii_upper(code.byte(2)) {
+        return false
+    }
+    code != "XXX" && code != "XTS"
+}
+
+/// Trim and uppercase a 3-letter ASCII fiat code, or `None` when malformed/reserved.
+priv fn rates_normalize_fiat_code(raw: str) -> Option<str> {
+    let t = std.text.trim(raw)
+    if t.len() != 3 { return .None }
+    let up = std.text.upper(t)
+    if rates_is_fiat_code(up) { .Some(up) } else { .None }
+}
+
+/// Exact uppercase index (0..18) in `RATES_FIAT_CODES`, else None.
+@budget(max_heap_allocs: 0)
+priv fn rates_core_fiat_index(code: str) -> Option<u64> {
+    for i: u64 in 0..RATES_FIAT_CODES.len() {
+        if code == RATES_FIAT_CODES[i] { return .Some(i) }
+    }
+    .None
+}
+
+/// Case-insensitive ASCII lookup into `rates.extra_fiat`, returning its index.
+@budget(max_heap_allocs: 0)
+priv fn rates_extra_fiat_index(rates: RateTable, word: str) -> Option<u64> {
+    if word.len() != 3 { return .None }
+    for i: u64 in 0..rates.extra_fiat.len() {
+        if std.text.eq_ignore_ascii_case(word, rates.extra_fiat[i].code) { return .Some(i) }
+    }
+    .None
+}
+
+/// Insert or update an extra fiat rate (deduplicated by `code`), returning false once the total
+/// fiat cap (`RATES_FIAT_MAX`) is reached.
+priv fn rates_set_extra_fiat(mut extra: Vec<ExtraFiatRate>, code: str, usd_per: f64, day: i64) -> bool {
+    for i: u64 in 0..extra.len() {
+        if extra[i].code == code {
+            extra[i].usd_per = usd_per
+            extra[i].day = day
+            return true
+        }
+    }
+    if RATES_FIAT_CODES.len() + extra.len() >= RATES_FIAT_MAX { return false }
+    extra.push(ExtraFiatRate { code: code.clone(), usd_per, day })
+    true
+}
+
+priv fn rates_sort_extra_fiat(mut extra: Vec<ExtraFiatRate>) {
+    extra.sort_by(|a: ExtraFiatRate, b: ExtraFiatRate| -> std.Ordering { std.Ord.cmp(a.code, b.code) })
+}
+
+/// Apply one drained wire record (FIAT / CRYPTO / ERR) to rs. Returns true when a usable rate
+/// landed; partial payloads merge over the existing table. Every record of a kind ends that kind's
+/// fetch, so its in-flight flag clears even when nothing usable arrived; a success also ends the
+/// retry cooldown so the TTL alone paces the next refresh.
+priv fn rates_apply_wire_record(mut rs: RatesState, raw: str, now_s: i64) -> bool {
+    let end: u64 = raw.len()
+    while end > 0 && (raw.byte(end - 1) == '\n' || raw.byte(end - 1) == '\r') { end = end - 1 }
+    if end == 0 { return false }
+    let cols: Vec<str> = std.text.split(raw[0..end].clone(), "\t")
+    if cols.len() == 0 { return false }
+    match cols[0] {
+        "FIAT" | "FIAT_PARTIAL" => {
+            let partial = cols[0] == "FIAT_PARTIAL"
+            rs.fiat_in_flight = false
+            let day: i64 = if cols.len() > 1 {
+                match dt_parse_iso_date(cols[1]) {
+                    .Some(d) => days_from_civil(d.year, d.month, d.day),
+                    .None => dt_floor_div(now_s, DT_DAY_S),
+                }
+            } else {
+                dt_floor_div(now_s, DT_DAY_S)
+            }
+            let valid: u64 = 0
+            for i: u64 in 2..cols.len() {
+                let pair: Vec<str> = std.text.split(cols[i], "=")
+                if pair.len() != 2 || pair[0] == "USD" || !rates_is_fiat_code(pair[0]) { continue }
+                let inv = rates_inverse_f64(pair[1]) ?? continue
+                if rates_core_fiat_index(pair[0]) is .Some(idx) {
+                    rs.table.fiat_usd_per[idx] = inv
+                    rs.table.fiat_updated_day[idx] = day
+                    valid = valid + 1
+                } else if rates_set_extra_fiat(mut rs.table.extra_fiat, pair[0], inv, day) {
+                    valid = valid + 1
+                }
+            }
+            if valid == 0 { return false }
+            rates_sort_extra_fiat(mut rs.table.extra_fiat)
+            rs.table.fiat_usd_per[0] = 1.0
+            rs.table.fiat_day = day
+            rs.table.fiat_fetched_s = now_s
+            rs.table.fiat_partial = partial
+            rs.fiat_attempt_s = 0
+            true
+        }
+        "CRYPTO" => {
+            rs.crypto_in_flight = false
+            let valid: u64 = 0
+            for i: u64 in 1..cols.len() {
+                let pair: Vec<str> = std.text.split(cols[i], "=")
+                if pair.len() != 2 { continue }
+                let usd = rates_positive_f64(pair[1]) ?? continue
+                if rates_crypto_index(std.text.lower(pair[0])) is .Some(idx) {
+                    rs.table.crypto_usd_per[idx] = usd
+                    rs.table.crypto_updated_s[idx] = now_s
+                    valid = valid + 1
+                }
+            }
+            if valid == 0 { return false }
+            rs.table.crypto_fetched_s = now_s
+            rs.crypto_attempt_s = 0
+            true
+        }
+        "ERR" => {
+            if cols.len() > 1 && cols[1] == "FIAT" { rs.fiat_in_flight = false }
+            if cols.len() > 1 && cols[1] == "CRYPTO" { rs.crypto_in_flight = false }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Append one shortest round-trip f64 field to a byte builder.
+priv fn rates_push_f64(mut buf: std.bytes.Bytes, x: f64) {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    buf.push_str(s)
+}
+
+/// The SWITCHBLADE_RATES_V1 disk cache: metadata lines then one F / C line per code.
+priv fn rates_encode_cache_tsv(rs: RatesState) -> str {
+    let buf = std.bytes.Bytes.with_capacity(640)
+    buf.push_str(RATES_CACHE_HEADER)
+    buf.push_byte('\n')
+    buf.push_str("FIAT_META")
+    buf.push_byte('\t')
+    buf.push_i64(rs.table.fiat_day)
+    buf.push_byte('\t')
+    buf.push_i64(rs.table.fiat_fetched_s)
+    buf.push_byte('\t')
+    buf.push_i64(rs.fiat_attempt_s)
+    buf.push_byte('\t')
+    buf.push_byte(if rs.table.fiat_partial { '1' } else { '0' })
+    buf.push_byte('\n')
+    buf.push_str("CRYPTO_META")
+    buf.push_byte('\t')
+    buf.push_i64(rs.table.crypto_fetched_s)
+    buf.push_byte('\t')
+    buf.push_i64(rs.crypto_attempt_s)
+    buf.push_byte('\n')
+    for i: u64 in 0..RATES_FIAT_CODES.len() {
+        buf.push_str("F")
+        buf.push_byte('\t')
+        buf.push_str(rates_fiat_code(i))
+        buf.push_byte('\t')
+        rates_push_f64(mut buf, rs.table.fiat_usd_per[i])
+        buf.push_byte('\t')
+        buf.push_i64(rs.table.fiat_updated_day[i])
+        buf.push_byte('\n')
+    }
+    for i: u64 in 0..rs.table.extra_fiat.len() {
+        buf.push_str("F")
+        buf.push_byte('\t')
+        buf.push_str(rs.table.extra_fiat[i].code)
+        buf.push_byte('\t')
+        rates_push_f64(mut buf, rs.table.extra_fiat[i].usd_per)
+        buf.push_byte('\t')
+        buf.push_i64(rs.table.extra_fiat[i].day)
+        buf.push_byte('\n')
+    }
+    for i: u64 in 0..14 {
+        buf.push_str("C")
+        buf.push_byte('\t')
+        buf.push_str(rates_crypto_code(i))
+        buf.push_byte('\t')
+        rates_push_f64(mut buf, rs.table.crypto_usd_per[i])
+        buf.push_byte('\t')
+        buf.push_i64(rs.table.crypto_updated_s[i])
+        buf.push_byte('\n')
+    }
+    bytes_into_str(buf)
+}
+
+/// Parse rates_encode_cache_tsv, skipping malformed lines and keeping offline defaults for missing
+/// fiat rows so a corrupt cache degrades to the static table instead of zeroing it.
+priv fn rates_decode_cache_tsv(raw: str) -> RatesState {
+    let rs: RatesState = RatesState {}
+    let core_mask: u64 = 0
+    let core_count: u64 = 0
+    for line in std.text.split(raw, "\n") {
+        let l: str = strip_cr(line)
+        if l.len() == 0 || l == RATES_CACHE_HEADER { continue }
+        let cols: Vec<str> = std.text.split(l, "\t")
+        if cols.len() == 0 { continue }
+        match cols[0] {
+            "FIAT_META" => if cols.len() >= 4 {
+                rs.table.fiat_day = std.num.parse_i64(cols[1]) ?? 0
+                rs.table.fiat_fetched_s = std.num.parse_i64(cols[2]) ?? 0
+                rs.fiat_attempt_s = std.num.parse_i64(cols[3]) ?? 0
+                rs.table.fiat_partial = cols.len() >= 5 && cols[4] == "1"
+            }
+            "CRYPTO_META" => if cols.len() >= 3 {
+                rs.table.crypto_fetched_s = std.num.parse_i64(cols[1]) ?? 0
+                rs.crypto_attempt_s = std.num.parse_i64(cols[2]) ?? 0
+            }
+            "F" => if cols.len() >= 3 {
+                if rates_positive_f64(cols[2]) is .Some(v) {
+                    // Legacy three-column rows have no reliable per-currency quote day.
+                    let row_day = if cols.len() >= 4 { std.num.parse_i64(cols[3]) ?? 0 } else { 0 }
+                    if rates_core_fiat_index(cols[1]) is .Some(idx) {
+                        rs.table.fiat_usd_per[idx] = v
+                        rs.table.fiat_updated_day[idx] = row_day
+                        let bit: u64 = 1 << idx
+                        if (core_mask & bit) == 0 {
+                            core_mask = core_mask | bit
+                            core_count = core_count + 1
+                        }
+                    } else if rates_is_fiat_code(cols[1]) {
+                        let _ = rates_set_extra_fiat(mut rs.table.extra_fiat, cols[1], v, row_day)
+                    }
+                }
+            }
+            "C" => if cols.len() >= 3 {
+                if rates_crypto_index(std.text.lower(cols[1])) is .Some(idx) {
+                    if rates_positive_f64(cols[2]) is .Some(v) {
+                        rs.table.crypto_usd_per[idx] = v
+                        // Legacy three-column rows have no reliable per-coin timestamp.
+                        rs.table.crypto_updated_s[idx] = if cols.len() >= 4 { std.num.parse_i64(cols[3]) ?? 0 } else { 0 }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    rates_sort_extra_fiat(mut rs.table.extra_fiat)
+    // Caches written before #254 (or missing newly added core codes) hold only a subset of fiat
+    // currencies. Keep their decoded scales as a fallback, but mark fiat stale so the next
+    // prefetch refreshes the full list without waiting for the 24-hour TTL.
+    if rs.table.fiat_fetched_s > 0
+        && (core_count < RATES_FIAT_CODES.len() || rs.table.extra_fiat.len() == 0) {
+        rs.table.fiat_fetched_s = 0
+        rs.fiat_attempt_s = 0
+    }
+    rs
+}
+
+/// True when `word` names a crypto ticker or, with `fiat_too`, a fiat currency.
+@budget(max_heap_allocs: 0)
+priv fn rates_word_is_unit(word: str, fiat_too: bool) -> bool {
+    if rates_crypto_index(word) is .Some { return true }
+    fiat_too && rates_fiat_index(word) is .Some
+}
+
+/// True when any maximal ASCII-letter run in the lowered query names a crypto ticker or, with
+/// `fiat_too`, a fiat currency, exactly or by its trailing-"s" plural stem. Runs split across
+/// digits, spaces and operators, so every spelling the converter accepts (`0.5btc in eur`,
+/// `1btc->eth`, `$100=btc`, `2 bitcoins in usd`) is seen the way conv_lookup_with reads it.
+@budget(max_heap_allocs: 0)
+priv fn rates_query_has_unit(q_low: str, fiat_too: bool) -> bool {
+    let i: u64 = 0
+    while i < q_low.len() {
+        let end: u64 = std.text.skip_bytes(q_low, i, std.text.is_ascii_alpha)
+        if end == i {
+            i = i + 1
+            continue
+        }
+        if rates_word_is_unit(q_low[i..end], fiat_too) { return true }
+        if end - i > 1 && q_low.byte(end - 1) == 's' && rates_word_is_unit(q_low[i..end - 1], fiat_too) { return true }
+        i = end
+    }
+    false
+}
+
+/// True when the lowered query carries a currency symbol, fiat word, or crypto word (a fiat prefetch trigger).
+priv fn rates_query_wants_fiat(q_low: str) -> bool {
+    conv_has_currency_symbol(q_low) || rates_query_has_unit(q_low, true)
+}
+
+/// True when the lowered query mentions a crypto token (a crypto prefetch trigger).
+@budget(max_heap_allocs: 0)
+priv fn rates_query_wants_crypto(q_low: str) -> bool {
+    rates_query_has_unit(q_low, false)
+}
+
+/// Daily background fiat refresh on boot/summon, queued only through a live host and throttled by TTL
+/// and a retry cooldown so offline/headless runs and a stale cache never spin the network.
+priv fn app_rates_prefetch_daily(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Http, std.sys.Clock } {
+    if !rates_fiat_is_fresh(st.live.rates.table, now_s)
+        && (!st.live.rates.fiat_in_flight || rates_net_is_stale(st.live.http.fiat_started_ns, std.sys.Clock.now()))
+        && rates_cooldown_elapsed(st.live.rates.fiat_attempt_s, now_s) {
+        if host_rates_request(mut st.live.http, mut st.live.rates, host, RATES_REQ_FIAT) {
+            st.live.rates.fiat_in_flight = true
+            st.live.rates.fiat_attempt_s = now_s
+        }
+    }
+}
+
+/// Root-typing prefetch: fiat when the query mentions money or crypto, crypto when it mentions crypto.
+priv fn app_rates_prepare_root(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Http, std.sys.Clock } {
+    let q_low: str = std.text.lower(st.query)
+    if !rates_fiat_is_fresh(st.live.rates.table, now_s)
+        && (!st.live.rates.fiat_in_flight || rates_net_is_stale(st.live.http.fiat_started_ns, std.sys.Clock.now()))
+        && rates_cooldown_elapsed(st.live.rates.fiat_attempt_s, now_s)
+        && rates_query_wants_fiat(q_low) {
+        if host_rates_request(mut st.live.http, mut st.live.rates, host, RATES_REQ_FIAT) {
+            st.live.rates.fiat_in_flight = true
+            st.live.rates.fiat_attempt_s = now_s
+        }
+    }
+    if !rates_crypto_is_fresh(st.live.rates.table, now_s)
+        && (!st.live.rates.crypto_in_flight || rates_net_is_stale(st.live.http.crypto_started_ns, std.sys.Clock.now()))
+        && rates_cooldown_elapsed(st.live.rates.crypto_attempt_s, now_s)
+        && rates_query_wants_crypto(q_low) {
+        let _ = app_rates_request_crypto(mut st.live.http, mut st.live.rates, host, now_s)
+    }
+}
+
+/// Shared by automatic prefetch and an explicit Refresh Price, which can retry before expiry.
+priv fn app_rates_request_crypto(mut http: HttpRouter, mut rs: RatesState, host: HostHandle, now_s: i64) -> bool needs { Http, std.sys.Clock } {
+    if !host_rates_request(mut http, mut rs, host, RATES_REQ_CRYPTO) { return false }
+    rs.crypto_in_flight = true
+    rs.crypto_attempt_s = now_s
+    true
+}
+
+/// Apply rate wire records and persist the cache. Root rows rebuild in place so the fresh scales
+/// repaint without moving the selection or scroll position: the daily prefetch lands shortly after
+/// summon, usually while the user is browsing something unrelated to currencies.
+priv fn app_rates_apply_records(mut st: LauncherState, host: HostHandle, recs: Vec<str>, now_s: i64) needs { AppServices, std.sys.Clock } {
+    let loading = st.live.rates.crypto_in_flight
+    let changed: bool = false
+    for rec in recs {
+        if rates_apply_wire_record(mut st.live.rates, rec, now_s) { changed = true }
+    }
+    if changed { save_rates_cache_tsv(st.home, rates_encode_cache_tsv(st.live.rates)) }
+    if changed || (loading && !st.live.rates.crypto_in_flight) { app_price_repaint(mut st, now_s) }
+    // A failed or empty response must also retire a visible "Fetching" row.
+    if changed || (loading && !st.live.rates.crypto_in_flight && st.mode is ViewMode.Root
+        && (rates_cashtag(std.text.trim(st.query)) is .Some
+            || eval_convert_crypto_status(st.query, st.live.rates.table, false, st.overrides.default_currency) is .Some)) {
+        if st.mode is ViewMode.Root {
+            app_rebuild_rows(mut st, host)
+            st.scroll_y = root_viewport(st).clamp(st.scroll_y)
+        }
+        st.dirty = true
+    }
+}

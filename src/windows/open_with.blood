@@ -1,0 +1,286 @@
+/// Pure-Blood picker model, TSV decoder, ranked filter, and selection stepper for Files `Open In…`.
+namespace switchblade
+
+/// One candidate application capable of opening a target file or folder: a macOS .app bundle,
+/// a Windows executable path, or a validated `shell:AppsFolder\<AUMID>` packaged handler.
+@derive(Eq)
+pub struct OpenWithApp {
+    pub name: str
+    pub app_path: str
+    pub is_default: bool
+}
+
+/// Interactive state for the `Open In…` application picker over a selected file or directory.
+pub struct OpenWithState {
+    pub open: bool = false
+    pub file_path: str = ""
+    pub file_name: str = ""
+    pub query: str = ""
+    pub selected: u64 = 0
+    pub apps: Vec<OpenWithApp> = []
+    pub filtered: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct ScoredOpenWithApp {
+    idx: u64
+    score: i64
+    name_len: u64
+}
+
+priv fn open_with_strip_app_suffix(raw: str) -> str {
+    let clean = std.text.trim(raw)
+    if clean.len() > 4 && clean.byte(clean.len() - 4) == '.' {
+        let ext = clean[(clean.len() - 4)..clean.len()]
+        if std.text.eq_ignore_ascii_case(ext, ".app")
+            || std.text.eq_ignore_ascii_case(ext, ".exe")
+            || std.text.eq_ignore_ascii_case(ext, ".lnk") {
+            return std.text.trim(clean[0..(clean.len() - 4)])
+        }
+    }
+    clean.clone()
+}
+
+priv fn open_with_normalize_app_path(raw: str) -> str {
+    trim_trailing_slash(raw)
+}
+
+priv fn open_with_file_basename(path: str) -> str {
+    let norm = open_with_normalize_app_path(path)
+    if norm.len() == 0 { return "" }
+    let last_slash: Option<u64> = .None
+    for i in 0..norm.len() {
+        if is_path_sep(norm.byte(i)) { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(at) => if at + 1 < norm.len() { norm[(at + 1)..norm.len()].clone() } else { norm }
+        .None => norm
+    }
+}
+
+priv fn open_with_is_word_boundary(s: str, pos: u64) -> bool {
+    if pos == 0 { return true }
+    let prev = s.byte(pos - 1)
+    prev == ' ' || prev == '-' || prev == '_' || prev == '.' || is_path_sep(prev)
+}
+
+priv fn open_with_find_word_prefix(hay_low: str, needle_low: str) -> Option<u64> {
+    loop (from: u64 = 0) {
+        let at = find_sub_from(hay_low, needle_low, from) ?? break .None
+        if open_with_is_word_boundary(hay_low, at) {
+            break .Some(at)
+        } else if at + 1 < hay_low.len() {
+            continue(at + 1)
+        } else {
+            break .None
+        }
+    }
+}
+
+/// Decode `<is_default>\t<display_name>\t<app_path>\n` rows from `switchblade_mac_apps_for_file`.
+/// Gracefully skips empty or malformed lines, deduplicates by bundle path, and keeps the default app first.
+priv fn parse_open_with_tsv(raw: str) -> Vec<OpenWithApp> {
+    if raw.len() == 0 { return [] }
+    let parsed: Vec<OpenWithApp> = []
+    for raw_line in std.text.split(raw, "\n") {
+        let end: u64 = raw_line.len()
+        while end > 0 && raw_line.byte(end - 1) == '\r' { end = end - 1 }
+        let line = raw_line[0..end]
+        if std.text.trim(line).len() == 0 { continue }
+        let t1 = find_sub_from(line, "\t", 0) ?? continue
+        let t2 = find_sub_from(line, "\t", t1 + 1) ?? continue
+        let flag = std.text.trim(line[0..t1])
+        let is_def = if flag == "1" {
+            true
+        } else if flag == "0" {
+            false
+        } else {
+            continue
+        }
+        let name = open_with_strip_app_suffix(line[(t1 + 1)..t2])
+        let rest = line[(t2 + 1)..line.len()]
+        let path_col = match find_sub_from(rest, "\t", 0) {
+            .Some(extra) => rest[0..extra]
+            .None => rest
+        }
+        let app_path = open_with_normalize_app_path(path_col)
+        if name.len() == 0 || app_path.len() == 0 { continue }
+
+        let dup_ix: Option<u64> = .None
+        for i in 0..parsed.len() {
+            if parsed[i].app_path == app_path {
+                dup_ix = .Some(i)
+                break
+            }
+        }
+        match dup_ix {
+            .Some(ix) => if is_def { parsed[ix].is_default = true }
+            .None => parsed.push(OpenWithApp { name, app_path, is_default: is_def })
+        }
+    }
+
+    let out: Vec<OpenWithApp> = Vec.with_capacity(parsed.len())
+    let claimed_default = false
+    for item in parsed {
+        if item.is_default && !claimed_default {
+            claimed_default = true
+            out.push(item.clone())
+        }
+    }
+    for item in parsed {
+        if item.is_default {
+            if out.len() > 0 && out[0].app_path == item.app_path { continue }
+            out.push(OpenWithApp { name: item.name.clone(), app_path: item.app_path.clone(), is_default: false })
+        } else {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn open_with_word_initials(name_low: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(8)
+    for i in 0..name_low.len() {
+        let b = name_low.byte(i)
+        if std.text.is_ascii_alnum(b) && open_with_is_word_boundary(name_low, i) {
+            out.push_str(name_low[i..(i + 1)])
+        }
+    }
+    bytes_into_str(out)
+}
+
+priv fn open_with_score_app(app: OpenWithApp, q_low: str, terms: Vec<str>) -> i64 {
+    let name_low = idx_lower(app.name)
+    let base_low = idx_lower(open_with_strip_app_suffix(open_with_file_basename(app.app_path)))
+    let initials = open_with_word_initials(name_low)
+    let def_bonus: i64 = if app.is_default { 40 } else { 0 }
+
+    if name_low == q_low {
+        return 5000 + def_bonus
+    }
+    if std.text.starts_with(name_low, q_low) {
+        return 4000 + def_bonus
+    }
+    if open_with_find_word_prefix(name_low, q_low) is .Some(wp) {
+        let pos_pen = std.num.min(wp, 120).to_i64()
+        return 3000 + def_bonus - pos_pen
+    }
+    if find_sub_from(name_low, q_low, 0) is .Some(ip) {
+        let pos_pen = std.num.min(ip, 120).to_i64()
+        return 2000 + def_bonus - pos_pen
+    }
+    if terms.len() > 1 {
+        let all_ok = true
+        let all_word_pref = true
+        for t in terms {
+            if open_with_find_word_prefix(name_low, t) is .Some {
+                ()
+            } else if (t.len() >= 2 && std.text.starts_with(initials, t))
+                || find_sub_from(name_low, t, 0) is .Some
+                || find_sub_from(base_low, t, 0) is .Some {
+                all_word_pref = false
+            } else {
+                all_ok = false
+                break
+            }
+        }
+        if all_ok {
+            return (if all_word_pref { 2600 } else { 1600 }) + def_bonus
+        }
+    }
+    if base_low.len() > 0 {
+        if std.text.starts_with(base_low, q_low) { return 1400 + def_bonus }
+        if find_sub_from(base_low, q_low, 0) is .Some(bp) {
+            return 1000 + def_bonus - std.num.min(bp, 120).to_i64()
+        }
+    }
+    if q_low.len() >= 2 && std.text.starts_with(initials, q_low) {
+        return 1200 + def_bonus
+    }
+    0
+}
+
+/// Filter and rank `apps` indices for `query`: default app leads on empty query; exact and prefix matches
+/// outrank word-prefix and infix substring matches on non-empty queries.
+priv fn open_with_filter(apps: [OpenWithApp], query: str) -> Vec<u64> {
+    let q_low = idx_lower(std.text.trim(query))
+    if q_low.len() == 0 {
+        let out: Vec<u64> = Vec.with_capacity(apps.len())
+        for i in 0..apps.len() {
+            if apps[i].is_default { out.push(i) }
+        }
+        for i in 0..apps.len() {
+            if !apps[i].is_default { out.push(i) }
+        }
+        return out
+    }
+    let terms = split_query_terms(q_low)
+    let scored: Vec<ScoredOpenWithApp> = []
+    for i in 0..apps.len() {
+        let sc = open_with_score_app(apps[i], q_low, terms)
+        if sc > 0 {
+            scored.push(ScoredOpenWithApp { idx: i, score: sc, name_len: apps[i].name.len() })
+        }
+    }
+    scored.sort_by(|a: ScoredOpenWithApp, b: ScoredOpenWithApp| -> std.Ordering {
+        let by_score = std.Ord.cmp(b.score, a.score)
+        if !(by_score is std.Ordering.Equal) { return by_score }
+        let by_len = std.Ord.cmp(a.name_len, b.name_len)
+        if !(by_len is std.Ordering.Equal) { return by_len }
+        std.Ord.cmp(a.idx, b.idx)
+    })
+    [s.idx for s: ScoredOpenWithApp in scored]
+}
+
+/// Step `ow.selected` by `delta` with clean modular wrap across `ow.filtered` (clamping to 0 when empty).
+priv fn open_with_step(mut ow: OpenWithState, delta: i64) {
+    let count = ow.filtered.len()
+    if count == 0 {
+        ow.selected = 0
+        return
+    }
+    let n = count.to_i64()
+    let cur = if ow.selected >= count { n - 1 } else { ow.selected.to_i64() }
+    if delta == 0 {
+        ow.selected = cur.to_u64()
+    } else {
+        let rem = ((cur + (delta % n)) + n) % n
+        ow.selected = rem.to_u64()
+    }
+}
+
+/// Open the `Open In…` picker for `file_path` populated with `apps`, selecting the top match.
+pub fn OpenWithState.open_for(mut ow: OpenWithState, file_path: str, apps: Vec<OpenWithApp>) {
+    let filt = open_with_filter(apps.view_of(), "")
+    ow.open = true
+    ow.file_path = file_path.clone()
+    ow.file_name = open_with_file_basename(file_path)
+    ow.query = ""
+    ow.selected = 0
+    ow.apps = apps.clone()
+    ow.filtered = filt
+}
+
+/// Close the `Open In…` picker while retaining its last items for smooth closing transitions.
+pub fn OpenWithState.close(mut ow: OpenWithState) {
+    ow.open = false
+}
+
+/// Update the filter query, re-rank `ow.filtered`, and reset selection to row 0.
+pub fn OpenWithState.set_query(mut ow: OpenWithState, query: str) {
+    let filt = open_with_filter(ow.apps.view_of(), query)
+    ow.query = query.clone()
+    ow.filtered = filt
+    ow.selected = 0
+}
+
+/// Currently highlighted `OpenWithApp` when the picker is open and has at least one match.
+pub fn OpenWithState.selected_app(ow: OpenWithState) -> Option<OpenWithApp> {
+    if ow.open && ow.selected < ow.filtered.len() {
+        let app_ix = ow.filtered[ow.selected]
+        if app_ix < ow.apps.len() {
+            return Option<OpenWithApp>.Some(ow.apps[app_ix].clone())
+        }
+    }
+    Option<OpenWithApp>.None
+}

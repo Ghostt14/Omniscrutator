@@ -1,0 +1,640 @@
+/// Pure inline `$TICKER` market quote domain model, timeframe ranges (`1D`–`5Y`), TSV decoder,
+/// 60s per-(symbol, range) cache, price/delta/volume formatters, and offline `--demo` fixtures.
+namespace switchblade
+
+/// Freshness window for cached live stock quotes (60 seconds).
+priv const STOCK_CACHE_TTL_S: i64 = 60
+/// Window for reusing a cached 1D/1W previous-session close on longer ranges where Yahoo omits it.
+priv const STOCK_PREV_CLOSE_TTL_S: i64 = 3_600
+priv const STOCK_RANGE_COUNT: u64 = 6
+priv const STOCK_MAX_DECIMALS: u8 = 12
+
+@derive(Eq, Copy)
+pub enum StockRange {
+    D1,
+    W1,
+    M1,
+    M3,
+    Y1,
+    Y5,
+}
+
+priv fn stock_range_code(r: StockRange) -> u64 {
+    match r {
+        StockRange.D1 => 0
+        StockRange.W1 => 1
+        StockRange.M1 => 2
+        StockRange.M3 => 3
+        StockRange.Y1 => 4
+        StockRange.Y5 => 5
+    }
+}
+
+priv fn stock_range_from_code(c: u64) -> StockRange {
+    match c {
+        1 => StockRange.W1
+        2 => StockRange.M1
+        3 => StockRange.M3
+        4 => StockRange.Y1
+        5 => StockRange.Y5
+        _ => StockRange.D1
+    }
+}
+
+priv fn stock_range_label(r: StockRange) -> str {
+    match r {
+        StockRange.D1 => "1D"
+        StockRange.W1 => "1W"
+        StockRange.M1 => "1M"
+        StockRange.M3 => "3M"
+        StockRange.Y1 => "1Y"
+        StockRange.Y5 => "5Y"
+    }
+}
+
+priv fn stock_range_caption(r: StockRange) -> str {
+    match r {
+        StockRange.D1 => "Today"
+        StockRange.W1 => "Past week"
+        StockRange.M1 => "Past month"
+        StockRange.M3 => "Past 3 months"
+        StockRange.Y1 => "Past year"
+        StockRange.Y5 => "Past 5 years"
+    }
+}
+
+priv fn stock_range_axis_labels(r: StockRange, fmt: LocaleFormat) -> [str; 4] {
+    match r {
+        StockRange.D1 => if fmt.hour24 { ["09:30", "11:30", "13:30", "16:00"] } else { ["9:30a", "11:30a", "1:30p", "4:00p"] }
+        StockRange.W1 => ["5d ago", "3d ago", "Yesterday", "Now"]
+        StockRange.M1 => ["4w ago", "3w ago", "1w ago", "Now"]
+        StockRange.M3 => ["3m ago", "2m ago", "1m ago", "Now"]
+        StockRange.Y1 => ["1y ago", "8m ago", "4m ago", "Now"]
+        StockRange.Y5 => ["5y ago", "3y ago", "1y ago", "Now"]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stock_has_intraday_times(q: StockQuote) -> bool {
+    let n = q.points.len()
+    n >= 2 && q.timestamps.len() == n && q.timestamps[n - 1] > q.timestamps[0]
+}
+
+/// Format a Unix timestamp shifted by the exchange's UTC offset as compact 12-hour time (`9:30a`, `4:00p`).
+priv fn stock_fmt_axis_time(epoch_s: i64, gmt_offset_s: i64) -> str {
+    stock_fmt_axis_time_in(epoch_s, gmt_offset_s, LocaleFormat {})
+}
+
+/// Format a Unix timestamp shifted by the exchange's UTC offset using `fmt.hour24`
+/// (`15:30` for 24-hour regions, `3:30p` for 12-hour regions).
+priv fn stock_fmt_axis_time_in(epoch_s: i64, gmt_offset_s: i64, fmt: LocaleFormat) -> str {
+    let rem = (epoch_s % 86_400 + gmt_offset_s % 86_400) % 86_400
+    let sod = if rem < 0 { rem + 86_400 } else { rem }
+    let h24 = sod / 3_600
+    let min = (sod % 3_600) / 60
+    if fmt.hour24 { return "${fmt_pad2(h24.to_u64())}:${fmt_pad2(min.to_u64())}" }
+    let suffix = if h24 >= 12 { "p" } else { "a" }
+    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
+    let ms = if min < 10 { "0${min}" } else { "${min}" }
+    "${h12}:${ms}${suffix}"
+}
+
+/// Four evenly spaced X-axis labels for `q`, using Yahoo's exchange-local timestamps for 1D when present.
+priv fn stock_axis_labels(q: StockQuote, r: StockRange) -> [str; 4] {
+    stock_axis_labels_in(q, r, LocaleFormat {})
+}
+
+/// Locale-aware form of `stock_axis_labels`.
+priv fn stock_axis_labels_in(q: StockQuote, r: StockRange, fmt: LocaleFormat) -> [str; 4] {
+    if r is StockRange.D1 && stock_has_intraday_times(q) {
+        let t0 = q.timestamps[0]
+        let t1 = q.timestamps[q.timestamps.len() - 1]
+        let step = (t1 - t0) / 3
+        return [
+            stock_fmt_axis_time_in(t0, q.gmt_offset_s, fmt),
+            stock_fmt_axis_time_in(t0 + step, q.gmt_offset_s, fmt),
+            stock_fmt_axis_time_in(t1 - step, q.gmt_offset_s, fmt),
+            stock_fmt_axis_time_in(t1, q.gmt_offset_s, fmt),
+        ]
+    }
+    stock_range_axis_labels(r, fmt)
+}
+
+/// Normalized horizontal position (`0..=1`) for point `i`, respecting 1D timestamp spacing (e.g. lunch breaks).
+@budget(max_heap_allocs: 0)
+priv fn stock_point_x_frac(q: StockQuote, i: u64, use_ts: bool) -> f32 {
+    let n = q.points.len()
+    if n < 2 { return 0.0 }
+    if use_ts {
+        let t0 = q.timestamps[0]
+        let span = (q.timestamps[n - 1] - t0).to_f64()
+        clamp_unit(((q.timestamps[i] - t0).to_f64() / span).to_f32())
+    } else {
+        i.to_f32() / (n - 1).to_f32()
+    }
+}
+
+priv fn stock_range_step(r: StockRange, reverse: bool) -> StockRange {
+    let c = stock_range_code(r)
+    let next = if reverse {
+        if c == 0 { STOCK_RANGE_COUNT - 1 } else { c - 1 }
+    } else {
+        (c + 1) % STOCK_RANGE_COUNT
+    }
+    stock_range_from_code(next)
+}
+
+priv fn stock_cache_key(sym: str, r: StockRange) -> str {
+    "${sym}:${stock_range_code(r)}"
+}
+
+@derive(Eq, Copy)
+pub enum StockStatus {
+    Idle,
+    Loading,
+    Ready,
+    Error,
+}
+
+pub struct StockQuote {
+    pub status: StockStatus = StockStatus.Idle
+    pub symbol: str = ""
+    pub name: str = ""
+    pub currency: str = "USD"
+    pub exchange: str = ""
+    pub price_cents: i64 = 0
+    /// Baseline close for the selected chart range (`chartPreviousClose`), used for range delta and chart baseline.
+    pub prev_close_cents: i64 = 0
+    /// Previous trading session's close (`previousClose`, or 1D `chartPreviousClose`); 0 when unknown.
+    pub session_prev_close_cents: i64 = 0
+    pub day_lo_cents: i64 = 0
+    pub day_hi_cents: i64 = 0
+    pub w52_lo_cents: i64 = 0
+    pub w52_hi_cents: i64 = 0
+    pub volume: i64 = 0
+    pub range: StockRange = StockRange.D1
+    pub error_msg: str = ""
+    pub fetched_s: i64 = 0
+    /// Fixed-point decimal places for the `*_cents` fields and `points` (2 = cents, up to 12 for sub-unit quotes).
+    pub decimals: u8 = 2
+    pub gmt_offset_s: i64 = 0
+    pub points: Vec<i64> = []
+    pub timestamps: Vec<i64> = []
+}
+
+pub struct StockState {
+    pub active_symbol: str = ""
+    pub range: StockRange = StockRange.D1
+    pub quote: StockQuote = StockQuote {}
+    pub cache: Map<str, StockQuote> = Map.new()
+}
+
+pub fn StockState.new() -> StockState {
+    StockState {}
+}
+
+/// Parse a `$TICKER` inline stock query (e.g. `$amzn`, `$AAPL`, `$brk.b`, `$btc-usd`, `$^gspc`).
+/// Strictly rejects currency math (`$50`, `$1.5m`, `$100 to eur`) by requiring the first character
+/// after `$` to be an ASCII letter or `^`, with no internal spaces and length 1..12.
+priv fn stock_parse_query(query: str) -> Option<str> {
+    let t = std.text.trim(query)
+    if t.len() < 2 || t.len() > 13 || t.byte(0) != '$' { return Option<str>.None }
+    if rates_cashtag(t) is .Some { return .None }
+    let b1 = t.byte(1)
+    let first_ok = (b1 >= 'a' && b1 <= 'z') || (b1 >= 'A' && b1 <= 'Z') || b1 == '^'
+    if !first_ok { return Option<str>.None }
+    if b1 == '^' && t.len() < 3 { return Option<str>.None }
+    for i: u64 in 1..t.len() {
+        let ch = t.byte(i)
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '^'
+        if !ok { return Option<str>.None }
+    }
+    Option<str>.Some(std.text.upper(t[1..t.len()]))
+}
+
+/// Whether `ccy` is a pence-sterling minor-unit code (1 GBP = 100 GBp/GBX).
+priv fn stock_is_pence(ccy: str) -> bool {
+    ccy == "GBp" || ccy == "GBX"
+}
+
+/// Currency symbol prefix for common market currencies.
+priv fn stock_currency_prefix(ccy: str) -> str {
+    if ccy == "USD" || ccy == "CAD" || ccy == "AUD" || ccy == "HKD" || ccy.len() == 0 { "$" }
+    else if ccy == "EUR" { "€" }
+    else if ccy == "GBP" { "£" }
+    else if ccy == "JPY" || ccy == "CNY" { "¥" }
+    else if ccy == "NGN" { "₦" }
+    else { "$ccy " }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stock_pow10_i64(decimals: u8) -> i64 {
+    let p: i64 = 1
+    for _ in 0..decimals.to_u64() { p = p * 10 }
+    p
+}
+
+/// Format a fixed-point price scaled by `10^decimals` (`26247, 2` -> `"$262.47"`, `31000, 10` -> `"$0.0000031"`).
+/// Pence-quoted London listings (`GBp`/`GBX`) keep sub-penny precision with a `p` suffix
+/// (`12595, 2` -> `"125.95p"`) instead of a pound sign.
+priv fn stock_fmt_price(val: i64, decimals: u8, ccy: str) -> str {
+    stock_fmt_price_in(val, decimals, ccy, LocaleFormat {})
+}
+
+/// Locale-aware form of `stock_fmt_price`, grouping digits and decimals with `fmt.numbers`.
+priv fn stock_fmt_price_in(val: i64, decimals: u8, ccy: str, fmt: LocaleFormat) -> str {
+    let sign = if val < 0 { "-" } else { "" }
+    let amt = stock_fmt_amount_in(val, decimals, fmt.numbers)
+    if stock_is_pence(ccy) {
+        return "${sign}${amt}p"
+    }
+    "${sign}${stock_currency_prefix(ccy)}${amt}"
+}
+
+
+priv fn stock_fmt_amount_in(val: i64, decimals: u8, style: NumberStyle) -> str {
+    let d: u8 = std.num.clamp(decimals, 2, STOCK_MAX_DECIMALS)
+    let scale = stock_pow10_i64(d)
+    let abs_v: i64 = if val < 0 { 0 - val } else { val }
+    let whole: i64 = abs_v / scale
+    let frac: i64 = abs_v % scale
+    let raw_f: str = "${frac}"
+    let pad_n = d.to_u64() - raw_f.len()
+    let fbuf = if pad_n > 0 { "${std.text.repeat("0", pad_n)}${raw_f}" } else { raw_f }
+    let fend = fbuf.len()
+    while fend > 2 && fbuf.byte(fend - 1) == '0' { fend = fend - 1 }
+    locale_group_number("${whole}.${fbuf[0..fend]}", style)
+}
+
+/// Format share/coin trading volume cleanly (`42840000` -> `"42.8M"`, `1250000000` -> `"1.25B"`).
+priv fn stock_fmt_volume(vol: i64) -> str {
+    stock_fmt_volume_in(vol, LocaleFormat {})
+}
+
+priv fn stock_fmt_volume_in(vol: i64, fmt: LocaleFormat) -> str {
+    if vol <= 0 { return "—" }
+    if vol >= 1000000000 {
+        let t = (vol / 10000000)
+        let w = t / 100
+        let f = t % 100
+        let fs = if f < 10 { "0${f}" } else { "${f}" }
+        "${locale_group_number("${w}.${fs}", fmt.numbers)}B"
+    } else if vol >= 1000000 {
+        let t = (vol / 100000)
+        "${locale_group_number("${t / 10}.${t % 10}", fmt.numbers)}M"
+    } else if vol >= 1000 {
+        let t = (vol / 100)
+        "${locale_group_number("${t / 10}.${t % 10}", fmt.numbers)}K"
+    } else {
+        "${vol}"
+    }
+}
+
+/// Format daily/range change (`"▲ +$4.12 (+1.59%)"` / `"▼ -$1.05 (-0.40%)"`) plus `(is_up, is_down)`.
+priv fn stock_fmt_delta(price_c: i64, prev_c: i64, decimals: u8, ccy: str) -> (str, bool, bool) {
+    stock_fmt_delta_in(price_c, prev_c, decimals, ccy, LocaleFormat {})
+}
+
+priv fn stock_fmt_delta_in(price_c: i64, prev_c: i64, decimals: u8, ccy: str, fmt: LocaleFormat) -> (str, bool, bool) {
+    let diff = price_c - prev_c
+    let is_up = diff > 0
+    let is_down = diff < 0
+    let abs_diff = if diff < 0 { 0 - diff } else { diff }
+    let pct_x100: i64 = if prev_c > 0 {
+        let p = (abs_diff.to_f64() / prev_c.to_f64()) * 10000.0
+        p.round().to_i64()
+    } else {
+        0
+    }
+    let pw = pct_x100 / 100
+    let pf = pct_x100 % 100
+    let pfx_sign = if is_up { "+" } else if is_down { "-" } else { "" }
+    let pf_s = if pf < 10 { "0${pf}" } else { "${pf}" }
+    let amt = stock_fmt_price_in(abs_diff, decimals, ccy, fmt)
+    let pct = locale_group_number("${pw}.${pf_s}", fmt.numbers)
+    let arrow = if is_up { "▲ " } else if is_down { "▼ " } else { "" }
+    ("${arrow}${pfx_sign}${amt} (${pfx_sign}${pct}%)", is_up, is_down)
+}
+
+/// Map US share-class tickers (`BRK.B`, `BF.B`) to Yahoo Finance's hyphenated spelling (`BRK-B`,
+/// `BF-B`) while leaving exchange suffixes (`VOD.L`, `0005.HK`, `SAP.F`, `7203.T`, `ABRA.V`) intact.
+priv fn stock_yahoo_sym(sym_upper: str) -> str {
+    let n = sym_upper.len()
+    if n >= 3 && sym_upper.byte(n - 2) == '.' {
+        let cls = sym_upper.byte(n - 1)
+        if cls == 'A' || cls == 'B' || cls == 'C' {
+            let all_alpha = true
+            for i in 0..(n - 2) {
+                if !std.text.is_ascii_alpha(sym_upper.byte(i)) { all_alpha = false }
+            }
+            if all_alpha {
+                return "${sym_upper[0..(n - 2)]}-${sym_upper[(n - 1)..n]}"
+            }
+        }
+    }
+    sym_upper.clone()
+}
+
+/// Friendly Yahoo Finance quote URL for `sym`.
+priv fn stock_yahoo_url(sym: str) -> str {
+    "https://finance.yahoo.com/quote/${stock_yahoo_sym(sym)}"
+}
+
+/// Parse TSV emitted by `host_stock_read` (`OK\t...` or `ERR\t...`) into a `StockQuote`.
+priv fn stock_parse_tsv(raw: str, now_s: i64) -> Option<StockQuote> {
+    let end = raw.len()
+    while end > 0 && (raw.byte(end - 1) == '\n' || raw.byte(end - 1) == '\r') { end = end - 1 }
+    if end == 0 { return Option<StockQuote>.None }
+    let line = raw[0..end].clone()
+    let cols: Vec<str> = std.text.split(line, "\t")
+    if cols.len() >= 4 && cols[0] == "ERR" {
+        let rc = std.num.parse_u64(cols[2]) ?? 0
+        return Option<StockQuote>.Some(StockQuote {
+                status: StockStatus.Error,
+                symbol: cols[1].clone(),
+                range: stock_range_from_code(rc),
+                error_msg: cols[3].clone(),
+                fetched_s: now_s,
+            })
+    }
+    if cols.len() < 13 || cols[0] != "OK" { return Option<StockQuote>.None }
+    let price_c = std.num.parse_i64(cols[5]) ?? return .None
+    let prev_c = std.num.parse_i64(cols[6]) ?? price_c
+    let lo_c = std.num.parse_i64(cols[7]) ?? price_c
+    let hi_c = std.num.parse_i64(cols[8]) ?? price_c
+    let w52_lo = std.num.parse_i64(cols[9]) ?? lo_c
+    let w52_hi = std.num.parse_i64(cols[10]) ?? hi_c
+    let vol = std.num.parse_i64(cols[11]) ?? 0
+    let rc = std.num.parse_u64(cols[12]) ?? 0
+    let pts: Vec<i64> = []
+    if cols.len() >= 14 && cols[13].len() > 0 {
+        for part in std.text.split(cols[13], ",") {
+            let v = std.num.parse_i64(part) ?? 0
+            if v > 0 { pts.push(v) }
+        }
+    }
+    let decimals: u8 = if cols.len() >= 15 && cols[14].len() > 0 {
+        let d = std.num.parse_u64(cols[14]) ?? 2
+        if d >= 2 && d <= STOCK_MAX_DECIMALS.to_u64() { d.to_u8() } else { 2 }
+    } else {
+        2
+    }
+    let gmt_offset_s: i64 = if cols.len() >= 16 && cols[15].len() > 0 {
+        std.num.parse_i64(cols[15]) ?? 0
+    } else {
+        0
+    }
+    let ts: Vec<i64> = []
+    if cols.len() >= 17 && cols[16].len() > 0 {
+        for part in std.text.split(cols[16], ",") {
+            let t = std.num.parse_i64(part) ?? 0
+            if t > 0 { ts.push(t) }
+        }
+        if ts.len() != pts.len() { ts = [] }
+    }
+    let range = stock_range_from_code(rc)
+    let session_prev_c: i64 = if cols.len() >= 18 && cols[17].len() > 0 {
+        std.num.parse_i64(cols[17]) ?? 0
+    } else if range is StockRange.D1 {
+        prev_c
+    } else {
+        0
+    }
+    Option<StockQuote>.Some(StockQuote {
+            status: StockStatus.Ready,
+            symbol: cols[1].clone(),
+            name: cols[2].clone(),
+            currency: if cols[3].len() > 0 { cols[3].clone() } else { "USD" },
+            exchange: cols[4].clone(),
+            price_cents: price_c,
+            prev_close_cents: prev_c,
+            session_prev_close_cents: session_prev_c,
+            day_lo_cents: lo_c,
+            day_hi_cents: hi_c,
+            w52_lo_cents: w52_lo,
+            w52_hi_cents: w52_hi,
+            volume: vol,
+            range,
+            fetched_s: now_s,
+            decimals,
+            gmt_offset_s,
+            points: pts,
+            timestamps: ts,
+        })
+}
+
+/// Offline synthetic demo quotes across all 6 ranges (`1D`–`5Y`) for `--demo`, proofs, and tests.
+priv fn stock_demo_quote(sym: str, range: StockRange, now_s: i64) -> StockQuote {
+    if sym == "AMZN" {
+        let (prev_c, pts): (i64, Vec<i64>) = match range {
+            StockRange.D1 => (25835, [25840, 25810, 25865, 25920, 25895, 25980, 26040, 26015, 26095, 26160, 26120, 26190, 26260, 26210, 26295, 26355, 26310, 26275, 26247])
+            StockRange.W1 => (25120, [25120, 25240, 25180, 25410, 25360, 25590, 25720, 25640, 25835, 25990, 26120, 26060, 26247])
+            StockRange.M1 => (23950, [23950, 24180, 24020, 24410, 24790, 24610, 25120, 25480, 25300, 25760, 26010, 26247])
+            StockRange.M3 => (21840, [21840, 22210, 21950, 22680, 23190, 22940, 23820, 24510, 24980, 25540, 26247])
+            StockRange.Y1 => (18420, [18420, 19150, 18840, 19960, 20680, 20210, 21450, 22390, 23610, 24890, 25620, 26247])
+            StockRange.Y5 => (11850, [11850, 13420, 12610, 14890, 16240, 15480, 17920, 19840, 22150, 24480, 26247])
+        }
+        StockQuote {
+            status: StockStatus.Ready, symbol: "AMZN", name: "Amazon.com, Inc.", currency: "USD", exchange: "NASDAQ",
+            price_cents: 26247, prev_close_cents: prev_c, session_prev_close_cents: 25835, day_lo_cents: 25790, day_hi_cents: 26410,
+            w52_lo_cents: 16632, w52_hi_cents: 26700, volume: 42840000, range, fetched_s: now_s, points: pts,
+        }
+    } else if sym == "NVDA" {
+        let (prev_c, pts): (i64, Vec<i64>) = match range {
+            StockRange.D1 => (14410, [14420, 14450, 14390, 14340, 14375, 14310, 14265, 14290, 14220, 14175, 14210, 14145, 14115, 14160, 14130, 14182])
+            StockRange.W1 => (14890, [14890, 14760, 14820, 14610, 14520, 14640, 14410, 14290, 14182])
+            StockRange.M1 => (13450, [13450, 13680, 13920, 14240, 14680, 14910, 14520, 14182])
+            StockRange.M3 => (12140, [12140, 12680, 12490, 13210, 13840, 14560, 14182])
+            StockRange.Y1 => (8820,  [8820, 9640, 10850, 11920, 11410, 12860, 13790, 14620, 14182])
+            StockRange.Y5 => (1640,  [1640, 2890, 4420, 6810, 9240, 12480, 14182])
+        }
+        StockQuote {
+            status: StockStatus.Ready, symbol: "NVDA", name: "NVIDIA Corporation", currency: "USD", exchange: "NASDAQ",
+            price_cents: 14182, prev_close_cents: prev_c, session_prev_close_cents: 14410, day_lo_cents: 14090, day_hi_cents: 14460,
+            w52_lo_cents: 8662, w52_hi_cents: 15313, volume: 218400000, range, fetched_s: now_s, points: pts,
+        }
+    } else if sym == "AAPL" {
+        StockQuote {
+            status: StockStatus.Ready, symbol: "AAPL", name: "Apple Inc.", currency: "USD", exchange: "NASDAQ",
+            price_cents: 23890, prev_close_cents: 23640, session_prev_close_cents: 23640, day_lo_cents: 23610, day_hi_cents: 23945,
+            w52_lo_cents: 16408, w52_hi_cents: 24480, volume: 51200000, range, fetched_s: now_s,
+            points: [23640, 23690, 23720, 23685, 23760, 23810, 23790, 23850, 23910, 23870, 23890],
+        }
+    } else if sym == "BTC-USD" {
+        StockQuote {
+            status: StockStatus.Ready, symbol: "BTC-USD", name: "Bitcoin USD", currency: "USD", exchange: "CCC",
+            price_cents: 9842500, prev_close_cents: 9615000, session_prev_close_cents: 9615000, day_lo_cents: 9590000, day_hi_cents: 9895000,
+            w52_lo_cents: 4912100, w52_hi_cents: 10826800, volume: 34600000000, range, fetched_s: now_s,
+            points: [9620000, 9655000, 9690000, 9670000, 9740000, 9785000, 9760000, 9820000, 9875000, 9842500],
+        }
+    } else {
+        StockQuote {
+            status: StockStatus.Error, symbol: sym.clone(), range, error_msg: "Ticker not found in demo fixtures", fetched_s: now_s,
+        }
+    }
+}
+
+/// Contextual ⌘K actions for an inline `$TICKER` stock quote row.
+priv fn build_stock_root_actions(no_price: bool) -> Vec<RowAction> {
+    let primary = if no_price {
+        act_make(RowActionKind.RefreshQuote, "Fetch Quote", "arrow.clockwise", "↵")
+    } else {
+        act_make(RowActionKind.CopyResult, "Copy Price", "doc.on.doc", "↵")
+    }
+    [
+        primary,
+        act_make(RowActionKind.OpenUrl, "Open on Yahoo Finance", "arrow.up.right.square", "⌘↵"),
+    ]
+}
+
+/// Build the leading `DisplayRow` for a `$TICKER` stock lookup in Root search.
+priv fn stock_build_root_row(q: StockQuote, sym: str) -> DisplayRow {
+    stock_build_root_row_in(q, sym, LocaleFormat {})
+}
+
+priv fn stock_build_root_row_in(q: StockQuote, sym: str, fmt: LocaleFormat) -> DisplayRow {
+    let url = stock_yahoo_url(sym)
+    match q.status {
+        StockStatus.Ready => {
+            let price = stock_fmt_price_in(q.price_cents, q.decimals, q.currency, fmt)
+            let (delta, _, _) = stock_fmt_delta_in(q.price_cents, q.prev_close_cents, q.decimals, q.currency, fmt)
+            DisplayRow {
+                kind: DisplayRowKind.Stock,
+                title: price.clone(),
+                subtitle: delta,
+                answer_from: if q.name.len() > 0 { q.name.clone() } else { sym.clone() },
+                kind_label: if q.exchange.len() > 0 { "${q.symbol} · ${q.exchange}" } else { q.symbol.clone() },
+                copy_text: price,
+                url,
+                sf_symbol: "chart.line.uptrend.xyaxis",
+            }
+        }
+        StockStatus.Loading => DisplayRow {
+            kind: DisplayRowKind.Stock,
+            title: "…",
+            subtitle: "Fetching live quote…",
+            answer_from: sym.clone(),
+            kind_label: sym.clone(),
+            copy_text: "",
+            url,
+            sf_symbol: "chart.line.uptrend.xyaxis",
+        }
+        StockStatus.Error => DisplayRow {
+            kind: DisplayRowKind.Stock,
+            title: "—",
+            subtitle: if q.error_msg.len() > 0 { q.error_msg.clone() } else { "Quote unavailable" },
+            answer_from: sym.clone(),
+            kind_label: sym.clone(),
+            copy_text: "",
+            url,
+            sf_symbol: "chart.line.uptrend.xyaxis",
+        }
+        StockStatus.Idle => {
+            let enter = if std.os.windows() { "Enter" } else { "↵" }
+            DisplayRow {
+                kind: DisplayRowKind.Stock,
+                title: "—",
+                subtitle: "Press $enter to fetch quote",
+                answer_from: sym.clone(),
+                kind_label: sym.clone(),
+                copy_text: "",
+                url,
+                sf_symbol: "chart.line.uptrend.xyaxis",
+            }
+        }
+    }
+}
+
+/// Resolve inline `$TICKER` stock quote before `build_root_rows` runs: uses 60s per-(sym,range)
+/// cache or offline demo fixtures immediately, else queues a non-blocking async Yahoo Finance fetch.
+priv fn app_stock_prepare_root(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Http } {
+    if !(st.mode is ViewMode.Root) || !(st.scope is SearchScope.Root) { return () }
+    if stock_parse_query(st.query) is .Some(sym) {
+        let cur_range = st.live.stocks.range
+        let same_req = st.live.stocks.active_symbol == sym && st.live.stocks.quote.range == cur_range
+        let still_loading = !(st.live.stocks.quote.status is StockStatus.Loading)
+            || stock_net_is_loading(st.live.http, sym, stock_range_code(cur_range))
+        if same_req && !(st.live.stocks.quote.status is StockStatus.Idle) && still_loading && price_fresh(st.live.stocks.quote.fetched_s, now_s, STOCK_CACHE_TTL_S) {
+            return ()
+        }
+        if st.live.stocks.active_symbol != sym {
+            st.live.stocks.range = StockRange.D1
+        }
+        let want_range = st.live.stocks.range
+        st.live.stocks.active_symbol = sym.clone()
+        if !st.is_live() {
+            st.live.stocks.quote = stock_demo_quote(sym, want_range, now_s)
+            return ()
+        }
+        let ckey = stock_cache_key(sym, want_range)
+        let cached = st.live.stocks.cache.get(ckey) ?? StockQuote {}
+        if cached.status is StockStatus.Ready && price_fresh(cached.fetched_s, now_s, STOCK_CACHE_TTL_S) {
+            stock_fill_session_prev(st.live.stocks, mut cached, now_s)
+            st.live.stocks.quote = cached
+            return ()
+        }
+        st.live.stocks.quote = StockQuote { status: StockStatus.Loading, symbol: sym.clone(), range: want_range, fetched_s: now_s }
+        // The host has a last-wins slot. Join a matching request; a new chart takes priority.
+        if st.live.price.loading && st.live.price.symbol == sym && want_range is StockRange.D1
+            && price_fresh(st.live.price.attempt_s, now_s, STOCK_CACHE_TTL_S) { return () }
+        st.live.price.loading = false
+        let rc = stock_range_code(want_range)
+        let sent = stock_net_request(mut st.live.http, host, sym, rc)
+        if !sent {
+            st.live.stocks.quote.status = StockStatus.Error
+            st.live.stocks.quote.error_msg = "Quote unavailable"
+        }
+    } else if st.live.stocks.active_symbol.len() > 0 {
+        st.live.stocks.active_symbol = ""
+        st.live.stocks.range = StockRange.D1
+        st.live.stocks.quote = StockQuote {}
+    }
+}
+
+/// Switch the active stock timeframe (`1D`..`5Y`) and fetch or restore from cache.
+priv fn app_stock_set_range(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next_r: StockRange) needs { AppServices, std.sys.Clock } {
+    if st.live.stocks.range == next_r { return () }
+    st.live.stocks.range = next_r
+    app_refresh_results(mut st, mut vs, host)
+    st.dirty = true
+}
+
+/// Fill a missing previous-session close on a multi-day quote from a recent cached 1D/1W quote
+/// for the same symbol, currency, and scale (Yahoo omits `previousClose` on ranges past 5D).
+priv fn stock_fill_session_prev(stocks: StockState, mut q: StockQuote, now_s: i64) {
+    if !(q.status is StockStatus.Ready) || q.session_prev_close_cents > 0 || q.symbol.len() == 0 { return () }
+    for r in [StockRange.D1, StockRange.W1] {
+        let c = stocks.cache.get(stock_cache_key(q.symbol, r)) ?? StockQuote {}
+        if c.status is StockStatus.Ready && c.session_prev_close_cents > 0
+            && c.decimals == q.decimals && c.currency == q.currency
+            && price_fresh(c.fetched_s, now_s, STOCK_PREV_CLOSE_TTL_S) {
+            q.session_prev_close_cents = c.session_prev_close_cents
+            return ()
+        }
+    }
+}
+
+/// Apply an arriving stock quote TSV payload, cache it, and refresh Root if still viewing it.
+priv fn app_stock_apply_record(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, raw: str, now_s: i64) needs { AppServices, std.sys.Clock } {
+    if raw.len() == 0 { return () }
+    if stock_parse_tsv(raw, now_s) is .Some(raw_q) {
+        let parsed = raw_q
+        if parsed.status is StockStatus.Ready && parsed.symbol.len() > 0 {
+            stock_fill_session_prev(st.live.stocks, mut parsed, now_s)
+            st.live.stocks.cache.insert(stock_cache_key(parsed.symbol, parsed.range), parsed.clone())
+        }
+        if widgets_follow_stock(st.live.widgets_cfg) && parsed.symbol == st.live.widgets_cfg.price_symbol && parsed.range is StockRange.D1 {
+            app_price_accept_stock(mut st, parsed, now_s)
+        }
+        let same_sym = st.live.stocks.active_symbol == parsed.symbol
+        let same_rng = st.live.stocks.range == parsed.range
+        if same_sym && same_rng {
+            st.live.stocks.quote = parsed
+            if st.mode is ViewMode.Root {
+                let _ = vs
+                app_rebuild_root_keeping_selection(mut st, host)
+                st.dirty = true
+            }
+        }
+    }
+}

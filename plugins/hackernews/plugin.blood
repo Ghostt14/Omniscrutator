@@ -1,0 +1,232 @@
+/// Hacker News front-page, search, and top-story widget plugin (Algolia API).
+namespace hackernews
+
+priv const SEARCH_URL: str = "https://hn.algolia.com/api/v1/search"
+priv const ITEM_URL_PREFIX: str = "https://news.ycombinator.com/item?id="
+priv const MAX_JSON_DEPTH: u64 = 32
+
+pub struct Story {
+    pub id: str
+    pub title: str
+    pub url: str
+    pub comments_url: str
+    pub author: str
+    pub points: u64
+    pub comments: u64
+}
+
+pub struct State {
+    pub widget: bool = false
+    pub query: str = ""
+    pub stories: Vec<Story> = []
+    pub in_flight: Option<plugin.ReqId> = .None
+    pub loading: bool = false
+    pub error: str = ""
+}
+
+priv fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    (try value.get(key)).ok()
+}
+
+priv fn json_str(value: std.json.Value, key: str) -> str {
+    match json_get(value, key) {
+        .Some(std.json.Value.Str { value: text }) => text.clone(),
+        _ => "",
+    }
+}
+
+priv fn json_u64(value: std.json.Value, key: str) -> u64 {
+    match json_get(value, key) {
+        .Some(std.json.Value.Number { value: number }) => (try std.text.parse_u64(number.text)).ok() ?? 0,
+        _ => 0,
+    }
+}
+
+priv fn parse_hits(body: [u8]) -> Result<Vec<Story>, str> {
+    let root = match try std.json.decode_value_bytes(body, MAX_JSON_DEPTH) {
+        .Ok(parsed) => parsed,
+        .Err(bad) => return .Err("Invalid JSON response: ${bad.format()}"),
+    }
+    let hits_val = json_get(root, "hits") ?? return .Err("Missing hits array in response")
+    let out: Vec<Story> = []
+    match hits_val {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                let hit = items[i]
+                let id = std.text.trim(json_str(hit, "objectID"))
+                let title = std.text.trim(json_str(hit, "title"))
+                if id.is_empty() || title.is_empty() { continue }
+                let comments_url = "$ITEM_URL_PREFIX$id"
+                let raw_url = std.text.trim(json_str(hit, "url"))
+                let url = if raw_url.is_empty() { comments_url.clone() } else { raw_url }
+                let raw_author = std.text.trim(json_str(hit, "author"))
+                let author = if raw_author.is_empty() { "unknown" } else { raw_author }
+                out.push(Story {
+                    id,
+                    title,
+                    url,
+                    comments_url,
+                    author,
+                    points: json_u64(hit, "points"),
+                    comments: json_u64(hit, "num_comments"),
+                })
+            }
+        }
+        _ => return .Err("Expected hits to be a JSON array"),
+    }
+    .Ok(move out)
+}
+
+priv fn start_fetch(mut s: State, query: str) needs { plugin.Http } {
+    if s.in_flight is .Some(previous) {
+        plugin.Http.cancel(previous)
+        s.in_flight = .None
+    }
+    let trimmed = std.text.trim(query)
+    s.query = trimmed.clone()
+    let params: Vec<(str, str)> = if s.widget {
+        [("tags", "front_page"), ("hitsPerPage", "1")]
+    } else if trimmed.is_empty() {
+        [("tags", "front_page"), ("hitsPerPage", "30")]
+    } else {
+        [("query", trimmed), ("tags", "story"), ("hitsPerPage", "30")]
+    }
+    match try plugin.Http.get(SEARCH_URL, query: params) {
+        .Ok(req_id) => {
+            s.in_flight = .Some(req_id)
+            s.loading = true
+            s.error = ""
+        }
+        .Err(err) => {
+            s.loading = false
+            s.error = err.message("Failed to request Hacker News stories")
+        }
+    }
+}
+
+priv fn find_story(s: State, item_id: str) -> Option<Story> {
+    for story in s.stories {
+        if story.id == item_id { return .Some(story.clone()) }
+    }
+    .None
+}
+
+pub fn on(mut s: State, ev: plugin.Event) needs { plugin.Http, plugin.Shell, plugin.Clipboard, plugin.Notify } {
+    match ev {
+        .Launch { trigger, .. } => {
+            s.widget = match trigger { .Widget { name } => name == "top-story", _ => false }
+            let arg = match trigger { .Command { arg, .. } => std.text.trim(arg), _ => "" }
+            start_fetch(mut s, arg)
+        }
+        .Query { text, composing } => {
+            if !composing { start_fetch(mut s, text) }
+        }
+        .HttpDone { id, result } => {
+            if s.in_flight != .Some(id) { return }
+            s.in_flight = .None
+            s.loading = false
+            match result {
+                .Ok(response) => {
+                    if response.status < 200 || response.status >= 300 {
+                        s.error = "Hacker News returned HTTP ${response.status}"
+                    } else {
+                        match parse_hits(response.body) {
+                            .Ok(stories) => { s.stories = move stories; s.error = "" }
+                            .Err(message) => s.error = message,
+                        }
+                    }
+                }
+                .Err(err) => s.error = err.message("Network error loading Hacker News"),
+            }
+        }
+        .Action { id, item_id } => {
+            let story = find_story(s, item_id) ?? return
+            if id == "open" || id == "comments" {
+                let target = if id == "open" { story.url } else { story.comments_url }
+                match try plugin.Shell.open(target) {
+                    .Ok(_) => plugin.Shell.close(),
+                    .Err(err) => s.error = err.message("Failed to open URL"),
+                }
+            } else if id == "copy" {
+                match try plugin.Clipboard.copy(story.url) {
+                    .Ok(_) => plugin.Notify.toast("Copied URL"),
+                    .Err(err) => s.error = err.message("Failed to copy URL"),
+                }
+            }
+        }
+        .Refresh { .. } => {
+            let current = s.query.clone()
+            start_fetch(mut s, current)
+        }
+        _ => (),
+    }
+}
+
+/// The story's site, such as `example.com`, or `""` for a text post that lives on Hacker News.
+priv fn story_domain(story: Story) -> str {
+    if story.url == story.comments_url { return "" }
+    std.text.split(plugin.link_text(story.url), "/")[0].clone()
+}
+
+priv fn story_metadata(story: Story) -> Vec<plugin.MetaRow> {
+    let rows: Vec<plugin.MetaRow> = [
+        plugin.meta("Points", "${story.points}"),
+        plugin.meta("Comments", "${story.comments}"),
+        plugin.meta("Author", story.author),
+        plugin.meta_sep(),
+    ]
+    if story.url != story.comments_url { rows.push(plugin.meta_link("Story", "", story.url)) }
+    rows.push(plugin.meta_link("Discussion", "", story.comments_url))
+    rows
+}
+
+pub fn draw(s: State) -> plugin.View {
+    if s.widget {
+        let (value, detail) = if !s.stories.is_empty() {
+            let top = s.stories[0]
+            (top.title.clone(), "${top.points} pts")
+        } else {
+            ("", "")
+        }
+        return plugin.widget("Hacker News",
+            value: value,
+            detail: detail,
+            icon: "newspaper",
+            loading: s.loading,
+            error: s.error.clone(),
+            command: "top")
+    }
+    let items: Vec<plugin.ListItem> = Vec.with_capacity<plugin.ListItem>(s.stories.len())
+    for story in s.stories {
+        let domain = story_domain(story)
+        items.push(plugin.item(story.id, story.title,
+            subtitle: if domain.is_empty() { "${story.points} pts" } else { "$domain · ${story.points} pts" },
+            icon: "newspaper",
+            tint: "amber",
+            accessory: "${story.comments}",
+            accessory_icon: "bubble.left",
+            metadata: story_metadata(story),
+            actions: [
+                plugin.action("open", "Open Story", icon: "globe"),
+                plugin.action("comments", "Open Comments", icon: "bubble.left"),
+                plugin.action("copy", "Copy URL", icon: "doc.on.doc", shortcut: "primary+c"),
+            ]))
+    }
+    let title = if s.query.is_empty() { "Front Page" } else { "Results for \"${s.query}\"" }
+    let sections: Vec<plugin.Section> = if items.is_empty() { [] } else { [plugin.section(title, items)] }
+    let empty_msg = if s.loading {
+        "Loading stories…"
+    } else if s.query.is_empty() {
+        "No front-page stories available."
+    } else {
+        "No stories matched \"${s.query}\"."
+    }
+    plugin.list(
+        placeholder: "Search Hacker News…",
+        loading: s.loading,
+        error: s.error.clone(),
+        sections: sections,
+        empty: .Some(plugin.empty("No stories", icon: "newspaper", message: empty_msg)),
+        detail: true,
+    )
+}

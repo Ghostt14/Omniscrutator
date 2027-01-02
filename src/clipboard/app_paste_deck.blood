@@ -1,0 +1,311 @@
+/// Paste Deck app integration, open/exit, stack mutation, and input handlers extracted from paste_deck.blood.
+namespace switchblade
+
+priv fn deck_commit_stack(mut st: LauncherState, msg: str, now_ns: u64) needs { Store, KeyStore, crypto.Crypto } {
+    let _ = app_save_clipboard(st)
+    app_set_toast(mut st, msg, now_ns)
+    st.dirty = true
+}
+
+/// Activate Paste Deck state when already inside `ViewMode.Clipboard`.
+priv fn app_open_paste_deck_inline(mut st: LauncherState, direct: bool, now_ns: u64) {
+    let _ = app_clear_system_confirm(mut st)
+    ActionsMenuState.close(mut st.overlay.actions)
+    let is_filtered = !direct && (std.text.trim(st.query).len() > 0 || st.input.clip_filter != ClipFilter.All)
+    if st.demo && !is_filtered && !st.overlay.paste_deck.demo_seeded && st.clipboard.paste_stack.len() == 0 {
+        let _ = paste_deck_seed_demo(mut st.clipboard)
+        st.overlay.paste_deck.demo_seeded = true
+    }
+    PasteDeckState.reset_gesture(mut st.overlay.paste_deck)
+    st.overlay.paste_deck.open = true
+    st.overlay.paste_deck.summoned_direct = direct
+    st.overlay.paste_deck.session_total = st.clipboard.paste_stack.len()
+    app_sync_paste_deck_scope(mut st)
+    if !st.panel.reduced_motion && !st.headless && st.clipboard.paste_stack.len() > 0 {
+        st.overlay.paste_deck.reflow_t0_ns = now_ns
+        st.overlay.paste_deck.reflow_seg = spring_segment(DECK_REFLOW_SPRING, 0.45, 0.0, 0.0)
+    }
+    st.dirty = true
+}
+
+/// Open Paste Deck inside `ViewMode.Clipboard` (`direct = true` when invoked via `cmd:paste_deck`).
+priv fn app_open_paste_deck(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, direct: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Clipboard) {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+    } else {
+        app_snip_editor_reset(mut st)
+        let _ = app_clip_prune_expired(mut st, now_epoch_s())
+    }
+    LauncherViewState.clear_pointer(mut vs)
+    app_open_paste_deck_inline(mut st, direct, now_ns)
+}
+
+/// Exit Paste Deck: returns to Clipboard list, or hides/exits when `summoned_direct` and `esc_pressed`.
+priv fn app_exit_paste_deck(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, esc_pressed: bool) needs { AppServices, std.sys.Clock } {
+    if paste_together_is_active(mut st) {
+        app_paste_together_close(mut st)
+        return ()
+    }
+    let was_direct = st.overlay.paste_deck.summoned_direct
+    paste_deck_close(mut st.overlay.paste_deck)
+    LauncherViewState.clear_pointer(mut vs)
+    if was_direct && esc_pressed {
+        app_hide(mut st, host)
+    } else if was_direct {
+        app_back_to_root(mut st, mut vs, host)
+    } else {
+        st.dirty = true
+    }
+}
+
+priv fn deck_snap_back(mut deck: PasteDeckState, from_x: f32, from_y: f32, reduced_motion: bool, now_ns: u64) {
+    if !reduced_motion && (from_x.abs() >= 0.5 || from_y.abs() >= 0.5) {
+        deck.snap_t0_ns = now_ns
+        deck.snap_x_seg = spring_segment(DECK_POP_SPRING, from_x, 0.0, 0.0)
+        deck.snap_y_seg = spring_segment(DECK_POP_SPRING, from_y, 0.0, 0.0)
+    }
+}
+
+/// Wait for dispatch before removing a live card. In demo mode the peel plays immediately.
+priv fn app_paste_deck_paste_apply(
+    mut st: LauncherState,
+    host: HostHandle,
+    idx: u64,
+    cid: ClipId,
+    is_img: bool,
+    from_x: f32,
+    from_y: f32,
+    outcome: PasteTogetherOutcome,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    match outcome {
+        PasteTogetherOutcome.Pending { ticket } => {
+            if idx == 0 { PasteDeckState.reset_drag(mut st.overlay.paste_deck) }
+            app_await_paste(mut st, host, ticket, .Some(idx), now_ns)
+        }
+        PasteTogetherOutcome.Pasted => {
+            if idx >= st.clipboard.paste_stack.len() || st.clipboard.paste_stack[idx] != cid { return () }
+            if paste_deck_pop_at(mut st.clipboard, idx) is .None { return () }
+            let rem = st.clipboard.paste_stack.len()
+            paste_deck_sync_total(mut st.overlay.paste_deck, rem)
+            host_haptic(host, HapticKind.LevelChange)
+            if idx == 0 {
+                PasteDeckState.reset_drag(mut st.overlay.paste_deck)
+                paste_deck_trigger_peel(mut st.overlay.paste_deck, cid, DeckExitKind.PasteRight, from_x, from_y, rem, st.panel.reduced_motion, now_ns)
+            } else {
+                paste_deck_retarget_ring(mut st.overlay.paste_deck, rem, st.panel.reduced_motion, now_ns)
+                paste_deck_trigger_reflow(mut st.overlay.paste_deck, st.panel.reduced_motion, now_ns)
+            }
+            let _ = ClipboardHistory.promote(mut st.clipboard, cid, now_epoch_s())
+            let _ = app_save_clipboard(st)
+            app_refresh_clip_keep(mut st, Option<ClipId>.Some(cid))
+            if st.is_live() {
+                app_hide(mut st, host)
+            } else {
+                let lbl = if rem > 0 { "card ($rem left)" } else { "last card" }
+                app_set_toast(mut st, if is_img { "Pasted image" } else { "Pasted $lbl" }, now_ns)
+            }
+            app_sync_paste_deck_scope(mut st)
+        }
+        _ => {
+            deck_snap_back(mut st.overlay.paste_deck, from_x, from_y, st.panel.reduced_motion, now_ns)
+            app_set_toast(mut st, queued_clip_failure_toast(is_img, outcome), now_ns)
+        }
+    }
+    st.dirty = true
+}
+
+/// Paste the `idx`-th card (`0` for top card `#1`, `0..8` for `⌘1..⌘9`), popping/promoting only on confirmed paste.
+priv fn app_paste_deck_paste_at(mut st: LauncherState, host: HostHandle, idx: u64, from_x: f32, from_y: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if app_paste_busy(mut st, now_ns) || paste_together_is_active(mut st) || idx >= st.clipboard.paste_stack.len() {
+        deck_snap_back(mut st.overlay.paste_deck, from_x, from_y, st.panel.reduced_motion, now_ns)
+        st.dirty = true
+        return ()
+    }
+    let cid = st.clipboard.paste_stack[idx]
+    if clip_find_id(st.clipboard.items, cid) is .Some(item_idx) {
+        let entry = st.clipboard.items[item_idx].clone()
+        let is_img = entry.kind is ClipKind.Image
+        let outcome = app_deliver_queued_clip(mut st, host, entry)
+        app_paste_deck_paste_apply(mut st, host, idx, cid, is_img, from_x, from_y, outcome, now_ns)
+    } else {
+        deck_snap_back(mut st.overlay.paste_deck, from_x, from_y, st.panel.reduced_motion, now_ns)
+        app_set_toast(mut st, "Clip no longer in history", now_ns)
+    }
+}
+
+/// Drop the front card from `paste_stack` while preserving it in Clipboard History.
+priv fn app_paste_deck_drop_top(mut st: LauncherState, host: HostHandle, from_x: f32, from_y: f32, now_ns: u64) needs { AppServices } {
+    if paste_together_is_active(mut st) { return () }
+    let cid = clip_stack_pop_front(mut st.clipboard) ?? return ()
+    PasteDeckState.reset_drag(mut st.overlay.paste_deck)
+    let rem = st.clipboard.paste_stack.len()
+    paste_deck_sync_total(mut st.overlay.paste_deck, rem)
+    host_haptic(host, HapticKind.Alignment)
+    paste_deck_trigger_peel(mut st.overlay.paste_deck, cid, DeckExitKind.DropLeft, from_x, from_y, rem, st.panel.reduced_motion, now_ns)
+    app_sync_paste_deck_scope(mut st)
+    deck_commit_stack(mut st, if rem > 0 { "Dropped from Deck · $rem left" } else { "Paste Deck empty" }, now_ns)
+}
+
+/// Sink/cycle the front card of `paste_stack` to the bottom (`⌥↵` / `↓` / `Space`).
+priv fn app_paste_deck_sink_top(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if paste_together_is_active(mut st) || st.clipboard.paste_stack.len() <= 1 { return () }
+    let _ = paste_deck_sink_front(mut st.clipboard)
+    PasteDeckState.reset_drag(mut st.overlay.paste_deck)
+    host_haptic(host, HapticKind.Alignment)
+    paste_deck_trigger_reflow(mut st.overlay.paste_deck, st.panel.reduced_motion, now_ns)
+    deck_commit_stack(mut st, "Cycled card to bottom", now_ns)
+}
+
+/// Clear every card from `paste_stack` (`⌘⌫`).
+priv fn app_paste_deck_clear(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    clip_stack_clear(mut st.clipboard)
+    PasteDeckState.reset_gesture(mut st.overlay.paste_deck)
+    st.overlay.paste_deck.session_total = 0
+    app_sync_paste_deck_scope(mut st)
+    host_haptic(host, HapticKind.Alignment)
+    deck_commit_stack(mut st, "Cleared Paste Deck", now_ns)
+}
+
+/// Queue up to 5 visible Clipboard matches (pinned visible order) or 5 most recent clips when summoned directly.
+priv fn app_paste_deck_queue_top5(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if paste_together_is_active(mut st) { return () }
+    let (filtered, avail) = paste_deck_avail(st)
+    let before = st.clipboard.paste_stack.len()
+    if avail > 0 {
+        if paste_deck_uses_visible_order(st) {
+            let cands = paste_deck_visible_candidates(st)
+            let _ = paste_deck_queue_indices(mut st.clipboard, cands, 5)
+        } else {
+            let _ = paste_deck_queue_top(mut st.clipboard, 5)
+        }
+    }
+    let after = st.clipboard.paste_stack.len()
+    let added = if after > before { after - before } else { 0 }
+    app_sync_paste_deck_scope(mut st)
+    if added == 0 {
+        app_set_toast(mut st, paste_deck_queue_toast(filtered, 0, avail), now_ns)
+        return ()
+    }
+    st.overlay.paste_deck.session_total = after
+    st.overlay.paste_deck.ring_init = false
+    host_haptic(host, HapticKind.LevelChange)
+    paste_deck_trigger_reflow(mut st.overlay.paste_deck, st.panel.reduced_motion, now_ns)
+    deck_commit_stack(mut st, paste_deck_queue_toast(filtered, added, avail), now_ns)
+}
+
+/// Keyboard handler while Paste Deck is open inside `ViewMode.Clipboard`.
+priv fn app_handle_paste_deck_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if (mods & MOD_REPEAT) != 0 && key == KEY_RETURN { return () }
+    if paste_together_is_active(mut st) {
+        app_handle_paste_together_key(mut st, mut vs, host, key, mods, now_ns)
+        return ()
+    }
+    let cmd = (mods & MOD_CMD) != 0
+    let shift = (mods & MOD_SHIFT) != 0
+    let alt = (mods & MOD_ALT) != 0
+    let ctrl = (mods & MOD_CTRL) != 0
+    let plain = !cmd && !alt && !ctrl && !shift
+    let alt_only = alt && !cmd && !ctrl && !shift
+    let cmd_only = cmd && !shift && !alt && !ctrl
+    let stack_n = st.clipboard.paste_stack.len()
+
+    if cmd_only && key == 'd' {
+        paste_deck_close(mut st.overlay.paste_deck)
+        LauncherViewState.clear_pointer(mut vs)
+        st.dirty = true
+    } else if key == KEY_ESCAPE {
+        if st.overlay.paste_deck.dragging {
+            let _ = paste_deck_end_drag(mut st.overlay.paste_deck, st.panel.reduced_motion, now_ns)
+            st.dirty = true
+        } else {
+            app_exit_paste_deck(mut st, mut vs, host, true)
+        }
+    } else if cmd_only && key >= '1' && key <= '9' {
+        let target = (key - '1').to_u64()
+        if target < stack_n { app_paste_deck_paste_at(mut st, host, target, 0.0, 0.0, now_ns) }
+    } else if cmd_only && (key == KEY_BACKSPACE || key == KEY_DELETE) {
+        if stack_n > 0 { app_paste_deck_clear(mut st, host, now_ns) }
+    } else if (alt_only && key == KEY_RETURN) || (plain && (key == KEY_DOWN || key == ' ')) {
+        app_paste_deck_sink_top(mut st, host, now_ns)
+    } else if plain && (key == KEY_BACKSPACE || key == KEY_DELETE || key == KEY_LEFT) {
+        if stack_n > 0 { app_paste_deck_drop_top(mut st, host, 0.0, 0.0, now_ns) }
+    } else if cmd_only && key == KEY_RETURN && stack_n > 1 {
+        app_paste_together_open(mut st, PasteTogetherFormat.Newline, now_ns)
+    } else if plain && (key == KEY_RETURN || key == KEY_RIGHT) {
+        if stack_n > 0 {
+            app_paste_deck_paste_at(mut st, host, 0, 0.0, 0.0, now_ns)
+        } else if key == KEY_RETURN {
+            let (_, avail) = paste_deck_avail(st)
+            if avail > 0 { app_paste_deck_queue_top5(mut st, host, now_ns) }
+        }
+    }
+}
+
+/// Mouse-down handler inside `ViewMode.Clipboard` while Paste Deck is open.
+priv fn app_handle_paste_deck_down(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let stack_n = st.clipboard.paste_stack.len()
+    if hit_test_header_pill(clip_stack_pill_rect(), px, py) {
+        paste_deck_close(mut st.overlay.paste_deck)
+        LauncherViewState.clear_pointer(mut vs)
+        st.dirty = true
+    } else if hit_test_footer_actions(px, py) {
+        let acts = app_build_clipboard_actions(st)
+        ActionsMenuState.open_with(mut st.overlay.actions, acts)
+        st.dirty = true
+    } else if paste_together_is_active(mut st) {
+        app_handle_paste_together_down(mut st, host, px, py, now_ns)
+    } else if stack_n == 0 {
+        let (_, avail) = paste_deck_avail(st)
+        if hit_test_paste_deck_queue_btn(px, py, 0, avail) {
+            app_paste_deck_queue_top5(mut st, host, now_ns)
+        }
+    } else if stack_n > 0 {
+        let vis_n = std.num.min(stack_n, DECK_MAX_VISIBLE)
+        if hit_test_rect(paste_deck_card_rect(0.0), 0.0, px, py) {
+            paste_deck_begin_drag(mut st.overlay.paste_deck, px, py)
+            st.overlay.paste_deck.drag_clip_id = .Some(st.clipboard.paste_stack[0])
+            st.dirty = true
+        } else if hit_test_paste_deck_buried_card(px, py, vis_n) is .Some(bi) {
+            if (mods & MOD_CMD) != 0 {
+                app_paste_deck_paste_at(mut st, host, bi, 0.0, 0.0, now_ns)
+            } else {
+                paste_deck_rotate(mut st.clipboard, bi)
+                host_haptic(host, HapticKind.Alignment)
+                paste_deck_trigger_reflow(mut st.overlay.paste_deck, st.panel.reduced_motion, now_ns)
+                let _ = app_save_clipboard(st)
+                st.dirty = true
+            }
+        }
+    }
+}
+
+/// Pointer-move handler while dragging the active Paste Deck top card.
+priv fn app_handle_paste_deck_move(mut st: LauncherState, host: HostHandle, px: f32, py: f32) needs { Notify } {
+    paste_deck_reconcile_drag(mut st.overlay.paste_deck, st.clipboard.paste_stack)
+    if !st.overlay.paste_deck.dragging {
+        st.dirty = true
+        return ()
+    }
+    if paste_deck_update_drag(mut st.overlay.paste_deck, px, py) != 0 {
+        host_haptic(host, HapticKind.Alignment)
+    }
+    st.dirty = true
+}
+
+/// Mouse-up handler completing or snapping back a Paste Deck top-card drag.
+priv fn app_handle_paste_deck_up(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    paste_deck_reconcile_drag(mut st.overlay.paste_deck, st.clipboard.paste_stack)
+    if !st.overlay.paste_deck.dragging {
+        st.dirty = true
+        return ()
+    }
+    let _ = paste_deck_update_drag(mut st.overlay.paste_deck, px, py)
+    let (outcome, dx, dy) = paste_deck_end_drag(mut st.overlay.paste_deck, st.panel.reduced_motion, now_ns)
+    match outcome {
+        DeckDragOutcome.None => ()
+        DeckDragOutcome.Cancelled => { st.dirty = true }
+        DeckDragOutcome.PasteTop => app_paste_deck_paste_at(mut st, host, 0, dx, dy, now_ns)
+        DeckDragOutcome.DropTop => app_paste_deck_drop_top(mut st, host, dx, dy, now_ns)
+    }
+}

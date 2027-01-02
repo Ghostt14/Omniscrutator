@@ -1,0 +1,367 @@
+/// `Ephemera`: what the OS or a gesture changes at frame rate and the app's domain never sees.
+/// Changing it costs a `Paint` frame, never a `draw`; the app moves it only through `Cmd`.
+namespace ui.slab
+
+priv const PREEDIT_RESERVE: u64 = 512u64
+priv const SCROLL_RESERVE: u64 = 64u64
+
+/// The insertion point in the text field `field`, as a byte offset.
+@derive(Eq, Show, Copy)
+pub struct Caret { field: ui.Id, at: u32 }
+
+/// A selected byte range in `field`; `anchor` stays where the selection began.
+@derive(Eq, Show, Copy)
+pub struct Selection { field: ui.Id, anchor: u32, head: u32 }
+
+/// Active IME preedit/marked composition range in `field`; the UTF-8 text lives in
+/// `Ephemera.preedit_bytes` so warm updates make zero heap allocations.
+@derive(Eq, Show, Copy)
+pub struct Preedit {
+    field: ui.Id
+    len: u32
+    cursor_start: u32
+    cursor_end: u32
+    doc_rev: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+}
+
+/// How far the scroll view `id` has moved its content up: sprung, so a pan past an end springs back.
+@derive(Copy)
+pub struct ScrollAt { id: ui.Id, y: ui.slab.Sprung, touched: u64 = 0u64 }
+
+pub struct Ephemera {
+    hover: ui.Id
+    /// The button a press landed on, until it is released.
+    press: ui.Id
+    grip: Option<ui_authority.Pick> = .None
+    grip_serial: u64 = 0
+    focus: ui.Id
+    /// The live incarnation `focus` was last confirmed against, so a retired
+    /// and reattached key cannot inherit focus while it is offscreen.
+    focus_owner: Option<ui_authority.Owner> = .None
+    pointer_focus: bool = false
+    /// The node the VoiceOver cursor is on: the a11y tree keeps it after it scrolls away.
+    voice: ui.Id
+    pointer_x: f32
+    pointer_y: f32
+    caret: Option<ui.slab.Caret>
+    selection: Option<ui.slab.Selection>
+    preedit: Option<ui.slab.Preedit>
+    preedit_bytes: Vec<u8>
+    /// Bound at composition start; later frames can clip the pane out.
+    preedit_document: Option<ui_authority.Owner> = .None
+    cancel_ime: bool = false
+    scroll: Vec<ui.slab.ScrollAt>
+    scroll_cap: u64
+    scroll_clock: u64
+}
+
+pub fn Ephemera.with_capacity(cap: u64) -> ui.slab.Ephemera {
+    let sc: u64 = if cap == 0u64 { 0u64 } else { std.num.max<u64>(SCROLL_RESERVE, cap) }
+    let pb: u64 = if cap == 0u64 { 0u64 } else { PREEDIT_RESERVE }
+    ui.slab.Ephemera {
+        hover: ui.Id.none()
+        press: ui.Id.none()
+        focus: ui.Id.none()
+        voice: ui.Id.none()
+        pointer_x: -1.0
+        pointer_y: -1.0
+        caret: Option<ui.slab.Caret>.None
+        selection: Option<ui.slab.Selection>.None
+        preedit: Option<ui.slab.Preedit>.None
+        preedit_bytes: Vec.with_capacity<u8>(pb)
+        scroll: Vec.with_capacity<ui.slab.ScrollAt>(sc)
+        scroll_cap: sc
+        scroll_clock: 0u64
+    }
+}
+
+pub fn Ephemera.new() -> ui.slab.Ephemera {
+    ui.slab.Ephemera.with_capacity(SCROLL_RESERVE)
+}
+
+/// The `Shown.state` bits of the node `id`.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.state(e: ui.slab.Ephemera, id: ui.Id) -> u8 {
+    let hover = if !id.is_none() && e.hover == id { ui.slab.HOVER } else { 0u8 }
+    let press = if !id.is_none() && e.press == id { ui.slab.PRESS } else { 0u8 }
+    let focus = if !id.is_none() && e.focus == id { ui.slab.FOCUS } else { 0u8 }
+    hover | press | focus
+}
+
+/// Points the hover at `id`; true when it moved.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.hover_to(mut e: ui.slab.Ephemera, id: ui.Id) -> bool {
+    let moved = e.hover != id
+    e.hover = id
+    moved
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.press_to(mut e: ui.slab.Ephemera, id: ui.Id) -> bool {
+    let moved = e.press != id
+    e.press = id
+    if id.is_none() {
+        e.grip = .None
+        e.grip_serial = 0
+    }
+    moved
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.focus_to(mut e: ui.slab.Ephemera, id: ui.Id) -> bool {
+    let moved = e.focus != id || e.pointer_focus
+    if e.focus != id { e.focus_owner = .None }
+    e.pointer_focus = false
+    e.focus = id
+    if moved && e.preedit is Option.Some { value } && value.field != id {
+        let _ = e.cancel_preedit()
+    }
+    moved
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.voice_to(mut e: ui.slab.Ephemera, id: ui.Id) -> bool {
+    let moved = e.voice != id
+    e.voice = id
+    moved
+}
+
+/// Puts the caret at `at` in `field` and drops any selection; true when anything moved.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.caret_to(mut e: ui.slab.Ephemera, field: ui.Id, at: u32) -> bool {
+    let next = ui.slab.Caret { field, at }
+    let moved = !(e.caret is Option.Some { value } && value == next) || e.selection is Option.Some { value: _ }
+    e.caret = Option<ui.slab.Caret>.Some { value: next }
+    e.selection = Option<ui.slab.Selection>.None
+    moved
+}
+
+/// Selects `anchor..head` in `field` with the caret at `head`.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.select(mut e: ui.slab.Ephemera, field: ui.Id, anchor: u32, head: u32) -> bool {
+    let next = ui.slab.Selection { field, anchor, head }
+    let next_caret = ui.slab.Caret { field, at: head }
+    let moved = !(e.selection is Option.Some { value } && value == next)
+        || !(e.caret is Option.Some { value } && value == next_caret)
+    e.selection = Option<ui.slab.Selection>.Some { value: next }
+    e.caret = Option<ui.slab.Caret>.Some { value: next_caret }
+    moved
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_bytes(a: Vec<u8>, b: [u8]) -> bool {
+    if a.len() != b.len { return false }
+    for i: u64 in 0..b.len { if a[i] != b[i] { break false } } else { true }
+}
+
+/// Clears any active IME preedit composition; true when one was active.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.clear_preedit(mut e: ui.slab.Ephemera) -> bool {
+    let had = e.preedit is Option.Some { value: _ }
+    e.preedit = Option<ui.slab.Preedit>.None
+    e.preedit_document = .None
+    e.preedit_bytes.clear()
+    had
+}
+
+/// Consumes any active IME preedit for `field`, returning `(had_active, was_composed)`.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.take_commit_preedit(mut e: ui.slab.Ephemera, field: ui.Id) -> (bool, bool) {
+    let active = e.preedit is .Some(p) && p.field == field
+    let had = e.clear_preedit()
+    (had, active)
+}
+
+/// Updates the active IME preedit/marked text in `field` with clause/cursor range
+/// `cursor_start..cursor_end` (UTF-8 byte offsets, normalized and clamped to `utf8.len`).
+/// An empty slice clears the preedit. Returns true when anything changed.
+pub fn Ephemera.set_preedit(mut e: ui.slab.Ephemera, field: ui.Id, utf8: [u8], cursor_start: u32, cursor_end: u32) -> bool {
+    set_marked(mut e, field, utf8, cursor_start, cursor_end, 0, 0, 0)
+}
+
+fn set_marked(mut e: Ephemera, field: ui.Id, utf8: [u8], cursor_start: u32, cursor_end: u32,
+    doc_rev: u64, start: u64, end: u64) -> bool {
+    if utf8.len == 0u64 { return e.clear_preedit() }
+    let len: u32 = if utf8.len > 4294967295u64 { 4294967295u32 } else { utf8.len.to_u32() }
+    let s0 = if cursor_start > len { len } else { cursor_start }
+    let e0 = if cursor_end > len { len } else { cursor_end }
+    let cs = if s0 <= e0 { s0 } else { e0 }
+    let ce = if s0 <= e0 { e0 } else { s0 }
+    let next = ui.slab.Preedit { field, len, cursor_start: cs, cursor_end: ce, doc_rev, start, end }
+    if e.preedit is Option.Some { value } && value == next && same_bytes(e.preedit_bytes, utf8) {
+        return false
+    }
+    e.preedit_bytes.clear()
+    if len.to_u64() == utf8.len {
+        e.preedit_bytes.push_bytes(utf8)
+    } else {
+        for i: u64 in 0..len.to_u64() { e.preedit_bytes.push(utf8[i]) }
+    }
+    e.preedit_document = .None
+    e.preedit = Option<ui.slab.Preedit>.Some { value: next }
+    true
+}
+
+/// Update composition only against the same committed revision and grapheme
+/// boundaries as the owning pane. Ranges here are bytes, not IME cursor offsets.
+pub fn Ephemera.begin_preedit(mut e: Ephemera, field: ui.Id, doc: ui_doc.Document,
+    selection: ui_doc.Selection, utf8: [u8], cursor_start: u32, cursor_end: u32) -> bool {
+    if field.is_none() || e.focus != field { return false }
+    let start = std.num.min<u64>(selection.anchor, selection.caret)
+    let end = std.num.max<u64>(selection.anchor, selection.caret)
+    if start != ui_doc.boundary(doc.text(), start, .Before) || end != ui_doc.boundary(doc.text(), end, .After) {
+        return false
+    }
+    set_marked(mut e, field, utf8, cursor_start, cursor_end, doc.rev(), start, end)
+}
+
+/// Clear both the marked bytes and their range before a host sees the next
+/// cursor. The host deactivates the IME once even if Paint is coalesced.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.cancel_preedit(mut e: Ephemera) -> bool {
+    if !e.clear_preedit() { return false }
+    e.cancel_ime = true
+    true
+}
+
+/// An edit through another pane is in the old coordinates. A deletion through
+/// an insertion point, or an insertion inside the marked span, conflicts too.
+/// A missed revision or a splice that merges a boundary is unsafe to index.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.reconcile_preedit(mut e: Ephemera, field: ui.Id, doc: ui_doc.Document,
+    delta: ui_doc.EditDelta) -> bool {
+    let .Some(mark) = e.preedit else { return false }
+    if mark.field != field || delta.rev <= mark.doc_rev { return false }
+    if mark.doc_rev != delta.rev - 1 || delta.rev != doc.rev() || mark.start > mark.end {
+        return e.cancel_preedit()
+    }
+    if delta.at > doc.text().len || delta.inserted_len > doc.text().len - delta.at
+        || delta.deleted_len > std.u64.MAX - delta.at { return e.cancel_preedit() }
+    let extent = delta.at + delta.deleted_len
+    let point = mark.start == mark.end
+    let deletes = delta.at < mark.end && extent > mark.start
+    let crosses = point && delta.at <= mark.start && (extent > mark.start || delta.at == mark.start)
+    if deletes || crosses { return e.cancel_preedit() }
+    let before = delta.at < mark.start || delta.at == mark.start && delta.deleted_len == 0
+    let old = ui_doc.Selection { anchor: mark.start, caret: mark.end }
+    let shifted = if before { ui_doc.remap_selection(old, delta) } else { old }
+    if ui_doc.boundary(doc.text(), shifted.anchor, .Before) != shifted.anchor
+        || ui_doc.boundary(doc.text(), shifted.caret, .After) != shifted.caret {
+        return e.cancel_preedit()
+    }
+    e.preedit = .Some(Preedit { doc_rev: delta.rev, start: shifted.anchor, end: shifted.caret, ..mark })
+    false
+}
+
+/// UTF-8 view of the active IME preedit text (empty when none is active).
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.preedit_text(e: ui.slab.Ephemera) -> [u8] { e.preedit_bytes.view_of() }
+
+/// The scroll entry of `id`, or `e.scroll.len()` for a view never scrolled.
+@budget(max_heap_allocs: 0)
+priv fn scroll_slot(e: ui.slab.Ephemera, id: ui.Id) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= e.scroll.len() { break i } else if e.scroll[i].id == id { break i } else { continue(i + 1) }
+    }
+}
+
+/// Picks the least-recently-touched slot to reuse once `e.scroll` is at `e.scroll_cap`,
+/// preferring settled entries over active rubber-band springs.
+@budget(max_heap_allocs: 0)
+priv fn scroll_victim(scroll: Vec<ui.slab.ScrollAt>, t_ns: u64) -> u64 {
+    let any_ix: u64 = 0u64
+    let any_ts: u64 = scroll[0u64].touched
+    let has_idle = false
+    let idle_ix: u64 = 0u64
+    let idle_ts: u64 = 0u64
+    for i: u64 in 0..scroll.len() {
+        let s = scroll[i]
+        if s.touched < any_ts { any_ts = s.touched; any_ix = i }
+        if !s.y.busy(t_ns) && (!has_idle || s.touched < idle_ts) {
+            has_idle = true
+            idle_ts = s.touched
+            idle_ix = i
+        }
+    }
+    if has_idle { idle_ix } else { any_ix }
+}
+
+/// Where `id`'s scroll comes to rest; 0 for a view never scrolled.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.scroll_of(e: ui.slab.Ephemera, id: ui.Id) -> f32 {
+    let i = scroll_slot(e, id)
+    if i < e.scroll.len() { e.scroll[i].y.seg.target } else { 0.0 }
+}
+
+/// `id`'s scroll as shown at `t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.scroll_at(e: ui.slab.Ephemera, id: ui.Id, t_ns: u64) -> ui.motion.Pose {
+    let i = scroll_slot(e, id)
+    if i < e.scroll.len() { e.scroll[i].y.at(t_ns) } else { ui.motion.Pose { x: 0.0, v: 0.0 } }
+}
+
+/// Whether a scroll is still settling at `t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.scroll_busy(e: ui.slab.Ephemera, t_ns: u64) -> bool {
+    let busy = false
+    for s in e.scroll {
+        if s.y.busy(t_ns) { busy = true; break }
+    }
+    busy
+}
+
+/// Sets `id`'s scroll to `y` within the reserved LRU table (`0` heap allocations warm);
+/// drops slots that return to rest at `0.0`. True when what it shows moved or it moves on its own.
+@budget(max_heap_allocs: 0)
+priv fn scroll_set(mut e: ui.slab.Ephemera, id: ui.Id, y: ui.slab.Sprung, t_ns: u64) -> bool {
+    let n = e.scroll.len()
+    let i = scroll_slot(e, id)
+    let was = if i < n { e.scroll[i].y.at(t_ns).x } else { 0.0 }
+    let now_x = y.at(t_ns).x
+    let busy = y.busy(t_ns)
+    let zero_rest = !busy && y.seg.target == 0.0
+    if zero_rest {
+        if i < n {
+            if i + 1u64 < n { e.scroll[i] = e.scroll[n - 1u64] }
+            e.scroll.truncate(n - 1u64)
+            e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+        }
+        return was != 0.0
+    }
+    e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+    let entry = ui.slab.ScrollAt { id, y, touched: e.scroll_clock }
+    if i < n {
+        e.scroll[i] = entry
+    } else if n < e.scroll_cap {
+        e.scroll.push(entry)
+    } else if n > 0u64 {
+        let victim = scroll_victim(e.scroll, t_ns)
+        e.scroll[victim] = entry
+    } else {
+        return false
+    }
+    now_x != was || busy
+}
+
+/// A mouse wheel: moves `id`'s content by `dy` from where it is shown at `t_ns`, kept within
+/// `0..most`; true when it moved.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.scroll_by(mut e: ui.slab.Ephemera, id: ui.Id, dy: f32, most: f32, t_ns: u64) -> bool {
+    if !std.f32.is_finite(dy) { return false }
+    let to = ui.slab.clamp(e.scroll_at(id, t_ns).x + dy, ui.nonneg_f32(most))
+    scroll_set(mut e, id, ui.slab.Sprung.rest(to), t_ns)
+}
+
+/// A trackpad pan by `dy` over a view `view` tall: past either end of `0..most` the content
+/// follows the hand less and less (the 0.55 rubber band) and springs back to the end on
+/// `spring`; with no spring it stops at the end. Momentum is the OS's: it sends more pans.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.pan(mut e: ui.slab.Ephemera, id: ui.Id, dy: f32, most: f32, view: f32, t_ns: u64, spring: Option<ui.motion.Spring>) -> bool {
+    if !std.f32.is_finite(dy) { return false }
+    let top = ui.nonneg_f32(most)
+    let y = ui.slab.band(ui.slab.unband(e.scroll_at(id, t_ns).x, top, view) + dy, top, view)
+    let moving = if spring is Option.Some { value: _ } { y } else { ui.slab.clamp(y, top) }
+    scroll_set(mut e, id, ui.slab.Sprung.from(spring, ui.motion.Pose { x: moving, v: 0.0 }, ui.slab.clamp(y, top), t_ns, 0.01), t_ns)
+}

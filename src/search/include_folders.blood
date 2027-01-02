@@ -1,0 +1,439 @@
+/// Configurable extra indexing folders (#594): validation, normalization, `~` expansion,
+/// overlap deduplication, and watch-root resolution. Pairs with #544's recursive folder
+/// exclusions (`X`) and file ignore globs (`FG`), which always win over included folders.
+namespace switchblade
+
+priv const FILE_INCLUDE_FOLDER_MAX_BYTES: u64 = 512
+priv const FILE_INCLUDE_FOLDERS_MAX: u64 = 64
+
+@budget(max_heap_allocs: 0)
+priv fn include_folder_has_ctrl(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b == 0x7f { return true }
+    }
+    false
+}
+
+/// Trim leading and trailing ASCII spaces only so control whitespace (`\t`, `\r`, `\n`) stays
+/// visible to `include_folder_has_ctrl` and is rejected instead of silently stripped.
+priv fn include_folder_trim_spaces(raw: str) -> str {
+    let start: u64 = 0
+    let end: u64 = raw.len()
+    while start < end && raw.byte(start) == ' ' { start = start + 1 }
+    while end > start && raw.byte(end - 1) == ' ' { end = end - 1 }
+    raw[start..end].clone()
+}
+
+/// Split `tail` on platform separators (`\` only when `win`), collapsing repeated separators and
+/// folding `.` and `..`. Returns `.None` when `..` would climb above the prefix and
+/// `allow_above_root` is false.
+priv fn include_folder_fold_segments(tail: str, win: bool, allow_above_root: bool) -> Option<Vec<str>> {
+    let segs: Vec<str> = []
+    let n = tail.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_path_sep_on(tail.byte(i), win) { i = i + 1 }
+        if i >= n { break () }
+        let start = i
+        while i < n && !is_path_sep_on(tail.byte(i), win) { i = i + 1 }
+        let seg = tail[start..i]
+        if seg == "." { continue }
+        if seg == ".." {
+            if segs.len() > 0 {
+                let _ = segs.pop() ?? ""
+            } else if !allow_above_root {
+                return .None
+            }
+        } else {
+            segs.push(seg.clone())
+        }
+    }
+    .Some(segs)
+}
+
+priv fn include_folder_join(prefix: str, segs: Vec<str>, sep: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(prefix.len() + segs.len() * 16)
+    buf.push_str(prefix)
+    for i: u64 in 0..segs.len() {
+        if i > 0 { buf.push_byte(sep) }
+        buf.push_str(segs[i])
+    }
+    bytes_into_str(buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn include_folder_is_blocked_root(path: str, win: bool, sys_drive: u8) -> bool {
+    let n = path_trimmed_len_on(path, win)
+    if n == 0 { return true }
+    if n == 1 && is_path_sep_on(path.byte(0), win) { return true }
+    win && is_win_drive_root(path[0..n]) && is_win_system_drive_letter(path.byte(0), sys_drive)
+}
+
+/// Normalize a Windows UNC path (`\\server\share` or deeper), rejecting device namespaces
+/// (`\\?\`, `\\.\`), missing shares, colons, and `..` climbing above the share root.
+priv fn normalize_include_unc(s: str) -> Option<str> {
+    let unc = if s.contains("/") { s.replace("/", "\\") } else { s.clone() }
+    if !win_unc_has_share(unc) || unc.contains(":") { return .None }
+    let n = unc.len()
+    let srv_end: u64 = 2
+    while srv_end < n && unc.byte(srv_end) != '\\' { srv_end = srv_end + 1 }
+    let shr_start = srv_end + 1
+    let shr_end = shr_start
+    while shr_end < n && unc.byte(shr_end) != '\\' { shr_end = shr_end + 1 }
+    let head = unc[0..shr_end].clone()
+    if shr_end >= n { return .Some(head) }
+    let rest = unc[shr_end..n].clone()
+    let segs = include_folder_fold_segments(rest, true, false) ?? return .None
+    if segs.len() == 0 { return .Some(head) }
+    .Some(include_folder_join("$head\\", segs, '\\'))
+}
+
+/// Validate and normalize a user-supplied included folder path for `platform`.
+/// Accepts `~`, `~/...` (and `~\...` on Windows), POSIX `/...`, and on Windows drive-absolute
+/// (`C:\...`, `D:\`, `d:/`) or UNC (`\\server\share...`) paths. Rejects empty strings, control
+/// bytes, paths over 512 bytes, relative and drive-relative paths (`D:`, `C:Projects`), `~user`,
+/// `..` escaping `~`, a drive root, or a UNC share, POSIX `/`, and the Windows system drive root
+/// (`C:\` always, plus `sys_drive` when non-zero). Treats `\` as a separator only on Windows.
+priv fn normalize_include_folder_with_sys(raw: str, platform: Platform, sys_drive: u8) -> Option<str> {
+    if include_folder_has_ctrl(raw) { return .None }
+    let s = include_folder_trim_spaces(raw)
+    if s.len() == 0 || s.len() > FILE_INCLUDE_FOLDER_MAX_BYTES { return .None }
+    let win = platform.is_windows()
+    if win && !win_path_chars_ok(s) { return .None }
+    let out = if s.byte(0) == '~' {
+        if s.len() == 1 {
+            "~"
+        } else {
+            if !is_path_sep_on(s.byte(1), win) { return .None }
+            let tail = s[2..s.len()].clone()
+            if win && tail.contains(":") { return .None }
+            let segs = include_folder_fold_segments(tail, win, false) ?? return .None
+            if segs.len() == 0 { "~" } else { include_folder_join("~/", segs, '/') }
+        }
+    } else if win {
+        if s.len() >= 3 && is_win_drive_prefix(s) && is_path_sep(s.byte(2)) {
+            let tail = s[3..s.len()].clone()
+            if tail.contains(":") { return .None }
+            let segs = include_folder_fold_segments(tail, true, false) ?? return .None
+            if segs.len() == 0 && is_win_system_drive_letter(s.byte(0), sys_drive) { return .None }
+            let drive = std.text.upper(s[0..2].clone())
+            include_folder_join("$drive\\", segs, '\\')
+        } else if s.len() >= 2 && is_path_sep(s.byte(0)) && is_path_sep(s.byte(1)) {
+            normalize_include_unc(s) ?? return .None
+        } else {
+            return .None
+        }
+    } else {
+        if s.byte(0) != '/' { return .None }
+        let tail = s[1..s.len()].clone()
+        let segs = include_folder_fold_segments(tail, false, true) ?? return .None
+        if segs.len() == 0 { return .None }
+        include_folder_join("/", segs, '/')
+    }
+    if out.len() == 0 || out.len() > FILE_INCLUDE_FOLDER_MAX_BYTES { return .None }
+    .Some(out)
+}
+
+priv fn normalize_include_folder_on(raw: str, platform: Platform) -> Option<str> {
+    normalize_include_folder_with_sys(raw, platform, 0)
+}
+
+/// Platform-aware path equality: Unicode simple case folding on macOS/Windows, exact on Linux,
+/// and `\` treated as a separator only on Windows (matching `file_path_matches_excluded`).
+priv fn include_folders_equal(a: str, b: str, platform: Platform) -> bool {
+    file_path_matches_excluded(a, b, platform) && file_path_matches_excluded(b, a, platform)
+}
+
+/// Expand a configured included folder against `home`, returning `.None` if invalid, if a `~`
+/// path is given with an empty `home`, or if the expanded path is `/` or a blocked system drive root.
+priv fn expand_include_folder_with_sys(raw: str, home: str, platform: Platform, sys_drive: u8) -> Option<str> {
+    let norm = normalize_include_folder_with_sys(raw, platform, sys_drive) ?? return .None
+    let win = platform.is_windows()
+    if norm == "~" || (norm.len() >= 2 && norm.byte(0) == '~' && norm.byte(1) == '/') {
+        if home.len() == 0 { return .None }
+        let base = home[0..path_trimmed_len_on(home, win)].clone()
+        if norm == "~" {
+            if include_folder_is_blocked_root(base, win, sys_drive) { return .None }
+            return .Some(base)
+        }
+        let tail = norm[2..norm.len()].clone()
+        let expanded = path_join_child_on(base, tail, win)
+        if include_folder_is_blocked_root(expanded, win, sys_drive) { return .None }
+        return .Some(expanded)
+    }
+    if include_folder_is_blocked_root(norm, win, sys_drive) { return .None }
+    if win && home.len() > 0 {
+        return .Some(win_format_home_child(home, norm))
+    }
+    .Some(norm)
+}
+
+/// Format a Windows path strictly inside `home` as `<trimmed home>/<rel with '/'>` so the initial
+/// walk and `watch_win.c` (`ww_format_profile_child_u8`) share one exact spelling (#1865).
+/// Paths equal to or outside `home` are returned unchanged.
+priv fn win_format_home_child(home: str, path: str) -> str {
+    let start = include_rel_start(home, path, Platform.Windows) ?? return path.clone()
+    let base = home[0..path_trimmed_len_on(home, true)]
+    let end = path_trimmed_len_on(path, true)
+    if start >= end { return path.clone() }
+    let rel = path[start..end].clone()
+    let rel_slash = if rel.contains("\\") { rel.replace("\\", "/") } else { rel }
+    path_join_child_on(base, rel_slash, true)
+}
+
+priv fn expand_include_folder_on(raw: str, home: str, platform: Platform) -> Option<str> {
+    expand_include_folder_with_sys(raw, home, platform, 0)
+}
+
+/// Byte offset inside `child` right after the `parent` prefix and separating slash(es) when
+/// `child` is a strict descendant of `parent` under `platform`'s case and separator rules.
+@budget(max_heap_allocs: 0)
+priv fn include_rel_start(parent: str, child: str, platform: Platform) -> Option<u64> {
+    if parent.len() == 0 || child.len() == 0 { return .None }
+    let ci = file_ignore_ci(platform)
+    let win = platform.is_windows()
+    let pl = path_trimmed_len_on(parent, win)
+    let cl = path_trimmed_len_on(child, win)
+    let p_lead = file_leading_seps(parent, pl, win)
+    let c_lead = file_leading_seps(child, cl, win)
+    if p_lead != c_lead { return .None }
+    let pi = p_lead
+    let ci_pos = c_lead
+    while pi < pl {
+        if ci_pos >= cl { return .None }
+        let pb = parent.byte(pi)
+        let cb = child.byte(ci_pos)
+        if is_path_sep_on(pb, win) && is_path_sep_on(cb, win) {
+            while pi < pl && is_path_sep_on(parent.byte(pi), win) { pi = pi + 1 }
+            while ci_pos < cl && is_path_sep_on(child.byte(ci_pos), win) { ci_pos = ci_pos + 1 }
+        } else {
+            let (plen, clen) = file_char_match(parent, pi, pl, child, ci_pos, cl, ci)
+            if plen == 0 { return .None }
+            pi = pi + plen
+            ci_pos = ci_pos + clen
+        }
+    }
+    if ci_pos >= cl { return .None }
+    if !is_path_sep_on(parent.byte(pl - 1), win) && !is_path_sep_on(child.byte(ci_pos), win) {
+        return .None
+    }
+    while ci_pos < cl && is_path_sep_on(child.byte(ci_pos), win) { ci_pos = ci_pos + 1 }
+    if ci_pos >= cl { return .None }
+    .Some(ci_pos)
+}
+
+/// Case-insensitive companion to `is_excluded_dir` for macOS and Windows, where a user-typed
+/// segment such as `pictures` refers to the skipped `Pictures` folder on disk.
+priv fn include_seg_excluded_ci(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if is_excluded_dir(low) { return true }
+    low == "pods" || low == "music" || low == "caches" || low == "movies"
+        || low == "library" || low == "pictures" || low == "gpucache"
+        || low == "carthage" || low == "code cache" || low == "deriveddata"
+        || low == "applications"
+}
+
+/// True when walking `parent` already reaches `child` within `INDEX_MAX_DEPTH` without crossing a
+/// hidden, package, or hardcoded-excluded directory (such as `Pictures`, `.config`, or `AppData`).
+/// When `parent_is_home` is true on Windows, `scoop` at depth 1 is also treated as skipped.
+priv fn include_root_covers(parent: str, child: str, platform: Platform, parent_is_home: bool) -> bool {
+    let win = platform.is_windows()
+    let cl = path_trimmed_len_on(child, win)
+    let start = include_rel_start(parent, child, platform) ?? return false
+    let comps: Vec<str> = []
+    let i = start
+    while i < cl {
+        while i < cl && is_path_sep_on(child.byte(i), win) { i = i + 1 }
+        if i >= cl { break () }
+        let seg_start = i
+        while i < cl && !is_path_sep_on(child.byte(i), win) { i = i + 1 }
+        comps.push(child[seg_start..i].clone())
+    }
+    if comps.len() == 0 { return false }
+    if win {
+        if parent_is_home && std.text.eq_ignore_ascii_case(comps[0], "scoop") { return false }
+        let pl = path_trimmed_len_on(parent, true)
+        if is_win_drive_root(parent[0..pl]) && is_excluded_drive_root_dir_win(comps[0]) { return false }
+        for c in comps {
+            if is_excluded_dir_win(c) { return false }
+        }
+    }
+    if file_ignore_ci(platform) {
+        for c in comps {
+            if include_seg_excluded_ci(c) { return false }
+        }
+    }
+    let depth = comps.len().to_u32()
+    let leaf = comps[comps.len() - 1]
+    depth < INDEX_MAX_DEPTH && !idx_is_bundle(idx_lower(leaf)) && idx_path_allowed(comps, true, depth, INDEX_MAX_DEPTH)
+}
+
+/// Expand, validate, and deduplicate configured included folders for indexing alongside `home`.
+/// Drops entries equal to `home`, blocked system drive roots, and exact duplicates. Distinct nested
+/// included folders are kept so each is walked and watched to full `INDEX_MAX_DEPTH` from itself.
+priv fn resolve_include_folders_with_sys(raw_folders: Vec<str>, home: str, platform: Platform, sys_drive: u8) -> Vec<str> {
+    if raw_folders.len() == 0 { return [] }
+    let kept: Vec<str> = []
+    for raw in raw_folders {
+        let exp = expand_include_folder_with_sys(raw, home, platform, sys_drive) ?? continue
+        if home.len() > 0 && include_folders_equal(exp, home, platform) { continue }
+        let seen = for cur in kept { if include_folders_equal(cur, exp, platform) { break true } } else { false }
+        if !seen { kept.push(exp) }
+    }
+    kept
+}
+
+priv fn resolve_include_folders(raw_folders: Vec<str>, home: str, platform: Platform) -> Vec<str> {
+    resolve_include_folders_with_sys(raw_folders, home, platform, 0)
+}
+
+/// Roots passed to the native multi-root filesystem watcher and live delta router.
+/// CLI `--root` (`custom_roots`) wins unchanged. Keeps every resolved included folder (including
+/// ones under `home`) so watchers and `idx_match_root` measure depth from the included folder and
+/// follow symlinked ancestors. Returns `[]` when no extra folders remain so the watcher
+/// uses its default single-`home` path.
+priv fn effective_watch_roots_with_sys(home: str, custom_roots: Vec<str>, include_folders: Vec<str>, platform: Platform, sys_drive: u8) -> Vec<str> {
+    if custom_roots.len() > 0 { return custom_roots.clone() }
+    if include_folders.len() == 0 { return [] }
+    let win = platform.is_windows()
+    let base_home = if home.len() == 0 { "" } else { home[0..path_trimmed_len_on(home, win)].clone() }
+    let extras = resolve_include_folders_with_sys(include_folders, base_home, platform, sys_drive)
+    if extras.len() == 0 { return [] }
+    let out: Vec<str> = []
+    if base_home.len() > 0 { out.push(base_home) }
+    for ex in extras { out.push(ex.clone()) }
+    out
+}
+
+priv fn effective_watch_roots(home: str, custom_roots: Vec<str>, include_folders: Vec<str>, platform: Platform) -> Vec<str> {
+    effective_watch_roots_with_sys(home, custom_roots, include_folders, platform, 0)
+}
+
+/// Append any already-resolved `extra_dirs` not covered by `base_home` or `roots`, seeding
+/// `base_home` first when `roots` was empty so live delta routing keeps indexing `home` too.
+priv fn merge_uncovered_delta_roots(base_home: str, roots: Vec<str>, extra_dirs: Vec<str>, platform: Platform) -> Vec<str> {
+    if extra_dirs.len() == 0 { return roots.clone() }
+    let win = platform.is_windows()
+    let out = roots.clone()
+    for dir in extra_dirs {
+        let trimmed = dir[0..path_trimmed_len_on(dir, win)].clone()
+        if trimmed.len() == 0 { continue }
+        if include_folders_equal(trimmed, base_home, platform) || include_root_covers(base_home, trimmed, platform, true) { continue }
+        let seen = for cur in out {
+            if include_folders_equal(cur, trimmed, platform) || include_root_covers(cur, trimmed, platform, false) { break true }
+        } else { false }
+        if !seen {
+            if out.len() == 0 { out.push(base_home.clone()) }
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Roots used by the live watcher delta router (`app_apply_file_changes`).
+/// Extends `effective_watch_roots` with resolved Windows Known Folders (`Desktop`, `Downloads`,
+/// `Documents`) outside `home` so live upserts match `index_files_soa_configured`.
+priv fn effective_delta_roots(home: str, custom_roots: Vec<str>, include_folders: Vec<str>, platform: Platform, win_env: WinEnv, filter: FileIgnoreFilter) -> Vec<str> needs { std.sys.Fs } {
+    let sys_drive = if platform.is_windows() { win_system_drive_letter(win_env) } else { 0 }
+    let roots = effective_watch_roots_with_sys(home, custom_roots, include_folders, platform, sys_drive)
+    if !platform.is_windows() || custom_roots.len() > 0 || home.len() == 0 { return roots }
+    let base_home = home[0..path_trimmed_len_on(home, true)].clone()
+    if base_home.len() == 0 || (!filter.is_empty() && filter.excludes_dir_subtree(base_home)) { return roots }
+    merge_uncovered_delta_roots(base_home, roots, win_known_priority_dirs(base_home, win_env), platform)
+}
+
+/// Parent directory of a normalized folder path, or `.None` for a filesystem root (`/` or `D:\`)
+/// or a UNC share root (`\\server\share`) whose parent is only a server name.
+priv fn include_folder_parent(dir: str, win: bool) -> Option<str> {
+    let end = path_trimmed_len_on(dir, win)
+    if end == 0 { return .None }
+    if end == 1 && is_path_sep_on(dir.byte(0), win) { return .None }
+    if win && is_win_drive_root(dir[0..end]) { return .None }
+    let i = end
+    while i > 0 && !is_path_sep_on(dir.byte(i - 1), win) { i = i - 1 }
+    if i == 0 { return .None }
+    let sep_ix = i - 1
+    if sep_ix == 0 { return .Some("/") }
+    if win && sep_ix == 2 && is_win_drive_prefix(dir) { return .Some(dir[0..3].clone()) }
+    if win && is_win_unc_path(dir) {
+        let has_share_sep = for k: u64 in 2..sep_ix { if is_path_sep(dir.byte(k)) { break true } } else { false }
+        if !has_share_sep { return .None }
+    }
+    .Some(dir[0..sep_ix].clone())
+}
+
+/// Verify an explicitly included folder is a real, non-symlink, non-package, non-excluded directory
+/// and index the folder itself at depth 0 when not already present. Returns true when its children
+/// should be queued for walking.
+priv fn idx_prepare_include_root(mut idx: SearchIndex, dir: str, home: str, max_entries: u64, filter: FileIgnoreFilter, platform: Platform) -> bool needs { std.sys.Fs } {
+    if !filter.is_empty() && filter.excludes_dir_subtree(dir) { return false }
+    let meta = std.sys.Fs.stat(dir) ?? return false
+    if !(meta.kind is std.sys.FileKind.Dir) { return false }
+    let name = path_basename(dir, platform)
+    if name.len() == 0 { return false }
+    let lower = idx_lower(name)
+    if lower.ends_with(".app") || idx_is_bundle(lower) { return false }
+    if idx.entries.len() < max_entries && (idx_lookup(idx, dir) is .None) && (filter.is_empty() || !filter.excludes(dir, true)) {
+        if include_folder_parent(dir, platform.is_windows()) is .Some(parent) {
+            // On Windows, `dir` is `\`-normalized while `new_entry_prelowered` joins with `/`;
+            // check the joined key too so an already-indexed folder keeps its original depth.
+            let joined = path_join_child(parent, name)
+            if idx_lookup(idx, joined) is .None {
+                let disp = format_dir_display(parent, home)
+                let dir_lower = idx_dir_lower(parent, disp)
+                let (dm, dbi) = ascii_masks(dir_lower)
+                let last_b: u8 = if dir_lower.len() > 0 { dir_lower.byte(dir_lower.len() - 1) } else { 0 }
+                let info = IndexDir { path: parent, lower: dir_lower, disp }
+                let scan_cap = std.num.min(max_entries, INDEX_LIVE_CAP)
+                idx_push(mut idx, name, lower, info, dm, dbi, last_b, true, 0, scan_cap)
+            }
+        }
+    }
+    true
+}
+
+/// True when `raw` (after normalization) is already in `o.file_include_folders` on `platform`.
+pub fn OverrideStore.has_include_folder_on(o: OverrideStore, raw: str, platform: Platform) -> bool {
+    let target = normalize_include_folder_on(raw, platform) ?? return false
+    for existing in o.file_include_folders {
+        if include_folders_equal(existing, target, platform) { return true }
+    }
+    false
+}
+
+/// Add an extra folder to index alongside home, also blocking `sys_drive` (e.g. `'e'`) as a
+/// Windows drive root when non-zero: validated, normalized, deduplicated, max 64.
+pub fn OverrideStore.add_include_folder_with_sys(mut o: OverrideStore, raw: str, platform: Platform, sys_drive: u8) -> bool {
+    if o.file_include_folders.len() >= FILE_INCLUDE_FOLDERS_MAX { return false }
+    let s = normalize_include_folder_with_sys(raw, platform, sys_drive) ?? return false
+    for existing in o.file_include_folders {
+        if include_folders_equal(existing, s, platform) { return false }
+    }
+    o.file_include_folders.push(s)
+    true
+}
+
+
+/// Remove one configured included folder; false when it was not listed.
+pub fn OverrideStore.remove_include_folder_on(mut o: OverrideStore, raw: str, platform: Platform) -> bool {
+    let target = normalize_include_folder_on(raw, platform) ?? raw.clone()
+    let before = o.file_include_folders.len()
+    o.file_include_folders.retain(|s: str| -> bool { !include_folders_equal(s, target, platform) })
+    o.file_include_folders.len() < before
+}
+
+/// User-facing reason `add_include_folder_with_sys` refused `raw` in the Settings editor.
+priv fn include_folder_refusal_note_with_sys(o: OverrideStore, raw: str, platform: Platform, sys_drive: u8) -> str {
+    if o.file_include_folders.len() >= FILE_INCLUDE_FOLDERS_MAX {
+        "Folder list is full (64 max)"
+    } else if normalize_include_folder_with_sys(raw, platform, sys_drive) is .None {
+        "Use a ~/ or absolute folder path, not / or the system drive root like C:\\"
+    } else {
+        "Already included"
+    }
+}
+
+priv fn include_folder_refusal_note(o: OverrideStore, raw: str, platform: Platform) -> str {
+    include_folder_refusal_note_with_sys(o, raw, platform, 0)
+}

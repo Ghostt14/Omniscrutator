@@ -1,0 +1,217 @@
+/// Resident native host. A reload is processed only after tick returns its state
+/// box, so control requests never re-enter an image with borrowed state.
+namespace switchblade_hot
+
+/// Decode a bounded NUL-terminated native buffer; never treat padding as a path.
+fn hot_cstr(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len && buf[n] != 0 { n = n + 1 }
+    switchblade.host_bytes_to_str(buf, n, false)
+}
+
+fn hot_option(args: Vec<str>, name: str) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name { return args[i + 1].clone() }
+        i = i + 1
+    }
+    ""
+}
+
+struct PendingReload {
+    busy: bool = false
+    path: str = ""
+    build_ms: u64 = 0
+    request_id: u64 = 0
+    ticks: u64 = 0
+}
+
+priv enum HotBufOp {
+    Load { path: str, abi: str }
+    Prepare { path: str, abi: str }
+    Finish
+    TakeRequest
+}
+
+priv fn hot_buf_call(op: HotBufOp) -> (i64, str) needs { Loader } {
+    provide { Arena } {
+        let buf: [u8] = std.slice.new<u8>(HOT_BUF_CAP, 0)
+        let code: i64 = match op {
+            HotBufOp.Load { path, abi } => {
+                let pb = std.bytes.of_str(path)
+                let ab = std.bytes.of_str(abi)
+                Loader.load(pb.view_of(), ab.view_of(), mut buf).to_i64()
+            }
+            HotBufOp.Prepare { path, abi } => {
+                let pb = std.bytes.of_str(path)
+                let ab = std.bytes.of_str(abi)
+                Loader.prepare(pb.view_of(), ab.view_of(), mut buf).to_i64()
+            }
+            HotBufOp.Finish => Loader.finish(mut buf).to_i64(),
+            HotBufOp.TakeRequest => Loader.take_request(mut buf).to_i64(),
+        }
+        (code, hot_cstr(buf))
+    }
+}
+
+priv fn hot_message(text: str) needs { Loader } {
+    let bytes = std.bytes.of_str(text)
+    Loader.set_message(bytes.view_of())
+}
+
+priv fn hot_report_error(raw: u64, host: switchblade.HostHandle, text: str) needs { Loader } {
+    hot_message(text)
+    let _ = Loader.tick(raw, host.raw, HOT_TICK_ERROR, HOT_IMAGE_ACTIVE)
+}
+
+/// A publication is keyed by its unique path, not the watcher's restartable gen.
+fn hot_reload(mut raw: u64, host: switchblade.HostHandle, publication: str, explicit: str, mut loaded: str, mut pending: PendingReload, prepare_only: bool) -> str needs { Loader, std.sys.Fs, std.os.Libc } {
+    let text = std.sys.Fs.read_text(publication) ?? ""
+    let doc = switchblade.json_parse(text) ?? return switchblade.ctl_err_json("missing or invalid hot publication")
+    if explicit.len == 0 && !switchblade.json_bool(doc, "ok", false) {
+        return switchblade.ctl_err_json("hot compilation failed")
+    }
+    let path = if explicit.len > 0 { explicit.clone() } else { switchblade.json_str(doc, "dylib") }
+    if path == loaded { return switchblade.ctl_ok_json("{\"unchanged\":true}") }
+    let abi = switchblade.json_str(doc, if explicit.len > 0 { "hash" } else { "state_abi" })
+    let build_ms = switchblade.json_u64(doc, "total_ms", 0)
+    let t0 = std.perf.now_ns()
+    let op = if prepare_only { HotBufOp.Prepare { path: path.clone(), abi } } else { HotBufOp.Load { path: path.clone(), abi } }
+    let (result, error) = hot_buf_call(op)
+    let swap_us = (std.perf.now_ns() - t0) / 1000
+    if result == 0 { return switchblade.ctl_err_json(error) }
+    pending.path = path.clone()
+    pending.build_ms = build_ms
+    if prepare_only {
+        pending.busy = true
+        pending.ticks = 0
+        return switchblade.ctl_ok_json("{\"pending\":true}")
+    }
+    hot_activate(mut raw, host, mut loaded, pending, result.to_i32(), swap_us)
+}
+
+/// State ownership and rendering never leave the main frame thread.
+fn hot_activate(mut raw: u64, host: switchblade.HostHandle, mut loaded: str, pending: PendingReload, result: i32, swap_us: u64) -> str needs { Loader, std.os.Libc } {
+    let frame_start = std.perf.now_ns()
+    let build_ms = pending.build_ms
+    let schema_reset = result == HOT_LOAD_SCHEMA_RESET
+    if raw == 0 {
+        raw = Loader.init(host.raw, 0)
+    } else if schema_reset {
+        Loader.export_session(raw, host.raw, HOT_IMAGE_PREVIOUS)
+        Loader.shutdown(raw, host.raw, 0, HOT_IMAGE_PREVIOUS)
+        raw = Loader.init(host.raw, 1)
+    } else {
+        let _ = Loader.tick(raw, host.raw, HOT_TICK_RELEASE_SCRATCH, HOT_IMAGE_PREVIOUS)
+    }
+    loaded = pending.path.clone()
+    hot_message(if schema_reset { "↻ State reset (schema changed)" } else { "↻ Hot reloaded ($build_ms ms)" })
+    let _ = Loader.tick(raw, host.raw, if schema_reset { HOT_TICK_SCHEMA_RESET } else { HOT_TICK_RELOADED }, HOT_IMAGE_ACTIVE)
+    let frame_us = swap_us + (std.perf.now_ns() - frame_start) / 1000
+    let load_us = Loader.load_us()
+    let gen = Loader.generation()
+    let report = "{\"gen\":$gen,\"state_handle\":$raw,\"build_ms\":$build_ms,\"swap_us\":$swap_us,\"load_us\":$load_us,\"preparation_ticks\":${pending.ticks},\"reload_frame_us\":$frame_us,\"schema_reset\":${switchblade.jbool(schema_reset)}}"
+    let _ = std.os.print("$report\n") ?? ()
+    switchblade.ctl_ok_json(report)
+}
+
+fn hot_run(args: Vec<str>) -> u8 needs { switchblade.AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, ui.WindowHost, switchblade_host.DesktopHost, Loader, std.sys.Env, std.sys.Stdio } {
+    let clean = hot_args(args)
+    if switchblade.cli_try_run_subcommand(clean, switchblade.get_store_home_dir()) is Option.Some { value: code } { return code }
+    let opts = switchblade.parse_cli(clean)
+    if opts.show_version {
+        let _ = std.os.print("switchblade ${switchblade.SWITCHBLADE_VERSION} (${switchblade.SWITCHBLADE_BUILD_CHANNEL})\n") ?? ()
+        return 0
+    }
+    if opts.show_help {
+        let _ = std.os.print("${switchblade.CLI_USAGE}\n  --hot-current PATH   resident watcher publication\n  --hot-dylib PATH     initial library with .state-abi.json sidecar\n") ?? ()
+        return 0
+    }
+    if opts.problem is Option.Some { value: p } {
+        let _ = std.os.eprint("${switchblade.cli_problem_text(p)}\n") ?? ()
+        return 2
+    }
+    let initial = hot_option(args, "--hot-dylib")
+    let pointer = hot_option(args, "--hot-current")
+    let current = if pointer.len > 0 { pointer } else if initial.len > 0 { "$initial.state-abi.json" } else { "" }
+    if current.len == 0 {
+        let _ = std.os.eprint("resident host requires --hot-current\n") ?? ()
+        return 2
+    }
+    let host = switchblade.host_open_panel(switchblade.PANEL_W.to_u64(), switchblade.PANEL_H.to_u64(), (switchblade.PANEL_RADIUS * 16.0).to_u64(), switchblade.panel_launch(opts, switchblade.Platform.detect())) ?? return 1
+    let raw: u64 = 0
+    let loaded = ""
+    let pending = PendingReload {}
+    let response = hot_reload(mut raw, host, current, initial, mut loaded, mut pending, false)
+    if raw == 0 {
+        let _ = std.os.eprint("$response\n") ?? ()
+        switchblade.host_close(host)
+        return 1
+    }
+    if opts.headless_daemon {
+        let pid = std.sys.Process.pid()
+        let sflags = switchblade.SessionFlags { demo: opts.demo, headless: true }
+        let sock = switchblade.ctl_resolve_daemon_socket(switchblade.get_store_home_dir(), opts.socket_path, sflags, pid)
+        let _ = std.os.print("${switchblade.ctl_readiness_json(sock, pid, opts.initial_mode, sflags)}\n") ?? ()
+    }
+    let last_current = std.sys.Fs.read_text(current) ?? ""
+    let last_status = ""
+    while Loader.tick(raw, host.raw, HOT_TICK_NORMAL, HOT_IMAGE_ACTIVE) != 0 {
+        if pending.busy {
+            pending.ticks = pending.ticks + 1
+            let t0 = std.perf.now_ns()
+            let (result, error) = hot_buf_call(HotBufOp.Finish)
+            let swap_us = (std.perf.now_ns() - t0) / 1000
+            if result >= 0 {
+                let reply = if result == 0 {
+                    hot_report_error(raw, host, error)
+                    switchblade.ctl_err_json(error)
+                } else {
+                    hot_activate(mut raw, host, mut loaded, pending, result.to_i32(), swap_us)
+                }
+                if pending.request_id != 0 { switchblade.host_ctl_reply(host, pending.request_id, reply) }
+                pending.busy = false
+            }
+        }
+        if !pending.busy {
+            let (id_raw, requested) = hot_buf_call(HotBufOp.TakeRequest)
+            let id = id_raw.to_u64()
+            let next = std.sys.Fs.read_text(current) ?? ""
+            if id != 0 || next != last_current {
+                last_current = next
+                pending.request_id = id
+                let reply = if requested.len > 0 {
+                    hot_reload(mut raw, host, "$requested.state-abi.json", requested, mut loaded, mut pending, true)
+                } else {
+                    hot_reload(mut raw, host, current, requested, mut loaded, mut pending, true)
+                }
+                if std.text.contains(reply, "\"ok\":false") { hot_report_error(raw, host, reply) }
+                if id != 0 && !pending.busy { switchblade.host_ctl_reply(host, id, reply) }
+            }
+        }
+        let status = std.sys.Fs.read_text("$current.status") ?? ""
+        if status.len > 0 && status != last_status {
+            last_status = status.clone()
+            if switchblade.json_parse(status) is Option.Some { value: doc } {
+                if !switchblade.json_bool(doc, "ok", true) {
+                    hot_report_error(raw, host, "Hot reload failed: $status")
+                }
+            }
+        }
+    }
+    Loader.shutdown(raw, host.raw, 1, HOT_IMAGE_ACTIVE)
+    0
+}
+
+/// The hot host's entry. Blood lets only a package's `main` wire the extern services it links.
+fn main() -> u8 {
+    provide { std.os.Libc } {
+        provide { std.sys.Host } {
+            // `std.os.args` reads `std.sys.Env.arg`, so the argument table opens inside the host layer.
+            provide { std.os.Argv } {
+                let args = std.os.args()
+                provide { ui.WindowHost, switchblade_host.DesktopHost, switchblade.AppLive, Loader } { hot_run(args) }
+            }
+        }
+    }
+}

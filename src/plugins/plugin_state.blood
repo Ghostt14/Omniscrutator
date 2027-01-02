@@ -1,0 +1,744 @@
+/// Pure state and helpers for the active sandboxed WebAssembly plugin (`ViewMode.Plugin`).
+namespace switchblade
+
+/// Pending inline confirmation for a plugin action with `confirm` text or `destructive = true`.
+@derive(Eq)
+pub struct PendingPluginConfirm {
+    pub action_id: str
+    pub item_id: str
+    pub title: str
+    pub prompt: str
+}
+
+/// Deferred WASM plugin hotkey launch awaiting a pre-show frontmost selection capture.
+@derive(Eq)
+pub struct PendingPluginLaunch {
+    /// Expected `ContextAttachment.capture_seq` (0 on Windows, whose wire payload omits the seq column).
+    pub capture_seq: u64
+    pub uri: str
+    pub direct: bool
+}
+
+/// Runtime state for the currently loaded WASM plugin instance and its rendered view.
+pub struct PluginState {
+    pub inst: Option<plugin.host.PluginInstance> = .None
+    pub instance_id: u64 = 0
+    pub slug: str = ""
+    pub title: str = ""
+    pub version: str = ""
+    pub command: str = ""
+    pub wasm_path: str = ""
+    pub grants: plugin.Grants = plugin.Grants {}
+    pub symbol: str = EXT_DEFAULT_SYMBOL
+    pub tint: ExtTint = ExtTint.Accent
+    pub view: plugin.View = .None
+    pub flat_items: Vec<plugin.ListItem> = []
+    pub flat_sections: Vec<ListSection> = []
+    pub flat_grid: Vec<plugin.GridItem> = []
+    pub form_focus: u64 = 0
+    pub form_first: u64 = 0
+    pub form_active: bool = false
+    pub form_title: str = ""
+    /// `(id, label, seed)` last supplied by the plugin for each non-secret form field.
+    pub form_seeds: Vec<(str, str, plugin.FieldValue)> = []
+    /// Detail pane scroll offset in points, and the list item it belongs to (`view_plugin_detail.blood`).
+    pub detail_y: f32 = 0.0
+    pub detail_item: str = ""
+    pub pending_confirm: Option<PendingPluginConfirm> = .None
+    /// Masked `Secret` field buffers held ONLY in the host; never echoed in `view` or `FieldChange`,
+    /// and cleared on submit, suspend, view exit, or close.
+    pub form_secrets: Vec<(str, str)> = []
+    pub form_values: Vec<(str, plugin.FieldValue)> = []
+    /// `(router_req_id, plugin_req_id)` for in-flight HTTP requests owned by this instance.
+    pub req_map: Vec<(u64, u64)> = []
+    pub last_trap: Option<plugin.TrapInfo> = .None
+    pub error_msg: str = ""
+    pub yield_pending: bool = false
+    /// Cached earliest monotonic timer deadline (ms) for zero-alloc `app_wait_ms_for`.
+    pub next_timer_ms: Option<u64> = .None
+    pub no_view: bool = false
+    pub suspended: bool = false
+    /// Monotonic log sequence already flushed to disk for the active instance.
+    pub logs_flushed: u64 = 0
+    /// `(action_id, item_id)` entries indexed by `RowActionKind.PluginAction { index }`.
+    pub menu_actions: Vec<(str, str)> = []
+    pub last_arg: str = ""
+    pub last_query: str = ""
+    pub images: PluginImageState = PluginImageState {}
+    /// In-flight hidden-hotkey launch waiting for `host_ai_capture_selection` to settle.
+    pub pending_launch: Option<PendingPluginLaunch> = .None
+}
+
+/// Metadata supplied when launching or spawning a WASM plugin.
+pub struct PluginLaunchMeta {
+    pub slug: str
+    pub title: str
+    pub version: str = ""
+    pub command: str = ""
+    pub wasm_path: str = ""
+    pub grants: plugin.Grants = plugin.Grants {}
+    pub symbol: str = EXT_DEFAULT_SYMBOL
+    pub tint: ExtTint = ExtTint.Accent
+    pub no_view: bool = false
+    pub arg: str = ""
+    /// Explicit selection snapshot from a pre-launch capture; `.Some("")` forces `InitContext.selection = .None`.
+    pub selection_override: Option<str> = .None
+}
+
+/// Private key-value store file path inside `host_data_dir(home)` (flat, no extra mkdir needed).
+priv fn plugin_kv_path(home: str, slug: str) -> str {
+    if home.len() == 0 || !ext_slug_valid(slug) { "" } else { host_data_path(home, "plugin-$slug.kv") }
+}
+
+/// Private secrets store file path inside `host_data_dir(home)`.
+priv fn plugin_secrets_path(home: str, slug: str) -> str {
+    if home.len() == 0 || !ext_slug_valid(slug) { "" } else { host_data_path(home, "plugin-$slug.secrets") }
+}
+
+/// Private diagnostic log file path inside `host_data_dir(home)`.
+priv fn plugin_log_path(home: str, slug: str) -> str {
+    if home.len() == 0 || !ext_slug_valid(slug) { "" } else { host_data_path(home, "plugin-$slug.log") }
+}
+
+priv fn plugin_matches_query(title: str, subtitle: str, keywords: Vec<str>, q_low: str) -> bool {
+    if q_low.len() == 0 { return true }
+    if std.text.lower(title).contains(q_low) { return true }
+    if subtitle.len() > 0 && std.text.lower(subtitle).contains(q_low) { return true }
+    for kw in keywords {
+        if kw.len() > 0 && std.text.lower(kw).contains(q_low) { return true }
+    }
+    false
+}
+
+/// Flatten `ListView.sections` or `GridView.items` into `flat_items` / `flat_grid`, applying
+/// case-insensitive substring filtering when `filter is .Host`.
+priv fn plugin_rebuild_flat(mut ps: PluginState, query: str) {
+    ps.flat_items.clear()
+    ps.flat_sections.clear()
+    ps.flat_grid.clear()
+    let q_low = std.text.lower(std.text.trim(query))
+    match ps.view {
+        .List(lv) => {
+            let host_filter = lv.filter is .Host && q_low.len() > 0
+            for sec in lv.sections {
+                let start_row = ps.flat_items.len()
+                for item in sec.items {
+                    if !host_filter || plugin_matches_query(item.title, item.subtitle, item.keywords, q_low) {
+                        ps.flat_items.push(item.clone())
+                    }
+                }
+                let title = std.text.trim(sec.title)
+                if title.len() > 0 && ps.flat_items.len() > start_row {
+                    ps.flat_sections.push(ListSection { start_row, title: doc_label(title) })
+                }
+            }
+        }
+        .Grid(gv) => {
+            let host_filter = gv.filter is .Host && q_low.len() > 0
+            for item in gv.items {
+                if !host_filter || plugin_matches_query(item.title, item.subtitle, item.keywords, q_low) {
+                    ps.flat_grid.push(item.clone())
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// True when the active plugin view uses host-side filtering.
+priv fn plugin_uses_host_filter(ps: PluginState) -> bool {
+    match ps.view {
+        .List(lv) => lv.filter is .Host
+        .Grid(gv) => gv.filter is .Host
+        _ => false
+    }
+}
+
+/// True when the active plugin view advertises an internal Back step.
+priv fn plugin_can_go_back(ps: PluginState) -> bool {
+    if ps.last_trap is .Some || ps.error_msg.len() > 0 { return false }
+    match ps.view {
+        .List(lv) => lv.can_go_back
+        .Grid(gv) => gv.can_go_back
+        .Detail(dv) => dv.can_go_back
+        .Form(fv) => fv.can_go_back
+        _ => false
+    }
+}
+
+/// True when the active plugin view is an interactive `FormView` (and not showing a trap/error).
+priv fn plugin_is_form(ps: PluginState) -> bool {
+    ps.last_trap is .None && ps.error_msg.len() == 0 && ps.view is .Form(_)
+}
+
+/// True when the active plugin view is a `FormView` whose focused field is a multi-line `TextArea`.
+priv fn plugin_form_focused_is_textarea(ps: PluginState) -> bool {
+    if ps.last_trap is .Some || ps.error_msg.len() > 0 { return false }
+    match ps.view {
+        .Form(fv) => ps.form_focus < fv.fields.len() && fv.fields[ps.form_focus] is .TextArea { .. }
+        _ => false
+    }
+}
+
+/// True when the active plugin view is a `GridView` (and not showing a trap/error).
+priv fn plugin_is_grid(ps: PluginState) -> bool {
+    ps.last_trap is .None && ps.error_msg.len() == 0 && ps.view is .Grid(_)
+}
+
+/// True when the active plugin view exposes a top search input.
+priv fn plugin_has_search(ps: PluginState) -> bool {
+    if ps.last_trap is .Some || ps.error_msg.len() > 0 { return false }
+    ps.view is .List(_) || ps.view is .Grid(_)
+}
+
+/// Clamped column count (`2..=8`) for the active `GridView`.
+@budget(max_heap_allocs: 0)
+priv fn plugin_grid_cols(columns: u8) -> u64 {
+    std.num.clamp(columns.to_u64(), 2, 8)
+}
+
+/// Selectable item count for the active plugin view.
+priv fn plugin_row_count(ps: PluginState) -> u64 {
+    if ps.last_trap is .Some || ps.error_msg.len() > 0 { return 0 }
+    match ps.view {
+        .List(_) => ps.flat_items.len()
+        .Grid(_) => ps.flat_grid.len()
+        _ => 0
+    }
+}
+
+/// Item ID explicitly requested by the active list or grid view, or `""` when unset.
+priv fn plugin_explicit_selected(ps: PluginState) -> str {
+    match ps.view {
+        .List(lv) => lv.selected.clone() ?? ""
+        .Grid(gv) => gv.selected.clone() ?? ""
+        _ => ""
+    }
+}
+
+/// True when a plugin-filtered list or grid explicitly requested the currently selected row.
+priv fn plugin_keeps_query_selection(ps: PluginState, selected: u64) -> bool {
+    !plugin_uses_host_filter(ps) && plugin_find_item_index(ps, plugin_explicit_selected(ps)) == .Some(selected)
+}
+
+/// ID of the currently selected list or grid item, or `""` when none.
+priv fn plugin_selected_id(ps: PluginState, selected: u64) -> str {
+    match ps.view {
+        .List(_) => if selected < ps.flat_items.len() { ps.flat_items[selected].id.clone() } else { "" }
+        .Grid(_) => if selected < ps.flat_grid.len() { ps.flat_grid[selected].id.clone() } else { "" }
+        _ => ""
+    }
+}
+
+/// Index of `want_id` in `flat_items` or `flat_grid`, if present.
+priv fn plugin_find_item_index(ps: PluginState, want_id: str) -> Option<u64> {
+    if want_id.len() == 0 { return .None }
+    match ps.view {
+        .List(_) => {
+            for i: u64 in 0..ps.flat_items.len() {
+                if ps.flat_items[i].id == want_id { return .Some(i) }
+            }
+            .None
+        }
+        .Grid(_) => {
+            for i: u64 in 0..ps.flat_grid.len() {
+                if ps.flat_grid[i].id == want_id { return .Some(i) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn plugin_first_safe_action(actions: Vec<plugin.Action>, item_id: str) -> Option<(str, str, str)> {
+    for a in actions {
+        if !a.destructive && a.id.len() > 0 {
+            let title = if a.title.len() > 0 { a.title.clone() } else { "Run" }
+            return .Some((a.id.clone(), item_id.clone(), title))
+        }
+    }
+    .None
+}
+
+/// Return `(action_id, item_id, title)` for the first non-destructive action on the selected item
+/// (or on the view itself when the item has none).
+priv fn plugin_primary_action(ps: PluginState, selected: u64) -> Option<(str, str, str)> {
+    if ps.last_trap is .Some || ps.error_msg.len() > 0 { return .None }
+    match ps.view {
+        .List(lv) => {
+            if selected < ps.flat_items.len() {
+                let it = ps.flat_items[selected]
+                if plugin_first_safe_action(it.actions, it.id) is .Some(found) { return .Some(found) }
+            }
+            plugin_first_safe_action(lv.actions, "")
+        }
+        .Grid(gv) => {
+            if selected < ps.flat_grid.len() {
+                let it = ps.flat_grid[selected]
+                if plugin_first_safe_action(it.actions, it.id) is .Some(found) { return .Some(found) }
+            }
+            plugin_first_safe_action(gv.actions, "")
+        }
+        .Detail(dv) => plugin_first_safe_action(dv.actions, "")
+        .Form(fv) => plugin_first_safe_action(fv.actions, "")
+        _ => .None
+    }
+}
+
+priv fn plugin_render_chord(key: u32, mods: KeyMods) -> str {
+    let key_lbl: str = if key >= 'a' && key <= 'z' {
+        std.text.from_scalar(key - ('a' - 'A'))
+    } else if (key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') {
+        std.text.from_scalar(key)
+    } else if key == KEY_RETURN {
+        "↵"
+    } else if key == KEY_BACKSPACE {
+        "⌫"
+    } else if key == KEY_DELETE {
+        "⌦"
+    } else if key == KEY_TAB {
+        "⇥"
+    } else if key == KEY_ESCAPE {
+        "⎋"
+    } else if key == ' ' {
+        "Space"
+    } else if key == KEY_UP {
+        "↑"
+    } else if key == KEY_DOWN {
+        "↓"
+    } else if key == KEY_LEFT {
+        "←"
+    } else if key == KEY_RIGHT {
+        "→"
+    } else if key > ' ' && key <= '~' {
+        std.text.from_scalar(key)
+    } else {
+        return ""
+    }
+    let out: str = ""
+    if mods.ctrl { out.push("⌃") }
+    if mods.alt { out.push("⌥") }
+    if mods.cmd { out.push("⌘") }
+    if mods.shift { out.push("⇧") }
+    out.push(key_lbl)
+    out
+}
+
+/// Canonical shortcut label for a pressed chord that may trigger a plugin action, or `""` for
+/// unmodified typing/navigation keys.
+priv fn plugin_format_chord(key: u32, mods: KeyMods) -> str {
+    if !(mods.cmd || mods.alt || mods.ctrl || (mods.shift && key == KEY_RETURN)) { return "" }
+    plugin_render_chord(key, mods)
+}
+
+priv fn plugin_parse_shortcut_key(tok: str) -> Option<u32> {
+    if tok.len() == 1 {
+        let b = tok.byte(0)
+        if b > ' ' && b <= '~' { return .Some(b.to_u32()) }
+        return .None
+    }
+    match tok {
+        "enter" | "return" | "↵" => .Some(KEY_RETURN)
+        "backspace" | "⌫" => .Some(KEY_BACKSPACE)
+        "delete" | "del" | "⌦" => .Some(KEY_DELETE)
+        "tab" | "⇥" => .Some(KEY_TAB)
+        "esc" | "escape" | "⎋" => .Some(KEY_ESCAPE)
+        "space" => .Some(' ')
+        "up" | "↑" => .Some(KEY_UP)
+        "down" | "↓" => .Some(KEY_DOWN)
+        "left" | "←" => .Some(KEY_LEFT)
+        "right" | "→" => .Some(KEY_RIGHT)
+        _ => .None
+    }
+}
+
+/// Normalize a plugin `Action.shortcut` (such as `"primary+c"` or `"cmd+backspace"`) into
+/// Switchblade's canonical keycap label (`"⌘C"`, `"⌘⌫"`). Leaves unrecognized strings unchanged.
+priv fn plugin_format_shortcut(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0 { return "" }
+    let mods = KeyMods {}
+    let key_opt: Option<u32> = .None
+    for part in std.text.split(trimmed, "+") {
+        let tok = std.text.ascii_lower_str(std.text.trim(part))
+        if tok.len() == 0 { return raw.clone() }
+        match tok {
+            "primary" | "cmd" | "command" | "meta" | "super" | "⌘" => mods.cmd = true
+            "shift" | "⇧" => mods.shift = true
+            "alt" | "opt" | "option" | "⌥" => mods.alt = true
+            "ctrl" | "control" | "⌃" => mods.ctrl = true
+            _ => {
+                if key_opt is .Some { return raw.clone() }
+                let .Some(k) = plugin_parse_shortcut_key(tok) else { return raw.clone() }
+                key_opt = .Some(k)
+            }
+        }
+    }
+    let .Some(key) = key_opt else { return raw.clone() }
+    let rendered = plugin_render_chord(key, mods)
+    if rendered.len() > 0 { rendered } else { raw.clone() }
+}
+
+priv fn plugin_find_shortcut_in(actions: Vec<plugin.Action>, item_id: str, want: str) -> Option<(str, str, str)> {
+    for a in actions {
+        if a.id.len() == 0 || a.shortcut.len() == 0 { continue }
+        if plugin_format_shortcut(a.shortcut) == want {
+            let title = if a.title.len() > 0 { a.title.clone() } else { a.id.clone() }
+            return .Some((a.id.clone(), item_id.clone(), title))
+        }
+    }
+    .None
+}
+
+/// Find the first plugin action matching `(key, mods)` in the same order as `build_plugin_actions`.
+priv fn plugin_shortcut_action(ps: PluginState, selected: u64, key: u32, mods: KeyMods) -> Option<(str, str, str)> {
+    if ps.last_trap is .Some || ps.error_msg.len() > 0 { return .None }
+    if key == KEY_RETURN && mods.shift && !mods.cmd && !mods.alt && !mods.ctrl && plugin_form_focused_is_textarea(ps) {
+        return .None
+    }
+    let want = plugin_format_chord(key, mods)
+    if want.len() == 0 { return .None }
+    match ps.view {
+        .List(lv) => {
+            if selected < ps.flat_items.len() {
+                let it = ps.flat_items[selected]
+                if plugin_find_shortcut_in(it.actions, it.id, want) is .Some(found) { return .Some(found) }
+            }
+            plugin_find_shortcut_in(lv.actions, "", want)
+        }
+        .Grid(gv) => {
+            if selected < ps.flat_grid.len() {
+                let it = ps.flat_grid[selected]
+                if plugin_find_shortcut_in(it.actions, it.id, want) is .Some(found) { return .Some(found) }
+            }
+            plugin_find_shortcut_in(gv.actions, "", want)
+        }
+        .Detail(dv) => plugin_find_shortcut_in(dv.actions, "", want)
+        .Form(fv) => plugin_find_shortcut_in(fv.actions, "", want)
+        _ => .None
+    }
+}
+
+priv fn plugin_push_menu_actions(
+    mut out: Vec<RowAction>,
+    mut menu: Vec<(str, str)>,
+    actions: Vec<plugin.Action>,
+    item_id: str,
+    divider_first: bool,
+) {
+    let first = true
+    for a in actions {
+        if a.id.len() == 0 { continue }
+        let idx = menu.len().to_u32()
+        menu.push((a.id.clone(), item_id.clone()))
+        let sym = if a.icon.len() > 0 && ext_icon_known(a.icon) {
+            a.icon.clone()
+        } else if a.destructive {
+            "trash"
+        } else {
+            "arrow.right"
+        }
+        let title = if a.title.len() > 0 { a.title.clone() } else { a.id.clone() }
+        let ra = act_make(RowActionKind.PluginAction { index: idx }, title, sym, plugin_format_shortcut(a.shortcut))
+        if first && divider_first && out.len() > 0 { ra.divider_before = true }
+        out.push(ra)
+        first = false
+    }
+}
+
+/// Build the `⌘K` actions list for `ViewMode.Plugin` and record `(action_id, item_id)` targets.
+priv fn build_plugin_actions(mut ps: PluginState, selected: u64) -> Vec<RowAction> {
+    ps.menu_actions.clear()
+    let out: Vec<RowAction> = []
+    if ps.last_trap is .None && ps.error_msg.len() == 0 {
+        match ps.view {
+            .List(lv) => {
+                if selected < ps.flat_items.len() {
+                    let it = ps.flat_items[selected]
+                    plugin_push_menu_actions(mut out, mut ps.menu_actions, it.actions, it.id, false)
+                }
+                plugin_push_menu_actions(mut out, mut ps.menu_actions, lv.actions, "", true)
+            }
+            .Grid(gv) => {
+                if selected < ps.flat_grid.len() {
+                    let it = ps.flat_grid[selected]
+                    plugin_push_menu_actions(mut out, mut ps.menu_actions, it.actions, it.id, false)
+                }
+                plugin_push_menu_actions(mut out, mut ps.menu_actions, gv.actions, "", true)
+            }
+            .Detail(dv) => plugin_push_menu_actions(mut out, mut ps.menu_actions, dv.actions, "", false)
+            .Form(fv) => plugin_push_menu_actions(mut out, mut ps.menu_actions, fv.actions, "", false)
+            _ => ()
+        }
+    }
+    if ps.slug.len() > 0 || ps.last_trap is .Some || ps.error_msg.len() > 0 {
+        // While a plugin is running, ⌘R sends Refresh (or triggers its own ⌘R action), not reload.
+        let has_cmd_r = for a in out { if a.shortcut == "⌘R" { break true } } else { false }
+        let reload_sc = if !has_cmd_r && (ps.inst is .None || ps.last_trap is .Some || ps.error_msg.len() > 0) { "⌘R" } else { "" }
+        let reload = act_make(RowActionKind.PluginReload, "Reload Plugin", "arrow.clockwise", reload_sc)
+        if out.len() > 0 { reload.divider_before = true }
+        out.push(reload)
+        out.push(act_make(RowActionKind.PluginResetData, "Reset Plugin Data", "trash", ""))
+    }
+    out
+}
+
+priv fn plugin_find_action_in(actions: Vec<plugin.Action>, action_id: str) -> Option<plugin.Action> {
+    for a in actions {
+        if a.id == action_id { return .Some(a.clone()) }
+    }
+    .None
+}
+
+/// Look up a `plugin.Action` by `(action_id, item_id)` in the active plugin view.
+priv fn plugin_find_action(ps: PluginState, action_id: str, item_id: str) -> Option<plugin.Action> {
+    if action_id.len() == 0 { return .None }
+    match ps.view {
+        .List(lv) => {
+            if item_id.len() > 0 {
+                for it in ps.flat_items {
+                    if it.id == item_id {
+                        if plugin_find_action_in(it.actions, action_id) is .Some(a) { return .Some(a) }
+                    }
+                }
+            }
+            plugin_find_action_in(lv.actions, action_id)
+        }
+        .Grid(gv) => {
+            if item_id.len() > 0 {
+                for it in ps.flat_grid {
+                    if it.id == item_id {
+                        if plugin_find_action_in(it.actions, action_id) is .Some(a) { return .Some(a) }
+                    }
+                }
+            }
+            plugin_find_action_in(gv.actions, action_id)
+        }
+        .Detail(dv) => plugin_find_action_in(dv.actions, action_id)
+        .Form(fv) => plugin_find_action_in(fv.actions, action_id)
+        _ => .None
+    }
+}
+
+/// Reset all host-side `FormView` drafts, seeds, focus, and masked secrets.
+priv fn plugin_clear_form(mut ps: PluginState) {
+    ps.form_focus = 0
+    ps.form_first = 0
+    ps.form_active = false
+    ps.form_title = ""
+    ps.form_seeds.clear()
+    ps.form_values.clear()
+    ps.form_secrets.clear()
+}
+
+priv fn plugin_form_seed_matches(ps: PluginState, id: str, label: str, seed: plugin.FieldValue) -> bool {
+    for i: u64 in 0..ps.form_seeds.len() {
+        let entry = ps.form_seeds[i]
+        if entry.0 == id { return entry.1 == label && entry.2 == seed }
+    }
+    false
+}
+
+priv fn plugin_dropdown_has_value(options: Vec<plugin.ChoiceOption>, val: str) -> bool {
+    for opt in options {
+        if opt.value == val { return true }
+    }
+    false
+}
+
+/// Sync host-side `form_values` with a newly rendered `FormView`. Keeps in-progress edits while the
+/// same form updates a field with the same label and plugin-supplied value, and adopts the plugin's
+/// value when the form title, field label, or supplied value changes.
+priv fn plugin_sync_form(mut ps: PluginState) {
+    let .Form(fv) = ps.view else {
+        plugin_clear_form(mut ps)
+        return ()
+    }
+    let fv_copy = fv.clone()
+    let same_form = ps.form_active && ps.form_title == fv_copy.title
+    if !same_form {
+        ps.form_focus = 0
+        ps.form_first = 0
+        ps.form_secrets.clear()
+    } else if fv_copy.fields.len() == 0 {
+        ps.form_focus = 0
+    } else if ps.form_focus >= fv_copy.fields.len() {
+        ps.form_focus = fv_copy.fields.len() - 1
+    }
+    let next_values: Vec<(str, plugin.FieldValue)> = []
+    let next_seeds: Vec<(str, str, plugin.FieldValue)> = []
+    let next_secrets: Vec<(str, str)> = []
+    for f in fv_copy.fields {
+        match f {
+            .Text { id, label, value, .. } | .TextArea { id, label, value, .. } => {
+                let seed: plugin.FieldValue = .Text(value.clone())
+                let keep = same_form && plugin_form_seed_matches(ps, id, label, seed)
+                let chosen = if keep { plugin_form_get_value(ps, id) ?? seed.clone() } else { seed.clone() }
+                next_values.push((id.clone(), chosen))
+                next_seeds.push((id.clone(), label.clone(), seed))
+            }
+            .Checkbox { id, label, value, .. } => {
+                let seed: plugin.FieldValue = .Bool(value)
+                let keep = same_form && plugin_form_seed_matches(ps, id, label, seed)
+                let chosen = if keep { plugin_form_get_value(ps, id) ?? seed.clone() } else { seed.clone() }
+                next_values.push((id.clone(), chosen))
+                next_seeds.push((id.clone(), label.clone(), seed))
+            }
+            .Dropdown { id, label, options, value, .. } => {
+                let init = if value.len() > 0 { value.clone() } else if options.len() > 0 { options[0].value.clone() } else { "" }
+                let seed: plugin.FieldValue = .Choice(init.clone())
+                let chosen: plugin.FieldValue = if same_form && plugin_form_seed_matches(ps, id, label, seed) {
+                    match plugin_form_get_value(ps, id) {
+                        .Some(.Choice(cur)) if cur == init || plugin_dropdown_has_value(options, cur) => .Choice(cur)
+                        _ => seed.clone()
+                    }
+                } else {
+                    seed.clone()
+                }
+                next_values.push((id.clone(), chosen))
+                next_seeds.push((id.clone(), label.clone(), seed))
+            }
+            .Secret { id, .. } => if same_form {
+                let sec = plugin_form_get_secret(ps, id)
+                if sec.len() > 0 { next_secrets.push((id.clone(), sec)) }
+            }
+        }
+    }
+    ps.form_values = move next_values
+    ps.form_seeds = move next_seeds
+    ps.form_secrets = move next_secrets
+    ps.form_title = fv_copy.title.clone()
+    ps.form_active = true
+    plugin_form_ensure_visible(mut ps, fv_copy)
+}
+
+priv fn plugin_form_get_value(ps: PluginState, id: str) -> Option<plugin.FieldValue> {
+    for i: u64 in 0..ps.form_values.len() {
+        if ps.form_values[i].0 == id { return .Some(ps.form_values[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn plugin_form_set_value(mut ps: PluginState, id: str, move val: plugin.FieldValue) {
+    for i: u64 in 0..ps.form_values.len() {
+        if ps.form_values[i].0 == id {
+            ps.form_values[i] = (id.clone(), move val)
+            return ()
+        }
+    }
+    ps.form_values.push((id.clone(), move val))
+}
+
+priv fn plugin_form_get_secret(ps: PluginState, id: str) -> str {
+    for i: u64 in 0..ps.form_secrets.len() {
+        if ps.form_secrets[i].0 == id { return ps.form_secrets[i].1.clone() }
+    }
+    ""
+}
+
+priv fn plugin_form_set_secret(mut ps: PluginState, id: str, val: str) {
+    for i: u64 in 0..ps.form_secrets.len() {
+        if ps.form_secrets[i].0 == id {
+            ps.form_secrets[i] = (id.clone(), val.clone())
+            return ()
+        }
+    }
+    ps.form_secrets.push((id.clone(), val.clone()))
+}
+
+/// Mask a secret buffer as one bullet (`•`) per Unicode scalar value.
+priv fn plugin_mask_secret(raw: str) -> str {
+    let out: str = ""
+    for _c in raw.chars() {
+        out.push("•")
+    }
+    out
+}
+
+/// Deterministic fixture state for `--demo --mode plugin` and snapshot/walker tests.
+priv fn plugin_demo_state() -> PluginState {
+    let actions: Vec<plugin.Action> = [
+        plugin.Action { id: "open", title: "Open Story", icon: "globe" },
+        plugin.Action { id: "copy", title: "Copy Link", icon: "doc.on.doc" },
+    ]
+    let items: Vec<plugin.ListItem> = [
+        plugin.item("story-1", "A Fuel-Metered WebAssembly Sandbox for Native Launchers",
+            subtitle: "example.org",
+            icon: "newspaper",
+            tint: "amber",
+            keywords: ["wasm", "sandbox"],
+            accessory: "744",
+            accessory_icon: "bubble.left",
+            detail: "Plugins run as **WebAssembly** inside Switchblade, with *no webview* and no shared memory. Read the [design notes](https://example.org/design-notes).\n\n## What a plugin declares\n- Its commands and capabilities in `switchblade.toml`\n- The hosts it may contact, one by one",
+            metadata: [
+                plugin.meta("Points", "1,204"),
+                plugin.meta("Author", "ada"),
+                plugin.meta_link("Discussion", "", "https://example.org/item?id=4021"),
+                plugin.meta_tags("Topics", ["wasm", "macos"]),
+            ],
+            actions: actions.clone()),
+        plugin.item("story-2", "Deterministic UI Snapshots Without a Window Server",
+            subtitle: "example.org",
+            icon: "newspaper",
+            tint: "blue",
+            keywords: ["ui", "testing"],
+            accessory: "89",
+            accessory_icon: "bubble.left",
+            detail: "Every plugin view renders through native Switchblade chrome.\n\n```toml\n[capabilities]\nhttp = [\"example.org\"]\n```",
+            metadata: [plugin.meta("Points", "142"), plugin.meta("Author", "grace")],
+            actions: actions.clone()),
+        // How a plugin built before typed metadata still reads.
+        plugin.item("story-3", "The Quiet Craft of Setting Type on Small Screens",
+            subtitle: "318 pts · alan",
+            icon: "newspaper",
+            tint: "amber",
+            accessory: "56 comments",
+            detail: "# The Quiet Craft of Setting Type on Small Screens\n\n- **Author:** alan\n- **Points:** 318\n- **URL:** https://example.org/essays/typography/setting-type-on-small-screens\n",
+            actions: actions),
+    ]
+    let ps = PluginState {
+        slug: "demo-news",
+        title: "Demo Plugin",
+        grants: plugin.Grants { open_schemes: ["https://"] },
+        version: "0.1.0",
+        command: "top",
+        symbol: "newspaper",
+        tint: ExtTint.Amber,
+        view: .List(plugin.ListView {
+            placeholder: "Filter stories…",
+            filter: .Host,
+            sections: [plugin.Section { title: "Top", items }],
+            show_detail: true,
+        }),
+    }
+    plugin_rebuild_flat(mut ps, "")
+    ps
+}
+
+/// Build the `plugin.Env` snapshot shared by plugin views, inline providers, widgets, and hooks.
+priv fn plugin_abi_env(st: LauncherState) -> plugin.Env {
+    let locale = if st.rt.locale_tag.len() > 0 { st.rt.locale_tag.clone() } else { "en-US" }
+    let tz = if st.rt.tz_name.len() > 0 {
+        st.rt.tz_name.clone()
+    } else if st.rt.tz_offset_s == 0 {
+        "UTC"
+    } else {
+        dt_utc_label(st.rt.tz_offset_s)
+    }
+    plugin.Env {
+        platform: plugin_abi_platform(st.platform),
+        theme: plugin_abi_theme(st),
+        locale,
+        tz,
+        reduced_motion: st.panel.reduced_motion,
+    }
+}
+
+/// Map a host HTTP error code from `HttpEvent.meta` onto the `abi = 1` `plugin.ErrorKind`.
+priv fn plugin_http_error(code: str) -> plugin.Error {
+    match code {
+        "timeout" => plugin.Error { kind: .Timeout, detail: "HTTP request timed out" }
+        "tls_error" => plugin.Error { kind: .Tls, detail: "TLS certificate or connection error" }
+        _ => plugin.Error { kind: .Network, detail: "HTTP request failed" }
+    }
+}

@@ -1,0 +1,346 @@
+/// Scrollable monospaced output overlay for finished `fullOutput` Script Commands (#349).
+/// Opens in place of the active view without modifying the clipboard; `⌘C` / `Ctrl+C` copies
+/// the full trimmed output and `Esc` returns to the underlying view.
+namespace switchblade
+
+priv const SCRIPT_OUT_TOP: f32 = LIST_TOP
+priv const SCRIPT_OUT_BOT: f32 = LIST_BOTTOM
+priv const SCRIPT_OUT_PAD_X: f32 = SPINE_X
+priv const SCRIPT_OUT_PAD_Y: f32 = 10.0
+priv const SCRIPT_OUT_LINE_H: f32 = 18.0
+priv const SCRIPT_OUT_FONT_SIZE: f32 = TYPE_UI
+/// Monospaced face slot (see `src/ui/design.blood`).
+priv const SCRIPT_OUT_WEIGHT_MONO: u8 = 4
+/// Wrap width cap in Unicode scalars for 12 pt monospaced text inside the 750 pt panel.
+priv const SCRIPT_OUT_MAX_COLS: u64 = 92
+/// Lines at or below this byte length always fit inside `script_output_inner_w()` (702 pt) at 12 pt,
+/// skipping per-line `TextMeasure` calls on outputs with thousands of short lines.
+priv const SCRIPT_OUT_FAST_FIT_BYTES: u64 = 40
+/// Hard cap on wrapped display lines; matches `SCRIPT_OUTPUT_MAX_BYTES` so every line of a 32 KiB
+/// capture (such as `seq 1 5000`) stays reachable while still bounding direct callers.
+priv const SCRIPT_OUT_MAX_LINES: u64 = SCRIPT_OUTPUT_MAX_BYTES
+
+/// Transient overlay state holding the latest `fullOutput` Script Command result.
+pub struct ScriptOutputState {
+    pub open: bool = false
+    pub title: str = ""
+    pub symbol: str = ""
+    pub text: str = ""
+    pub lines: Vec<str> = []
+    pub exit_code: u32 = 0
+    pub truncated: bool = false
+    pub lines_truncated: bool = false
+    pub scroll_y: f32 = 0.0
+}
+
+/// True while the script output overlay replaces the active view and owns input.
+@budget(max_heap_allocs: 0)
+priv fn script_output_open(st: LauncherState) -> bool {
+    st.overlay.script_out.open
+}
+
+@budget(max_heap_allocs: 0)
+priv fn script_output_viewport_h() -> f32 {
+    SCRIPT_OUT_BOT - SCRIPT_OUT_TOP
+}
+
+@budget(max_heap_allocs: 0)
+priv fn script_output_content_h(so: ScriptOutputState) -> f32 {
+    if so.lines.len() == 0 {
+        0.0
+    } else {
+        SCRIPT_OUT_PAD_Y * 2.0 + so.lines.len().to_f32() * SCRIPT_OUT_LINE_H
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn script_output_max_scroll(so: ScriptOutputState) -> f32 {
+    std.num.max(0.0, script_output_content_h(so) - script_output_viewport_h())
+}
+
+/// Drop an open script output overlay when leaving a mode or hiding the panel.
+priv fn app_script_output_reset(mut st: LauncherState) {
+    if st.overlay.script_out.open { st.overlay.script_out = ScriptOutputState {} }
+}
+
+priv fn app_script_output_close(mut st: LauncherState) {
+    st.overlay.script_out = ScriptOutputState {}
+    st.dirty = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn script_output_inner_w() -> f32 {
+    PANEL_W - SCRIPT_OUT_PAD_X * 2.0 - 10.0
+}
+
+/// Wrap one normalized, newline-free line into `out` (up to `max_lines`), fitting each row within
+/// both `max_cols` Unicode scalars and `max_w` measured points so wide CJK and emoji glyphs wrap
+/// instead of being ellipsized at draw time. Returns true when remaining text hit `max_lines`.
+priv fn script_output_wrap_into(mut out: Vec<str>, line: str, max_lines: u64, max_cols: u64, max_w: f32) -> bool needs { TextMeasure } {
+    if line.len() == 0 {
+        if out.len() >= max_lines { return true }
+        out.push("")
+        return false
+    }
+    let weight = SCRIPT_OUT_WEIGHT_MONO.to_u64()
+    let allow_fast = max_w >= script_output_inner_w()
+    loop (start: u64 = 0) {
+        if start >= line.len() { break false }
+        if out.len() >= max_lines { break true }
+        let rem = line.len() - start
+        if allow_fast && rem <= SCRIPT_OUT_FAST_FIT_BYTES && rem <= max_cols {
+            out.push(line[start..line.len()].clone())
+            break false
+        }
+        let cand = clip_advance_chars(line, start, max_cols)
+        let seg = line[start..cand]
+        let cut: u64 = if view_text_w(seg, SCRIPT_OUT_FONT_SIZE, weight) <= max_w {
+            cand
+        } else {
+            let fit = view_fit_prefix_end(seg, seg.len(), max_w, SCRIPT_OUT_FONT_SIZE, weight)
+            if fit == 0 { ti_next_char(line, start) } else { start + fit }
+        }
+        if cut >= line.len() {
+            out.push(line[start..line.len()].clone())
+            break false
+        }
+        if clip_last_space(line, start, cut) is .Some(sp) {
+            out.push(std.text.trim_end(line[start..sp]))
+            continue(clip_skip_spaces(line, sp))
+        } else {
+            out.push(line[start..cut].clone())
+            continue(cut)
+        }
+    }
+}
+
+/// Split and wrap `text` for the script output view, returning `(lines, lines_truncated)`.
+/// Drops carriage returns, expands tabs to two spaces, and ignores one trailing newline.
+priv fn script_output_wrap_lines(text: str, max_lines: u64, max_cols: u64, max_w: f32) -> (Vec<str>, bool) needs { TextMeasure } {
+    let out: Vec<str> = []
+    if text.len() == 0 { return (out, false) }
+    if max_lines == 0 { return (out, true) }
+    let cols = std.num.max(max_cols, 1)
+    let end = if text.byte(text.len() - 1) == '\n' { text.len() - 1 } else { text.len() }
+    let pos: u64 = 0
+    loop {
+        if out.len() >= max_lines { return (out, true) }
+        let seg_end = match find_byte_at(text, '\n', pos) {
+            .Some(i) => if i < end { i } else { end }
+            .None => end
+        }
+        let line = clip_normalize_line(text[pos..seg_end])
+        if script_output_wrap_into(mut out, line, max_lines, cols, max_w) {
+            return (out, true)
+        }
+        if seg_end >= end { break () }
+        pos = seg_end + 1
+    }
+    (out, false)
+}
+
+/// Open the scrollable output view for a finished `fullOutput` Script Command, summoning the panel
+/// if it was hidden. Never writes to the clipboard.
+priv fn app_script_output_open(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    title: str,
+    symbol: str,
+    text: str,
+    exit_code: u32,
+    truncated: bool,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+    ActionsMenuState.close(mut st.overlay.actions)
+    let (lines, lines_truncated) = script_output_wrap_lines(text, SCRIPT_OUT_MAX_LINES, SCRIPT_OUT_MAX_COLS, script_output_inner_w())
+    st.overlay.script_out = ScriptOutputState {
+        open: true,
+        title: title.clone(),
+        symbol: if symbol.len() > 0 { symbol.clone() } else { SCRIPT_DEFAULT_SYMBOL },
+        text: text.clone(),
+        lines,
+        exit_code,
+        truncated,
+        lines_truncated,
+        scroll_y: 0.0,
+    }
+    if st.overlay.toast.starts_with("Running ") {
+        st.overlay.toast = ""
+        st.overlay.toast_until_ns = 0
+    }
+    st.dirty = true
+}
+
+priv fn app_script_output_set_scroll(mut st: LauncherState, target: f32, now_ns: u64) {
+    let max_s = script_output_max_scroll(st.overlay.script_out)
+    let next = std.num.clamp(target, 0.0, max_s)
+    if (next - st.overlay.script_out.scroll_y).abs() > 0.05 {
+        st.overlay.script_out.scroll_y = next
+        st.input.scroll_last_ns = now_ns
+        st.dirty = true
+    } else if max_s > 0.0 {
+        st.input.scroll_last_ns = now_ns
+        st.dirty = true
+    }
+}
+
+/// Wheel/trackpad scroll while the script output overlay is open. Returns true when consumed.
+priv fn app_script_output_scroll(mut st: LauncherState, dy: f32, now_ns: u64) -> bool {
+    if !script_output_open(st) { return false }
+    let cur = st.overlay.script_out.scroll_y
+    app_script_output_set_scroll(mut st, cur - dy, now_ns)
+    true
+}
+
+priv fn app_script_output_copy(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Clipboard } {
+    if st.overlay.script_out.text.len() == 0 { return () }
+    let text = st.overlay.script_out.text.clone()
+    let n = std.text.char_count(text)
+    let msg = if n == 1 { "Copied output (1 char)" } else { "Copied output ($n chars)" }
+    app_copy_to_clipboard(mut st, host, text, msg, now_ns)
+}
+
+/// Key handling while the script output overlay is open (`⌘Q` and macOS `⌘W` pass through).
+priv fn app_script_output_key(mut st: LauncherState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !script_output_open(st) { return false }
+    if m.only_cmd() && (key == 'q' || (st.platform.is_macos() && key == 'w')) { return false }
+    let cur = st.overlay.script_out.scroll_y
+    let max_s = script_output_max_scroll(st.overlay.script_out)
+    let page = std.num.max(SCRIPT_OUT_LINE_H, script_output_viewport_h() - SCRIPT_OUT_LINE_H)
+    if key == KEY_ESCAPE {
+        app_script_output_close(mut st)
+    } else if m.only_cmd() && key == 'c' {
+        let before_seq = st.overlay.copy_seq
+        app_script_output_copy(mut st, host, now_ns)
+        app_finish_copy_shortcut(mut st, host, before_seq, now_ns)
+    } else if key == KEY_UP {
+        app_script_output_set_scroll(mut st, if m.cmd { 0.0 } else { cur - SCRIPT_OUT_LINE_H * 2.0 }, now_ns)
+    } else if key == KEY_DOWN {
+        app_script_output_set_scroll(mut st, if m.cmd { max_s } else { cur + SCRIPT_OUT_LINE_H * 2.0 }, now_ns)
+    } else if key == KEY_PAGEUP {
+        app_script_output_set_scroll(mut st, cur - page, now_ns)
+    } else if key == KEY_PAGEDOWN {
+        app_script_output_set_scroll(mut st, cur + page, now_ns)
+    } else if key == KEY_HOME {
+        app_script_output_set_scroll(mut st, 0.0, now_ns)
+    } else if key == KEY_END {
+        app_script_output_set_scroll(mut st, max_s, now_ns)
+    }
+    true
+}
+
+/// Swallow typed characters while the script output overlay is open.
+@budget(max_heap_allocs: 0)
+priv fn app_script_output_text(st: LauncherState) -> bool {
+    script_output_open(st)
+}
+
+/// Pointer clicks while the script output overlay is open. Returns true when consumed.
+priv fn app_script_output_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { Clipboard } {
+    if !script_output_open(st) { return false }
+    let hint = hit_test_footer_hint(vs, px, py) ?? ""
+    if hit_test_mode_back(px, py) || hint == "Back" {
+        app_script_output_close(mut st)
+    } else if hint == "Copy" {
+        app_script_output_copy(mut st, host, now_ns)
+    } else {
+        let _ = app_scrollbar_drag_down(mut st, mut vs, px, py, now_ns)
+    }
+    true
+}
+
+priv fn script_output_status(so: ScriptOutputState) -> str {
+    let out: str = ""
+    if so.exit_code != 0 {
+        out.push("Exited ${so.exit_code}")
+    }
+    let n = so.lines.len()
+    if n > 0 {
+        if out.len() > 0 { out.push(" · ") }
+        if so.lines_truncated {
+            out.push("First $n lines")
+        } else {
+            out.push(if n == 1 { "1 line" } else { "$n lines" })
+        }
+    }
+    if so.truncated {
+        if out.len() > 0 { out.push(" · ") }
+        out.push("Truncated at 32 KiB")
+    }
+    out
+}
+
+/// Render the scrollable monospaced output overlay in place of the underlying view.
+priv fn render_script_output_view(mut vs: LauncherViewState, st: LauncherState, clip: ui.Rect) needs { TextMeasure } {
+    let so = st.overlay.script_out
+    view_emit_back_btn(mut vs, clip)
+    let title = view_fit_text(so.title, 380.0, TYPE_HEADLINE, 1)
+    view_text(mut vs, ui.Rect { x: MODE_SEARCH_X, y: 17.0, w: 380.0, h: 22.0 }, clip, title, size: TYPE_HEADLINE, weight: 1, ink: Ink.Title, state: State.Selected)
+    let status = script_output_status(so)
+    if status.len() > 0 {
+        let status_ink = if so.exit_code != 0 { Ink.Warn } else { Ink.Faint }
+        let status_w: f32 = 280.0
+        view_text(mut vs, ui.Rect { x: PANEL_W - SPINE_X - status_w, y: 19.0, w: status_w, h: 18.0 }, clip, view_fit_text(status, status_w, TYPE_CHIP, 0), size: TYPE_CHIP, align: 2, ink: status_ink)
+    }
+
+    if so.lines.len() == 0 {
+        view_text(mut vs, ui.Rect { x: SPINE_X, y: EMPTY_Y, w: PANEL_W - SPINE_X * 2.0, h: EMPTY_H }, clip, "No output", size: TYPE_LABEL, align: 1, ink: Ink.Faint)
+    } else {
+        let vp_h = script_output_viewport_h()
+        let max_s = script_output_max_scroll(so)
+        let content_h = script_output_content_h(so)
+        let sy = snap_half_pt(std.num.clamp(so.scroll_y, 0.0, max_s))
+        let has_below = max_s > 0.0 && sy + 1.0 < max_s
+        let body_clip = scroll_region_clip(SCRIPT_OUT_TOP, SCRIPT_OUT_BOT, sy, has_below, 0.0, PANEL_W)
+        let inner_w = script_output_inner_w()
+        let first: u64 = if sy > SCRIPT_OUT_PAD_Y { ((sy - SCRIPT_OUT_PAD_Y) / SCRIPT_OUT_LINE_H).to_u64() } else { 0 }
+        let n = so.lines.len()
+        for i: u64 in first..n {
+            let y = SCRIPT_OUT_TOP + SCRIPT_OUT_PAD_Y + i.to_f32() * SCRIPT_OUT_LINE_H - sy
+            if y >= SCRIPT_OUT_BOT { break () }
+            if y + SCRIPT_OUT_LINE_H <= SCRIPT_OUT_TOP { continue }
+            let ln = so.lines[i]
+            if ln.len() > 0 {
+                let shown = view_fit_text(ln, inner_w, SCRIPT_OUT_FONT_SIZE, SCRIPT_OUT_WEIGHT_MONO.to_u64())
+                view_text(mut vs, ui.Rect { x: SCRIPT_OUT_PAD_X, y, w: inner_w, h: SCRIPT_OUT_LINE_H }, body_clip, shown, size: SCRIPT_OUT_FONT_SIZE, weight: SCRIPT_OUT_WEIGHT_MONO, ink: Ink.Text)
+            }
+        }
+        let track_x = PANEL_W - SCROLLBAR_X_INSET
+        let frac = if content_h > 0.0 { vp_h / content_h } else { 1.0 }
+        let lv = ListViewport { top: SCRIPT_OUT_TOP, h: vp_h, row_h: 0.0, count: 0, leading_h: vp_h + max_s }
+        view_emit_edge_blur(mut vs, lv, max_s, track_x, sy, clip)
+        view_emit_overlay_scrollbar(mut vs, track_x, SCRIPT_OUT_TOP + 4.0, vp_h - 8.0, sy, max_s, frac, vs.sb_alpha, clip)
+    }
+
+    let hints: Vec<FooterHint> = [FooterHint { label: "Back", keys: ["⎋"] }]
+    if so.text.len() > 0 {
+        hints.push(FooterHint { label: "Copy", keys: [if st.platform.is_macos() { "⌘" } else { "Ctrl" }, "C"], primary: true })
+    }
+    let sym = if so.symbol.len() > 0 { so.symbol.clone() } else { SCRIPT_DEFAULT_SYMBOL }
+    view_emit_footer(mut vs, FooterLeft { symbol: sym, label: "Script Output" }, st.overlay.toast, hints, clip)
+}
+
+/// Emit semantic UI snapshot controls for the open script output overlay.
+priv fn ui_emit_script_output(st: LauncherState, vs: LauncherViewState, mut els: Vec<UiElement>) {
+    if st.overlay.script_out.lines.len() == 0 {
+        els.push(UiElement {
+            ref_id: "script_out:empty",
+            role: UiRole.EmptyState,
+            label: "No output",
+            rect: ui.Rect { x: SPINE_X, y: EMPTY_Y, w: PANEL_W - SPINE_X * 2.0, h: EMPTY_H },
+        })
+    }
+    for h in vs.footer_hits {
+        let slug = std.text.replace(std.text.lower(h.label), " ", "_")
+        els.push(UiElement {
+            ref_id: "script_out:$slug",
+            role: UiRole.Button,
+            label: h.label.clone(),
+            shortcut: h.key.clone(),
+            rect: h.rect,
+            hovered: view_hovered(vs, h.rect),
+        })
+    }
+}

@@ -1,0 +1,167 @@
+/// Regression tests for plugin batch 3H1 (#1909, #1910, #1912, #1913).
+namespace switchblade
+
+test "plugin env theme follows resolved appearance override instead of raw system dark mode" {
+    provide { std.sys.Host, AppTest } {
+        let cases: Vec<(bool, AppearanceMode, bool)> = [
+            (true, AppearanceMode.System, true),
+            (false, AppearanceMode.System, false),
+            (true, AppearanceMode.Dark, true),
+            (false, AppearanceMode.Dark, true),
+            (true, AppearanceMode.Light, false),
+            (false, AppearanceMode.Light, false),
+        ]
+        for (sys_dark, mode, want_dark) in cases {
+            let st = test_launcher(ViewMode.Root, true)
+            st.panel.system_dark = sys_dark
+            st.overrides.appearance = mode
+            let got_dark = plugin_abi_env(st).theme is .Dark
+            assert got_dark == want_dark
+        }
+    }
+}
+
+test "plugin logs append across runs, skip duplicate suspend flushes, and stay bounded" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-pb3-logs-${std.sys.Process.pid()}"
+            defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/fixture", tmp)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.visible = true
+
+            // First run: a no-view command logs an error and closes.
+            let meta = pur_meta()
+            meta.no_view = true
+            let err_wasm = pst_init_calls_wasm([.LogWrite { level: .Error, message: "auth failed: expired key" }])
+            app_plugin_spawn_bytes(mut st, mut vs, host, meta, err_wasm.view_of(), 1_000_000)
+            let log_path = plugin_log_path(home, "demo")
+            let after_cmd = std.sys.Fs.read_text(log_path)?
+            assert after_cmd.contains("[ERROR] auth failed: expired key")
+
+            // Second run: a widget refresh for the same slug logs an info line.
+            st.live.plugin_root.plugin_widgets = [PluginWidgetEntry { key: "demo/w", slug: "demo", name: "w", title: "Demo" }]
+            let wid = plugin_alloc_instance_id(mut st.live.plugin_root)
+            st.live.plugin_root.plugin_widgets[0].instance_id = wid
+            let widget_wasm = pst_init_calls_wasm([.LogWrite { level: .Info, message: "widget poll ok" }])
+            let .Some(winst) = prt_spawn_wasm("demo", widget_wasm) else { assert false; return () }
+            let _ = app_plugin_widget_finish_turn(mut st, host, 0, wid, "demo", true, move winst, [])
+            let after_widget = std.sys.Fs.read_text(log_path)?
+            assert after_widget.contains("[ERROR] auth failed: expired key")
+            assert after_widget.contains("[INFO] widget poll ok")
+
+            // Suspending and then closing a live view instance must not duplicate already-flushed lines.
+            let view_meta = pur_meta()
+            let view_wasm = pst_init_calls_wasm([.LogWrite { level: .Warn, message: "once-only-marker" }])
+            app_plugin_spawn_bytes(mut st, mut vs, host, view_meta, view_wasm.view_of(), 2_000_000)
+            app_plugin_suspend(mut st, host, 3_000_000)
+            app_plugin_close(mut st, host)
+            let after_close = std.sys.Fs.read_text(log_path)?
+            assert dt_count(after_close, "once-only-marker") == 1
+        }
+    }
+
+    // Line cap drops the oldest lines and preserves the newest entries.
+    let prior = std.bytes.Bytes.new()
+    for i: u64 in 0..(PLUGIN_LOG_MAX_LINES + 20) {
+        prior.push_str("$i [INFO] old-$i\n")
+    }
+    let extra: Vec<plugin.host.LogEntry> = [plugin.host.LogEntry { level: .Error, message: "latest-err", at_ms: 9999 }]
+    let merged = plugin_merge_log_text(bytes_into_str(prior), extra, 0)
+    let count: u64 = 0
+    for line in merged.split("\n") {
+        if line.len() > 0 { count += 1 }
+    }
+    assert count == PLUGIN_LOG_MAX_LINES
+    assert !merged.contains("old-0\n")
+    assert merged.contains("9999 [ERROR] latest-err\n")
+
+    // Byte cap trims oversized prior lines as well.
+    let big_line: str = ""
+    for _i: u64 in 0..4096 { big_line.push("a") }
+    let huge = std.bytes.Bytes.new()
+    for _i: u64 in 0..80 {
+        huge.push_str(big_line)
+        huge.push_byte('\n')
+    }
+    let capped = plugin_merge_log_text(bytes_into_str(huge), extra, 0)
+    assert capped.len() <= PLUGIN_LOG_MAX_BYTES
+    assert capped.contains("9999 [ERROR] latest-err\n")
+}
+
+test "plugin detail wraps CJK text after a space without leaving the first line mostly empty" {
+    provide { std.sys.Host, AppTest } {
+        let ja = "Release 2.0 の新機能についての説明文をここに書きます。とても長い文章なので折り返しが必要です。さらに続けます。"
+        let doc = plugin_doc_for_item(plugin.item("a", "", detail: ja.clone()), 440.0, [])
+        let lines = dt_texts(doc)
+        assert lines.len() >= 2
+        assert lines[0].starts_with("Release 2.0 の")
+        let first_w: f32 = 0.0
+        for it in doc.body {
+            if it is .Text { rect, .. } {
+                first_w = rect.w
+                break ()
+            }
+        }
+        assert first_w > 300.0 && first_w <= 440.5
+
+        let zh = "v3.1 这是一段包含中文说明的较长文本，用来确认空格之后的汉字能够继续填满第一行而不是整段提前换行。"
+        let zh_lines = dt_texts(plugin_doc_for_item(plugin.item("b", "", detail: zh), 360.0, []))
+        assert zh_lines.len() >= 2 && zh_lines[0].starts_with("v3.1 这")
+
+        // All characters are preserved across wraps.
+        let joined: str = ""
+        for t in lines { joined.push(t) }
+        assert joined == ja
+    }
+}
+
+priv fn pb3_grid_state(count: u64, cols: u8) -> LauncherState {
+    let st = test_launcher(ViewMode.Plugin, true)
+    st.platform = Platform.MacOS
+    st.visible = true
+    st.live.plugin = PluginState {
+        slug: "grid-demo",
+        title: "Grid Demo",
+        view: plugin.grid(items: pur_grid_items(count), columns: cols),
+    }
+    plugin_rebuild_flat(mut st.live.plugin, "")
+    st
+}
+
+test "plugin grid handles Home, End, PageUp, PageDown, Ctrl+N/P, and Cmd+Up/Down" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = pb3_grid_state(100, 5)
+        let lv = plugin_list_viewport(st.live.plugin)
+        let page = lv.page_rows()
+        let cols: u64 = 5
+
+        // Forward stepping from the first tile.
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 100)
+        assert st.selected == cols
+        app_handle_key(mut st, mut vs, host, 'n', MOD_CTRL, 200)
+        assert st.selected == cols * 2
+        app_handle_key(mut st, mut vs, host, 'p', MOD_CTRL, 300)
+        assert st.selected == cols
+
+        // Reset to start and check PageDown, End, PageUp, Home, Cmd+Down, Cmd+Up.
+        app_handle_key(mut st, mut vs, host, KEY_HOME, 0, 400)
+        assert st.selected == 0
+        app_handle_key(mut st, mut vs, host, KEY_PAGEDOWN, 0, 500)
+        assert st.selected == page * cols
+        app_handle_key(mut st, mut vs, host, KEY_PAGEUP, 0, 600)
+        assert st.selected == 0
+        app_handle_key(mut st, mut vs, host, KEY_END, 0, 700)
+        assert st.selected == 99
+        app_handle_key(mut st, mut vs, host, KEY_UP, MOD_CMD, 800)
+        assert st.selected == 0
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, MOD_CMD, 900)
+        assert st.selected == 99
+    }
+}

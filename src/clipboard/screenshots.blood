@@ -1,0 +1,357 @@
+/// Pure domain state, wire parsing, formatting, and filtering for macOS Search Screenshots.
+namespace switchblade
+
+/// Sentinel `EntryId.raw` distinguishing on-disk screenshot rows from indexed `SearchIndex` entries.
+priv const SCREENSHOT_ENTRY_SENTINEL: u32 = 0xffff_ffffu32
+priv const SCREENSHOTS_PILL_TITLE: str = "Screenshots"
+priv const SCREENSHOTS_PILL_SYMBOL: str = "photo.on.rectangle"
+priv const SCREENSHOTS_DEBOUNCE_NS: u64 = 150_000_000
+priv const SCREENSHOTS_POLL_WAIT_MS: u64 = 100
+priv const SCREENSHOTS_MIN_REMOTE_LEN: u64 = 2
+
+/// One screenshot file returned by macOS Spotlight (`kMDItemIsScreenCapture == 1`) or demo fixtures.
+pub struct ScreenshotItem {
+    pub path: str
+    pub name: str
+    pub name_lower: str
+    pub ws_mask: u64
+    pub mtime_s: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub size_bytes: u64 = 0
+    /// Synthetic demo text only; live Spotlight queries `kMDItemTextContent` inside `mds`.
+    pub demo_text_lower: str = ""
+}
+
+@derive(Copy)
+pub enum ScreenshotResponseKind {
+    Recent,
+    Search,
+}
+
+pub struct ScreenshotResponse {
+    pub seq: u64
+    pub kind: ScreenshotResponseKind
+    pub items: Vec<ScreenshotItem>
+}
+
+pub enum ScreenshotParseResult {
+    Ready { resp: ScreenshotResponse },
+    Unavailable { seq: u64 },
+    Invalid,
+}
+
+/// Ephemeral in-memory state for the active Search Screenshots scope (cleared on leave/hide).
+pub struct ScreenshotsState {
+    pub active: bool = false
+    pub in_flight: bool = false
+    pub unavailable: bool = false
+    pub loaded_recent: bool = false
+    pub req_seq: u64 = 0
+    pub due_ns: u64 = 0
+    pub pending_query: str = ""
+    pub remote_query: str = ""
+    pub recent: Vec<ScreenshotItem> = []
+    pub remote: Vec<ScreenshotItem> = []
+}
+
+@derive(Copy)
+priv struct ScoredScreenshot {
+    item_idx: u64
+    score: i64
+    hl_mask64: u64
+    mtime_s: u64
+    is_text_match: bool
+}
+
+priv fn screenshot_make_item(path: str, name: str, mtime_s: u64, width: u32, height: u32, size_bytes: u64, demo_text: str) -> ScreenshotItem {
+    let clean_name = if name.len() > 0 { name.clone() } else { ss_basename(path) }
+    let name_lower = idx_lower(clean_name)
+    let ws_mask = if clean_name.len() == name_lower.len() { compute_word_starts(clean_name) } else { compute_word_starts(name_lower) }
+    ScreenshotItem {
+        path: path.clone(),
+        name: clean_name,
+        name_lower,
+        ws_mask,
+        mtime_s,
+        width,
+        height,
+        size_bytes,
+        demo_text_lower: idx_lower(demo_text),
+    }
+}
+
+priv fn ss_basename(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i = i - 1 }
+    path[i..path.len()].clone()
+}
+
+priv fn ss_parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i = i - 1 }
+    if i <= 1 { "/" } else { path[0..(i - 1)].clone() }
+}
+
+priv fn ss_shorten_dir(path: str, home: str) -> str {
+    let dir = ss_parent_dir(path)
+    let h = trim_trailing_slash(home)
+    if h.len() > 0 && dir == h {
+        "~"
+    } else if h.len() > 0 && dir.len() > h.len() && std.text.starts_with(dir, h) && dir.byte(h.len()) == '/' {
+        "~${dir[h.len()..dir.len()]}"
+    } else {
+        dir
+    }
+}
+
+priv fn ss_format_age(mtime_s: u64, now_s: i64) -> str {
+    if mtime_s == 0 || now_s <= 0 { return "" }
+    let now_u = now_s.to_u64()
+    if mtime_s >= now_u { return "Just now" }
+    let diff = now_u - mtime_s
+    if diff < 60 { "Just now" }
+    else if diff < 3600 { "${diff / 60}m ago" }
+    else if diff < 86400 { "${diff / 3600}h ago" }
+    else if diff < 86400 * 30 { "${diff / 86400}d ago" }
+    else { "${diff / (86400 * 30)}mo ago" }
+}
+
+priv fn ss_format_bytes(sz: u64) -> str {
+    if sz == 0 { "" }
+    else if sz < 1024 { "${sz} B" }
+    else if sz < 1024 * 1024 { "${(sz + 512) / 1024} KB" }
+    else {
+        let tenths = (sz * 10 + 524288) / (1024 * 1024)
+        "${tenths / 10}.${tenths % 10} MB"
+    }
+}
+
+/// Format a compact subtitle: `~/Desktop · 12m ago · 2560×1440` (omits missing fields).
+priv fn screenshot_subtitle(item: ScreenshotItem, home: str, now_s: i64) -> str {
+    let parts: Vec<str> = []
+    let dir = ss_shorten_dir(item.path, home)
+    if dir.len() > 0 { parts.push(dir) }
+    let age = ss_format_age(item.mtime_s, now_s)
+    if age.len() > 0 { parts.push(age) }
+    if item.width > 0 && item.height > 0 {
+        parts.push("${item.width}×${item.height}")
+    } else {
+        let sz = ss_format_bytes(item.size_bytes)
+        if sz.len() > 0 { parts.push(sz) }
+    }
+    std.text.join(parts, " · ")
+}
+
+/// Parse one TSV payload emitted by `switchblade_mac_screenshots_read`.
+priv fn screenshots_parse_tsv(raw: str) -> ScreenshotParseResult {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0 { return ScreenshotParseResult.Invalid }
+    let lines = std.text.split(trimmed, "\n")
+    if lines.len() == 0 { return ScreenshotParseResult.Invalid }
+    let hdr = std.text.split(lines[0], "\t")
+    if hdr.len() >= 2 && hdr[0] == "ERR" {
+        let seq = std.num.parse_u64(hdr[1]) ?? return ScreenshotParseResult.Invalid
+        return ScreenshotParseResult.Unavailable { seq }
+    }
+    if hdr.len() < 3 || hdr[0] != "OK" { return ScreenshotParseResult.Invalid }
+    let seq = std.num.parse_u64(hdr[1]) ?? return ScreenshotParseResult.Invalid
+    let kind = if hdr[2] == "search" {
+        ScreenshotResponseKind.Search
+    } else if hdr[2] == "recent" {
+        ScreenshotResponseKind.Recent
+    } else {
+        return ScreenshotParseResult.Invalid
+    }
+    let items: Vec<ScreenshotItem> = []
+    let seen: Map<str, bool> = Map.new()
+    for i: u64 in 1..lines.len() {
+        let ln = lines[i]
+        if ln.len() == 0 { continue }
+        let cols = std.text.split(ln, "\t")
+        if cols.len() < 7 || cols[0] != "R" { continue }
+        let path = cols[6]
+        if path.len() < 2 || path.byte(0) != '/' || seen.contains_str(path) { continue }
+        seen.insert(path.clone(), true)
+        let mtime_s = std.num.parse_u64(cols[1]) ?? 0
+        let w = (std.num.parse_u64(cols[2]) ?? 0).to_u32()
+        let h = (std.num.parse_u64(cols[3]) ?? 0).to_u32()
+        let sz = std.num.parse_u64(cols[4]) ?? 0
+        items.push(screenshot_make_item(path, cols[5], mtime_s, w, h, sz, ""))
+    }
+    items.sort_by(|a: ScreenshotItem, b: ScreenshotItem| -> std.Ordering {
+        if a.mtime_s != b.mtime_s { std.Ord.cmp(b.mtime_s, a.mtime_s) } else { std.Ord.cmp(a.name_lower, b.name_lower) }
+    })
+    ScreenshotParseResult.Ready { resp: ScreenshotResponse { seq, kind, items } }
+}
+
+/// Apply a parsed response when its sequence matches the active request; true when state changed.
+pub fn ScreenshotsState.apply_response(mut s: ScreenshotsState, move parsed: ScreenshotParseResult) -> bool {
+    match parsed {
+        ScreenshotParseResult.Invalid => false
+        ScreenshotParseResult.Unavailable { seq } => {
+            if seq != s.req_seq { return false }
+            s.in_flight = false
+            s.remote = []
+            if !s.loaded_recent { s.unavailable = true }
+            true
+        }
+        ScreenshotParseResult.Ready { resp } => {
+            if resp.seq != s.req_seq || ((resp.kind is ScreenshotResponseKind.Search) != (s.remote_query.len() > 0)) { return false }
+            s.in_flight = false
+            s.unavailable = false
+            match resp.kind {
+                ScreenshotResponseKind.Recent => {
+                    s.loaded_recent = true
+                    s.recent = resp.items
+                    s.remote = []
+                    s.remote_query = ""
+                }
+                ScreenshotResponseKind.Search => {
+                    s.remote = resp.items
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Reject relative, traversal, NUL-bearing, and already-trashed paths before invoking `/usr/bin/trash`.
+priv fn screenshot_trash_path_ok(path: str) -> bool {
+    path.len() >= 2
+        && path.byte(0) == '/'
+        && !path.contains("\x00")
+        && !path.contains("/../")
+        && !path.ends_with("/..")
+        && !path.contains("/.Trash/")
+}
+
+/// Drop every cached entry matching `path` from both `recent` and `remote`; true when any was removed.
+pub fn ScreenshotsState.remove_path(mut s: ScreenshotsState, path: str) -> bool {
+    let before = s.recent.len() + s.remote.len()
+    s.recent.retain(|it: ScreenshotItem| -> bool { it.path != path })
+    s.remote.retain(|it: ScreenshotItem| -> bool { it.path != path })
+    s.recent.len() + s.remote.len() < before
+}
+
+/// Synthetic fixtures for `--demo` and headless renders; never references real user files or clipboard.
+priv fn screenshots_demo_items(now_s: i64) -> Vec<ScreenshotItem> {
+    let base: u64 = if now_s > 864000 { now_s.to_u64() } else { 1_797_400_000 }
+    [
+        screenshot_make_item(
+            "/Users/demo/Desktop/Screenshot 2026-12-16 at 09.42.10.png",
+            "Screenshot 2026-12-16 at 09.42.10.png",
+            base - 360, 2560, 1440, 842_000,
+            "Invoice 4021 total due Friday",
+        ),
+        screenshot_make_item(
+            "/Users/demo/Desktop/Screenshot 2026-12-15 at 16.18.04.png",
+            "Screenshot 2026-12-15 at 16.18.04.png",
+            base - 64_800, 1920, 1080, 512_000,
+            "Deploy checklist staging green",
+        ),
+        screenshot_make_item(
+            "/Users/demo/Pictures/Screenshots/Screenshot 2026-12-14 at 11.05.33.png",
+            "Screenshot 2026-12-14 at 11.05.33.png",
+            base - 172_800, 1440, 900, 390_000,
+            "Q4 design tokens radius 12",
+        ),
+        screenshot_make_item(
+            "/Users/demo/Desktop/Screenshot 2026-12-10 at 14.27.51.heic",
+            "Screenshot 2026-12-10 at 14.27.51.heic",
+            base - 518_400, 2880, 1800, 1_450_000,
+            "Error 502 upstream timeout",
+        ),
+    ]
+}
+
+priv fn ss_row_from_item(item: ScreenshotItem, home: str, now_s: i64, hl: u64, is_text_match: bool) -> DisplayRow {
+    DisplayRow {
+        kind: DisplayRowKind.Entry,
+        title: item.name.clone(),
+        subtitle: screenshot_subtitle(item, home, now_s),
+        kind_label: if is_text_match { "Text match" } else { "Screenshot" },
+        copy_text: item.path.clone(),
+        uri_key: "",
+        hl_mask64: hl,
+        entry_id: EntryId { raw: SCREENSHOT_ENTRY_SENTINEL },
+        sf_symbol: SCREENSHOTS_PILL_SYMBOL,
+    }
+}
+
+priv fn ss_score_item(item: ScreenshotItem, terms: Vec<str>, allow_demo_text: bool) -> Option<(i64, u64, bool)> {
+    let name_tot: i64 = 0
+    let name_hl: u64 = 0
+    let name_ok = for t in terms {
+        let mr = match_sw_full(item.name, item.name_lower, item.ws_mask, t, true)
+        if mr.lexical_cb <= 0 { break false }
+        name_tot = name_tot + mr.lexical_cb
+        name_hl = name_hl | mr.hl_mask64
+    } else { true }
+    if name_ok { return .Some((name_tot, name_hl, false)) }
+    if allow_demo_text && item.demo_text_lower.len() > 0 {
+        for t in terms {
+            if !std.text.contains(item.demo_text_lower, t) { return .None }
+        }
+        return .Some((500, 0, true))
+    }
+    .None
+}
+
+/// Build display rows for the Screenshots scope: recent first when empty, or ranked name matches
+/// followed by deduplicated Spotlight metadata hits tagged `Text match`.
+priv fn screenshots_build_rows(s: ScreenshotsState, query: str, home: str, now_s: i64, limit: u64, allow_demo_text: bool) -> Vec<DisplayRow> {
+    let q_trim = std.text.trim(query)
+    let out: Vec<DisplayRow> = []
+    if q_trim.len() == 0 {
+        let n = std.num.min(s.recent.len(), limit)
+        for i: u64 in 0..n {
+            out.push(ss_row_from_item(s.recent[i], home, now_s, 0, false))
+        }
+        return out
+    }
+    let terms = split_query_terms(q_trim)
+    if terms.len() == 0 { return out }
+    let scored: Vec<ScoredScreenshot> = []
+    for i: u64 in 0..s.recent.len() {
+        if ss_score_item(s.recent[i], terms, allow_demo_text) is .Some((sc, hl, is_txt)) {
+            scored.push(ScoredScreenshot { item_idx: i, score: sc, hl_mask64: hl, mtime_s: s.recent[i].mtime_s, is_text_match: is_txt })
+        }
+    }
+    scored.sort_by(|a: ScoredScreenshot, b: ScoredScreenshot| -> std.Ordering {
+        if a.score != b.score { std.Ord.cmp(b.score, a.score) } else { std.Ord.cmp(b.mtime_s, a.mtime_s) }
+    })
+    let seen: Map<str, bool> = Map.new()
+    for hit in scored {
+        if out.len() >= limit { return out }
+        let it = s.recent[hit.item_idx]
+        seen.insert(it.path.clone(), true)
+        out.push(ss_row_from_item(it, home, now_s, hit.hl_mask64, hit.is_text_match))
+    }
+    if std.text.lower(q_trim) == std.text.lower(s.remote_query) {
+        for it in s.remote {
+            if out.len() >= limit { break () }
+            if seen.contains_str(it.path) { continue }
+            seen.insert(it.path.clone(), true)
+            let is_txt = ss_score_item(it, terms, false) is .None
+            out.push(ss_row_from_item(it, home, now_s, 0, is_txt))
+        }
+    }
+    out
+}
+
+/// Honest empty-state copy for loading, unavailable Spotlight, empty query, or no matches.
+priv fn screenshots_empty_state(s: ScreenshotsState, query: str) -> EmptyState {
+    let q_trim = std.text.trim(query)
+    if s.in_flight && s.recent.len() == 0 && !s.loaded_recent {
+        EmptyState { symbol: SCREENSHOTS_PILL_SYMBOL, headline: "Searching screenshots…", message: "Reading recent captures from Spotlight" }
+    } else if s.unavailable && s.recent.len() == 0 {
+        EmptyState { symbol: "exclamationmark.magnifyingglass", headline: "Spotlight unavailable", message: "Enable Spotlight indexing to search screenshots on disk" }
+    } else if q_trim.len() > 0 {
+        let q_disp = if q_trim.len() <= 36 { q_trim } else { "${q_trim[0..utf8_floor(q_trim, 35)]}…" }
+        let msg = if s.in_flight || s.due_ns > 0 { "Searching Spotlight text and filenames…" } else { "Try another filename or visible word (⌘R to refresh)" }
+        EmptyState { symbol: "magnifyingglass", headline: "No screenshots for “$q_disp”", message: msg }
+    } else {
+        EmptyState { symbol: SCREENSHOTS_PILL_SYMBOL, headline: "No screenshots found", message: "macOS screenshots indexed by Spotlight appear here" }
+    }
+}

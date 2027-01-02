@@ -1,0 +1,700 @@
+/// Compile and run standalone headless native host unit tests for Linux, macOS, and Windows.
+/// Invoked by `scripts/test-linux-host.sh`, `scripts/test-mac-host.sh`, and `scripts/test-win-host.sh`.
+namespace sb_test_host
+
+priv const USAGE: str = "usage: tools/test_host.blood <linux|mac|win>"
+priv const LINUX_TAG: str = "test-linux-host.sh"
+priv const MAC_TAG: str = "test-mac-host.sh"
+priv const WIN_TAG: str = "test-win-host.sh"
+priv const LINUX_HOST_BUILD: str = "libs/ui/.build/linux"
+priv const WIN_LLVM_CLANG: str = "C:\\Program Files\\LLVM\\bin\\clang.exe"
+
+@derive(Copy)
+priv struct RunFail {
+    priv code: u8,
+}
+
+@derive(Copy)
+priv struct Counts {
+    priv passed: u64,
+    priv skipped: u64,
+}
+
+priv struct Compiler {
+    priv tag: str,
+    priv prog: str,
+    priv prefix: Vec<str>,
+    priv cflags: Vec<str>,
+    priv work: str,
+}
+
+priv struct LinuxFlags {
+    priv xcb: Vec<str>,
+    priv xcb_cflags: Vec<str>,
+    priv wl_xcb: Vec<str>,
+    priv xkb_xcb: Vec<str>,
+    priv xkb_wl_xcb: Vec<str>,
+    priv cairo: Vec<str>,
+    priv cairo_png: Vec<str>,
+    priv cairo_png_cflags: Vec<str>,
+    priv text: Vec<str>,
+    priv all_wgpu_libs: Vec<str>,
+    priv dbus: Vec<str>,
+}
+
+priv struct LinuxEnv {
+    priv xdg_inc: str,
+    priv xdg_obj: str,
+    priv svg_obj: str,
+    priv has_dbus_dev: bool,
+    priv has_dbus_run: bool,
+    priv has_wgpu: bool,
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$s\n")
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(s.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !is_ws(s.byte(i)) { i += 1 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+priv fn push_all(mut dst: Vec<str>, src: Vec<str>) {
+    for item in src { dst.push(item.clone()) }
+}
+
+priv fn join_path(dir: str, leaf: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, leaf)
+}
+
+/// Follow symlinks like POSIX `[ -f path ]`. (`std.sys.Fs.stat` is `lstat`.)
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(resolved) = (try std.sys.Fs.resolve(path)).ok() else { return false }
+    let .Some(st) = (try std.sys.Fs.stat(resolved)).ok() else { return false }
+    st.kind is std.sys.FileKind.File
+}
+
+/// Follow symlinks like POSIX `[ -e path ]`.
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(resolved) = (try std.sys.Fs.resolve(path)).ok() else { return false }
+    (try std.sys.Fs.stat(resolved)).is_ok()
+}
+
+/// Match non-hidden `*.json` entries in `dir`, like `compgen -G "$dir/*.json"`.
+priv fn dir_has_json(dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else { return false }
+    for e in entries {
+        if !e.name.starts_with(".") && e.name.ends_with(".json") { return true }
+    }
+    false
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => if number <= 127 { 128 + number } else { 1 },
+        .Unknown => 1,
+    }
+}
+
+priv fn exec_cmd(tag: str, prog: str, args: Vec<str>, capture: bool) -> str needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !capture { cmd.stdout = std.sys.Stream.Inherit }
+    cmd.stderr = std.sys.Stream.Inherit
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("$tag: failed to run $prog")
+            fail RunFail { code: if kind is std.sys.IoKind.NotFound { 127 } else { 1 } }
+        }
+    }
+    let rc = exit_code(out.status)
+    if rc != 0 { fail RunFail { code: rc } }
+    out.stdout
+}
+
+priv fn run_inherit(tag: str, prog: str, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    let _ = exec_cmd(tag, prog, args, false)?
+}
+
+priv fn run_quiet(prog: str, args: Vec<str>, capture: bool) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !capture { cmd.stdout = std.sys.Stream.Null }
+    cmd.stderr = std.sys.Stream.Null
+    let .Some(out) = (try std.sys.Process.run_status(cmd)).ok() else { return .None }
+    if out.status is std.sys.Exit.Code { code: 0 } { .Some(out.stdout) } else { .None }
+}
+
+priv fn pkg_config_flags(args: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    split_ws(exec_cmd(LINUX_TAG, "pkg-config", args, true)?)
+}
+
+priv fn compile_bin(cc: Compiler, out_bin: str, base: Vec<str>, pre: Vec<str>, post: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    let args: Vec<str> = []
+    push_all(mut args, cc.prefix)
+    push_all(mut args, base)
+    push_all(mut args, pre)
+    args.push("-o")
+    args.push(out_bin.clone())
+    push_all(mut args, post)
+    run_inherit(cc.tag, cc.prog, args)?
+}
+
+priv fn run_suite_with(cc: Compiler, mut counts: Counts, name: str, base: Vec<str>, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    println("=== $name ===")
+    let bin = join_path(cc.work, name)
+    compile_bin(cc, bin, base, args, [])?
+    run_inherit(cc.tag, bin, [])?
+    counts.passed += 1
+}
+
+priv fn run_suite(cc: Compiler, mut counts: Counts, name: str, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    run_suite_with(cc, mut counts, name, cc.cflags, args)?
+}
+
+priv fn run_suite_parts(cc: Compiler, mut counts: Counts, name: str, head: Vec<str>, mid: Vec<str>, tail: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    let args: Vec<str> = []
+    push_all(mut args, head)
+    push_all(mut args, mid)
+    push_all(mut args, tail)
+    run_suite(cc, mut counts, name, args)?
+}
+
+priv fn skip_suite(mut counts: Counts, name: str, reason: str) needs { std.sys.Stdio } {
+    println("=== $name (SKIP: $reason) ===")
+    counts.skipped += 1
+}
+
+// --- Linux (libs/gui2/linux/ and bookmarks_sqlite) ---
+
+priv fn resolve_linux_cc() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let want = std.sys.Env.var_non_empty("CC") ?? "clang-23"
+    if std.sys.which(want, std.sys.WhichMode.BinaryOnly).is_some() { return .Some(want) }
+    if std.sys.which("clang", std.sys.WhichMode.BinaryOnly).is_some() { return .Some("clang") }
+    .None
+}
+
+priv fn has_libsqlite3() -> bool needs { std.sys.Fs, std.sys.Process } {
+    if run_quiet("ldconfig", ["-p"], true) is .Some(out) {
+        if out.contains("libsqlite3.so.0") { return true }
+    }
+    path_exists("/usr/lib/x86_64-linux-gnu/libsqlite3.so.0")
+        || path_exists("/usr/lib/aarch64-linux-gnu/libsqlite3.so.0")
+        || path_exists("/usr/lib/libsqlite3.so.0")
+}
+
+/// Reuse prebuilt xdg-shell protocol and svg_linux objects from build-linux.sh when present;
+/// otherwise generate them into `work` so the runner also works standalone.
+priv fn prepare_linux_env(cc_prog: str, work: str) -> LinuxEnv needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    let xdg_inc: str = if is_file("$LINUX_HOST_BUILD/xdg-shell-client-protocol.h") && is_file("$LINUX_HOST_BUILD/xdg-shell.o") {
+        LINUX_HOST_BUILD.clone()
+    } else {
+        let dir = join_path(work, "xdg")
+        if !(try std.sys.Fs.make_dir_all(dir)).is_ok() {
+            std.sys.Stdio.eprintln("$LINUX_TAG: failed to create $dir")
+            fail RunFail { code: 1 }
+        }
+        let pkgdatadir = exec_cmd(LINUX_TAG, "pkg-config", ["--variable=pkgdatadir", "wayland-protocols"], true)?.trim()
+        let xdg_xml = "$pkgdatadir/stable/xdg-shell/xdg-shell.xml"
+        let hdr = join_path(dir, "xdg-shell-client-protocol.h")
+        let src = join_path(dir, "xdg-shell-client-protocol.c")
+        let obj = join_path(dir, "xdg-shell.o")
+        run_inherit(LINUX_TAG, "wayland-scanner", ["client-header", xdg_xml.clone(), hdr])?
+        run_inherit(LINUX_TAG, "wayland-scanner", ["private-code", xdg_xml, src.clone()])?
+        let cargs: Vec<str> = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I$dir"]
+        push_all(mut cargs, pkg_config_flags(["--cflags", "wayland-client"])?)
+        push_all(mut cargs, ["-c", src, "-o", obj])
+        run_inherit(LINUX_TAG, cc_prog, cargs)?
+        dir
+    }
+    let xdg_obj = "$xdg_inc/xdg-shell.o"
+
+    let pre_svg = "$LINUX_HOST_BUILD/svg_linux.o"
+    let svg_obj: str = if is_file(pre_svg) {
+        pre_svg
+    } else {
+        let obj = join_path(work, "svg_linux.o")
+        run_inherit(LINUX_TAG, cc_prog, ["-std=c11", "-O2", "-Ilibs/gui2/linux", "-c", "libs/gui2/linux/svg_linux.c", "-o", obj.clone()])?
+        obj
+    }
+
+    let has_dbus_dev = run_quiet("pkg-config", ["--exists", "dbus-1"], false).is_some()
+    let has_dbus_run = std.sys.which("dbus-run-session", std.sys.WhichMode.BinaryOnly).is_some()
+    let has_vk_env = std.sys.Env.var_non_empty("VK_ICD_FILENAMES").is_some()
+        || std.sys.Env.var_non_empty("VK_DRIVER_FILES").is_some()
+    let has_wgpu = is_file("$LINUX_HOST_BUILD/libgui2linux.a")
+        && is_file("$LINUX_HOST_BUILD/libwgpu_native.a")
+        && (has_vk_env || dir_has_json("/usr/share/vulkan/icd.d"))
+    LinuxEnv { xdg_inc, xdg_obj, svg_obj, has_dbus_dev, has_dbus_run, has_wgpu }
+}
+
+priv fn query_linux_flags(has_dbus_dev: bool) -> LinuxFlags needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    let xcb = pkg_config_flags(["--cflags", "--libs", "xcb"])?
+    let xcb_cflags = pkg_config_flags(["--cflags", "xcb"])?
+    let wl_xcb = pkg_config_flags(["--cflags", "--libs", "wayland-client", "xcb"])?
+    let xkb_xcb = pkg_config_flags(["--cflags", "--libs", "xkbcommon", "xcb"])?
+    let xkb_wl_xcb = pkg_config_flags(["--cflags", "--libs", "xkbcommon", "xcb", "wayland-client"])?
+    let cairo = pkg_config_flags(["--cflags", "--libs", "cairo"])?
+    let cairo_png = pkg_config_flags(["--cflags", "--libs", "cairo", "libpng"])?
+    let cairo_png_cflags = pkg_config_flags(["--cflags", "cairo", "libpng"])?
+    let text = pkg_config_flags(["--cflags", "--libs", "freetype2", "harfbuzz", "fontconfig", "cairo"])?
+    let all_wgpu_libs = pkg_config_flags(["--libs", "freetype2", "harfbuzz", "fontconfig", "libpng", "cairo", "wayland-client", "xkbcommon", "xcb"])?
+    let dbus: Vec<str> = if has_dbus_dev { pkg_config_flags(["--cflags", "--libs", "dbus-1"])? } else { [] }
+    LinuxFlags { xcb, xcb_cflags, wl_xcb, xkb_xcb, xkb_wl_xcb, cairo, cairo_png, cairo_png_cflags, text, all_wgpu_libs, dbus }
+}
+
+priv fn run_linux_dbus_suite(cc: Compiler, mut counts: Counts, name: str, head: Vec<str>, fl: LinuxFlags, run_args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    println("=== $name ===")
+    let bin = join_path(cc.work, name)
+    let cargs: Vec<str> = []
+    push_all(mut cargs, head)
+    push_all(mut cargs, fl.xkb_xcb)
+    push_all(mut cargs, fl.dbus)
+    push_all(mut cargs, ["-ldl", "-lpthread"])
+    compile_bin(cc, bin, cc.cflags, cargs, [])?
+    let dargs: Vec<str> = ["--", bin]
+    push_all(mut dargs, run_args)
+    run_inherit(cc.tag, "dbus-run-session", dargs)?
+    counts.passed += 1
+}
+
+priv fn run_linux_in(cc_prog: str, work: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    let cc = Compiler {
+        tag: LINUX_TAG.clone(),
+        prog: cc_prog.clone(),
+        prefix: [],
+        cflags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Ilibs/gui2/linux", "-Ilibs/ui/mac", "-Ilibs/switchblade_host/mac"],
+        work: work.clone(),
+    }
+    let env = prepare_linux_env(cc_prog, work)?
+    let fl = query_linux_flags(env.has_dbus_dev)?
+    let wgpu_skip = "requires $LINUX_HOST_BUILD/{libgui2linux,libwgpu_native}.a and a Vulkan ICD"
+    let lib_gui = "$LINUX_HOST_BUILD/libgui2linux.a"
+    let lib_wgpu = "$LINUX_HOST_BUILD/libwgpu_native.a"
+    let counts = Counts { passed: 0, skipped: 0 }
+
+    if env.has_dbus_dev {
+        run_suite_parts(cc, mut counts, "a11y_linux_test",
+            ["-DSB_A11Y_TEST_HOOK", "-DSB_TEST_HAS_DBUS_H", "tests/a11y_linux_test.c", "libs/gui2/linux/window_host_linux.c"],
+            fl.dbus, ["-ldl", "-lpthread", "-lm"])?
+    } else {
+        run_suite(cc, mut counts, "a11y_linux_test",
+            ["-DSB_A11Y_TEST_HOOK", "tests/a11y_linux_test.c", "libs/gui2/linux/window_host_linux.c", "-ldl", "-lpthread", "-lm"])?
+    }
+    run_suite(cc, mut counts, "appimage_linux_test", [
+        "tests/appimage_linux_test.c", "libs/gui2/linux/os_linux.c",
+        "libs/gui2/linux/os_linux_apps.c", "libs/gui2/linux/os_linux_procs.c", "-lpthread",
+    ])?
+    if has_libsqlite3() {
+        run_suite(cc, mut counts, "bookmarks_sqlite_test",
+            ["tests/bookmarks_sqlite_test.c", "libs/gui2/linux/bookmarks_linux.c", "-ldl", "-lpthread"])?
+    } else {
+        skip_suite(mut counts, "bookmarks_sqlite_test", "libsqlite3.so.0 not found")
+    }
+    run_suite(cc, mut counts, "clip_blob_mem_test", ["tests/clip_blob_mem_test.c", "-lpthread"])?
+    run_suite_parts(cc, mut counts, "clip_paste_linux_test",
+        ["tests/clip_paste_linux_test.c", "libs/gui2/linux/os_linux.c", "libs/gui2/linux/os_linux_clip.c", "libs/switchblade_host/mac/clip_blob_mem.c"], fl.wl_xcb, ["-lpthread"])?
+    run_suite_parts(cc, mut counts, "daemon_linux_test",
+        ["tests/daemon_linux_test.c", "libs/gui2/linux/shell_linux_daemon.c"], fl.xcb_cflags, [])?
+    run_suite(cc, mut counts, "desktop_launch_linux_test", [
+        "tests/desktop_launch_linux_test.c", "libs/gui2/linux/os_linux_sysmon.c",
+        "libs/gui2/linux/os_linux_apps.c", "libs/gui2/linux/os_linux_procs.c", "-lpthread",
+    ])?
+    run_suite_parts(cc, mut counts, "desktop_meta_linux_test", [
+        "tests/desktop_meta_linux_test.c", "libs/gui2/linux/os_linux.c", "libs/gui2/linux/os_linux_sysmon.c",
+        "libs/gui2/linux/os_linux_apps.c", "libs/gui2/linux/os_linux_procs.c", "libs/gui2/linux/icon_linux.c",
+    ], fl.text, ["-lpthread", "-lm"])?
+    run_suite(cc, mut counts, "dict_linux_test", [
+        "tests/dict_linux_test.c", "libs/gui2/linux/os_linux.c", "libs/gui2/linux/dict_linux.c",
+        "libs/gui2/linux/os_linux_sysmon.c", "libs/gui2/linux/os_linux_http_curl.c",
+        "libs/gui2/linux/os_linux_http_parse.c", "-lpthread",
+    ])?
+    if env.has_wgpu && is_file("$LINUX_HOST_BUILD/wgpu-include/webgpu/wgpu.h") {
+        let wraps = "-Wl,--wrap=wgpuCreateInstance,--wrap=wgpuInstanceRequestAdapter,--wrap=wgpuInstanceCreateSurface,--wrap=wgpuSurfaceRelease,--wrap=wgpuDeviceCreateTexture,--wrap=wgpuTextureDestroy,--wrap=wgpuDeviceCreateBindGroup"
+        run_suite_parts(cc, mut counts, "wgpu_mem_linux_test",
+            ["-I$LINUX_HOST_BUILD/wgpu-include", "tests/wgpu_mem_linux_test.c", lib_gui.clone(), lib_wgpu.clone()], fl.all_wgpu_libs, [wraps, "-lpthread", "-ldl", "-lm"])?
+    } else {
+        skip_suite(mut counts, "wgpu_mem_linux_test", wgpu_skip)
+    }
+    if env.has_wgpu {
+        run_suite_parts(cc, mut counts, "frost_linux_test",
+            ["tests/frost_linux_test.c", lib_gui.clone(), lib_wgpu.clone()], fl.all_wgpu_libs, ["-lpthread", "-ldl", "-lm"])?
+    } else {
+        skip_suite(mut counts, "frost_linux_test", wgpu_skip)
+    }
+    run_suite_parts(cc, mut counts, "hotkeys_linux_test",
+        ["tests/hotkeys_linux_test.c", "libs/gui2/linux/shell_linux_xkb.c"], fl.xkb_xcb, ["-ldl", "-lpthread"])?
+    if env.has_dbus_dev && env.has_dbus_run {
+        run_linux_dbus_suite(cc, mut counts, "hotkeys_linux_dbus_test",
+            ["-DSB_TEST_DBUS", "tests/hotkeys_linux_test.c", "libs/gui2/linux/shell_linux_xkb.c"], fl, ["--dbus"])?
+        run_linux_dbus_suite(cc, mut counts, "hotkeys_portal_linux_test", ["tests/hotkeys_portal_linux_test.c"], fl, [])?
+    } else {
+        skip_suite(mut counts, "hotkeys_linux_dbus_test", "requires dbus-1 dev headers and dbus-run-session")
+        skip_suite(mut counts, "hotkeys_portal_linux_test", "requires dbus-1 dev headers and dbus-run-session")
+    }
+    run_suite_parts(cc, mut counts, "image_linux_test",
+        ["tests/image_linux_test.c", "libs/gui2/linux/image_linux.c", "libs/switchblade_host/mac/clip_blob_mem.c"], fl.cairo_png, ["-lpthread", "-ldl", "-lm"])?
+    if env.has_wgpu {
+        let img_args: Vec<str> = ["-DSB_TEST_WGPU"]
+        push_all(mut img_args, fl.cairo_png_cflags)
+        push_all(mut img_args, ["tests/image_linux_test.c", lib_gui, lib_wgpu])
+        push_all(mut img_args, fl.all_wgpu_libs)
+        push_all(mut img_args, ["-lpthread", "-ldl", "-lm"])
+        run_suite(cc, mut counts, "image_linux_wgpu_test", img_args)?
+    } else {
+        skip_suite(mut counts, "image_linux_wgpu_test", wgpu_skip)
+    }
+    run_suite_parts(cc, mut counts, "ime_linux_test", ["tests/ime_linux_test.c"], fl.wl_xcb, ["-lpthread", "-lm"])?
+    run_suite_parts(cc, mut counts, "input_linux_test",
+        ["-I${env.xdg_inc}", "tests/input_linux_test.c", "libs/gui2/linux/shell_linux_xkb.c", env.xdg_obj.clone()],
+        fl.xkb_wl_xcb, ["-ldl", "-lm"])?
+    run_suite_parts(cc, mut counts, "keys_linux_test",
+        ["-DSB_XKB_TEST_HOOK", "tests/keys_linux_test.c", "libs/gui2/linux/shell_linux_xkb.c"], fl.xkb_xcb, ["-ldl"])?
+    run_suite_parts(cc, mut counts, "media_linux_test", [
+        "tests/media_linux_test.c", "libs/gui2/linux/os_linux.c",
+        "libs/gui2/linux/os_linux_image.c", "libs/gui2/linux/os_linux_http_parse.c",
+    ], fl.cairo, ["-lpthread", "-lm"])?
+    run_suite_parts(cc, mut counts, "media_scripts_linux_test", [
+        "tests/media_scripts_linux_test.c", "libs/gui2/linux/os_linux.c", "libs/gui2/linux/os_linux_scripts.c",
+        "libs/gui2/linux/media_linux.c", "libs/gui2/linux/os_linux_image.c", "libs/gui2/linux/os_linux_http_parse.c",
+    ], fl.cairo, ["-lpthread", "-lm"])?
+    run_suite_parts(cc, mut counts, "os_linux_test", [
+        "-DSB_UPD_OPT_PREFIX=\"/tmp/sb-opt-test/\"",
+        "tests/os_linux_test.c", "libs/gui2/linux/os_linux.c", "libs/gui2/linux/os_linux_clip.c", "libs/switchblade_host/mac/clip_blob_mem.c",
+        "libs/gui2/linux/os_linux_apps.c", "libs/gui2/linux/os_linux_wm.c", "libs/gui2/linux/notify_linux.c",
+        "libs/gui2/linux/os_linux_scripts_tools.c", "libs/gui2/linux/os_linux_updater_verify.c",
+    ], fl.wl_xcb, ["-lpthread"])?
+    let perf_mid: Vec<str> = []
+    push_all(mut perf_mid, fl.text)
+    push_all(mut perf_mid, fl.wl_xcb)
+    run_suite_parts(cc, mut counts, "perf_audio_linux_test", [
+        "-DSB_CLIP_WATCH_TEST_HOOK", "tests/perf_audio_linux_test.c", "libs/gui2/linux/os_linux.c",
+        "libs/gui2/linux/os_linux_clip.c", "libs/switchblade_host/mac/clip_blob_mem.c", "libs/gui2/linux/os_linux_scripts_tools.c",
+        "libs/gui2/linux/text_linux.c", "libs/gui2/linux/text_linux_fallback.c", "libs/gui2/linux/icon_linux.c",
+    ], perf_mid, ["-lpthread", "-lm"])?
+    run_suite(cc, mut counts, "proc_desktop_linux_test", [
+        "tests/proc_desktop_linux_test.c", "libs/gui2/linux/os_linux_sysmon.c",
+        "libs/gui2/linux/os_linux_apps.c", "libs/gui2/linux/os_linux_procs.c", "-lpthread",
+    ])?
+    run_suite(cc, mut counts, "procs_net_linux_test", [
+        "tests/procs_net_linux_test.c", "libs/gui2/linux/os_linux_apps.c", "libs/gui2/linux/os_linux_procs.c",
+        "libs/gui2/linux/os_linux_sysmon.c", "libs/gui2/linux/watch_linux_scan.c", "-lpthread",
+    ])?
+    run_suite(cc, mut counts, "scripts_trunc_linux_test",
+        ["tests/scripts_trunc_linux_test.c", "libs/gui2/linux/os_linux.c", "libs/gui2/linux/os_linux_scripts.c", "-lpthread"])?
+    run_suite_parts(cc, mut counts, "selection_linux_test",
+        ["tests/selection_linux_test.c", "libs/gui2/linux/os_linux.c", "libs/gui2/linux/os_linux_clip.c", "libs/switchblade_host/mac/clip_blob_mem.c"], fl.wl_xcb, ["-lpthread"])?
+    run_suite_parts(cc, mut counts, "sys_linux_test", [
+        "tests/sys_linux_test.c", "libs/gui2/linux/os_linux_apps.c", "libs/gui2/linux/os_linux_procs.c",
+        "libs/gui2/linux/os_linux_sysmon.c", "libs/gui2/linux/os_linux_wm.c", "libs/gui2/linux/watch_linux_scan.c",
+    ], fl.wl_xcb, ["-lpthread", "-lm"])?
+    run_suite_parts(cc, mut counts, "text_linux_test",
+        ["tests/text_linux_test.c", "libs/gui2/linux/text_linux.c", "libs/gui2/linux/text_linux_fallback.c"], fl.text, ["-lm"])?
+    run_suite(cc, mut counts, "theme_linux_test", ["tests/theme_linux_test.c", "-lpthread"])?
+    run_suite(cc, mut counts, "thumb_budget_core_test", ["tests/thumb_budget_core_test.c", "-lm"])?
+    run_suite(cc, mut counts, "watch_linux_test", ["tests/watch_linux_test.c", "-lpthread"])?
+    run_suite_parts(cc, mut counts, "wayland_backdrop_linux_test", ["tests/wayland_backdrop_linux_test.c"], fl.wl_xcb, ["-lm"])?
+    run_suite_parts(cc, mut counts, "wayland_repeat_linux_test",
+        ["-I${env.xdg_inc}", "tests/wayland_repeat_linux_test.c", "libs/gui2/linux/shell_linux_xkb.c", env.xdg_obj],
+        fl.xkb_wl_xcb, ["-ldl", "-lm"])?
+    let svg_mid: Vec<str> = []
+    push_all(mut svg_mid, fl.cairo)
+    push_all(mut svg_mid, fl.wl_xcb)
+    run_suite_parts(cc, mut counts, "wayland_svg_linux_test",
+        ["tests/wayland_svg_linux_test.c", "libs/gui2/linux/icon_linux_render.c", env.svg_obj], svg_mid, ["-ldl", "-lpthread", "-lm"])?
+    run_suite_parts(cc, mut counts, "wm_linux_test",
+        ["tests/wm_linux_test.c", "libs/gui2/linux/os_linux_wm.c"], fl.wl_xcb, ["-lpthread", "-lm"])?
+
+    if counts.skipped > 0 {
+        println("$LINUX_TAG: ${counts.passed} suites passed, ${counts.skipped} skipped")
+    } else {
+        println("$LINUX_TAG: all ${counts.passed} suites passed")
+    }
+}
+
+priv fn run_linux() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(cc_prog) = resolve_linux_cc() else {
+        std.sys.Stdio.eprintln("$LINUX_TAG: clang not found; set CC.")
+        return 1
+    }
+    let .Some(tmp) = (try std.r#test.TempDir.with_prefix("sb-linux-host-test")).ok() else {
+        std.sys.Stdio.eprintln("$LINUX_TAG: failed to create temporary directory")
+        return 1
+    }
+    let rc: u8 = try { run_linux_in(cc_prog, tmp.path())?; 0 } catch { RunFail { code } => code }
+    tmp.close_quiet()
+    rc
+}
+
+// --- macOS (libs/switchblade_host/mac/ and libs/ui/mac/) ---
+
+priv fn run_mac_suite(cc: Compiler, mut counts: Counts, name: str, base: Vec<str>, frameworks: Vec<str>, tail: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    let args: Vec<str> = []
+    for fw in frameworks {
+        args.push("-framework")
+        args.push(fw.clone())
+    }
+    push_all(mut args, tail)
+    run_suite_with(cc, mut counts, name, base, args)?
+}
+
+priv fn run_mac_in(work: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    let cc_env = std.sys.Env.var_non_empty("CC") ?? ""
+    let use_xcrun = cc_env.is_empty()
+    let prog: str = if use_xcrun { "xcrun" } else { cc_env }
+    let prefix: Vec<str> = if use_xcrun { ["clang"] } else { [] }
+    let min_macos = std.sys.Env.var_non_empty("MACOSX_DEPLOYMENT_TARGET") ?? "15.0"
+    let objc: Vec<str> = [
+        "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-mmacosx-version-min=$min_macos", "-Ilibs/switchblade_host/mac", "-Ilibs/ui/mac",
+    ]
+    let c23: Vec<str> = ["-std=c23"]
+    push_all(mut c23, objc)
+    let cc = Compiler { tag: MAC_TAG.clone(), prog, prefix, cflags: c23, work: work.clone() }
+    let counts = Counts { passed: 0, skipped: 0 }
+
+    run_mac_suite(cc, mut counts, "ae_perm_mac_test", cc.cflags, ["Cocoa", "ApplicationServices", "CoreServices"], ["tests/ae_perm_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "audio_mac_test", cc.cflags, ["Foundation", "CoreAudio", "AudioToolbox"], ["tests/audio_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "ax_selection_mac", objc, ["Foundation", "ApplicationServices"], ["tests/ax_selection_mac.m"])?
+
+    println("=== calendar_mac_test ===")
+    let cal_bin = join_path(work, "calendar_mac_test")
+    compile_bin(cc, cal_bin, cc.cflags, [
+        "-framework", "Cocoa", "-framework", "EventKit", "-framework", "AVFoundation", "tests/calendar_mac_test.m",
+    ], [])?
+    run_inherit(MAC_TAG, cal_bin, ["-AppleLocale", "en_US@calendar=gregorian"])?
+    run_inherit(MAC_TAG, cal_bin, ["-AppleLocale", "th_TH@calendar=buddhist"])?
+    run_inherit(MAC_TAG, cal_bin, ["-AppleLocale", "ja_JP@calendar=japanese"])?
+    counts.passed += 1
+
+    run_mac_suite(cc, mut counts, "camera_mac_test", cc.cflags,
+        ["Cocoa", "AVFoundation", "CoreMedia", "CoreVideo", "IOSurface", "ImageIO", "UniformTypeIdentifiers", "Vision"],
+        ["tests/camera_mac_test.m"])?
+    run_suite(cc, mut counts, "clip_blob_mem_test", ["tests/clip_blob_mem_test.c"])?
+    run_mac_suite(cc, mut counts, "clip_image_mac_test", cc.cflags,
+        ["Cocoa", "ImageIO", "UniformTypeIdentifiers", "Quartz", "Vision"], ["tests/clip_image_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "clip_pasteback_mac_test", cc.cflags,
+        ["Cocoa", "Carbon", "ApplicationServices", "QuartzCore"], ["-Wl,-dead_strip", "tests/clip_pasteback_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "confetti_mac_test", cc.cflags, ["Cocoa", "Metal", "QuartzCore"], ["tests/confetti_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "contacts_mac", objc, ["Cocoa", "Contacts", "ImageIO"], ["tests/contacts_mac.m"])?
+    run_mac_suite(cc, mut counts, "ctl_mac_test", cc.cflags, ["Cocoa", "ApplicationServices", "CoreGraphics"], ["tests/ctl_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "cursor_rects_mac_test", objc, ["Cocoa"], ["libs/ui/mac/a11y_mac.m", "tests/cursor_rects_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "dict_mac_test", cc.cflags, ["Cocoa", "CoreServices"], ["-Wl,-dead_strip", "tests/dict_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "drag_mac_test", cc.cflags, ["Cocoa", "UniformTypeIdentifiers"], ["tests/drag_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "drag_snap_mac_test", cc.cflags, ["Cocoa", "Carbon"], ["tests/drag_snap_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "eject_mac_test", cc.cflags,
+        ["Cocoa", "ApplicationServices", "IOKit", "CoreAudio", "AudioToolbox", "ServiceManagement"], ["-Wl,-dead_strip", "tests/eject_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "keep_awake_mac_test", cc.cflags,
+        ["Cocoa", "Carbon", "ApplicationServices", "QuartzCore", "IOKit", "CoreAudio", "AudioToolbox", "ServiceManagement"], ["-Wl,-dead_strip", "tests/keep_awake_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "keys_mac_test", cc.cflags, ["Cocoa", "Carbon"], ["tests/keys_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "knobs_mac_test", cc.cflags, ["Cocoa", "QuartzCore"], ["tests/knobs_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "menu_items_mac_test", cc.cflags,
+        ["Cocoa", "Carbon", "ApplicationServices"], ["-Wl,-dead_strip", "tests/menu_items_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "metal_atlas_mac_test", cc.cflags,
+        ["Cocoa", "Metal", "QuartzCore", "CoreText", "ImageIO", "UniformTypeIdentifiers", "CoreVideo", "IOSurface"],
+        ["-DUI_METAL_TEST", "-Ilibs/ui", "libs/ui/mac/metal_mac.m", "tests/metal_atlas_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "mic_mute_mac_test", cc.cflags,
+        ["Cocoa", "ApplicationServices", "IOKit", "CoreAudio", "AudioToolbox", "ServiceManagement"], ["-Wl,-dead_strip", "tests/mic_mute_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "open_dialog", objc, ["Foundation", "ApplicationServices"], ["tests/open_dialog.m"])?
+    run_mac_suite(cc, mut counts, "open_file_with_mac_test", cc.cflags,
+        ["Cocoa", "Carbon", "ApplicationServices", "QuartzCore", "CoreGraphics"], ["tests/open_file_with_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "shell_mac_test", cc.cflags,
+        ["Cocoa", "Metal", "QuartzCore", "CoreText", "ImageIO", "UniformTypeIdentifiers", "Carbon", "CoreVideo", "IOSurface"],
+        ["-DUI_METAL_TEST", "-Ilibs/ui", "libs/ui/mac/metal_mac.m", "libs/ui/mac/a11y_mac.m", "tests/shell_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "snippets_mac_test", cc.cflags, ["Cocoa", "Carbon", "ApplicationServices"], ["tests/snippets_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "storage_dataless_mac_test", cc.cflags, ["Cocoa"], ["tests/storage_dataless_mac_test.m"])?
+    run_suite(cc, mut counts, "thumb_budget_core_test", ["tests/thumb_budget_core_test.c"])?
+    run_mac_suite(cc, mut counts, "thumb_mac_test", cc.cflags,
+        ["Cocoa", "ImageIO", "QuartzCore", "UniformTypeIdentifiers"], ["-Wl,-dead_strip", "tests/thumb_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "translate_mac_test", cc.cflags, ["Foundation"], ["tests/translate_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "uninstall_mac_test", cc.cflags, ["Cocoa"], ["tests/uninstall_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "update_mac_test", cc.cflags,
+        ["Foundation", "Security", "CoreGraphics", "IOKit"], ["tests/update_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "window_actions_mac_test", cc.cflags, ["Foundation", "ApplicationServices"], ["tests/window_actions_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "window_frame_write_test", cc.cflags, ["ApplicationServices", "CoreGraphics"], ["tests/window_frame_write_test.m"])?
+    run_mac_suite(cc, mut counts, "windows_mac_center_test", cc.cflags, ["ApplicationServices", "CoreGraphics"], ["tests/windows_mac_center_test.m"])?
+    println("$MAC_TAG: all ${counts.passed} suites passed")
+}
+
+priv fn run_mac() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(tmp) = (try std.r#test.TempDir.with_prefix("sb-mac-host-test")).ok() else {
+        std.sys.Stdio.eprintln("$MAC_TAG: failed to create temporary directory")
+        return 1
+    }
+    let rc: u8 = try { run_mac_in(tmp.path())?; 0 } catch { RunFail { code } => code }
+    tmp.close_quiet()
+    rc
+}
+
+// --- Windows (libs/switchblade_host/win/) ---
+
+/// Convert an MSYS2 drive path (`/c/foo/bar`) to a Win32 path (`C:\foo\bar`)
+/// when running inside Git Bash with unconverted environment variables.
+priv fn msys_to_win_path(p: str) -> str {
+    if p.len() >= 3 && p.byte(0) == '/' && p.byte(2) == '/' {
+        let d = p.byte(1)
+        if std.text.is_ascii_lower(d) || std.text.is_ascii_upper(d) {
+            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            let idx: u64 = if std.text.is_ascii_lower(d) { (d - 'a').to_u64() } else { (d - 'A').to_u64() }
+            let drive = letters[idx..(idx + 1)].clone()
+            let rest = p[2..p.len()].clone().replace("/", "\\")
+            return "$drive:$rest"
+        }
+    }
+    p.clone()
+}
+
+priv fn resolve_win_cc() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("BLOOD_CC") is .Some(cc) { return .Some(msys_to_win_path(cc)) }
+    if std.sys.which("clang", std.sys.WhichMode.BinaryOnly) is .Some(found) { return .Some(found) }
+    if is_file(WIN_LLVM_CLANG) { return .Some(WIN_LLVM_CLANG.clone()) }
+    .None
+}
+
+priv fn open_win_temp_dir() -> Option<std.r#test.TempDir> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("RUNNER_TEMP") is .Some(raw) {
+        let base = msys_to_win_path(raw)
+        if std.path.is_abs_in(std.path.host_flavor(), base) {
+            return (try std.r#test.TempDir.new_in(base, "sb-win-host-test")).ok()
+        }
+    }
+    (try std.r#test.TempDir.with_prefix("sb-win-host-test")).ok()
+}
+
+priv fn run_win_suite(cc: Compiler, mut counts: Counts, banner: str, name: str, pre: Vec<str>, libs: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    println("=== $banner ===")
+    let exe = join_path(cc.work, "$name.exe")
+    compile_bin(cc, exe, cc.cflags, pre, libs)?
+    run_inherit(cc.tag, exe, [])?
+    counts.passed += 1
+}
+
+priv fn run_win_core(cc: Compiler, mut counts: Counts, name: str) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    run_win_suite(cc, mut counts, name, name, ["tests/$name.c"], [])?
+}
+
+priv fn run_win_in(cc_prog: str, work: str) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
+    let cc = Compiler {
+        tag: WIN_TAG.clone(),
+        prog: cc_prog.clone(),
+        prefix: [],
+        cflags: [
+            "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-fms-runtime-lib=dll", "-fuse-ld=lld",
+            "-D_CRT_SECURE_NO_WARNINGS", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE",
+            "-Ilibs/switchblade_host/win", "-Ilibs/switchblade_host/mac",
+        ],
+        work: work.clone(),
+    }
+    let counts = Counts { passed: 0, skipped: 0 }
+
+    run_win_suite(cc, mut counts, "host_win_test (http_win + host_win + stubs_win + apps_win + scripts_win)", "host_win_test", [
+        "-DHTTP_WIN_TEST_HOOKS", "-DHOST_WIN_TEST_HOOKS", "-DAPPS_WIN_TEST_HOOKS", "-DSCRIPTS_WIN_TEST_HOOKS", "-DSB_APPS_OWNS_LAUNCHERS",
+        "tests/host_win_test.c", "libs/switchblade_host/win/http_win.c", "libs/switchblade_host/win/host_win.c",
+        "libs/switchblade_host/win/stubs_win.c", "libs/switchblade_host/win/apps_win.c", "libs/switchblade_host/win/scripts_win.c",
+    ], [
+        "-lwinhttp", "-lws2_32", "-lole32", "-loleaut32", "-lwindowscodecs", "-luuid", "-lshell32",
+        "-lshlwapi", "-luser32", "-lgdi32", "-ladvapi32", "-liphlpapi", "-ldwmapi", "-lversion",
+    ])?
+    run_win_core(cc, mut counts, "contacts_win_core_test")?
+    run_win_core(cc, mut counts, "snippets_win_core_test")?
+    run_win_suite(cc, mut counts, "frame_pacing_win_test", "frame_pacing_win_test", ["-Ilibs/ui/win", "tests/frame_pacing_win_test.c"], [])?
+    run_win_core(cc, mut counts, "sysmon_win_core_test")?
+    run_win_core(cc, mut counts, "media_win_core_test")?
+    run_win_core(cc, mut counts, "menu_items_win_core_test")?
+    run_win_core(cc, mut counts, "dict_win_core_test")?
+    run_win_core(cc, mut counts, "windows_win_core_test")?
+    run_win_core(cc, mut counts, "keys_win_core_test")?
+    run_win_core(cc, mut counts, "keys_win_override_test")?
+    run_win_suite(cc, mut counts, "keys_win_test", "keys_win_test", ["tests/keys_win.c"], ["-luser32"])?
+    run_win_suite(cc, mut counts, "d3d12_adapter_win_test", "d3d12_adapter_win_test", ["-Ilibs/ui/win", "tests/d3d12_adapter_win_test.c"], [])?
+    run_win_suite(cc, mut counts, "d3d11_present_win_test (D3D12->D3D11 WARP)", "d3d11_present_win_test",
+        ["-Ilibs/ui/win", "-Ilibs/ui/mac", "-DCOBJMACROS", "-DUI_WIN_TEST",
+         "tests/d3d11_present_win_test.c", "libs/ui/win/d3d12_win.c", "libs/ui/win/text_win.c"],
+        ["-ld3d12", "-ldxgi", "-ldwrite", "-ldxguid", "-lole32", "-loleaut32", "-luuid", "-luser32", "-lgdi32"])?
+    run_win_suite(cc, mut counts, "preview_win_test", "preview_win_test",
+        ["-DPREVIEW_WIN_TEST_HOOKS", "tests/preview_win_test.c", "libs/switchblade_host/win/preview_win.c"],
+        ["-lole32", "-lwindowscodecs", "-luuid", "-lgdi32", "-luser32", "-ldwmapi", "-lshell32", "-ladvapi32"])?
+    run_win_core(cc, mut counts, "icons_win_core_test")?
+    run_win_core(cc, mut counts, "favicon_win_core_test")?
+    run_win_core(cc, mut counts, "thumb_budget_core_test")?
+    run_win_core(cc, mut counts, "update_win_core_test")?
+    run_win_suite(cc, mut counts, "icons_win_test", "icons_win_test",
+        ["-DICONS_WIN_TEST_HOOKS", "tests/icons_win_test.c", "libs/switchblade_host/win/icons_win.c", "libs/switchblade_host/mac/clip_blob_mem.c"],
+        ["-lshell32", "-lole32", "-loleaut32", "-luuid", "-lwindowscodecs", "-luser32", "-lgdi32", "-ldwrite", "-ladvapi32", "-lshlwapi", "-lwinhttp", "-lnormaliz"])?
+    run_win_suite(cc, mut counts, "dict_win_tests (offline fixtures)", "dict_win_tests",
+        ["libs/switchblade_host/win/dict_win_tests.c"], ["-lwinhttp"])?
+    run_win_core(cc, mut counts, "schedule_win_core_test")?
+    run_win_suite(cc, mut counts, "schedule_win_test (mocked COM, no Outlook)", "schedule_win_test",
+        ["tests/schedule_win_test.c"], ["-lole32", "-loleaut32", "-luuid", "-lshell32"])?
+    run_win_suite(cc, mut counts, "camera_win_test (host 0 synthetic, no webcam)", "camera_win_test",
+        ["tests/camera_win.c", "libs/switchblade_host/win/camera_win.c"],
+        ["-lmfuuid", "-lwindowscodecs", "-lole32", "-ladvapi32", "-lshell32", "-luser32"])?
+    run_win_suite(cc, mut counts, "clip_win_test (mocked clipboard, zero real clipboard/input)", "clip_win_test",
+        ["tests/clip_win_test.c"], ["-luser32", "-lole32", "-lwindowscodecs", "-ldwmapi", "-ladvapi32", "-luuid"])?
+    run_win_core(cc, mut counts, "windows_win_seq_test")?
+    run_win_core(cc, mut counts, "tray_notify_win_core_test")?
+    run_win_core(cc, mut counts, "focus_win_core_test")?
+    run_win_core(cc, mut counts, "cursor_win_core_test")?
+    run_win_core(cc, mut counts, "panel_win_core_test")?
+    run_win_core(cc, mut counts, "watch_win_core_test")?
+    run_win_core(cc, mut counts, "bluetooth_win_core_test")?
+    run_win_core(cc, mut counts, "accessibility_win_core_test")?
+    run_win_core(cc, mut counts, "scripts_win_core_test")?
+    run_win_core(cc, mut counts, "text_bidi_win_core_test")?
+    run_win_core(cc, mut counts, "text_atlas_win_core_test")?
+    run_win_suite(cc, mut counts, "text_win_test (DirectWrite, headless)", "text_win_test",
+        ["-Ilibs/ui/win", "-Ilibs/ui/mac", "-DCOBJMACROS", "tests/text_win_test.c", "libs/ui/win/text_win.c"],
+        ["-ldwrite", "-lole32", "-luuid", "-luser32", "-lgdi32"])?
+    run_win_suite(cc, mut counts, "apps_win_test (apps_win + watch_win, headless)", "apps_win_test", [
+        "-DAPPS_WIN_TEST_HOOKS", "-DWATCH_WIN_TEST_HOOKS", "-DSB_APPS_OWNS_LAUNCHERS",
+        "tests/apps_win_test.c", "libs/switchblade_host/win/apps_win.c", "libs/switchblade_host/win/watch_win.c",
+    ], ["-lole32", "-loleaut32", "-luuid", "-lshell32", "-lshlwapi", "-luser32", "-ladvapi32", "-liphlpapi", "-ldwmapi", "-lversion", "-lws2_32"])?
+    println("$WIN_TAG: all ${counts.passed} suites passed")
+}
+
+priv fn run_win() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(cc_prog) = resolve_win_cc() else {
+        std.sys.Stdio.eprintln("$WIN_TAG: clang not found; set BLOOD_CC.")
+        return 1
+    }
+    let .Some(tmp) = open_win_temp_dir() else {
+        std.sys.Stdio.eprintln("$WIN_TAG: failed to create temporary directory")
+        return 1
+    }
+    let rc: u8 = try { run_win_in(cc_prog, tmp.path())?; 0 } catch { RunFail { code } => code }
+    tmp.close_quiet()
+    rc
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    if args[0] == "linux" { run_linux() }
+    else if args[0] == "mac" { run_mac() }
+    else if args[0] == "win" { run_win() }
+    else { std.sys.Stdio.eprintln(USAGE); 2 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run() }
+}

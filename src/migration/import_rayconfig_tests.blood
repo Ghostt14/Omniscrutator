@@ -1,0 +1,220 @@
+/// Unit tests for `.rayconfig` unwrapping, encrypted/oversized diagnostics, and category decoding.
+namespace switchblade
+
+priv fn rc_t_gzip(raw: str) -> Vec<u8> {
+    let b = std.bytes.of_str(raw)
+    std.compress.gzip.compress(b.view_of())
+}
+
+priv fn rc_t_build_v3(header_json: str, payload: [u8], gzip_header: bool) -> std.bytes.Bytes {
+    let hdr_raw = std.bytes.of_str(header_json)
+    let hdr_gz = std.compress.gzip.compress(hdr_raw.view_of())
+    let hdr = if gzip_header { hdr_gz.view_of() } else { hdr_raw.view_of() }
+    let out = std.bytes.Bytes.with_capacity(12 + hdr.len() + payload.len())
+    out.push_str("RAYCFG3\n")
+    let n = hdr.len()
+    out.push_byte((n & 0xff).to_u8())
+    out.push_byte(((n >> 8) & 0xff).to_u8())
+    out.push_byte(((n >> 16) & 0xff).to_u8())
+    out.push_byte(((n >> 24) & 0xff).to_u8())
+    out.push_bytes(hdr)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn rc_t_frame(payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + LAUNCHER_IMPORT_PREFIX_BYTES)
+    out.push_str("R\n")
+    out.push_bytes(payload)
+    out
+}
+
+test "rayconfig reports encrypted RAYCFG3, v2 envelope, Salted__, and classic CBC exports clearly" {
+    let enc_hdr = "{\"schemaVersion\":3,\"appVersion\":\"2.13.1.0\",\"encryption\":{\"iv\":\"00112233445566778899aabbccddeeff\",\"salt\":\"ffeeddccbbaa99887766554433221100\"}}"
+    let ct = std.bytes.Bytes.zeroed(48)
+    let v3_enc = rc_t_build_v3(enc_hdr, ct.view_of(), true)
+    let v3_framed = launcher_import_decode_framed(rc_t_frame(v3_enc.view_of()).view_of())
+    assert import_items(v3_framed).issue == RAYCONFIG_PASSWORD_REQUIRED_ISSUE
+    let (fmt, v3_batch) = import_decode_bytes(v3_enc.view_of(), "backup.rayconfig", ImportFormat.Auto)
+    assert fmt == ImportFormat.Raycast && v3_batch.issue == RAYCONFIG_PASSWORD_REQUIRED_ISSUE
+
+    // Raycast X v2 encrypted gzipped JSON envelope.
+    let v2_env = "{\"schemaVersion\":2,\"data\":\"deadbeef\",\"encryption\":{\"iv\":\"00\",\"salt\":\"11\",\"authTag\":\"22\"}}"
+    let v2_gz = rc_t_gzip(v2_env)
+    let v2_framed = launcher_import_decode_framed(rc_t_frame(v2_gz.view_of()).view_of())
+    assert import_items(v2_framed).issue == RAYCONFIG_PASSWORD_REQUIRED_ISSUE
+
+    // OpenSSL Salted__ header.
+    let salted = std.bytes.of_str("Salted__01234567ciphertextblocks")
+    assert import_rayconfig_decode_bytes(salted.view_of()).issue == RAYCONFIG_ENCRYPTED_ISSUE
+
+    // Classic Raycast 1.x IV(16) || AES-256-CBC(blocks).
+    let classic = std.bytes.Bytes.zeroed(32)
+    classic.set(0, 0xaa)
+    classic.set(1, 0x55)
+    assert import_rayconfig_decode_bytes(classic.view_of()).issue == RAYCONFIG_ENCRYPTED_ISSUE
+    let (_, cb) = import_decode_bytes(classic.view_of(), "old.rayconfig", ImportFormat.Auto)
+    assert cb.issue == RAYCONFIG_ENCRYPTED_ISSUE
+
+    // Non-block-aligned random bytes are reported as unreadable, not encrypted.
+    let odd = std.bytes.Bytes.zeroed(25)
+    odd.set(0, 0xaa)
+    assert import_rayconfig_decode_bytes(odd.view_of()).issue == RAYCONFIG_INVALID_ISSUE
+}
+
+test "rayconfig decodes unencrypted RAYCFG3, v2 envelope, classic gzip, and plain JSON" {
+    let cats = "{\"settings\":{\"general\":{\"windowMode\":\"compact\"}},\"snippets\":{\"snippets\":[{\"title\":\"Hi\",\"keyword\":\";hi\",\"text\":\"Hello\"}]},\"quicklinks\":{\"quicklinks\":[{\"name\":\"Docs\",\"link\":\"https://example.com/?q={Query}\"}]}}"
+    let cats_gz = rc_t_gzip(cats)
+    let v3 = rc_t_build_v3("{\"schemaVersion\":3,\"encryption\":null}", cats_gz.view_of(), true)
+    let decoded = launcher_import_decode_framed(rc_t_frame(v3.view_of()).view_of())
+    let batch = import_items(decoded)
+    assert batch.issue.len() == 0 && batch.rejected == 0 && batch.items.len() == 2
+    assert batch.items[0].kind == MigrationKind.Snippet && batch.items[0].name == "Hi" && batch.items[0].keyword == ";hi"
+    assert batch.items[1].kind == MigrationKind.Quicklink && batch.items[1].name == "Docs" && batch.items[1].value == "https://example.com/?q={query}"
+
+    // Unencrypted RAYCFG3 with plain (non-gzip) header and extensionless auto-detection.
+    let v3_plain_hdr = rc_t_build_v3("{\"schemaVersion\":3}", cats_gz.view_of(), false)
+    let (afmt, abatch) = import_decode_bytes(v3_plain_hdr.view_of(), "export", ImportFormat.Auto)
+    assert afmt == ImportFormat.Raycast && abatch.items.len() == 2
+
+    // Unencrypted Raycast X v2 hex+gzip envelope.
+    let hex_payload = std.enc.hex_str(cats_gz.view_of())
+    let env_gz = rc_t_gzip("{\"schemaVersion\":2,\"data\":\"$hex_payload\"}")
+    let eb = import_rayconfig_decode_bytes(env_gz.view_of())
+    assert eb.issue.len() == 0 && eb.items.len() == 2
+
+    // Classic Raycast 1.x unencrypted gzip JSON with `alias` on snippets and `url` on quicklinks.
+    let classic = "{\"builtin_package_snippets\":{\"snippets\":[{\"name\":\"Sig\",\"alias\":\";sig\",\"text\":\"Best,\"}]},\"builtin_package_quicklinks\":{\"quicklinks\":[{\"name\":\"Home\",\"url\":\"https://example.org\"}]}}"
+    let classic_gz = rc_t_gzip(classic)
+    let cb = import_rayconfig_decode_bytes(classic_gz.view_of())
+    assert cb.issue.len() == 0 && cb.rejected == 0 && cb.items.len() == 2
+    assert cb.items[0].keyword == ";sig" && cb.items[0].value == "Best,"
+    assert cb.items[1].value == "https://example.org"
+
+    // Plain JSON inside a .rayconfig still works via R\n framing.
+    let plain = std.bytes.of_str("[{\"name\":\"One\",\"text\":\"Two\",\"keyword\":\";1\"}]")
+    let pb = import_items(launcher_import_decode_framed(rc_t_frame(plain.view_of()).view_of()))
+    assert pb.issue.len() == 0 && pb.items.len() == 1 && pb.items[0].name == "One"
+
+    // Valid unencrypted .rayconfig with no snippets or quicklinks yields an empty batch without error.
+    let empty_gz = rc_t_gzip("{\"settings\":{}}")
+    let empty_b = import_rayconfig_decode_bytes(empty_gz.view_of())
+    assert empty_b.issue.len() == 0 && empty_b.items.len() == 0 && empty_b.rejected == 0
+}
+
+test "rayconfig fails closed on truncated, unsupported schema, corrupt gzip, and oversized inputs" {
+    assert import_rayconfig_decode_bytes(std.bytes.of_str("").view_of()).issue == RAYCONFIG_INVALID_ISSUE
+    assert import_rayconfig_decode_bytes(std.bytes.of_str("RAYCFG3\n").view_of()).issue == RAYCONFIG_INVALID_ISSUE
+    assert import_rayconfig_decode_bytes(std.bytes.of_str("RAYCFG3\n\0\0\0\0").view_of()).issue == RAYCONFIG_INVALID_ISSUE
+
+    let trunc = rc_t_build_v3("{\"schemaVersion\":3}", std.bytes.of_str("{}").view_of(), true)
+    assert import_rayconfig_decode_bytes(trunc.view_range(0, 16)).issue == RAYCONFIG_INVALID_ISSUE
+
+    let no_payload = rc_t_build_v3("{\"schemaVersion\":3}", std.bytes.of_str("").view_of(), true)
+    assert import_rayconfig_decode_bytes(no_payload.view_of()).issue == RAYCONFIG_INVALID_ISSUE
+
+    let v4 = rc_t_build_v3("{\"schemaVersion\":4}", std.bytes.of_str("{}").view_of(), true)
+    assert import_rayconfig_decode_bytes(v4.view_of()).issue == RAYCONFIG_UNSUPPORTED_ISSUE
+
+    let bad_gz: [u8; 4] = [0x1f, 0x8b, 0x08, 0xff]
+    assert import_rayconfig_decode_bytes(bad_gz).issue == RAYCONFIG_INVALID_ISSUE
+
+    // Decompressed payload > 16 MiB fails closed with RAYCONFIG_TOO_LARGE_ISSUE.
+    let huge = std.bytes.Bytes.with_capacity(LAUNCHER_IMPORT_MAX_UNCOMP_BYTES + 16)
+    huge.push_byte('[')
+    huge.resize(LAUNCHER_IMPORT_MAX_UNCOMP_BYTES + 15, ' ')
+    huge.push_byte(']')
+    let huge_gz = std.compress.gzip.compress(huge.view_of())
+    assert huge_gz.len() < LAUNCHER_IMPORT_MAX_INPUT_BYTES
+    assert import_rayconfig_decode_bytes(huge_gz.view_of()).issue == RAYCONFIG_TOO_LARGE_ISSUE
+
+    // Raw input > 8 MiB fails closed with RAYCONFIG_TOO_LARGE_ISSUE.
+    let over = std.bytes.Bytes.zeroed(LAUNCHER_IMPORT_MAX_INPUT_BYTES + 1)
+    assert import_rayconfig_decode_bytes(over.view_of()).issue == RAYCONFIG_TOO_LARGE_ISSUE
+
+    // Valid UTF-16 surrogate pair in plain Raycast JSON is accepted (only lone surrogates fail).
+    let emoji_json = std.bytes.of_str("[{\"name\":\"Smile\",\"text\":\"\\ud83d\\ude00\"}]")
+    assert launcher_import_parse_json_bytes(emoji_json.view_of(), LAUNCHER_IMPORT_MAX_OUT_BYTES) is .Some
+}
+
+/// Synthetic Raycast 2.x `RAYCFG3\n` backup encrypted with scrypt(N=16384, r=8, p=1) + AES-256-GCM
+/// (16-byte IV), passphrase `correct-horse-99`, generated independently via Node `crypto`.
+priv const RC_TEST_V3_IV16_HEX: str = "524159434647330a840000001f8b08000000000000133dc84b0ac2301405d0bddc7108f9ff16e2fc2579c182d6d214414af72e387078ce89d9eefca41bef7379ad285680b6ed4f18a9add4524180d7b67fb6e3f72796370a94d2da186b9df33e841853ca99a8d6d67a671e0302931e070ac660eebdb55a89724e29c610bc77ce5a63b4560ad7f505e48d88aa8c0000003c326aa46f85d8e5a4f6a16cdf514839d3f8154f9fbc39a2fdce63bcc22761750414598e1f995d7008868590fce7a859f8995b53e54d952581bac20ee5b64a1d72cc80711a2576977108db0de10b41a062fef597c50b5a5c827dfdb3f7c1e78384278ecfb95911e5f12557673caf090e33325c6fd329cc126f4fdef45bf6ff61ccecec52f8009bcd19a6d805db3d5a0b1827a86a608491c646053f52a9c85e97656a2462978e8731fee4a2afc17819c28071e8fcfa95b9142aab7a396cde035a43ceff0b807d39c9c3e34f62f60a55f6a0c4545ed005590cb7309a6a631266ccfd2663578aec287b7a77ec13f942766537337121f3bc7ec2eae622b65fc9cd2c0cae2c36de5622bf5b7329462ae067770be326cb05ea06fb55834cbaedfdc9153246288e0231200c59bcb6467ac8ed42f559dfa30a02e319600c765a5f80e915bf8fc681f2a40e6b2ffa8fe6e4d9996cf3c0ac77b3277854021edb60cb9d85af3cffe64d37fa9d52edc7"
+priv const RC_TEST_V3_IV12_HEX: str = "524159434647330a710000001f8b080000000000001375ca4b0ac2300006e1bbfceb10268dcf1cc47d1a2316b486a6144ae8dd0517eeba9c8f69aae999dff196a73a7c46056f144bf9a73aebbc751619e5314d6b997fde342c0ac2d1e13970e4c4990b57223d494635be6605ed0cdcc93c006ddb178331f05a840000006d7920a4569559e7ebc8c905e898f4ad7197eb52e1af39e652bee0bbae4bb628a0b197d349ce1582def259baeef93d930c1c5c7276c74dac8bd719d07f1e33b4fe63a6bbcfdde0c7da0b5453eaa8c978ba3c4d2bf27ada22b76e6352295899"
+priv const RC_TEST_V2_IV16_HEX: str = "1f8b08000000000000131dcf414e44310800d0bbb09e05d042e93f87710f85aa898e66e66b628c7737f1dde0fdc07d3dd79b3fd6edfef27e85832f907e3a1c503d86866cf7346bdaa57136b36a9123260eabde158dd5a5742c6e9365510f9a4a213a64faee34cc97cc4e99a17b8eb60c299a65a407692906f9cc929235c998a68a536f52443b5771f290d672b0e71cab3c6a6d49de5b56ee88591d2e50d775fbfe38ff033ff0f20507b847ac9559b5372211736bbd8ba88e6136275ce0eeaf271c8088848c0d3b0a2a0e349ce818b830b170c305fcf37c7ef02738c04a597dec2e1a56a6bce712f6d843589b05fcfefe01f952655a53010000"
+
+test "rc_aes256_gcm_open_iv16 matches independent AES-256-GCM 16-byte IV vectors and rejects tampering" {
+    let key = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+    let iv = std.enc.hex_decode_vec("f0e1d2c3b4a5968778695a4b3c2d1e0f")?
+    let ct = std.enc.hex_decode_vec("502a7cf6c8d23bbcdfb00cfa5a3140d5f04a6e3f7c5634a2480352d541e0beefaabba9a4da7f436955aba1deee1ed0befd41a49469")?
+    let tag = std.enc.hex_decode_vec("915fb140bf5f5afebf28fd49b8a91a79")?
+    let empty_tag = std.enc.hex_decode_vec("7de5fbd40a8d10abababd576c9b667cd")?
+
+    let plain = rc_aes256_gcm_open_iv16(key.view_of(), iv.view_of(), ct.view_of(), tag.view_of())
+    assert plain is .Some
+    if plain is .Some(p) {
+        assert std.bytes.to_str(p.view_of())? == "Switchblade AES-256-GCM 16-byte IV test vector 12345!"
+    }
+
+    let empty_ct: [u8; 0] = []
+    let empty_p = rc_aes256_gcm_open_iv16(key.view_of(), iv.view_of(), empty_ct, empty_tag.view_of())
+    assert empty_p is .Some
+    if empty_p is .Some(p) { assert p.len() == 0 }
+
+    // Single-bit flips in tag or ciphertext fail closed.
+    let bad_tag = tag.clone()
+    bad_tag[15] = bad_tag[15] ^ 1
+    assert rc_aes256_gcm_open_iv16(key.view_of(), iv.view_of(), ct.view_of(), bad_tag.view_of()) is .None
+    let bad_ct = ct.clone()
+    bad_ct[0] = bad_ct[0] ^ 0x80
+    assert rc_aes256_gcm_open_iv16(key.view_of(), iv.view_of(), bad_ct.view_of(), tag.view_of()) is .None
+    let bad_key = key.clone()
+    bad_key[31] = bad_key[31] ^ 1
+    assert rc_aes256_gcm_open_iv16(bad_key.view_of(), iv.view_of(), ct.view_of(), tag.view_of()) is .None
+
+    // inc32 wraps the low 32 bits without carrying into byte 11 (NIST SP 800-38D §6.2).
+    let ctr: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x42, 0xff, 0xff, 0xff, 0xff]
+    rc_gcm_inc32(mut ctr)
+    assert ctr[11] == 0x42 && ctr[12] == 0 && ctr[13] == 0 && ctr[14] == 0 && ctr[15] == 0
+
+    // rc_wipe_bytes clears every byte.
+    let secret = std.bytes.Bytes.from_vec(std.bytes.of_str("wipe-me-now"))
+    rc_wipe_bytes(mut secret)
+    for i: u64 in 0..secret.len() { assert secret.view_of()[i] == 0 }
+}
+
+test "rayconfig decrypts RAYCFG3 (16- and 12-byte IV) and Raycast X v2 envelopes in memory" {
+    let v3_16 = std.enc.hex_decode_vec(RC_TEST_V3_IV16_HEX)?
+    assert import_rayconfig_decode_bytes(v3_16.view_of()).issue == RAYCONFIG_PASSWORD_REQUIRED_ISSUE
+
+    let wrong_pw = std.bytes.of_str("wrong-passphrase")
+    assert import_rayconfig_decode_bytes_with_password(v3_16.view_of(), .Some(wrong_pw.view_of())).issue == RAYCONFIG_WRONG_PASSWORD_ISSUE
+
+    let pw = std.bytes.of_str("correct-horse-99")
+    let (fmt, batch) = import_decode_bytes_with_password(v3_16.view_of(), "backup.rayconfig", ImportFormat.Auto, .Some(pw.view_of()))
+    assert fmt == ImportFormat.Raycast && batch.issue.len() == 0
+    assert batch.items.len() == 2 && batch.clips.len() == 3
+    assert batch.clips[0].pinned && batch.clips[0].text == "Meet at the north entrance"
+    assert batch.clips[0].copied_at_s == 1_796_119_200
+    assert !batch.clips[1].pinned && batch.clips[1].image_path == "/nonexistent/sb-test-map.png"
+    assert !batch.clips[2].pinned && batch.clips[2].text == "https://example.com/map"
+    assert batch.clips[2].copied_at_s == 1_796_305_510
+
+    // Tampered trailing auth tag is rejected as wrong passphrase.
+    let tampered = v3_16.clone()
+    let last = tampered.len() - 1
+    tampered[last] = tampered[last] ^ 1
+    assert import_rayconfig_decode_bytes_with_password(tampered.view_of(), .Some(pw.view_of())).issue == RAYCONFIG_WRONG_PASSWORD_ISSUE
+
+    // 12-byte IV delegates to std.crypto.aes_gcm_open.
+    let v3_12 = std.enc.hex_decode_vec(RC_TEST_V3_IV12_HEX)?
+    let pw12 = std.bytes.of_str("passphrase-12")
+    let b12 = import_rayconfig_decode_bytes_with_password(v3_12.view_of(), .Some(pw12.view_of()))
+    assert b12.issue.len() == 0 && b12.items.len() == 1 && b12.items[0].keyword == ";yo"
+
+    // Raycast X v2 encrypted envelope with 16-byte IV and separate authTag.
+    let v2_16 = std.enc.hex_decode_vec(RC_TEST_V2_IV16_HEX)?
+    let pw2 = std.bytes.of_str("envelope-pass")
+    let b2 = import_rayconfig_decode_bytes_with_password(v2_16.view_of(), .Some(pw2.view_of()))
+    assert b2.issue.len() == 0 && b2.items.len() == 1 && b2.items[0].keyword == ";v2"
+}

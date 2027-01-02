@@ -1,0 +1,248 @@
+/// Application controller for Search Menu Items (ViewMode.MenuItems): resolve the frontmost app,
+/// hit the per-bundle cache on frame 0, land background walks, and press the chosen leaf.
+namespace switchblade
+
+/// The selected menu item, copied so it outlives further mutation of the state.
+priv fn menu_items_selected_item(m: MenuItemsState, selected: u64) -> Option<MenuItem> {
+    if selected < m.filtered.len() {
+        let idx = m.filtered[selected]
+        if idx < m.items.len() { return Option<MenuItem>.Some(m.items[idx].clone()) }
+    }
+    Option<MenuItem>.None
+}
+
+priv fn menu_items_command_at(st: LauncherState, i: u64) -> bool {
+    i < root_visible_count(st) && st.rows[i].kind is DisplayRowKind.Command && st.rows[i].uri_key == "cmd:menu_items"
+}
+
+/// One rising edge per event batch, shared by typing, keyboard navigation and pointer hover.
+/// The widget strip owns keyboard selection while focused; hover is independent.
+priv fn menu_items_begin_prefetch(mut st: LauncherState, hover: Option<u64>) -> bool {
+    let eligible = st.visible && !st.should_quit && st.is_live() && st.mode is ViewMode.Root
+        && !st.platform.is_linux() && (!st.platform.is_macos() || st.panel.ax_trusted)
+        && !st.overlay.actions.open && st.overlay.card is PanelCard.None
+        && !st.overlay.dev_inspect.open && st.input.active_arg is .None
+    let focused = eligible && ((st.live.strip_sel is .None && menu_items_command_at(st, st.selected))
+        || (hover is .Some(i) && menu_items_command_at(st, i)))
+    let begin = focused && !st.live.menu_items.root_focused
+    st.live.menu_items.root_focused = focused
+    begin
+}
+
+priv fn app_prefetch_menu_items(mut st: LauncherState, hover: Option<u64>, host: HostHandle) needs { Input, std.sys.Clock } {
+    if !menu_items_begin_prefetch(mut st, hover) { return () }
+    let now_s = now_epoch_s()
+    let raw = host_menu_items_request(host, st.live.menu_items.reuse_walk(now_s, false), true)
+    menu_items_bind_target(mut st.live.menu_items, menu_items_parse_target(raw), "", false, now_s)
+}
+
+/// Start a menu-items refresh. Synthetic runs load the demo; live runs resolve the target app, hit
+/// the per-bundle cache on frame 0, and let the background walk land via MENU_MENU_ITEMS_READY.
+priv fn menu_items_refresh(mut m: MenuItemsState, host: HostHandle, run_mode: RunMode, query: str, force: bool, now_s: i64) needs { Input } {
+    if run_mode is RunMode.Synthetic {
+        let d = MenuItemsState.demo()
+        m.items = d.items
+        m.status = d.status
+        m.pid = d.pid
+        m.bundle_id = d.bundle_id
+        m.app_name = d.app_name
+        m.app_path = d.app_path
+        m.truncated = d.truncated
+        m.filtered = menu_items_filter(m.items, query)
+        return ()
+    }
+    let raw = host_menu_items_request(host, m.reuse_walk(now_s, force), false)
+    menu_items_bind_target(mut m, menu_items_parse_target(raw), query, force, now_s)
+}
+
+/// Only the host can confirm adoption: the frontmost process/window can change between focus
+/// and Return. Keep a completed snapshot or a pending walk intact when its ID comes back.
+priv fn menu_items_bind_target(mut m: MenuItemsState, move t: MenuItemsTarget, query: str, force: bool, now_s: i64) {
+    if !(t.status is MenuTargetStatus.Ok) || t.pid == 0 || t.bundle_id.len() == 0 || t.walk_id == 0 {
+        m.status = match t.status {
+            MenuTargetStatus.NoAx => MenuItemsStatus.NeedsPermission
+            MenuTargetStatus.NoTarget => MenuItemsStatus.Ready
+            _ => MenuItemsStatus.Unsupported
+        }
+        m.walk_id = 0
+        m.pending = false
+        m.pid = 0
+        m.bundle_id = ""
+        m.app_name = ""
+        m.app_path = ""
+        m.truncated = false
+        m.items = []
+        m.filtered = []
+        return ()
+    }
+    if !force && t.walk_id == m.walk_id && t.pid == m.pid && t.bundle_id == m.bundle_id {
+        m.filtered = menu_items_filter(m.items, query)
+        return ()
+    }
+    m.walk_id = t.walk_id
+    m.requested_s = now_s
+    m.pending = true
+    m.pid = t.pid
+    m.bundle_id = t.bundle_id
+    m.app_name = t.app_name
+    m.app_path = t.app_path
+    if force { MenuItemsState.cache_invalidate(mut m, m.bundle_id.clone()) }
+    match MenuItemsState.cache_lookup(mut m, m.bundle_id.clone(), m.pid, now_s) {
+        .Some(e) => {
+            m.items = e.items
+            m.truncated = e.truncated
+            m.status = MenuItemsStatus.Ready
+            m.filtered = menu_items_filter(m.items, query)
+        }
+        .None => {
+            m.items = []
+            m.filtered = []
+            m.truncated = false
+            m.status = MenuItemsStatus.Loading
+        }
+    }
+}
+
+/// Apply a finished MENU_MENU_ITEMS_READY walk.
+priv fn app_menu_items_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Input, std.sys.Clock } {
+    app_menu_items_apply_payload(mut st, host_menu_items_read(host), now_s)
+}
+
+/// Reject obsolete notifications before touching even the cache. A previous walk can be for
+/// the same process after ⌘R. Outside MenuItems the query, selection and scroll belong to Root.
+priv fn app_menu_items_apply_payload(mut st: LauncherState, raw: str, now_s: i64) needs { std.sys.Clock } {
+    if !st.live.menu_items.pending { return () }
+    let parsed = match menu_items_parse_tsv(raw) {
+        .Some(p) => p
+        .None => {
+            st.live.menu_items.pending = false
+            st.live.menu_items.walk_id = 0
+            if st.live.menu_items.status is MenuItemsStatus.Loading {
+                st.live.menu_items.status = MenuItemsStatus.Failed
+            }
+            if st.mode is ViewMode.MenuItems {
+                app_set_toast(mut st, "Couldn't read menu items", std.sys.Clock.now())
+            }
+            return ()
+        }
+    }
+    if parsed.walk_id != st.live.menu_items.walk_id || parsed.pid != st.live.menu_items.pid
+        || parsed.bundle_id != st.live.menu_items.bundle_id { return () }
+    st.live.menu_items.pending = false
+    MenuItemsState.cache_put(mut st.live.menu_items, parsed.clone(), now_s)
+    let active = st.mode is ViewMode.MenuItems
+    let prev_path = if active {
+        match menu_items_selected_item(st.live.menu_items, st.selected) {
+            .Some(it) => it.path
+            .None => ""
+        }
+    } else { "" }
+    st.live.menu_items.items = parsed.items
+    st.live.menu_items.pid = parsed.pid
+    st.live.menu_items.bundle_id = parsed.bundle_id
+    st.live.menu_items.app_name = parsed.app_name
+    st.live.menu_items.app_path = parsed.app_path
+    st.live.menu_items.truncated = parsed.truncated
+    st.live.menu_items.status = MenuItemsStatus.Ready
+    st.live.menu_items.filtered = menu_items_filter(st.live.menu_items.items, if active { st.query.clone() } else { "" })
+    if !active { return () }
+    let cnt = st.live.menu_items.filtered.len()
+    if prev_path.len() > 0 {
+        let kept = for i: u64 in 0..cnt {
+            if st.live.menu_items.items[st.live.menu_items.filtered[i]].path == prev_path { break Option<u64>.Some(i) }
+        } else { Option<u64>.None }
+        st.selected = match kept {
+            .Some(i) => i
+            .None => if st.selected < cnt { st.selected } else { 0 }
+        }
+    } else if st.selected >= cnt {
+        st.selected = 0
+    }
+    st.scroll_y = menu_items_list_viewport(cnt).reveal(st.scroll_y, st.selected)
+    st.dirty = true
+}
+
+/// Re-target a resumed MenuItems mode at the app that is frontmost now (summon runs before the
+/// panel takes focus). A different app clears the query and selection; the same app re-filters and
+/// clamps them.
+priv fn app_menu_items_resume(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Input } {
+    let prev_bundle = st.live.menu_items.bundle_id.clone()
+    let prev_pid = st.live.menu_items.pid
+    menu_items_refresh(mut st.live.menu_items, host, st.run_mode(), st.query, false, now_s)
+    if st.live.menu_items.bundle_id != prev_bundle || st.live.menu_items.pid != prev_pid {
+        app_set_query_plain(mut st, "")
+        st.live.menu_items.filtered = menu_items_filter(st.live.menu_items.items, "")
+        st.selected = 0
+        st.scroll_y = 0.0
+    } else {
+        let cnt = st.live.menu_items.filtered.len()
+        if st.selected >= cnt { st.selected = 0 }
+        st.scroll_y = menu_items_list_viewport(cnt).reveal(st.scroll_y, st.selected)
+    }
+    st.dirty = true
+}
+
+/// Leave the macOS Accessibility primer once permission was granted while the panel was away.
+/// Windows reads menus through UI Automation and has no grant to wait for.
+priv fn app_menu_items_on_focus(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Input } {
+    if st.mode is ViewMode.MenuItems && st.live.menu_items.status is MenuItemsStatus.NeedsPermission && st.panel.ax_trusted {
+        app_menu_items_resume(mut st, host, now_s)
+    }
+}
+
+/// Activate the selected item: open macOS Accessibility settings on the primer, toast on disabled
+/// or synthetic runs, else hide-then-press the leaf before hiding the panel.
+priv fn app_menu_items_activate_selected(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.menu_items.status is MenuItemsStatus.NeedsPermission {
+        if st.platform.is_macos() {
+            host_open_accessibility_settings()
+        } else if st.is_live() {
+            app_set_toast(mut st, "Menu access unavailable", now_ns)
+        }
+        return ()
+    }
+    match menu_items_selected_item(st.live.menu_items, st.selected) {
+        .None => ()
+        .Some(item) => {
+            if !item.enabled {
+                app_set_toast(mut st, "${item.title} is disabled", now_ns)
+            } else if !st.is_live() {
+                app_set_toast(mut st, "Pressed ${item.path}", now_ns)
+            } else if host_menu_items_press(host, st.live.menu_items.pid, item.press_spec) {
+                st.panel.reset_to_root_on_show = true
+                app_hide(mut st, host)
+            } else {
+                app_set_toast(mut st, "Menu item unavailable", now_ns)
+            }
+        }
+    }
+}
+
+/// Both ⌘R and the Actions menu bypass the per-app cache and keep the current filter.
+priv fn app_refresh_menu_items(mut st: LauncherState, host: HostHandle) needs { Input, std.sys.Clock } {
+    menu_items_refresh(mut st.live.menu_items, host, st.run_mode(), st.query, true, now_epoch_s())
+    st.dirty = true
+}
+
+/// Handle keys: force refresh, activate on Return, else step the list.
+priv fn app_menu_items_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if mods.cmd && key == 'r' {
+        app_refresh_menu_items(mut st, host)
+    } else if key == KEY_RETURN {
+        app_menu_items_activate_selected(mut st, host, now_ns)
+    } else {
+        app_step_list(mut st, mut vs, menu_items_list_viewport(st.live.menu_items.filtered.len()), key, mods, now_ns)
+    }
+}
+
+/// Handle clicks: the macOS permission primer button or a row.
+priv fn app_menu_items_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.platform.is_macos() && st.live.menu_items.status is MenuItemsStatus.NeedsPermission && hit_test_perm_primer_btn(px, py) {
+        app_menu_items_activate_selected(mut st, host, now_ns)
+        return ()
+    }
+    if hit_test_menu_item_row(px, py, st.scroll_y, st.live.menu_items.filtered.len()) is .Some(row) {
+        st.selected = row
+        app_menu_items_activate_selected(mut st, host, now_ns)
+    }
+}

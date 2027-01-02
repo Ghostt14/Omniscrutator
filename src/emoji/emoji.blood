@@ -1,0 +1,775 @@
+/// Emoji search: shortcode detection, frecency-ranked fuzzy search and 2D grid navigation.
+/// The catalog itself is `emoji_data.blood`.
+namespace switchblade
+
+priv const EMOJI_SCORE_NAME_EXACT: u64 = 10000
+priv const EMOJI_SCORE_NAME_PREFIX: u64 = 6000
+priv const EMOJI_REGIONAL_A: u32 = 0x1F1E6
+priv const EMOJI_REGIONAL_Z: u32 = 0x1F1FF
+/// Exact two-letter ISO flag code (plus `uk` for `🇬🇧`), above name-word hits (4000 + 350) so `:us:`
+/// and `:uk:` beat `Flag Of The US Virgin Islands` and `Flag Of Ukraine`, and below name-prefix
+/// hits (5800+) so `fi` still ranks `Fire` first.
+priv const EMOJI_SCORE_FLAG_CODE: u64 = 5000
+priv const EMOJI_SCORE_NAME_WORD: u64 = 4000
+priv const EMOJI_SCORE_NAME_SUB: u64 = 2400
+priv const EMOJI_SCORE_FULL_NAME_BONUS: u64 = 2000
+priv const EMOJI_SCORE_KW_EXACT: u64 = 1800
+priv const EMOJI_SCORE_KW_PREFIX: u64 = 1400
+priv const EMOJI_SCORE_KW_SUB: u64 = 800
+/// Vibe and slang synonyms sit strictly below every name and keyword tier, curated bonus included
+/// (440 + 350 < 800), so `tea` always shows the teacup before the frog.
+priv const EMOJI_SCORE_VIBE_EXACT: u64 = 440
+priv const EMOJI_SCORE_VIBE_PREFIX: u64 = 300
+priv const EMOJI_SCORE_FUZZY: u64 = 700
+priv const EMOJI_SCORE_FUZZY_FLOOR: u64 = 60
+priv const EMOJI_SCORE_TYPO: u64 = 480
+priv const EMOJI_SCORE_KW_FUZZY_GAP: u64 = 24
+priv const EMOJI_FUZZY_MIN_TERM: u64 = 3
+priv const EMOJI_FUZZY_MAX_TERM: u64 = 32
+priv const EMOJI_TYPO_MIN_TERM: u64 = 4
+priv const EMOJI_TYPO_TOKEN_MAX: u64 = 24
+/// An empty query lists recently used emoji and combos above unused saved combos (`2`) and the
+/// rest of the catalog (`1`), and below `EMOJI_FAV_EMPTY_BASE`.
+priv const EMOJI_RECENT_BASE: u64 = 10000
+priv const EMOJI_CURATED_BONUS: u64 = 350
+priv const EMOJI_COMBO_EMPTY_BASE: u64 = 2
+
+@derive(Eq, Copy)
+pub struct EmojiId {
+    pub raw: u32
+}
+
+@derive(Eq, Copy)
+pub enum EmojiCategory {
+    Smileys,
+    Gestures,
+    Hearts,
+    Nature,
+    Food,
+    Travel,
+    Objects,
+    Symbols,
+    Unicode,
+    /// The user's saved emoji combos (`emoji_combos.blood`), after every built-in emoji.
+    Combos,
+}
+
+pub struct EmojiEntry {
+    pub id: EmojiId
+    pub glyph: str
+    pub name: str
+    pub name_lower: str
+    pub name_compact: str
+    pub keywords: str
+    /// Lowercase vibe and slang synonyms from `emoji_vibes.blood`, ranked below name and keywords.
+    pub vibes: str = ""
+    pub usage_key: str
+    pub search_mask: u64
+    pub bi0: u64
+    pub bi1: u64
+    pub bi2: u64
+    pub bi3: u64
+    pub category: EmojiCategory
+    pub curated: bool = true
+}
+
+@derive(Eq, Copy)
+pub struct EmojiHit {
+    pub emoji_idx: u64
+    pub score: u64
+}
+
+/// One query's lowercase ASCII presence mask and 256-bit bigram signature.
+@derive(Copy)
+priv struct QueryMask {
+    chars: u64
+    bi0: u64 = 0
+    bi1: u64 = 0
+    bi2: u64 = 0
+    bi3: u64 = 0
+}
+
+priv fn emoji_category_name(c: EmojiCategory) -> str {
+    match c {
+        EmojiCategory.Smileys => "Smileys",
+        EmojiCategory.Gestures => "Gestures",
+        EmojiCategory.Hearts => "Hearts",
+        EmojiCategory.Nature => "Nature",
+        EmojiCategory.Food => "Food",
+        EmojiCategory.Travel => "Travel",
+        EmojiCategory.Objects => "Objects",
+        EmojiCategory.Symbols => "Symbols",
+        EmojiCategory.Unicode => "Unicode Symbols",
+        EmojiCategory.Combos => "Combo",
+    }
+}
+
+/// True for the monochrome Unicode Symbols block: these render as crisp ink text, not color emoji.
+priv fn emoji_category_is_monochrome(c: EmojiCategory) -> bool {
+    match c {
+        EmojiCategory.Unicode => true,
+        EmojiCategory.Smileys => false,
+        EmojiCategory.Gestures => false,
+        EmojiCategory.Hearts => false,
+        EmojiCategory.Nature => false,
+        EmojiCategory.Food => false,
+        EmojiCategory.Travel => false,
+        EmojiCategory.Objects => false,
+        EmojiCategory.Symbols => false,
+        EmojiCategory.Combos => false,
+    }
+}
+
+priv fn emoji_usage_key(glyph: str) -> str {
+    "emoji:$glyph"
+}
+
+priv fn emoji_is_shortcode_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '+'
+}
+
+priv fn emoji_is_word_sep(b: u8) -> bool {
+    b == ' ' || b == '-'
+}
+
+priv fn emoji_is_query_sep(b: u8) -> bool {
+    std.text.is_ascii_space(b) || b == '_' || b == '-'
+}
+
+/// True for `:word` or `:word:` queries (leading `:`, optional trailing `:`, ASCII alnum/`_`/`-`/`+`).
+priv fn is_emoji_shortcode_query(query: str) -> bool {
+    if query.len() < 2 || query.byte(0) != ':' {
+        false
+    } else {
+        let end: u64 = if query.len() > 2 && query.byte(query.len() - 1) == ':' { query.len() - 1 } else { query.len() }
+        for i: u64 in 1..end {
+            if !emoji_is_shortcode_byte(query.byte(i)) { break false }
+        } else {
+            end > 1
+        }
+    }
+}
+
+/// 2D grid cursor step clamped to `0..count`; vertical steps keep the column
+/// (clamping onto a partial last row) and horizontal steps flow across rows.
+priv fn emoji_grid_move(cur: u64, count: u64, cols: u64, dx: i64, dy: i64) -> u64 {
+    if count == 0 { return 0 }
+    let last = count - 1
+    let clamped = std.num.min(cur, last)
+    let stride: u64 = if cols == 0 { 1 } else { cols }
+    let after_y: u64 = if dy == 0 {
+        clamped
+    } else {
+        let row = clamped / stride
+        let col = clamped % stride
+        let max_row = last / stride
+        let next_row = std.num.clamp(row.to_i64() + dy, 0, max_row.to_i64()).to_u64()
+        std.num.min(next_row * stride + col, last)
+    }
+    if dx == 0 { after_y } else { std.num.clamp(after_y.to_i64() + dx, 0, last.to_i64()).to_u64() }
+}
+
+@inline
+priv fn emoji_shortcode_range(raw_lower: str) -> (u64, u64) {
+    if raw_lower.len() == 0 || raw_lower.byte(0) != ':' { return (0, raw_lower.len()) }
+    let end = if raw_lower.len() > 1 && raw_lower.byte(raw_lower.len() - 1) == ':' { raw_lower.len() - 1 } else { raw_lower.len() }
+    (1, end)
+}
+
+@inline
+priv fn emoji_has_upper_ascii(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { break true }
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn emoji_has_non_ascii(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        if s.byte(i) >= 0x80 { break true }
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn emoji_is_query_sep_at(s: str, i: u64) -> bool {
+    let b = s.byte(i)
+    if !emoji_is_query_sep(b) { return false }
+    if b == '-' {
+        // Keep a leading minus on a signed keyword token such as `-1` (`:-1:`).
+        if i + 1 < s.len() && std.text.is_ascii_digit(s.byte(i + 1))
+            && (i == 0 || emoji_is_query_sep(s.byte(i - 1))) {
+            return false
+        }
+        // Keep a standalone multi-hyphen keyword token such as `--` (`:--:`).
+        if (i > 0 && s.byte(i - 1) == '-') || (i + 1 < s.len() && s.byte(i + 1) == '-') {
+            let lo = i
+            while lo > 0 && s.byte(lo - 1) == '-' { lo = lo - 1 }
+            let hi = i + 1
+            while hi < s.len() && s.byte(hi) == '-' { hi = hi + 1 }
+            let left_ok = lo == 0 || std.text.is_ascii_space(s.byte(lo - 1))
+            let right_ok = hi == s.len() || std.text.is_ascii_space(s.byte(hi))
+            if left_ok && right_ok { return false }
+        }
+    }
+    true
+}
+
+@inline
+priv fn emoji_has_query_sep(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        if emoji_is_query_sep_at(s, i) { break true }
+    } else {
+        false
+    }
+}
+
+priv fn emoji_split_terms(lower: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0
+    for i: u64 in 0..lower.len() + 1 {
+        let at_sep = i == lower.len() || emoji_is_query_sep_at(lower, i)
+        if at_sep {
+            if i > start { out.push(lower[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// 256-bit bigram signature (4 x u64) over an ASCII-lowercased string.
+priv fn emoji_bigram256_add(s: str, b0: u64, b1: u64, b2: u64, b3: u64) -> (u64, u64, u64, u64) {
+    let m0 = b0
+    let m1 = b1
+    let m2 = b2
+    let m3 = b3
+    if s.len() >= 2 {
+        let prev = s.byte(0)
+        for i: u64 in 1..s.len() {
+            let cur = s.byte(i)
+            let h = (prev.to_u64() * 31 + cur.to_u64()) & 255
+            let bit = 1 << (h & 63)
+            let lane = h >> 6
+            if lane == 0 { m0 = m0 | bit }
+            else if lane == 1 { m1 = m1 | bit }
+            else if lane == 2 { m2 = m2 | bit }
+            else { m3 = m3 | bit }
+            prev = cur
+        }
+    }
+    (m0, m1, m2, m3)
+}
+
+/// The query's presence mask and bigram signature, accumulated term by term.
+priv fn emoji_query_mask(terms: Vec<str>) -> QueryMask {
+    let qm = QueryMask { chars: 0 }
+    for t in terms {
+        let (b0, b1, b2, b3) = emoji_bigram256_add(t, qm.bi0, qm.bi1, qm.bi2, qm.bi3)
+        qm = QueryMask { chars: qm.chars | ascii_char_mask(t), bi0: b0, bi1: b1, bi2: b2, bi3: b3 }
+    }
+    qm
+}
+
+priv fn emoji_score_name(name_lower: str, term: str) -> u64 {
+    if term.len() == 0 || term.len() > name_lower.len() {
+        return 0
+    }
+    if name_lower == term { return EMOJI_SCORE_NAME_EXACT }
+    let first_pos = find_sub_from(name_lower, term, 0) ?? return 0
+    if first_pos == 0 {
+        EMOJI_SCORE_NAME_PREFIX - std.num.min(name_lower.len(), 200)
+    } else {
+        let word_pos: Option<u64> = loop (cur: u64 = first_pos) {
+            if emoji_is_word_sep(name_lower.byte(cur - 1)) { break Option<u64>.Some(cur) }
+            if find_sub_from(name_lower, term, cur + 1) is .Some(np) { continue(np) }
+            else { break Option<u64>.None }
+        }
+        match word_pos {
+            .Some(wp) => EMOJI_SCORE_NAME_WORD - std.num.min(wp * 4, 200),
+            .None => EMOJI_SCORE_NAME_SUB - std.num.min(first_pos * 4, 200),
+        }
+    }
+}
+
+priv fn emoji_score_keywords(keywords: str, term: str) -> u64 {
+    if term.len() == 0 || term.len() > keywords.len() {
+        return 0
+    }
+    let first_pos = find_sub_from(keywords, term, 0) ?? return 0
+    loop (cur: u64 = first_pos, best: u64 = EMOJI_SCORE_KW_SUB) {
+        let at_word_end = cur == 0 || keywords.byte(cur - 1) == ' '
+        let after = cur + term.len()
+        let end_word = after == keywords.len() || keywords.byte(after) == ' '
+        if at_word_end && end_word {
+            break EMOJI_SCORE_KW_EXACT
+        } else {
+            let next_best = if at_word_end && EMOJI_SCORE_KW_PREFIX > best { EMOJI_SCORE_KW_PREFIX } else { best }
+            if find_sub_from(keywords, term, cur + 1) is .Some(np) {
+                continue(np, next_best)
+            } else {
+                break next_best
+            }
+        }
+    }
+}
+
+/// Whole-word vibe hits, plus word prefixes once a term has 3+ letters; never a mid-word substring.
+priv fn emoji_score_vibes(vibes: str, term: str) -> u64 {
+    if vibes.len() == 0 { return 0 }
+    let sc = emoji_score_keywords(vibes, term)
+    if sc == EMOJI_SCORE_KW_EXACT {
+        EMOJI_SCORE_VIBE_EXACT
+    } else if sc == EMOJI_SCORE_KW_PREFIX && term.len() >= EMOJI_FUZZY_MIN_TERM {
+        EMOJI_SCORE_VIBE_PREFIX
+    } else {
+        0
+    }
+}
+
+/// Lowercase two-letter ISO code when `glyph` is a pair of Unicode regional indicator symbols.
+priv fn emoji_flag_code_bytes(glyph: str) -> Option<(u8, u8)> {
+    if glyph.len() != 8 { return .None }
+    let d0 = std.text.decode_char(glyph, 0)
+    if d0.len != 4 { return .None }
+    let d1 = std.text.decode_char(glyph, 4)
+    if d1.len != 4 { return .None }
+    let c0: u32 = d0.c
+    let c1: u32 = d1.c
+    if c0 < EMOJI_REGIONAL_A || c0 > EMOJI_REGIONAL_Z || c1 < EMOJI_REGIONAL_A || c1 > EMOJI_REGIONAL_Z {
+        return .None
+    }
+    .Some(((c0 - EMOJI_REGIONAL_A).to_u8() + 'a', (c1 - EMOJI_REGIONAL_A).to_u8() + 'a'))
+}
+
+priv fn emoji_matches_flag_code(glyph: str, term: str) -> bool {
+    if term.len() != 2 { return false }
+    let (a, b) = emoji_flag_code_bytes(glyph) ?? return false
+    let t0 = term.byte(0)
+    let t1 = term.byte(1)
+    (t0 == a && t1 == b) || (a == 'g' && b == 'b' && t0 == 'u' && t1 == 'k')
+}
+
+/// Exact-glyph score; prefers an exact byte match over a `U+FE0F`/skin-tone-stripped match.
+priv fn emoji_glyph_score(glyph: str, term: str, term_base: str) -> u64 {
+    if glyph == term { return EMOJI_SCORE_NAME_EXACT }
+    if term_base.len() > 0 && glyph.len() >= term_base.len() && emoji_favorite_base(glyph) == term_base {
+        return EMOJI_SCORE_NAME_EXACT - 1
+    }
+    0
+}
+
+priv fn emoji_score_term(e: EmojiEntry, term: str) -> u64 {
+    if e.glyph == term {
+        EMOJI_SCORE_NAME_EXACT
+    } else if emoji_has_non_ascii(term) && emoji_glyph_score(e.glyph, term, emoji_favorite_base(term)) > 0 {
+        EMOJI_SCORE_NAME_EXACT - 1
+    } else if emoji_matches_flag_code(e.glyph, term) {
+        EMOJI_SCORE_FLAG_CODE
+    } else {
+        let name_score = emoji_score_name(e.name_lower, term)
+        if name_score > 0 {
+            name_score
+        } else {
+            let kw_score = emoji_score_keywords(e.keywords, term)
+            if kw_score > 0 { kw_score } else { emoji_score_vibes(e.vibes, term) }
+        }
+    }
+}
+
+/// Greedy in-order subsequence scan inside one token: rewards early starts and tight spans, always
+/// scoring below every contiguous tier (keyword substring = 800) so crisp ranking is unchanged.
+priv fn emoji_subseq_words(low: str, needle: str) -> u64 {
+    let i = 0
+    let best = 0
+    while i < low.len() {
+        while i < low.len() && low.byte(i) == ' ' { i = i + 1 }
+        let st = i
+        while i < low.len() && low.byte(i) != ' ' { i = i + 1 }
+        best = std.num.max(best, emoji_subseq_span(low, st, i - st, needle))
+    }
+    best
+}
+
+priv fn emoji_subseq_span(low: str, off: u64, len: u64, needle: str) -> u64 {
+    let nl = needle.len()
+    if nl < EMOJI_FUZZY_MIN_TERM || nl > EMOJI_FUZZY_MAX_TERM || nl > len {
+        return 0
+    }
+    let ti = 0
+    let si = 0
+    let first = 0
+    let last = 0
+    while si < len && ti < nl {
+        if low.byte(off + si) == needle.byte(ti) {
+            if ti == 0 { first = si }
+            last = si
+            ti = ti + 1
+        }
+        si = si + 1
+    }
+    if ti < nl { return 0 }
+    let start_pen = std.num.min(first * 4, 180)
+    let span_pen = std.num.min((last - first) * 6, 240)
+    let len_pen = std.num.min((len - nl) * 2, 60)
+    std.num.max(EMOJI_SCORE_FUZZY - start_pen - span_pen - len_pen, EMOJI_SCORE_FUZZY_FLOOR)
+}
+
+/// Bounded 1-edit tolerance over short word tokens: transposition, insertion, deletion or substitution.
+priv fn emoji_typo_tokens(low: str, term: str) -> u64 {
+    let tl = term.len()
+    let i = 0
+    let best = 0
+    while i < low.len() && best == 0 {
+        while i < low.len() && low.byte(i) == ' ' { i = i + 1 }
+        let st = i
+        while i < low.len() && low.byte(i) != ' ' { i = i + 1 }
+        let wl = i - st
+        let len_match = wl >= 4 && wl <= EMOJI_TYPO_TOKEN_MAX && wl + 1 >= tl && tl + 1 >= wl
+        if len_match && osa_dist_le1_slice(term, low, st, wl) {
+            best = EMOJI_SCORE_TYPO - std.num.min(st * 2, 100)
+        }
+    }
+    best
+}
+
+/// Typo tolerance against the compact name and every short token of the name and keywords.
+priv fn emoji_typo_score(e: EmojiEntry, term: str) -> u64 {
+    let tl = term.len()
+    if tl < EMOJI_TYPO_MIN_TERM || tl > EMOJI_TYPO_TOKEN_MAX { return 0 }
+    let a = emoji_typo_tokens(e.name_lower, term)
+    let b = emoji_typo_tokens(e.keywords, term)
+    let cl = e.name_compact.len()
+    let len_match = cl >= 4 && cl <= EMOJI_TYPO_TOKEN_MAX && cl + 1 >= tl && tl + 1 >= cl
+    let c = if len_match && osa_dist_le1_slice(term, e.name_compact, 0, cl) { EMOJI_SCORE_TYPO } else { 0 }
+    std.num.max(std.num.max(a, b), c)
+}
+
+/// Fuzzy fallback for single-term queries: in-word subsequence over name/keywords, then 1-edit typo
+/// tolerance. Multi-term queries stay crisp so every term must match contiguously.
+priv fn emoji_fuzzy_score_term(e: EmojiEntry, term: str, char_ok: bool, typo_ok: bool) -> u64 {
+    if char_ok {
+        let a = emoji_subseq_words(e.name_lower, term)
+        let b = emoji_subseq_words(e.keywords, term)
+        let kw = if b > EMOJI_SCORE_KW_FUZZY_GAP { b - EMOJI_SCORE_KW_FUZZY_GAP } else { 0 }
+        let seq = std.num.max(a, kw)
+        if seq > 0 { return seq }
+    }
+    if typo_ok { emoji_typo_score(e, term) } else { 0 }
+}
+
+priv fn emoji_score_single_survivor(e: EmojiEntry, term: str, glyph_score: u64) -> u64 {
+    let strict: u64 = if glyph_score > 0 {
+        glyph_score
+    } else if e.name_compact == term {
+        EMOJI_SCORE_NAME_EXACT
+    } else if emoji_matches_flag_code(e.glyph, term) {
+        EMOJI_SCORE_FLAG_CODE
+    } else {
+        let sc = emoji_score_name(e.name_lower, term)
+        if sc > 0 {
+            sc
+        } else {
+            let kw = emoji_score_keywords(e.keywords, term)
+            if kw > 0 {
+                kw
+            } else {
+                let vb = emoji_score_vibes(e.vibes, term)
+                if vb > 0 {
+                    vb
+                } else if e.name_compact.starts_with(term) {
+                    EMOJI_SCORE_NAME_PREFIX - std.num.min(e.name_lower.len(), 200)
+                } else {
+                    0
+                }
+            }
+        }
+    }
+    if strict > 0 && e.curated { strict + EMOJI_CURATED_BONUS } else { strict }
+}
+
+/// True when `name_lower` splits on query separators (spaces, `_`, `-`) into the exact `terms`.
+priv fn emoji_name_matches_terms(name_lower: str, terms: Vec<str>) -> bool {
+    let i: u64 = 0
+    let n = name_lower.len()
+    for term in terms {
+        while i < n && emoji_is_query_sep_at(name_lower, i) { i = i + 1 }
+        let start = i
+        while i < n && !emoji_is_query_sep_at(name_lower, i) { i = i + 1 }
+        if i - start != term.len() || name_lower[start..i] != term { return false }
+    }
+    while i < n && emoji_is_query_sep_at(name_lower, i) { i = i + 1 }
+    i == n
+}
+
+priv fn emoji_score_multi_survivor(e: EmojiEntry, terms: Vec<str>) -> u64 {
+    let total: u64 = 0
+    let matched_all = for term in terms {
+        let sc = emoji_score_term(e, term)
+        if sc == 0 { break false }
+        total = total + sc
+    } else { true }
+    let strict: u64 = if !matched_all {
+        0
+    } else if emoji_name_matches_terms(e.name_lower, terms) {
+        total + EMOJI_SCORE_FULL_NAME_BONUS
+    } else {
+        total
+    }
+    if strict > 0 && e.curated { strict + EMOJI_CURATED_BONUS } else { strict }
+}
+
+/// Second-chance pass for single-term queries that matched nothing contiguously: fuzzy subsequence
+/// within a word, then 1-edit typo tolerance. Checks inline `search_mask` before loading strings.
+priv fn emoji_rank_fuzzy_term(
+    catalog: Vec<EmojiEntry>,
+    term: str,
+    raw_lower: str,
+    q_chars: u64,
+    usage: UsageStore,
+    has_usage: bool,
+    now_s: i64,
+    limit: u64,
+    mut hits: Vec<EmojiHit>,
+) {
+    if term.len() < EMOJI_FUZZY_MIN_TERM || term.len() > EMOJI_FUZZY_MAX_TERM { return }
+    let can_typo = term.len() >= EMOJI_TYPO_MIN_TERM && term.len() <= EMOJI_TYPO_TOKEN_MAX
+    let n = catalog.len()
+    for i: u64 in 0..n {
+        let sm = catalog[i].search_mask
+        let missing = q_chars & ~sm
+        let char_ok = q_chars != 0 && missing == 0
+        let typo_ok = can_typo && (missing == 0 || (missing & (missing - 1)) == 0)
+        if !char_ok && !typo_ok { continue }
+        let e = catalog[i]
+        let raw_base = emoji_fuzzy_score_term(e, term, char_ok, typo_ok)
+        if raw_base > 0 {
+            let base = if e.curated { raw_base + EMOJI_CURATED_BONUS } else { raw_base }
+            let boost = if has_usage { emoji_usage_boost(usage, e.usage_key, term, raw_lower, now_s) } else { 0 }
+            hits.insert_top_k(move EmojiHit { emoji_idx: i, score: base + boost }, limit, |a: EmojiHit, b: EmojiHit| -> bool { a.score > b.score })
+        }
+    }
+}
+
+priv fn emoji_usage_boost(
+    usage: UsageStore,
+    key: str,
+    clean: str,
+    raw_lower: str,
+    now_s: i64,
+) -> u64 {
+    let clean_boost = UsageStore.boost_for(usage, key, clean, now_s)
+    if raw_lower == clean { clean_boost } else { std.num.max(UsageStore.boost_for(usage, key, raw_lower, now_s), clean_boost) }
+}
+
+@derive(Copy)
+priv struct EmojiRecent {
+    emoji_idx: u64
+    weight: f64
+}
+
+priv fn emoji_rank_empty(
+    catalog: Vec<EmojiEntry>,
+    usage: UsageStore,
+    now_s: i64,
+    limit: u64,
+) -> Vec<EmojiHit> {
+    let cap = std.num.min(limit, catalog.len())
+    if usage.stats.len() == 0 {
+        let hits: Vec<EmojiHit> = Vec.with_capacity(cap)
+        for i: u64 in 0..catalog.len() {
+            if hits.len() < cap && catalog[i].category == EmojiCategory.Combos {
+                hits.push(EmojiHit { emoji_idx: i, score: EMOJI_COMBO_EMPTY_BASE })
+            }
+        }
+        for i: u64 in 0..catalog.len() {
+            if hits.len() < cap && catalog[i].category != EmojiCategory.Combos {
+                hits.push(EmojiHit { emoji_idx: i, score: 1 })
+            }
+        }
+        hits
+    } else {
+        // Rank used emoji and combos together by exact decayed score so picks made seconds apart
+        // do not tie under `suggestion_score`'s milli-unit truncation (~20 min per step).
+        let recents: Vec<EmojiRecent> = Vec.new()
+        let unused_combos: Vec<u64> = Vec.new()
+        let unused_rest: Vec<u64> = Vec.with_capacity(cap)
+        for i: u64 in 0..catalog.len() {
+            let w = UsageStore.global_score(usage, catalog[i].usage_key, now_s)
+            if w >= USAGE_RECENT_THRESHOLD {
+                recents.push(EmojiRecent { emoji_idx: i, weight: w })
+            } else if catalog[i].category == EmojiCategory.Combos {
+                if unused_combos.len() < cap { unused_combos.push(i) }
+            } else if unused_rest.len() < cap {
+                unused_rest.push(i)
+            }
+        }
+        recents.sort_by(|a: EmojiRecent, b: EmojiRecent| -> std.Ordering {
+            if a.weight > b.weight { std.Ordering.Less }
+            else if a.weight < b.weight { std.Ordering.Greater }
+            else { std.Ord.cmp(a.emoji_idx, b.emoji_idx) }
+        })
+        let hits: Vec<EmojiHit> = Vec.with_capacity(cap)
+        let recent_n = recents.len()
+        for r: u64 in 0..std.num.min(recent_n, cap) {
+            hits.push(EmojiHit { emoji_idx: recents[r].emoji_idx, score: EMOJI_RECENT_BASE + (recent_n - r) })
+        }
+        for i in unused_combos {
+            if hits.len() >= cap { break }
+            hits.push(EmojiHit { emoji_idx: i, score: EMOJI_COMBO_EMPTY_BASE })
+        }
+        for i in unused_rest {
+            if hits.len() >= cap { break }
+            hits.push(EmojiHit { emoji_idx: i, score: 1 })
+        }
+        hits
+    }
+}
+
+priv fn emoji_rank_single(
+    catalog: Vec<EmojiEntry>,
+    term: str,
+    raw_lower: str,
+    usage: UsageStore,
+    now_s: i64,
+    limit: u64,
+) -> Vec<EmojiHit> {
+    let n = catalog.len()
+    let cap = std.num.min(limit, n)
+    let hits: Vec<EmojiHit> = Vec.with_capacity(cap)
+    let q_chars = ascii_char_mask(term)
+    let (b0, b1, b2, b3) = emoji_bigram256_add(term, 0, 0, 0, 0)
+    let non_ascii = emoji_has_non_ascii(term)
+    let may_be_glyph = term.len() <= 1 || non_ascii
+    let term_base: str = if non_ascii { emoji_favorite_base(term) } else { "" }
+    let has_usage = usage.stats.len() > 0 || usage.affs.len() > 0
+    for i: u64 in 0..n {
+        let glyph_score = if may_be_glyph { emoji_glyph_score(catalog[i].glyph, term, term_base) } else { 0 }
+        if q_chars != 0 && glyph_score == 0 {
+            if (catalog[i].search_mask & q_chars) != q_chars { continue }
+            if (catalog[i].bi0 & b0) != b0 || (catalog[i].bi1 & b1) != b1
+                || (catalog[i].bi2 & b2) != b2 || (catalog[i].bi3 & b3) != b3 {
+                continue
+            }
+        }
+        let e = catalog[i]
+        let base = emoji_score_single_survivor(e, term, glyph_score)
+        if base > 0 {
+            let boost = if has_usage { emoji_usage_boost(usage, e.usage_key, term, raw_lower, now_s) } else { 0 }
+            hits.insert_top_k(move EmojiHit { emoji_idx: i, score: base + boost }, limit, |a: EmojiHit, b: EmojiHit| -> bool { a.score > b.score })
+        }
+    }
+    if hits.len() == 0 {
+        emoji_rank_fuzzy_term(catalog, term, raw_lower, q_chars, usage, has_usage, now_s, limit, mut hits)
+    }
+    hits
+}
+
+priv fn emoji_rank_multi(
+    catalog: Vec<EmojiEntry>,
+    clean: str,
+    raw_lower: str,
+    terms: Vec<str>,
+    usage: UsageStore,
+    now_s: i64,
+    limit: u64,
+) -> Vec<EmojiHit> {
+    let n = catalog.len()
+    let cap = std.num.min(limit, n)
+    let hits: Vec<EmojiHit> = Vec.with_capacity(cap)
+    let qm = emoji_query_mask(terms)
+    let non_ascii = emoji_has_non_ascii(clean)
+    let may_be_glyph = clean.len() <= 1 || non_ascii
+    let clean_base: str = if non_ascii { emoji_favorite_base(clean) } else { "" }
+    let has_usage = usage.stats.len() > 0 || usage.affs.len() > 0
+    for i: u64 in 0..n {
+        let glyph_score = if may_be_glyph { emoji_glyph_score(catalog[i].glyph, clean, clean_base) } else { 0 }
+        if qm.chars != 0 && glyph_score == 0 {
+            if (catalog[i].search_mask & qm.chars) != qm.chars { continue }
+            if (catalog[i].bi0 & qm.bi0) != qm.bi0 || (catalog[i].bi1 & qm.bi1) != qm.bi1
+                || (catalog[i].bi2 & qm.bi2) != qm.bi2 || (catalog[i].bi3 & qm.bi3) != qm.bi3 {
+                continue
+            }
+        }
+        let e = catalog[i]
+        let base = if glyph_score > 0 {
+            if e.curated { glyph_score + EMOJI_CURATED_BONUS } else { glyph_score }
+        } else {
+            emoji_score_multi_survivor(e, terms)
+        }
+        if base > 0 {
+            let boost = if has_usage { emoji_usage_boost(usage, e.usage_key, clean, raw_lower, now_s) } else { 0 }
+            hits.insert_top_k(move EmojiHit { emoji_idx: i, score: base + boost }, limit, |a: EmojiHit, b: EmojiHit| -> bool { a.score > b.score })
+        }
+    }
+    hits
+}
+
+/// Rank emojis for `query` (stripping a leading `:`), boosting recently used
+/// and learned picks from `usage`, sorted descending by score and capped to `limit`.
+priv fn search_emojis(
+    catalog: Vec<EmojiEntry>,
+    query: str,
+    usage: UsageStore,
+    now_s: i64,
+    limit: u64,
+) -> Vec<EmojiHit> {
+    if limit == 0 || catalog.len() == 0 { return Vec.new() }
+    let trimmed = std.text.trim(query)
+    if trimmed.len() == 0 { return emoji_rank_empty(catalog, usage, now_s, limit) }
+    let raw_lower: str = if emoji_has_upper_ascii(trimmed) { std.text.lower(trimmed) } else { trimmed }
+    let (lo, hi) = emoji_shortcode_range(raw_lower)
+    let clean = raw_lower[lo..hi]
+    if clean.len() == 0 { return emoji_rank_empty(catalog, usage, now_s, limit) }
+    if !emoji_has_query_sep(clean) {
+        return emoji_rank_single(catalog, clean, raw_lower, usage, now_s, limit)
+    }
+    let terms = emoji_split_terms(clean)
+    if terms.len() == 0 { return Vec.new() }
+    if terms.len() == 1 {
+        return emoji_rank_single(catalog, terms[0], raw_lower, usage, now_s, limit)
+    }
+    emoji_rank_multi(catalog, clean, raw_lower, terms, usage, now_s, limit)
+}
+
+/// Below this many keyword and vibe hits, the platform semantic matcher fills in: live macOS asks
+/// NLEmbedding, Windows expands the query with `emoji_semantic.blood` (offline, on-device).
+priv const EMOJI_SEMANTIC_MIN_HITS: u64 = 8
+priv const EMOJI_SEMANTIC_MIN_QUERY: u64 = 3
+priv const EMOJI_SEMANTIC_BASE_SCORE: u64 = 40
+
+/// Whether a trimmed query is long enough, and its keyword hits few enough, to ask the semantic matcher.
+priv fn emoji_semantic_wanted(trimmed: str, hit_count: u64) -> bool {
+    trimmed.len() >= EMOJI_SEMANTIC_MIN_QUERY && hit_count < EMOJI_SEMANTIC_MIN_HITS
+}
+
+/// The `<idx>\t<name> <keywords> <vibes>\n` catalog the semantic matcher embeds once. Monochrome
+/// Unicode Symbols, saved combos and country flags stay out: their names already find them, and their thin
+/// descriptions only add noise to sentence similarity.
+priv fn emoji_semantic_tsv(catalog: Vec<EmojiEntry>) -> str {
+    let out = std.bytes.Bytes.with_capacity(catalog.len() * 96)
+    for i: u64 in 0..catalog.len() {
+        let e = catalog[i]
+        if emoji_category_is_monochrome(e.category) || e.category == EmojiCategory.Combos || e.name.starts_with("Flag Of ") { continue }
+        out.push_str("$i\t${e.name_lower} ${e.keywords} ${e.vibes}\n")
+    }
+    bytes_into_str(out)
+}
+
+/// Append the semantic matcher's space-separated catalog indices after the keyword hits, in its
+/// order, skipping malformed or out-of-range tokens and any emoji already shown.
+priv fn emoji_merge_semantic_indices(mut hits: Vec<EmojiHit>, raw: str, catalog_len: u64) {
+    let rank: u64 = 0
+    for tok in std.text.split(raw, " ") {
+        let idx = std.num.parse_u64(std.text.trim(tok)) ?? continue
+        if idx >= catalog_len { continue }
+        let dup = for h in hits { if h.emoji_idx == idx { break true } } else { false }
+        if dup { continue }
+        let sc = if EMOJI_SEMANTIC_BASE_SCORE > rank { EMOJI_SEMANTIC_BASE_SCORE - rank } else { 1 }
+        hits.push(EmojiHit { emoji_idx: idx, score: sc })
+        rank = rank + 1
+    }
+}

@@ -1,0 +1,596 @@
+/// `switchblade [ctl] import` and MCP `switchblade_import`: bounded regular-file loading,
+/// format auto-detection, optional passphrase decryption (via `--password-stdin`), dry-run preview,
+/// and atomic live/offline persistence for snippets, quicklinks, and Raycast 2.x clipboard history.
+namespace switchblade
+
+priv const CTL_IMPORT_USAGE: str = "usage: switchblade [ctl] import <path> [--format auto|raycast|alfred|espanso|csv|macos-plist|textexpander|json] [--clipboard-only] [--password-stdin] [--dry-run]"
+priv const CTL_IMPORT_MAX_WARNINGS: u64 = 32
+priv const CTL_IMPORT_READ_CHUNK: u64 = 65_536
+
+priv struct CtlImportCliOptions {
+    path: str
+    format: str
+    dry_run: bool
+    clipboard_only: bool
+    password_stdin: bool
+}
+
+priv struct CtlImportLoaded {
+    resolved: ImportFormat
+    batch: MigrationBatch
+    dry_run: bool
+    clipboard_only: bool
+}
+
+@derive(std.Json)
+priv struct CtlImportReply {
+    format: str
+    dry_run: bool
+    imported: u64
+    imported_snippets: u64
+    imported_quicklinks: u64
+    imported_clipboard: u64
+    imported_clipboard_pinned: u64
+    imported_clipboard_unpinned: u64
+    clipboard_pinned_existing: u64
+    clipboard_duplicates: u64
+    clipboard_unavailable_images: u64
+    clipboard_would_expire: u64
+    clipboard_would_evict: u64
+    skipped: u64
+    warnings: Vec<str>
+}
+
+priv fn ctl_import_cli_help() -> str {
+    "$CTL_IMPORT_USAGE
+
+Import snippets, quicklinks, and Raycast 2.x clipboard history without overwriting existing entries.
+
+Formats:
+  auto           detect from file extension and content (default)
+  raycast        Raycast JSON export or .rayconfig backup (2.x encrypted supported)
+  alfred         Alfred .alfredsnippets archive or snippet JSON
+  espanso        Espanso YAML matches file (skips vars, shell, and script matches)
+  csv            RFC 4180 CSV or TSV (header-detected, or 2-column keyword,text)
+  macos-plist    macOS Text Replacements XML .plist or NSUserReplacementItems JSON
+  textexpander   TextExpander .textexpander XML plist (plain-text snippets only)
+  json           standard {snippets, quicklinks} or array JSON (including Tinycast quicklinks)
+
+Options:
+  --format FMT       override format auto-detection
+  --clipboard-only   import only clipboard history (skip snippets and quicklinks)
+  --password-stdin   read the .rayconfig passphrase from one line on stdin
+  --dry-run          preview counts and warnings without modifying files
+"
+}
+
+/// Strip at most one trailing LF and CR without trimming spaces (spaces may be in a passphrase).
+priv fn ctl_import_strip_eol(raw: str) -> str {
+    let end = raw.len()
+    if end > 0 && raw.byte(end - 1) == '\n' { end -= 1 }
+    if end > 0 && raw.byte(end - 1) == '\r' { end -= 1 }
+    raw[0..end].clone()
+}
+
+priv fn ctl_parse_import_cli_opts(args: Vec<str>, flavor: std.path.PathFlavor, cwd: str, user_home: str) -> Result<CtlImportCliOptions, str> {
+    let path = ""
+    let format = "auto"
+    let dry_run = false
+    let clipboard_only = false
+    let password_stdin = false
+    let i: u64 = 1
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else if tok == "--clipboard-only" {
+            clipboard_only = true
+            i += 1
+        } else if tok == "--password-stdin" {
+            password_stdin = true
+            i += 1
+        } else if tok == "--password" || tok.starts_with("--password=") {
+            return .Err("switchblade: use --password-stdin instead of passing a passphrase on the command line")
+        } else if tok == "--format" {
+            if i + 1 >= args.len() || std.text.trim(args[i + 1]).len() == 0 {
+                return .Err("switchblade: --format needs a value")
+            }
+            format = std.text.trim(args[i + 1])
+            i += 2
+        } else if tok.starts_with("--format=") {
+            let val = std.text.trim(tok[9..tok.len()])
+            if val.len() == 0 { return .Err("switchblade: --format needs a value") }
+            format = val
+            i += 1
+        } else if tok.starts_with("-") {
+            return .Err("switchblade: unknown flag '$tok'\n$CTL_IMPORT_USAGE")
+        } else if path.len() == 0 {
+            path = tok.clone()
+            i += 1
+        } else {
+            return .Err(CTL_IMPORT_USAGE)
+        }
+    }
+    let resolved = ctl_resolve_cli_path_in(flavor, path, cwd, user_home)
+    if resolved.len() == 0 { return .Err(CTL_IMPORT_USAGE) }
+    if ImportFormat.parse(format) is .None {
+        return .Err("switchblade: unknown import format '$format'\n$CTL_IMPORT_USAGE")
+    }
+    .Ok(CtlImportCliOptions { path: resolved, format, dry_run, clipboard_only, password_stdin })
+}
+
+priv fn ctl_parse_import_cli(args: Vec<str>, flavor: std.path.PathFlavor, cwd: str, user_home: str) -> Result<str, str> {
+    let opts = match ctl_parse_import_cli_opts(args, flavor, cwd, user_home) {
+        .Ok(o) => o
+        .Err(msg) => return .Err(msg)
+    }
+    .Ok(ctl_req_json("import", CtlImportArgs {
+        path: opts.path,
+        format: opts.format,
+        dry_run: opts.dry_run,
+        clipboard_only: opts.clipboard_only,
+    }))
+}
+
+/// Read a regular, non-symlink file up to `LAUNCHER_IMPORT_MAX_INPUT_BYTES`, rejecting files that
+/// are empty, non-regular, or grow past the cap while reading.
+priv fn ctl_read_import_file(path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    if path.len() == 0 { return .Err("path is required") }
+    if std.text.find_byte_in(path, 0, path.len(), 0) < path.len() {
+        return .Err("invalid import path")
+    }
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            return if kind is std.sys.IoKind.NotFound {
+                .Err("import file not found: $path")
+            } else {
+                .Err("could not stat import file: $path")
+            }
+        }
+    }
+    if meta.kind is std.sys.FileKind.Symlink {
+        return .Err("import path must be a regular file, not a symlink")
+    }
+    if !(meta.kind is std.sys.FileKind.File) {
+        return .Err("import path must be a regular file")
+    }
+    if meta.len == 0 { return .Err("import file is empty") }
+    if meta.len > LAUNCHER_IMPORT_MAX_INPUT_BYTES {
+        return if import_path_ext(path) == "rayconfig" {
+            .Err(RAYCONFIG_TOO_LARGE_ISSUE)
+        } else {
+            .Err("import file exceeds 8 MiB limit")
+        }
+    }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return .Err("could not open import file: $path")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(meta.len)
+    let off: u64 = 0
+    while off <= LAUNCHER_IMPORT_MAX_INPUT_BYTES {
+        let remain = (LAUNCHER_IMPORT_MAX_INPUT_BYTES + 1) - off
+        let want = std.num.min(CTL_IMPORT_READ_CHUNK, remain)
+        let got = try { std.sys.Fs.read_at(fd, off, want, mut buf)? } catch {
+            std.sys.IoError { .. } => return .Err("could not read import file: $path")
+        }
+        if got == 0 { break () }
+        off += got
+    }
+    if buf.len() == 0 { return .Err("import file is empty") }
+    if buf.len() > LAUNCHER_IMPORT_MAX_INPUT_BYTES {
+        return .Err("import file exceeds 8 MiB limit")
+    }
+    .Ok(buf)
+}
+
+priv fn ctl_import_push_warning(mut out: Vec<str>, msg: str) {
+    if msg.len() == 0 { return () }
+    if out.len() < CTL_IMPORT_MAX_WARNINGS {
+        out.push(msg.clone())
+    } else if out.len() == CTL_IMPORT_MAX_WARNINGS {
+        out.push("more warnings omitted")
+    }
+}
+
+priv fn ctl_import_collect_plan_warnings(plan: ImportPlan, mut out: Vec<str>) {
+    if plan.review.len() == 0 { return () }
+    for block in std.text.split(plan.review, "\n\n") {
+        if block.starts_with("Only the first 512") || block.starts_with("Skip   ") {
+            ctl_import_push_warning(mut out, block)
+        }
+    }
+}
+
+priv fn ctl_import_load(req: std.json.Value) -> Result<CtlImportLoaded, str> needs { std.sys.Fs } {
+    let path = json_trimmed(req, "path")
+    if path.len() == 0 { return .Err("path is required") }
+    let fmt_raw = json_trimmed(req, "format")
+    let fmt = ImportFormat.parse(fmt_raw) ?? return .Err("unknown import format: $fmt_raw")
+    let dry_run = json_bool(req, "dry_run", false)
+    let clipboard_only = json_bool(req, "clipboard_only", false)
+    let raw = match ctl_read_import_file(path) {
+        .Ok(b) => b
+        .Err(msg) => return .Err(msg)
+    }
+    let has_pw = match json_get(req, "password") {
+        .Some(std.json.Value.Str { value }) => value.len() > 0
+        _ => false
+    }
+    let pw_buf: Vec<u8> = if has_pw { std.bytes.of_str(json_str(req, "password")) } else { [] }
+    defer std.crypto.Wipe.wipe_in_place(mut pw_buf)
+    let pw_opt: Option<[u8]> = if has_pw { .Some(pw_buf.view_of()) } else { .None }
+    let (resolved, batch) = import_decode_bytes_with_password(raw.view_of(), path, fmt, pw_opt)
+    if batch.issue.len() > 0 { return .Err(batch.issue) }
+    if batch.items.len() == 0 && batch.clips.len() == 0 && batch.rejected == 0
+        && (resolved is ImportFormat.Json | ImportFormat.Raycast | ImportFormat.Alfred) {
+        let is_container = import_is_zip_magic(raw.view_of()) || import_is_rayconfig_container(raw.view_of())
+        if !is_container {
+            let text = (try std.bytes.to_str(raw.view_of())).ok() ?? ""
+            let trimmed = std.text.trim(mig_strip_bom(text))
+            if !mig_raw_container_ok(trimmed) || json_parse(trimmed) is .None {
+                return .Err("unrecognized or malformed import file")
+            }
+        }
+    }
+    .Ok(CtlImportLoaded { resolved, batch, dry_run, clipboard_only })
+}
+
+priv fn ctl_import_partition(items: Vec<MigrationItem>, clipboard_only: bool) -> (Vec<MigrationItem>, Vec<MigrationItem>) {
+    if clipboard_only { return ([], []) }
+    let snips: Vec<MigrationItem> = []
+    let links: Vec<MigrationItem> = []
+    for item in items {
+        if item.kind is MigrationKind.Snippet {
+            snips.push(item.clone())
+        } else {
+            links.push(item.clone())
+        }
+    }
+    (snips, links)
+}
+
+priv fn ctl_import_build_reply(
+    loaded: CtlImportLoaded,
+    snip_plan: ImportPlan,
+    link_plan: ImportPlan,
+    clip_plan: ClipImportPlan,
+) -> str {
+    let warnings: Vec<str> = []
+    if !loaded.clipboard_only {
+        for w in loaded.batch.warnings { ctl_import_push_warning(mut warnings, w) }
+        for s in loaded.batch.skips { ctl_import_push_warning(mut warnings, s) }
+        ctl_import_collect_plan_warnings(snip_plan, mut warnings)
+        ctl_import_collect_plan_warnings(link_plan, mut warnings)
+    }
+    // Clipboard warnings are count-only; never emit raw clip contents in ctl output.
+    for cw in clip_plan.warnings { ctl_import_push_warning(mut warnings, cw) }
+    let imported_snippets = snip_plan.ready
+    let imported_quicklinks = link_plan.ready
+    let imported_clipboard = clip_plan.ready
+    let item_rejected = if loaded.clipboard_only { 0 } else { loaded.batch.rejected }
+    let reply = CtlImportReply {
+        format: ImportFormat.name(loaded.resolved),
+        dry_run: loaded.dry_run,
+        imported: imported_snippets + imported_quicklinks + imported_clipboard,
+        imported_snippets,
+        imported_quicklinks,
+        imported_clipboard,
+        imported_clipboard_pinned: clip_plan.added_pinned,
+        imported_clipboard_unpinned: clip_plan.added_unpinned,
+        clipboard_pinned_existing: clip_plan.pinned_existing,
+        clipboard_duplicates: clip_plan.duplicates,
+        clipboard_unavailable_images: clip_plan.unavailable_images,
+        clipboard_would_expire: clip_plan.would_expire,
+        clipboard_would_evict: clip_plan.would_evict,
+        skipped: item_rejected + snip_plan.skipped + link_plan.skipped + clip_plan.total_skipped(),
+        warnings,
+    }
+    ctl_ok_encode(reply)
+}
+
+/// Count-only error when an existing `clipboard.tsv` cannot be fully decoded before import.
+priv fn ctl_import_clip_unreadable_err(skipped_rows: u64) -> str {
+    if skipped_rows == 0 { return "Could not read clipboard history" }
+    let noun = if skipped_rows == 1 { "row" } else { "rows" }
+    "Could not read clipboard history ($skipped_rows unreadable $noun skipped; file left unchanged)"
+}
+
+/// Reassign `next`'s freshly decoded `ClipId`s strictly above every ID already issued in `prev`,
+/// so pending UI targets (such as an open Cmd+K menu) can never alias a different clip after reload.
+priv fn ctl_import_rebase_clip_ids(prev: ClipboardHistory, mut next: ClipboardHistory) {
+    let cursor: u32 = if prev.next_id > 0 { prev.next_id } else { 1 }
+    for e in prev.items {
+        if e.id.raw >= cursor { cursor = e.id.raw + 1 }
+    }
+    for i: u64 in 0..next.items.len() {
+        next.items[i].id = ClipId { raw: cursor }
+        cursor = cursor + 1
+    }
+    next.next_id = cursor
+}
+
+/// Carry `prev`'s session-local Paste Deck queue onto a freshly decoded `next` history in FIFO
+/// order, matching entries by content because `decode_tsv` assigns fresh `ClipId`s and dropping
+/// any queued clip that the import evicted.
+priv fn ctl_import_carry_paste_stack(prev: ClipboardHistory, mut next: ClipboardHistory) {
+    next.stack_revision = prev.stack_revision
+    if prev.paste_stack.len() == 0 { return () }
+    let remapped: Vec<ClipId> = Vec.with_capacity(prev.paste_stack.len())
+    for sid in prev.paste_stack {
+        let pi = clip_find_id(prev.items, sid) ?? continue
+        let old = prev.items[pi]
+        for i: u64 in 0..next.items.len() {
+            let cand = next.items[i]
+            if cand.kind == old.kind && cand.text == old.text && cand.image_path == old.image_path
+                && !remapped.contains(cand.id) {
+                remapped.push(cand.id)
+                break ()
+            }
+        }
+    }
+    if remapped != prev.paste_stack { next.stack_revision += 1 }
+    next.paste_stack = remapped
+}
+
+priv fn ctl_import_apply_disk(
+    home: str,
+    loaded: CtlImportLoaded,
+    snip_items: Vec<MigrationItem>,
+    link_items: Vec<MigrationItem>,
+    missing_snippets_seed: str,
+    clip_policy: OverrideStore,
+    now_s: i64,
+) -> (u64, Option<ClipboardHistory>, str) needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
+    let link_expected: Option<str> = .None
+    let link_plan = ImportPlan {}
+    if link_items.len() > 0 {
+        link_expected = match host_read_config(home, "quicklinks.tsv") {
+            ConfigRead.Text { text } => .Some(text)
+            ConfigRead.Missing => .None
+            ConfigRead.Failed => return (0, .None, ctl_err_json("Could not read quicklinks"))
+        }
+        let before = link_expected.clone() ?? ""
+        link_plan = import_plan(link_items, false, before)
+    }
+    let snip_expected: Option<str> = .None
+    let snip_plan = ImportPlan {}
+    if snip_items.len() > 0 {
+        snip_expected = match host_read_config(home, "snippets.tsv") {
+            ConfigRead.Text { text } => .Some(text)
+            ConfigRead.Missing => .None
+            ConfigRead.Failed => return (0, .None, ctl_err_json("Could not read snippets"))
+        }
+        let before = snip_expected.clone() ?? missing_snippets_seed.clone()
+        snip_plan = import_plan(snip_items, true, before)
+    }
+    let clip_expected: Option<Vec<u8>> = .None
+    let clip_need_enc = false
+    let clip_key: Vec<u8> = []
+    let clip_plan = ClipImportPlan.empty()
+    if loaded.batch.clips.len() > 0 {
+        let (raw_opt, base_tsv, need_enc, k) = match clip_read_for_import(home, clip_policy.clip_encrypt, []) {
+            .Ok(v) => v
+            .Err(msg) => return (0, .None, ctl_err_json(msg))
+        }
+        clip_expected = raw_opt
+        clip_need_enc = need_enc
+        clip_key = k
+        let base = ClipboardHistory.decode_tsv(base_tsv)
+        if !clip_sweep_allowed(base) {
+            std.crypto.Wipe.wipe_in_place(mut clip_key)
+            return (0, .None, ctl_err_json(ctl_import_clip_unreadable_err(base.skipped_rows)))
+        }
+        base.retention = clip_policy.clip_retention
+        base.max_items = clip_policy.clip_max_items
+        base.max_bytes = clip_policy.clip_max_bytes
+        base.enter_action = clip_policy.clip_enter_action
+        clip_plan = import_clipboard_plan(loaded.batch.clips, base, now_s)
+    }
+    let saved_clip: Option<ClipboardHistory> = .None
+    if !loaded.dry_run {
+        if link_plan.ready > 0 && !save_config_if_unchanged(home, "quicklinks.tsv", link_expected, link_plan.after) {
+            std.crypto.Wipe.wipe_in_place(mut clip_key)
+            return (0, .None, ctl_err_json("failed to persist quicklinks (file changed or unreadable)"))
+        }
+        if snip_plan.ready > 0 && !save_config_if_unchanged(home, "snippets.tsv", snip_expected, snip_plan.after) {
+            std.crypto.Wipe.wipe_in_place(mut clip_key)
+            if link_plan.ready > 0 {
+                let prev_links = link_expected ?? ""
+                let _ = save_config_if_unchanged(home, "quicklinks.tsv", .Some(link_plan.after.clone()), prev_links)
+            }
+            return (0, .None, ctl_err_json("failed to persist snippets (file changed or unreadable)"))
+        }
+        if clip_plan.ready > 0 {
+            let after_tsv = ClipboardHistory.encode_tsv(clip_plan.after)
+            if !clip_save_for_import_if_unchanged(home, clip_expected, after_tsv, clip_need_enc, clip_key.view_of()) {
+                std.crypto.Wipe.wipe_in_place(mut clip_key)
+                if snip_plan.ready > 0 {
+                    let prev_snips = snip_expected ?? ""
+                    let _ = save_config_if_unchanged(home, "snippets.tsv", .Some(snip_plan.after.clone()), prev_snips)
+                }
+                if link_plan.ready > 0 {
+                    let prev_links = link_expected ?? ""
+                    let _ = save_config_if_unchanged(home, "quicklinks.tsv", .Some(link_plan.after.clone()), prev_links)
+                }
+                return (0, .None, ctl_err_json("failed to persist clipboard history (file changed or unreadable)"))
+            }
+            let out_h = clip_plan.after.clone()
+            out_h.encrypted_on_disk = clip_need_enc
+            saved_clip = .Some(out_h)
+        }
+    }
+    std.crypto.Wipe.wipe_in_place(mut clip_key)
+    let cfg_total = snip_plan.ready + link_plan.ready
+    (cfg_total, saved_clip, ctl_import_build_reply(loaded, snip_plan, link_plan, clip_plan))
+}
+
+priv fn ctl_import_offline_with_clip_lock(
+    home: str,
+    loaded: CtlImportLoaded,
+    snip_items: Vec<MigrationItem>,
+    link_items: Vec<MigrationItem>,
+    seed: str,
+    clip_policy: OverrideStore,
+    now_s: i64,
+) -> str needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
+    if loaded.batch.clips.len() == 0 {
+        return ctl_import_apply_disk(home, loaded, snip_items, link_items, seed, clip_policy, now_s).2
+    }
+    let fd = try { ctl_lock_offline_config(home, "clipboard.tsv")? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock clipboard history")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    ctl_import_apply_disk(home, loaded, snip_items, link_items, seed, clip_policy, now_s).2
+}
+
+priv fn ctl_import_offline_with_snip_lock(
+    home: str,
+    loaded: CtlImportLoaded,
+    snip_items: Vec<MigrationItem>,
+    link_items: Vec<MigrationItem>,
+    seed: str,
+    clip_policy: OverrideStore,
+    now_s: i64,
+) -> str needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
+    if snip_items.len() == 0 {
+        return ctl_import_offline_with_clip_lock(home, loaded, snip_items, link_items, seed, clip_policy, now_s)
+    }
+    let fd = try { ctl_lock_offline_config(home, "snippets.tsv")? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock snippets")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    ctl_import_offline_with_clip_lock(home, loaded, snip_items, link_items, seed, clip_policy, now_s)
+}
+
+/// Offline `ctl import` handler: acquires advisory locks in canonical order (`quicklinks.tsv`,
+/// `snippets.tsv`, then `clipboard.tsv`) before reading and atomically saving.
+priv fn ctl_import_offline(home: str, req: std.json.Value) -> str needs { Store, KeyStore, crypto.Crypto, std.sys.Fs, std.sys.Clock } {
+    let loaded = match ctl_import_load(req) {
+        .Ok(v) => v
+        .Err(msg) => return ctl_err_json(msg)
+    }
+    let (snip_items, link_items) = ctl_import_partition(loaded.batch.items, loaded.clipboard_only)
+    let has_clips = loaded.batch.clips.len() > 0
+    let has_any = snip_items.len() > 0 || link_items.len() > 0 || has_clips
+    let seed = if snip_items.len() > 0 { SnippetStore.encode_tsv(SnippetStore.demo()) } else { "" }
+    let clip_policy = if has_clips && home.len() > 0 {
+        match ctl_config_read_overrides(home) {
+            .Ok(pair) => pair.1
+            .Err(_) => OverrideStore.new()
+        }
+    } else {
+        OverrideStore.new()
+    }
+    let now_s = now_epoch_s()
+    if loaded.dry_run || home.len() == 0 || !has_any {
+        if !loaded.dry_run && home.len() == 0 && has_any {
+            return ctl_err_json("no config home directory configured")
+        }
+        return ctl_import_apply_disk(home, loaded, snip_items, link_items, seed, clip_policy, now_s).2
+    }
+    if link_items.len() > 0 {
+        let fd = try { ctl_lock_offline_config(home, "quicklinks.tsv")? } catch {
+            std.sys.IoError { .. } => return ctl_err_json("failed to lock quicklinks")
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        return ctl_import_offline_with_snip_lock(home, loaded, snip_items, link_items, seed, clip_policy, now_s)
+    }
+    ctl_import_offline_with_snip_lock(home, loaded, snip_items, link_items, seed, clip_policy, now_s)
+}
+
+/// Live `ctl import` handler: persists and reloads when `st.is_live()`, or updates in-memory state
+/// in demo/headless sessions without touching disk.
+priv fn ctl_import_live(
+    mut st: LauncherState,
+    host: HostHandle,
+    req: std.json.Value,
+    now_ns: u64,
+) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let loaded = match ctl_import_load(req) {
+        .Ok(v) => v
+        .Err(msg) => return ctl_err_json(msg)
+    }
+    let (snip_items, link_items) = ctl_import_partition(loaded.batch.items, loaded.clipboard_only)
+    let now_s = now_epoch_s()
+    if st.is_live() && st.home.len() > 0 {
+        let seed = if snip_items.len() > 0 && st.catalog.snippets.source is .None && !st.catalog.snippets.read_failed {
+            SnippetStore.encode_tsv(st.catalog.snippets)
+        } else {
+            ""
+        }
+        let (cfg_imported, saved_clip, reply) = ctl_import_apply_disk(st.home, loaded, snip_items, link_items, seed, st.overrides, now_s)
+        if !loaded.dry_run {
+            if cfg_imported > 0 {
+                app_reload_user_config(mut st, host)
+                app_refresh_catalog_targets(mut st, host, now_ns)
+                st.dirty = true
+            }
+            if saved_clip is .Some(next_clip) {
+                let was_rec = st.clipboard.recording
+                next_clip.recording = was_rec
+                ctl_import_rebase_clip_ids(st.clipboard, mut next_clip)
+                ctl_import_carry_paste_stack(st.clipboard, mut next_clip)
+                st.clipboard = next_clip
+                app_unlink_evicted_clip_files(mut st)
+                paste_deck_sync_total(mut st.overlay.paste_deck, st.clipboard.paste_stack.len())
+                app_clip_queue_pending_ocr(st, host)
+                if st.mode is ViewMode.Clipboard {
+                    app_refresh_clip_keep_local(mut st, Option<ClipId>.None, now_s)
+                }
+                st.dirty = true
+            }
+        }
+        return reply
+    }
+    let link_plan = if link_items.len() > 0 {
+        import_plan(link_items, false, quicklinks_encode_tsv(st.catalog.quicklinks))
+    } else {
+        ImportPlan {}
+    }
+    let snip_plan = if snip_items.len() > 0 {
+        import_plan(snip_items, true, SnippetStore.encode_tsv(st.catalog.snippets))
+    } else {
+        ImportPlan {}
+    }
+    let clip_plan = if loaded.batch.clips.len() > 0 {
+        if !clip_sweep_allowed(st.clipboard) {
+            return ctl_err_json(ctl_import_clip_unreadable_err(st.clipboard.skipped_rows))
+        }
+        let base = st.clipboard.clone()
+        base.retention = st.overrides.clip_retention
+        base.max_items = st.overrides.clip_max_items
+        base.max_bytes = st.overrides.clip_max_bytes
+        base.enter_action = st.overrides.clip_enter_action
+        import_clipboard_plan(loaded.batch.clips, base, now_s)
+    } else {
+        ClipImportPlan.empty()
+    }
+    if !loaded.dry_run && (link_plan.ready > 0 || snip_plan.ready > 0 || clip_plan.ready > 0) {
+        if link_plan.ready > 0 {
+            app_replace_quicklinks(mut st, host, merge_quicklinks_tsv(link_plan.after))
+            if st.mode is ViewMode.Quicklinks { app_refilter_quicklinks(mut st, "") }
+        }
+        if snip_plan.ready > 0 {
+            st.catalog.snippets = SnippetStore.decode_tsv(snip_plan.after)
+            app_sync_snippet_expander(st, host)
+            if st.mode is ViewMode.Snippets { app_refilter_snippets(mut st, Option<SnippetId>.None) }
+        }
+        if clip_plan.ready > 0 {
+            let was_rec = st.clipboard.recording
+            let next_clip = clip_plan.after.clone()
+            next_clip.recording = was_rec
+            st.clipboard = next_clip
+            paste_deck_sync_total(mut st.overlay.paste_deck, st.clipboard.paste_stack.len())
+            if st.mode is ViewMode.Clipboard {
+                app_refresh_clip_keep_local(mut st, Option<ClipId>.None, now_s)
+            }
+        }
+        if link_plan.ready > 0 || snip_plan.ready > 0 {
+            app_refresh_catalog_targets(mut st, host, now_ns)
+        }
+        st.dirty = true
+    }
+    ctl_import_build_reply(loaded, snip_plan, link_plan, clip_plan)
+}

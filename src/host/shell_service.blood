@@ -1,0 +1,280 @@
+/// Swappable OS shell, URL/file-opening, process execution, Quick Look, picker, and image-encoding service.
+/// Callers depend on `Shell` so demo/headless runs and tests never spawn processes or open external apps.
+namespace switchblade
+
+/// External URL/path opening, editor/terminal launch, short-lived process runs, pickers, and PNG transcoding.
+pub service Shell {
+    fn open_url(url: str) -> bool
+    fn open_path(path: str, reveal: bool) -> bool
+    fn open_in_editor(path: str)
+    fn open_in_terminal(path: str) -> bool
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool
+    fn quicklook(host: HostHandle, path: str) -> bool
+    fn pick_color(host: HostHandle) -> bool
+    fn pick_import(host: HostHandle) -> str
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool
+}
+
+priv fn shell_run_status_ok(cmd: std.sys.Command) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(cmd)?
+    !out.timed_out && (out.status == std.sys.Exit.Code { code: 0 })
+}
+
+priv fn shell_exec_timeout_ok(prog: str, proc_args: Vec<str>, timeout_ms: u64) -> bool needs { std.sys.Process } {
+    if prog.len() == 0 { return false }
+    let cmd = std.sys.command(prog)
+    for arg in proc_args { std.sys.arg(mut cmd, arg) }
+    let capped_ms = if timeout_ms == 0 { 3000 } else if timeout_ms > 120_000 { 120_000 } else { timeout_ms }
+    std.sys.timeout(mut cmd, capped_ms * 1_000_000)
+    shell_run_status_ok(cmd) ?? false
+}
+
+priv fn shell_exec_ok(prog: str, proc_args: Vec<str>) -> bool needs { std.sys.Process } {
+    shell_exec_timeout_ok(prog, proc_args, 3000)
+}
+
+priv fn shell_open_file_with(file_path: str, app_path: str) -> bool needs { switchblade_host.DesktopHost } {
+    if file_path.len() == 0 || app_path.len() == 0 { return false }
+    let fb = std.bytes.of_str(file_path)
+    let ab = std.bytes.of_str(app_path)
+    switchblade_host.DesktopHost.open_file_with(fb.view_of(), ab.view_of()) != 0
+}
+
+priv fn shell_open_app_url_ok(path: str) -> bool needs { switchblade_host.DesktopHost, std.sys.Fs } {
+    if !app_url_path_allowed(path) { return false }
+    let b = std.bytes.of_str(path)
+    switchblade_host.DesktopHost.open_app_url(b.view_of()) != 0
+}
+
+/// Fallback Linux terminal emulators searched when `$TERMINAL` is unset or invalid.
+/// Keep in sync with `k_os_lin_fallback_terms` in `libs/gui2/linux/os_linux_term.h`.
+priv const LINUX_FALLBACK_TERMS: str = "xdg-terminal-exec ghostty kitty alacritty foot wezterm konsole gnome-terminal ptyxis xfce4-terminal mate-terminal terminator x-terminal-emulator xterm"
+
+/// POSIX `sh` guard skipping Wayland-only fallback terminals (`foot`) outside a Wayland session.
+/// Keep in sync with `os_lin_fallback_term_supported` in `libs/gui2/linux/os_linux_term.h`.
+priv fn linux_skip_wayland_only_term(d: str) -> str {
+    "if [ \"${d}t\" = foot ] && [ -z \"${d}{WAYLAND_DISPLAY:-}\" ] && [ \"${d}{XDG_SESSION_TYPE:-}\" != wayland ]; then continue; fi"
+}
+
+/// POSIX `/bin/sh` body for Linux "Open in Terminal". Expects the target file or folder in `$1`.
+/// Splits `$TERMINAL` strictly via default `IFS` with globbing disabled (`set -f`, no `eval`),
+/// checks that the resolved binary is a real executable file (not a shell builtin), falls back to
+/// common terminals when `$TERMINAL` is unset or invalid, and exits 1 when none can be launched.
+priv fn linux_open_in_terminal_script() -> str {
+    let d = "$"
+    let skip_wl = linux_skip_wayland_only_term(d)
+    "unset ARGV0 APPIMAGE APPDIR OWD; dir=\"${d}1\"; [ -d \"${d}dir\" ] || dir=\"${d}(dirname -- \"${d}dir\")\"; cd -- \"${d}dir\" || exit 1; is_exec() { case \"${d}1\" in */*) [ -f \"${d}1\" ] && [ -x \"${d}1\" ] ;; *) return 1 ;; esac; }; run_term() { tb=\"${d}1\"; shift; case \"${d}{tb##*/}:${d}#\" in ptyxis:0) nohup \"${d}tb\" --new-window --working-directory=\"${d}PWD\" >/dev/null 2>&1 </dev/null & ;; *) nohup \"${d}tb\" \"${d}@\" >/dev/null 2>&1 </dev/null & ;; esac; }; unset IFS; set -f; if [ -n \"${d}{TERMINAL:-}\" ]; then if bin=\"${d}(command -v -- \"${d}TERMINAL\" 2>/dev/null)\" && is_exec \"${d}bin\"; then run_term \"${d}bin\"; exit 0; fi; set -- ${d}TERMINAL; if [ \"${d}#\" -gt 0 ] && bin=\"${d}(command -v -- \"${d}1\" 2>/dev/null)\" && is_exec \"${d}bin\"; then shift; run_term \"${d}bin\" \"${d}@\"; exit 0; fi; fi; for t in $LINUX_FALLBACK_TERMS; do $skip_wl; if bin=\"${d}(command -v -- \"${d}t\" 2>/dev/null)\" && is_exec \"${d}bin\"; then run_term \"${d}bin\"; exit 0; fi; done; exit 1"
+}
+
+/// POSIX `/bin/sh` body for Linux `open_in_editor`. Expects the target file in `$1`.
+priv fn linux_open_in_editor_script() -> str {
+    let d = "$"
+    let skip_wl = linux_skip_wayland_only_term(d)
+    "unset ARGV0 APPIMAGE APPDIR OWD; file=\"${d}1\"; unset IFS; set -f; is_exec() { case \"${d}1\" in */*) [ -f \"${d}1\" ] && [ -x \"${d}1\" ] ;; *) return 1 ;; esac; }; run_term() { tb=\"${d}1\"; shift; case \"${d}{tb##*/}\" in xdg-terminal-exec|foot) nohup \"${d}tb\" \"${d}@\" ${d}ed \"${d}file\" >/dev/null 2>&1 </dev/null & ;; wezterm) nohup \"${d}tb\" \"${d}@\" start -- ${d}ed \"${d}file\" >/dev/null 2>&1 </dev/null & ;; gnome-terminal|ptyxis) nohup \"${d}tb\" \"${d}@\" -- ${d}ed \"${d}file\" >/dev/null 2>&1 </dev/null & ;; xfce4-terminal|mate-terminal|terminator) nohup \"${d}tb\" \"${d}@\" -x ${d}ed \"${d}file\" >/dev/null 2>&1 </dev/null & ;; *) nohup \"${d}tb\" \"${d}@\" -e ${d}ed \"${d}file\" >/dev/null 2>&1 </dev/null & ;; esac; }; ed=\"${d}{VISUAL:-${d}EDITOR}\"; if [ -n \"${d}ed\" ]; then bin=\"${d}{ed%% *}\"; base=\"${d}{bin##*/}\"; case \"${d}base\" in nvim|vim|vi|hx|helix|nano|micro|kak|ne) if [ -n \"${d}{TERMINAL:-}\" ]; then if tb=\"${d}(command -v -- \"${d}TERMINAL\" 2>/dev/null)\" && is_exec \"${d}tb\"; then run_term \"${d}tb\"; exit 0; fi; set -- ${d}TERMINAL; if [ \"${d}#\" -gt 0 ] && tb=\"${d}(command -v -- \"${d}1\" 2>/dev/null)\" && is_exec \"${d}tb\"; then shift; run_term \"${d}tb\" \"${d}@\"; exit 0; fi; fi; for t in $LINUX_FALLBACK_TERMS; do $skip_wl; if tb=\"${d}(command -v -- \"${d}t\" 2>/dev/null)\" && is_exec \"${d}tb\"; then run_term \"${d}tb\"; exit 0; fi; done ;; *) if command -v -- \"${d}bin\" >/dev/null 2>&1; then nohup ${d}ed \"${d}file\" >/dev/null 2>&1 </dev/null & exit 0; fi ;; esac; fi; nohup xdg-open \"${d}file\" >/dev/null 2>&1 </dev/null &"
+}
+
+/// POSIX `sh` launcher taking a validated SSH host alias as `$1`: starts `ssh -- "$1"` detached
+/// in a terminal emulator, exiting 0 only when both `ssh` and a terminal emulator are found.
+priv fn ssh_linux_term_launch_script() -> str {
+    let d = "$"
+    let skip_wl = linux_skip_wayland_only_term(d)
+    "unset ARGV0 APPIMAGE APPDIR OWD; host=\"${d}1\"; bin=\"${d}(command -v ssh 2>/dev/null || true)\"; [ -n \"${d}bin\" ] && [ -x \"${d}bin\" ] || exit 1; first=1; for t in \"${d}TERMINAL\" $LINUX_FALLBACK_TERMS; do if [ \"${d}first\" = 1 ]; then first=0; else $skip_wl; fi; [ -n \"${d}t\" ] && command -v \"${d}t\" >/dev/null 2>&1 || continue; case \"${d}{t##*/}\" in xdg-terminal-exec|foot) nohup \"${d}t\" \"${d}bin\" -- \"${d}host\" </dev/null >/dev/null 2>&1 & ;; wezterm) nohup \"${d}t\" start -- \"${d}bin\" -- \"${d}host\" </dev/null >/dev/null 2>&1 & ;; gnome-terminal|ptyxis) nohup \"${d}t\" -- \"${d}bin\" -- \"${d}host\" </dev/null >/dev/null 2>&1 & ;; xfce4-terminal|mate-terminal|terminator) nohup \"${d}t\" -x \"${d}bin\" -- \"${d}host\" </dev/null >/dev/null 2>&1 & ;; *) nohup \"${d}t\" -e \"${d}bin\" -- \"${d}host\" </dev/null >/dev/null 2>&1 & ;; esac; exit 0; done; exit 1"
+}
+
+/// Connect to a strictly validated SSH host alias in the user's terminal without interpolating
+/// `alias` into any shell command string.
+priv fn ssh_open_in_terminal(alias: str, platform: Platform) -> bool needs { Shell } {
+    if !ssh_alias_is_safe(alias) { return false }
+    match platform {
+        Platform.Linux => Shell.run_process("/bin/sh", ["-c", ssh_linux_term_launch_script(), "_", alias.clone()])
+        Platform.MacOS => Shell.run_process("/usr/bin/open", ["ssh://${alias}"])
+        Platform.Windows => {
+            if Shell.run_process("wt.exe", ["new-tab", "--", "ssh.exe", "--", alias.clone()]) {
+                true
+            } else {
+                Shell.run_process("cmd.exe", ["/c", "start", "", "ssh.exe", "--", alias.clone()])
+            }
+        }
+    }
+}
+
+/// `Shell` backed by `DesktopHost`, `std.sys.Fs`, and `std.sys.Process`.
+pub layer Shell.Live: Shell needs { switchblade_host.DesktopHost, std.sys.Fs, std.sys.Process } {
+    fn open_url(url: str) -> bool {
+        let trimmed = std.text.trim(url).clone()
+        if !open_url_allowed(trimmed) { return false }
+        let b = std.bytes.of_str(trimmed)
+        switchblade_host.DesktopHost.open_url(b.view_of()) != 0
+    }
+
+    fn open_path(path: str, reveal: bool) -> bool {
+        if path.len() == 0 { return false }
+        if std.os.windows() {
+            // Files open/reveal only when they are absolute and exist; ShellExecute gets a real path,
+            // never a relative name resolved against Switchblade's own working directory.
+            if !windows_path_absolute(path) || !(std.sys.Fs.exists(path) ?? false) { return false }
+            let ok = {
+                if reveal { shell_open_file_with(path, WIN_FILE_ACTION_REVEAL) } else { shell_open_app_url_ok(path) }
+            }
+            return ok
+        }
+        if !path.contains("://") && !(std.sys.Fs.exists(path) ?? false) { return false }
+        if host_is_linux() {
+            shell_open_app_url_ok(if reveal { path_parent_dir(path) } else { path.clone() })
+        } else {
+            shell_exec_ok("/usr/bin/open", if reveal { ["-R", path.clone()] } else { [path.clone()] })
+        }
+    }
+
+    fn open_in_editor(path: str) {
+        if !editor_or_terminal_path_ok(path) { return () }
+        if std.os.windows() {
+            let _ = shell_open_file_with(path, WIN_FILE_ACTION_EDIT)
+            return ()
+        }
+        if host_is_linux() {
+            let _ = shell_exec_ok("/bin/sh", ["-c", linux_open_in_editor_script(), "_", path.clone()])
+        } else {
+            let _ = shell_exec_ok("/usr/bin/open", ["-t", path.clone()])
+        }
+    }
+
+    fn open_in_terminal(path: str) -> bool {
+        if !editor_or_terminal_path_ok(path) { return false }
+        if std.os.windows() {
+            return shell_open_file_with(path, WIN_FILE_ACTION_TERMINAL)
+        }
+        if host_is_linux() {
+            shell_exec_ok("/bin/sh", ["-c", linux_open_in_terminal_script(), "_", path.clone()])
+        } else {
+            shell_exec_ok("/usr/bin/open", ["-a", "Terminal", path.clone()])
+        }
+    }
+
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool {
+        shell_exec_ok(prog, proc_args)
+    }
+
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool {
+        shell_exec_timeout_ok(program, arguments, timeout_ms)
+    }
+
+    fn quicklook(host: HostHandle, path: str) -> bool {
+        if path.len() == 0 && !std.os.windows() { return false }
+        let b = std.bytes.of_str(path)
+        switchblade_host.DesktopHost.quicklook(host.raw, b.view_of()) != 0
+    }
+
+    fn pick_color(host: HostHandle) -> bool {
+        switchblade_host.DesktopHost.pick_color(host.raw) != 0
+    }
+
+    fn pick_import(host: HostHandle) -> str {
+        if host.raw == 0 { return "" }
+        let cap: u64 = LAUNCHER_IMPORT_MAX_INPUT_BYTES + LAUNCHER_IMPORT_PREFIX_BYTES
+        let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+        let n = {
+            let dst: [u8] = buf.slice_mut(0, cap)
+            switchblade_host.DesktopHost.pick_import(host.raw, mut dst)
+        }
+        if n == 0 {
+            return ""
+        } else if n == LAUNCHER_IMPORT_ERR_RAYCONFIG_TOO_LARGE {
+            return "$LAUNCHER_IMPORT_ERR_TAG$RAYCONFIG_TOO_LARGE_ISSUE"
+        } else if n < 0 {
+            return "ERROR"
+        }
+        let len = n.to_u64()
+        if len > cap { return "ERROR" }
+        let framed = buf.view_range(0, len)
+        let first = launcher_import_decode_framed(framed)
+        let need_pw = "$LAUNCHER_IMPORT_ERR_TAG$RAYCONFIG_PASSWORD_REQUIRED_ISSUE"
+        if first != need_pw || len <= LAUNCHER_IMPORT_PREFIX_BYTES || framed[0] != 'R' {
+            return first
+        }
+        let payload = framed[LAUNCHER_IMPORT_PREFIX_BYTES..len]
+        let pw_cap: u64 = 1024
+        let pw_buf = std.bytes.Bytes.zeroed(pw_cap)
+        defer rc_wipe_bytes(mut pw_buf)
+        let retry: u64 = 0
+        for _attempt: u64 in 0..5 {
+            rc_wipe_bytes(mut pw_buf)
+            let pn = {
+                let dst: [u8] = pw_buf.slice_mut(0, pw_cap)
+                switchblade_host.DesktopHost.import_password(host.raw, retry, mut dst)
+            }
+            if pn == 0 { return "" }
+            if pn == -2 {
+                retry = 1
+                continue
+            }
+            if pn < 0 || pn.to_u64() > pw_cap {
+                return "${LAUNCHER_IMPORT_ERR_TAG}Couldn't read passphrase."
+            }
+            let res = import_rayconfig_unwrap_with_password(payload, .Some(pw_buf.view_range(0, pn.to_u64())))
+            rc_wipe_bytes(mut pw_buf)
+            match res {
+                .Ok(text) => return "$LAUNCHER_IMPORT_RAY_TAG$text"
+                .Err(issue) => {
+                    if issue == RAYCONFIG_WRONG_PASSWORD_ISSUE {
+                        retry = 1
+                    } else {
+                        return "$LAUNCHER_IMPORT_ERR_TAG$issue"
+                    }
+                }
+            }
+        }
+        "$LAUNCHER_IMPORT_ERR_TAG$RAYCONFIG_WRONG_PASSWORD_ISSUE"
+    }
+
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool {
+        let review = std.bytes.of_str(plan.review)
+        switchblade_host.DesktopHost.import_review(host.raw, review.view_of(), plan.ready, plan.skipped, if expanding { 1 } else { 0 }) != 0
+    }
+
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget {
+        if host.raw == 0 { return OpenDialogTarget {} }
+        open_dialog_decode_target(switchblade_host.DesktopHost.open_dialog_status(host.raw))
+    }
+
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool {
+        if host.raw == 0 || expected_seq == 0 || !open_dialog_path_valid(path) { return false }
+        let b = std.bytes.of_str(path)
+        switchblade_host.DesktopHost.open_dialog_use(host.raw, expected_seq, b.view_of()) != 0
+    }
+
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool {
+        if host.raw == 0 || req_id == 0 || data.len() == 0 || dest_path.len() == 0 { return false }
+        let pb = std.bytes.of_str(dest_path)
+        switchblade_host.DesktopHost.image_to_png(host.raw, req_id, data, max_w, max_h, pb.view_of()) != 0
+    }
+}
+
+/// Demo `Shell` layer that accepts opens/processes without touching the OS and refuses interactive pickers.
+pub layer Shell.Demo: Shell {
+    fn open_url(url: str) -> bool { let _ = url; true }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; true }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; true }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args; true }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments; let _ = timeout_ms; true }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; true }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; open_dialog_decode_target(0) }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; true }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool {
+        let _ = host
+        let _ = req_id
+        let _ = data
+        let _ = max_w
+        let _ = max_h
+        let _ = dest_path
+        false
+    }
+}

@@ -1,0 +1,147 @@
+/// Tabs use stable synthetic host IDs. The inbox is independent of launcher state:
+/// q/h enqueue different snapshots; f/n deliver newest/oldest, even across frame boundaries.
+namespace switchblade
+
+priv fn sim_tabs(reply: u8) -> str {
+    let out = "TABS_V1\n"
+    for i: u64 in 1..4 {
+        let id = if reply == '2' { 4 - i } else { i }
+        if reply == '3' && id != 3 { continue }
+        let url = if reply == '4' && id == 1 { "moved" } else { "$id" }
+        out.push("TAB\tcom.example.demo\tDemo\t1\t$id\t0\tPage $id\thttps://example.org/$url\tclose\n")
+    }
+    out
+}
+
+priv fn sim_selected(st: LauncherState) -> u64 {
+    let tab = tabs_selected_tab(st.live.tabs) ?? return 0
+    tab.tab_idx
+}
+
+priv fn sim_audit_menu(m: ActionsMenuState) -> str {
+    let n = m.filtered.len()
+    let count = std.num.min(n, actions_popover_rows(m))
+    if count > ACT_POP_MAX_VISIBLE || count + m.scroll > n { return "viewport" }
+    if m.selected >= std.num.max(n, 1) || m.scroll > m.selected || (n > 0 && m.selected - m.scroll >= count) { return "cursor" }
+    let prev = actions_popover_rect(m).y
+    let before = std.perf.heap_allocs()
+    for i: u64 in 0..count {
+        let r = actions_row_rect(m, i)
+        if r.y < prev || r.x < 0.0 || r.right() > PANEL_W || r.bottom() > actions_search_rect(m).y { return "overlap" }
+        let hit = hit_test_actions_popover(r.x + r.w * 0.5, r.y + r.h * 0.5, m) ?? return "miss"
+        if hit != i + m.scroll { return "hit" }
+        prev = r.bottom()
+    }
+    if std.perf.heap_allocs() != before { return "hit alloc" }
+    ""
+}
+
+priv fn sim_actions(trace: str) -> str needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let st = test_launcher(.Tabs, true)
+    st.platform = .MacOS
+    st.visible = true
+    let host = HostHandle { raw: 0 }
+    let vs = LauncherViewState.new()
+    let inbox: Vec<u8> = []
+    let now: u64 = 1_000_000_000
+    let blocked = false
+    app_apply_tabs_ready(mut st, host, sim_tabs('1'), 1)
+    for i: u64 in 0..trace.len() {
+        let op = trace.byte(i)
+        if op == '.' {
+            now += 16_666_667
+            app_begin_event_batch(mut st)
+            blocked = false
+            continue
+        }
+        if op == 'q' || op == 'h' {
+            inbox.push(if op == 'q' { '1' } else { '3' })
+            continue
+        }
+        let open = st.overlay.actions.open
+        let selected = sim_selected(st)
+        let before = st.live.tabs.items.len()
+        let filter = st.overlay.actions.query.clone()
+        let reply = if op == 'n' || op == 'f' {
+            if inbox.len() == 0 { continue }
+            inbox.remove_copy(if op == 'n' { 0 } else { inbox.len() - 1 }) ?? return "inbox"
+        } else { op }
+        if reply >= '1' && reply <= '4' {
+            let old = tabs_selected_tab(st.live.tabs)
+            app_apply_tabs_ready(mut st, host, sim_tabs(reply), now.to_i64())
+            if open {
+                let same = false
+                if old is .Some(tab) {
+                    for row in st.live.tabs.items {
+                        if row.tab_idx == selected && row.url == tab.url { same = true }
+                    }
+                }
+                if same != st.overlay.actions.open { return "stale menu" }
+                if same && (sim_selected(st) != selected || filter != st.overlay.actions.query) { return "retarget" }
+                if !same { blocked = true }
+            }
+        } else {
+            let close = false
+            let ev = ui.HostEvent { kind: 7, t_ns: now, ..host_event_zero() }
+            if op == 'k' { ev.a = 'k'; ev.mods = MOD_CMD }
+            else if op == 'u' { ev.a = KEY_UP.to_i32() }
+            else if op == 'd' { ev.a = KEY_DOWN.to_i32() }
+            else if op == 'm' && open && actions_popover_rows(st.overlay.actions) > 0 {
+                let r = actions_row_rect(st.overlay.actions, actions_popover_rows(st.overlay.actions) - 1)
+                ev.kind = 3
+                ev.a = ((r.x + r.w * 0.5) * 16.0).to_i32()
+                ev.b = ((r.y + r.h * 0.5) * 16.0).to_i32()
+            } else if op == 'p' && (blocked || (open && filter.len() == 0 && selected != 0)) {
+                // A click already queued for the dismissed menu can land on a tab behind it.
+                ev.kind = 4
+                if blocked {
+                    ev.a = (PANEL_W * 8.0).to_i32()
+                    ev.b = ((LIST_TOP + 18.0) * 16.0).to_i32()
+                } else {
+                    if st.overlay.actions.filtered.len() < 2 || st.overlay.actions.filtered[1].kind != RowActionKind.TabClose { return "missing close" }
+                    let r = actions_row_rect(st.overlay.actions, 1)
+                    ev.a = ((r.x + r.w * 0.5) * 16.0).to_i32()
+                    ev.b = ((r.y + r.h * 0.5) * 16.0).to_i32()
+                    close = true
+                }
+            } else if op == 'e' && open { ev.a = KEY_ESCAPE.to_i32() }
+            else if op == 'b' && open { ev.a = KEY_BACKSPACE.to_i32() }
+            else if op == 'a' && open { ev.a = 'a'; ev.mods = MOD_CMD }
+            else if (op == 'c' || op == 'l' || op == 'o' || op == 'x') && (open || blocked) {
+                ev.kind = 8
+                ev.b = op.to_i32()
+            } else if op == 'w' && (blocked || (open && filter.len() == 0 && selected != 0)) {
+                ev.a = 'w'
+                ev.mods = MOD_CMD
+                close = !blocked
+            } else if op == '!' && (blocked || (open && filter == "clo" && selected != 0)) {
+                ev.a = KEY_RETURN.to_i32()
+                close = !blocked
+            } else { continue }
+            let replace = st.overlay.actions.query_sel_all
+            app_dispatch_event(mut st, mut vs, host, ev, now)
+            if !st.visible || st.query.len() > 0 { return "leaked input" }
+            if blocked {
+                if st.overlay.actions.open || before != st.live.tabs.items.len() || selected != sim_selected(st) { return "stale command" }
+            } else if close {
+                if st.overlay.actions.open || before != st.live.tabs.items.len() + 1 { return "close" }
+                for row in st.live.tabs.items { if row.tab_idx == selected { return "wrong tab" } }
+            } else if op == 'm' && st.overlay.actions.filtered.len() > 0 {
+                if st.overlay.actions.selected + 1 != st.overlay.actions.scroll + actions_popover_rows(st.overlay.actions) { return "hover" }
+            } else if op == 'e' {
+                if st.overlay.actions.open != (filter.len() > 0) || st.overlay.actions.query.len() != 0 { return "escape" }
+            } else if op == 'k' {
+                if open == st.overlay.actions.open { return "toggle" }
+            } else if ev.kind == 8 {
+                let prefix = if replace { "" } else { filter.clone() }
+                if !st.overlay.actions.open || st.overlay.actions.query != "$prefix${trace[i..i + 1]}" { return "typing" }
+            }
+        }
+        if st.selected != st.live.tabs.selected || st.selected >= std.num.max(st.live.tabs.filtered.len(), 1) { return "selection" }
+        if st.overlay.actions.open {
+            let problem = sim_audit_menu(st.overlay.actions)
+            if problem.len() > 0 { return problem }
+        }
+    }
+    ""
+}

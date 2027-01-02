@@ -1,0 +1,611 @@
+/// Named user-saved Glass Studio presets: ID allocation, name sanitization, TSV persistence,
+/// picker projection, and menu-event handlers.
+namespace switchblade
+
+/// One user-saved Glass Studio preset with a stable ID (`4..=9` for migrated Custom 1..6,
+/// `16..=GLASS_SAVED_ID_MAX` for newly created presets).
+pub struct GlassSavedPreset {
+    pub id: u64
+    pub name: str
+    pub config: GlassConfig
+}
+
+/// Everything a glass picker offers: the theme the built-in presets draw in, and the user's
+/// named saved presets (bounded by `GLASS_MAX_SAVED_PRESETS`).
+pub struct GlassSlots {
+    pub presets: Vec<GlassSavedPreset> = []
+    /// Next candidate ID for a newly created preset (monotonic from 16, wraps to lowest unused).
+    pub next_id: u64 = GLASS_SAVED_ID_BASE
+    /// Last-selected saved preset ID while tuning sliders, so Save updates it in place while
+    /// New Preset always creates a separate preset. 0 when editing from a built-in or none.
+    pub editing_id: u64 = 0
+    pub theme: Theme = Theme.Dark
+    /// True when `glass-presets.tsv` (or a legacy `glass-custom-N.tsv` during migration) could
+    /// not be read or was corrupt; blocks writes so unreadable data is never overwritten.
+    pub presets_read_failed: bool = false
+    /// True when `glass-presets.tsv` was absent and legacy `glass-custom-1..6.tsv` were imported.
+    pub migrated_legacy: bool = false
+    /// True when `glass-presets.tsv` exists on disk (even if valid and empty).
+    pub has_presets_file: bool = false
+    /// True when an existing `glass.tsv` could not be read (blocks saves until reloaded).
+    pub config_read_failed: bool = false
+}
+
+pub fn GlassSlots.new() -> GlassSlots {
+    GlassSlots {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn glass_name_is_space(cp: u32) -> bool {
+    cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x2028 || cp == 0x2029
+}
+
+@budget(max_heap_allocs: 0)
+priv fn glass_name_is_ctrl(cp: u32) -> bool {
+    cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F)
+}
+
+/// Sanitize a user-entered preset name: single-line, control characters stripped, whitespace
+/// trimmed and collapsed at line breaks/tabs, UTF-8-safe cap at `GLASS_PRESET_NAME_MAX_CHARS`.
+pub fn glass_sanitize_preset_name(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0
+    let chars: u64 = 0
+    let pending_space = false
+    while i < n {
+        let dec = std.text.decode_char_bounded(raw, i, n)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        let cp: u32 = dec.c
+        if glass_name_is_space(cp) {
+            if chars > 0 { pending_space = true }
+            i += step
+            continue
+        }
+        if glass_name_is_ctrl(cp) {
+            i += step
+            continue
+        }
+        if pending_space {
+            if chars + 1 >= GLASS_PRESET_NAME_MAX_CHARS { break () }
+            out.push_byte(' ')
+            chars += 1
+            pending_space = false
+        }
+        if chars >= GLASS_PRESET_NAME_MAX_CHARS { break () }
+        out.push_str(raw[i..(i + step)])
+        chars += 1
+        i += step
+    }
+    out.to_str() ?? ""
+}
+
+priv fn glass_slots_find_index(slots: GlassSlots, id: u64) -> Option<u64> {
+    for i in 0..slots.presets.len() {
+        if slots.presets[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// True when `id` names a currently saved user preset.
+pub fn GlassSlots.has_id(slots: GlassSlots, id: u64) -> bool {
+    glass_slots_find_index(slots, id) is .Some
+}
+
+/// Display name for `p`, resolving saved preset IDs against `slots`.
+pub fn GlassSlots.preset_name(slots: GlassSlots, p: GlassPreset) -> str {
+    if p is GlassPreset.Saved { id } {
+        if glass_slots_find_index(slots, id.to_u64()) is .Some(i) {
+            return slots.presets[i].name.clone()
+        }
+    }
+    glass_preset_name(p)
+}
+
+priv fn glass_slots_has_name(slots: GlassSlots, candidate: str) -> bool {
+    for i in 0..slots.presets.len() {
+        if std.text.eq_ignore_ascii_case(slots.presets[i].name, candidate) { return true }
+    }
+    false
+}
+
+/// Next unused `"Custom N"` name (1-based) for blank or pre-filled New Preset prompts.
+pub fn GlassSlots.next_default_name(slots: GlassSlots) -> str {
+    let n: u64 = 1
+    while n <= GLASS_MAX_SAVED_PRESETS + 1 {
+        let candidate = "Custom $n"
+        if !glass_slots_has_name(slots, candidate) { return candidate }
+        n += 1
+    }
+    "Custom $n"
+}
+
+priv fn glass_slots_alloc_id(mut slots: GlassSlots) -> Option<u64> {
+    let start = if slots.next_id >= GLASS_SAVED_ID_BASE && slots.next_id <= GLASS_SAVED_ID_MAX {
+        slots.next_id
+    } else {
+        GLASS_SAVED_ID_BASE
+    }
+    let span = GLASS_SAVED_ID_MAX - GLASS_SAVED_ID_BASE + 1
+    for offset in 0..span {
+        let cand = GLASS_SAVED_ID_BASE + ((start - GLASS_SAVED_ID_BASE + offset) % span)
+        if !GlassSlots.has_id(slots, cand) {
+            slots.next_id = if cand < GLASS_SAVED_ID_MAX { cand + 1 } else { GLASS_SAVED_ID_BASE }
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+/// Resolve a preset ID: a built-in preset's values in the picker's theme, or a saved preset's
+/// config (`.None` for unsaved `0`, retired `12..=15`, or an unknown ID).
+pub fn GlassSlots.select(slots: GlassSlots, id: u64) -> Option<GlassConfig> {
+    if id == 0 || (id >= 12 && id <= 15) || id > GLASS_SAVED_ID_MAX { return .None }
+    let preset = glass_preset_from_id(id)
+    if glass_is_builtin(preset) {
+        return .Some(GlassConfig.for_preset_in(preset, slots.theme))
+    }
+    if glass_slots_find_index(slots, id) is .Some(i) {
+        let g = slots.presets[i].config
+        g.preset = GlassPreset.Saved { id: id.to_u16() }
+        return .Some(g)
+    }
+    .None
+}
+
+/// Insert a legacy `Custom 1..6` preset at its original ID (`4..=9`) during migration.
+priv fn glass_slots_put_legacy(mut slots: GlassSlots, slot_1_to_6: u64, cur: GlassConfig) -> GlassConfig {
+    let id = GLASS_CUSTOM_ID_BASE + slot_1_to_6 - 1
+    let tagged = cur
+    tagged.preset = GlassPreset.Saved { id: id.to_u16() }
+    let name = "Custom $slot_1_to_6"
+    if glass_slots_find_index(slots, id) is .Some(i) {
+        slots.presets[i].config = tagged
+    } else {
+        slots.presets.push(GlassSavedPreset { id, name, config: tagged })
+    }
+    tagged
+}
+
+/// Add a brand-new named preset without ever overwriting an existing preset.
+/// Uses the next unused `"Custom N"` when `raw_name` sanitizes to empty.
+/// Returns `.None` when `presets_read_failed` or at `GLASS_MAX_SAVED_PRESETS`.
+pub fn GlassSlots.add_preset(mut slots: GlassSlots, raw_name: str, cur: GlassConfig) -> Option<(u64, GlassConfig)> {
+    if slots.presets_read_failed || slots.presets.len() >= GLASS_MAX_SAVED_PRESETS { return .None }
+    let id = glass_slots_alloc_id(mut slots) ?? return .None
+    let clean = glass_sanitize_preset_name(raw_name)
+    let name = if clean.is_empty() { GlassSlots.next_default_name(slots) } else { clean }
+    let tagged = cur
+    tagged.preset = GlassPreset.Saved { id: id.to_u16() }
+    slots.presets.push(GlassSavedPreset { id, name, config: tagged })
+    slots.editing_id = id
+    .Some((id, tagged))
+}
+
+/// Update an existing saved preset `id` in place. Returns `.None` if unreadable or missing.
+pub fn GlassSlots.update_preset(mut slots: GlassSlots, id: u64, cur: GlassConfig) -> Option<GlassConfig> {
+    if slots.presets_read_failed { return .None }
+    let idx = glass_slots_find_index(slots, id) ?? return .None
+    let tagged = cur
+    tagged.preset = GlassPreset.Saved { id: id.to_u16() }
+    slots.presets[idx].config = tagged
+    slots.editing_id = id
+    .Some(tagged)
+}
+
+/// Save `cur`: updates its own saved preset (or `editing_id` when tweaking a saved preset in
+/// Glass Studio), otherwise creates a brand-new named preset. Never overwrites a different preset.
+pub fn GlassSlots.save_current(mut slots: GlassSlots, cur: GlassConfig) -> Option<(u64, GlassConfig)> {
+    if slots.presets_read_failed { return .None }
+    if cur.preset is GlassPreset.Saved { id } {
+        let uid = id.to_u64()
+        if GlassSlots.update_preset(mut slots, uid, cur) is .Some(tagged) {
+            return .Some((uid, tagged))
+        }
+        return .None
+    }
+    if cur.preset is GlassPreset.Custom && slots.editing_id != 0 && GlassSlots.has_id(slots, slots.editing_id) {
+        let id = slots.editing_id
+        let tagged = GlassSlots.update_preset(mut slots, id, cur) ?? return .None
+        return .Some((id, tagged))
+    }
+    GlassSlots.add_preset(mut slots, "", cur)
+}
+
+/// Rename saved preset `id`. Returns the previous name on success, or `.None` when unreadable,
+/// missing, or `raw_name` sanitizes to empty.
+pub fn GlassSlots.rename_preset(mut slots: GlassSlots, id: u64, raw_name: str) -> Option<str> {
+    if slots.presets_read_failed { return .None }
+    let clean = glass_sanitize_preset_name(raw_name)
+    if clean.is_empty() { return .None }
+    let idx = glass_slots_find_index(slots, id) ?? return .None
+    let prev = slots.presets[idx].name.clone()
+    slots.presets[idx].name = clean
+    .Some(prev)
+}
+
+/// Remove saved preset `id`, preserving the order of remaining presets. Returns the removed entry.
+pub fn GlassSlots.delete_preset(mut slots: GlassSlots, id: u64) -> Option<GlassSavedPreset> {
+    if slots.presets_read_failed { return .None }
+    let idx = glass_slots_find_index(slots, id) ?? return .None
+    let removed = slots.presets[idx].clone()
+    let kept: Vec<GlassSavedPreset> = []
+    for i in 0..slots.presets.len() {
+        if i != idx { kept.push(slots.presets[i].clone()) }
+    }
+    slots.presets = kept
+    if slots.editing_id == id { slots.editing_id = 0 }
+    .Some(removed)
+}
+
+/// Every glass a picker offers, in order: the five built-ins, then each saved preset.
+pub fn GlassSlots.chips(slots: GlassSlots) -> Vec<GlassChip> {
+    let out: Vec<GlassChip> = []
+    for i in 0..GLASS_BUILTIN_COUNT {
+        let id = glass_preset_id(GLASS_BUILTINS[i])
+        let g = GlassConfig.for_preset_in(GLASS_BUILTINS[i], slots.theme)
+        out.push(GlassChip { id, fill_rgb: glass_preview_rgb(g), rim_rgb: glass_pack_rgb(g.rim_r, g.rim_g, g.rim_b) })
+    }
+    for i in 0..slots.presets.len() {
+        let p = slots.presets[i]
+        let g = p.config
+        out.push(GlassChip { id: p.id, fill_rgb: glass_preview_rgb(g), rim_rgb: glass_pack_rgb(g.rim_r, g.rim_g, g.rim_b) })
+    }
+    out
+}
+
+/// Step through the built-in presets and then all saved presets, wrapping at either end.
+/// An unsaved Custom steps onto the first preset.
+pub fn GlassSlots.step(slots: GlassSlots, cur: GlassConfig, forward: bool) -> GlassConfig {
+    let chips = GlassSlots.chips(slots)
+    let cur_id = glass_preset_id(cur.preset)
+    let at: Option<u64> = .None
+    for i in 0..chips.len() {
+        if chips[i].id == cur_id { at = .Some(i); break () }
+    }
+    let next_idx = match at {
+        .None => 0,
+        .Some(i) => if forward { (i + 1) % chips.len() } else { (i + chips.len() - 1) % chips.len() },
+    }
+    let next = GlassSlots.select(slots, chips[next_idx].id) ?? GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
+    if glass_is_builtin(next.preset) { GlassConfig { backdrop: cur.backdrop, ..next } } else { next }
+}
+
+/// Compact `<id>\t<name>\n` list pushed to the native macOS Glass Studio panel.
+pub fn GlassSlots.encode_knobs_tsv(slots: GlassSlots) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..slots.presets.len() {
+        let p = slots.presets[i]
+        buf.push_u64(p.id)
+        buf.push_byte('\t')
+        buf.push_str(glass_sanitize_preset_name(p.name))
+        buf.push_byte('\n')
+    }
+    buf.to_str() ?? ""
+}
+
+priv const GLASS_PRESETS_HEADER: str = "GLASS_PRESETS_V1"
+
+/// Encode all saved presets into versioned `glass-presets.tsv` text (header-only when empty).
+pub fn GlassSlots.encode_tsv(slots: GlassSlots) -> str {
+    let buf = std.bytes.Bytes.new()
+    let next_id = if slots.next_id >= GLASS_SAVED_ID_BASE && slots.next_id <= GLASS_SAVED_ID_MAX {
+        slots.next_id
+    } else {
+        GLASS_SAVED_ID_BASE
+    }
+    buf.push_str("$GLASS_PRESETS_HEADER\t$next_id\n")
+    for i in 0..slots.presets.len() {
+        let p = slots.presets[i]
+        let g = p.config
+        let sty = if g.native_style is NativeGlassStyle.Clear { "clear" } else { "regular" }
+        let bd = glass_backdrop_slug(g.backdrop)
+        let name = glass_sanitize_preset_name(p.name)
+        let safe_name = if name.is_empty() { "Custom" } else { name }
+        buf.push_str("preset\t${p.id}\t$safe_name\t$sty\t$bd")
+        buf.push_str("\t${glass_fmt_f32(g.glass_opacity)}\t${glass_fmt_f32(g.backdrop_frost)}")
+        buf.push_str("\t${glass_fmt_f32(g.native_tint)}\t${glass_fmt_f32(g.shadow_opacity)}")
+        buf.push_str("\t${glass_fmt_f32(g.fill_alpha)}\t${glass_fmt_f32(g.rim_alpha)}")
+        buf.push_str("\t${glass_fmt_f32(g.edge_glow)}\t${glass_fmt_f32(g.edge_band_px)}")
+        buf.push_str("\t${glass_fmt_f32(g.rim_focus)}\t${glass_fmt_f32(g.inner_wash)}")
+        buf.push_str("\t${glass_fmt_f32(g.pill_fill)}\t${glass_fmt_f32(g.pill_rim)}")
+        buf.push_str("\t${g.fill_r}\t${g.fill_g}\t${g.fill_b}\t${g.rim_r}\t${g.rim_g}\t${g.rim_b}\n")
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn glass_strip_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+        line[0..(line.len() - 1)].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn glass_parse_f32_strict(s: str, lo: f64, hi: f64) -> Option<f32> {
+    let v = std.num.parse_f64(s) ?? return .None
+    if !std.f64.is_finite(v) { return .None }
+    .Some(std.num.clamp(v, lo, hi).to_f32())
+}
+
+priv fn glass_parse_u8_strict(s: str) -> Option<u8> {
+    let v = std.num.parse_u64(s) ?? return .None
+    if v > 255 { return .None }
+    .Some(v.to_u8())
+}
+
+priv fn glass_decode_preset_row(cols: Vec<str>) -> Option<GlassSavedPreset> {
+    if cols.len() != 23 || cols[0] != "preset" { return .None }
+    let id = std.num.parse_u64(cols[1]) ?? return .None
+    if !glass_is_saved_id(id) { return .None }
+    let name = glass_sanitize_preset_name(cols[2])
+    if name.is_empty() { return .None }
+    let native_style = match cols[3] {
+        "regular" => NativeGlassStyle.Regular,
+        "clear" => NativeGlassStyle.Clear,
+        _ => return .None,
+    }
+    let backdrop = match cols[4] {
+        "auto" => GlassBackdrop.Auto,
+        "mica" => GlassBackdrop.Mica,
+        "acrylic" => GlassBackdrop.Acrylic,
+        "tabbed" => GlassBackdrop.Tabbed,
+        "none" => GlassBackdrop.None,
+        _ => return .None,
+    }
+    let config = GlassConfig {
+        preset: GlassPreset.Saved { id: id.to_u16() },
+        backdrop,
+        native_style,
+        glass_opacity: glass_parse_f32_strict(cols[5], 0.0, 1.0) ?? return .None,
+        backdrop_frost: glass_parse_f32_strict(cols[6], 0.0, 1.0) ?? return .None,
+        native_tint: glass_parse_f32_strict(cols[7], 0.0, 1.0) ?? return .None,
+        shadow_opacity: glass_parse_f32_strict(cols[8], 0.0, 1.0) ?? return .None,
+        fill_alpha: glass_parse_f32_strict(cols[9], 0.0, 1.0) ?? return .None,
+        rim_alpha: glass_parse_f32_strict(cols[10], 0.0, 1.0) ?? return .None,
+        edge_glow: glass_parse_f32_strict(cols[11], 0.0, 1.0) ?? return .None,
+        edge_band_px: glass_parse_f32_strict(cols[12], 2.0, 28.0) ?? return .None,
+        rim_focus: glass_parse_f32_strict(cols[13], 0.0, 1.0) ?? return .None,
+        inner_wash: glass_parse_f32_strict(cols[14], 0.0, 1.0) ?? return .None,
+        pill_fill: glass_parse_f32_strict(cols[15], 0.0, 1.0) ?? return .None,
+        pill_rim: glass_parse_f32_strict(cols[16], 0.0, 1.0) ?? return .None,
+        fill_r: glass_parse_u8_strict(cols[17]) ?? return .None,
+        fill_g: glass_parse_u8_strict(cols[18]) ?? return .None,
+        fill_b: glass_parse_u8_strict(cols[19]) ?? return .None,
+        rim_r: glass_parse_u8_strict(cols[20]) ?? return .None,
+        rim_g: glass_parse_u8_strict(cols[21]) ?? return .None,
+        rim_b: glass_parse_u8_strict(cols[22]) ?? return .None,
+    }
+    .Some(GlassSavedPreset { id, name, config })
+}
+
+/// Strictly decode `glass-presets.tsv`. Returns `.None` on missing/unknown header, malformed rows,
+/// duplicate IDs, or counts above `GLASS_MAX_SAVED_PRESETS` so callers fail closed.
+pub fn GlassSlots.decode_tsv(raw: str) -> Option<GlassSlots> {
+    let lines = std.text.split(raw, "\n")
+    if lines.is_empty() { return .None }
+    let hdr = std.text.split(glass_strip_cr(lines[0]), "\t")
+    if hdr.len() != 2 || hdr[0] != GLASS_PRESETS_HEADER { return .None }
+    let next_id = std.num.parse_u64(hdr[1]) ?? return .None
+    if next_id < GLASS_SAVED_ID_BASE || next_id > GLASS_SAVED_ID_MAX { return .None }
+    let slots = GlassSlots { next_id, has_presets_file: true }
+    for i in 1..lines.len() {
+        let line = glass_strip_cr(lines[i])
+        if line.is_empty() { continue }
+        if slots.presets.len() >= GLASS_MAX_SAVED_PRESETS { return .None }
+        let row = glass_decode_preset_row(std.text.split(line, "\t")) ?? return .None
+        if GlassSlots.has_id(slots, row.id) { return .None }
+        slots.presets.push(row)
+    }
+    .Some(slots)
+}
+
+/// Sync the active glass and saved preset list to the native window with `theme.toml` overrides
+/// applied, without mutating saved state.
+priv fn app_sync_glass(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    st.panel.glass_backdrop_applied = host_sync_glass(host, st.panel.custom_theme.apply_glass(st.panel.glass), st.panel.glass_slots)
+}
+
+/// Read the active glass back from the native host, stripping unchanged `theme.toml` overlays.
+priv fn app_read_glass(st: LauncherState, host: HostHandle) -> GlassConfig needs { Panel } {
+    st.panel.custom_theme.unapply_glass(host_read_glass(host, st.panel.glass), st.panel.glass)
+}
+
+priv fn glass_editing_id_for(slots: GlassSlots, preset: GlassPreset) -> u64 {
+    match preset {
+        GlassPreset.Saved { id } => if GlassSlots.has_id(slots, id.to_u64()) { id.to_u64() } else { 0 }
+        _ => 0
+    }
+}
+
+/// Align `editing_id` with the active preset and push the updated glass to the native window.
+priv fn app_sync_glass_preset(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    st.panel.glass_slots.editing_id = glass_editing_id_for(st.panel.glass_slots, st.panel.glass.preset)
+    app_sync_glass(mut st, host)
+}
+
+priv fn app_apply_glass_preset(mut st: LauncherState, host: HostHandle, g: GlassConfig) needs { AppServices } {
+    st.panel.glass = if glass_is_builtin(g.preset) { GlassConfig { backdrop: st.panel.glass.backdrop, ..g } } else { g }
+    st.panel.glass_slots.editing_id = glass_editing_id_for(st.panel.glass_slots, g.preset)
+    if st.is_live() {
+        let _ = save_glass_config(st.home, st.panel.glass_slots, st.panel.glass)
+    }
+    app_sync_glass(mut st, host)
+    app_clear_toast(mut st)
+    st.dirty = true
+}
+
+/// Bring the glass in line with the appearance after the setting or the system changed: a built-in
+/// preset takes its form in the new theme, and a Custom glass stays as it was saved. Nothing is
+/// written: `glass.tsv` names the preset, and a launch resolves it against the appearance again.
+priv fn app_sync_appearance(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    let theme = st.overrides.appearance.theme(st.panel.system_dark)
+    if st.panel.glass_slots.theme == theme { return () }
+    st.panel.glass_slots.theme = theme
+    st.panel.glass = glass_refresh_builtin(st.panel.glass, theme)
+    app_sync_glass(mut st, host)
+    st.dirty = true
+}
+
+priv fn app_commit_glass_save(
+    mut st: LauncherState,
+    host: HostHandle,
+    prev_slots: GlassSlots,
+    prev_glass: GlassConfig,
+    tagged: GlassConfig,
+    now_ns: u64,
+) needs { AppServices } {
+    let name = st.panel.glass_slots.preset_name(tagged.preset)
+    st.panel.glass = tagged
+    if st.is_live() {
+        if !save_glass_presets(st.home, st.panel.glass_slots) {
+            st.panel.glass_slots = prev_slots.clone()
+            st.panel.glass = prev_glass
+            app_sync_glass(mut st, host)
+            app_set_toast(mut st, "Couldn't save $name", now_ns)
+            return ()
+        }
+        st.panel.glass_slots.has_presets_file = true
+        st.panel.glass_slots.migrated_legacy = false
+        let cfg_ok = save_glass_config(st.home, st.panel.glass_slots, st.panel.glass)
+        app_sync_glass(mut st, host)
+        app_set_toast(mut st, if cfg_ok { "Saved $name" } else { "Couldn't save active glass" }, now_ns)
+        st.dirty = true
+        return ()
+    }
+    app_sync_glass(mut st, host)
+    app_set_toast(mut st, "Saved $name", now_ns)
+    st.dirty = true
+}
+
+priv fn app_glass_new_preset(mut st: LauncherState, host: HostHandle, raw_name: str, now_ns: u64) needs { AppServices } {
+    if st.panel.glass_slots.presets_read_failed {
+        app_set_toast(mut st, "Couldn't save preset", now_ns)
+        return ()
+    }
+    let cur = app_read_glass(st, host)
+    let prev_slots = st.panel.glass_slots.clone()
+    let prev_glass = st.panel.glass
+    match GlassSlots.add_preset(mut st.panel.glass_slots, raw_name, cur) {
+        .Some((_, tagged)) => app_commit_glass_save(mut st, host, prev_slots, prev_glass, tagged, now_ns)
+        .None => app_set_toast(mut st, "Preset limit reached ($GLASS_MAX_SAVED_PRESETS)", now_ns)
+    }
+}
+
+priv fn app_glass_save_preset(mut st: LauncherState, host: HostHandle, target_id: u64, now_ns: u64) needs { AppServices } {
+    if st.panel.glass_slots.presets_read_failed {
+        app_set_toast(mut st, "Couldn't save preset", now_ns)
+        return ()
+    }
+    let cur = app_read_glass(st, host)
+    let prev_slots = st.panel.glass_slots.clone()
+    let prev_glass = st.panel.glass
+    let saved: Option<GlassConfig> = if target_id > 0 {
+        GlassSlots.update_preset(mut st.panel.glass_slots, target_id, cur)
+    } else {
+        match GlassSlots.save_current(mut st.panel.glass_slots, cur) {
+            .Some((_, tagged)) => .Some(tagged),
+            .None => .None,
+        }
+    }
+    match saved {
+        .Some(tagged) => app_commit_glass_save(mut st, host, prev_slots, prev_glass, tagged, now_ns)
+        .None => {
+            let msg = if target_id > 0 { "Preset no longer exists" } else { "Preset limit reached ($GLASS_MAX_SAVED_PRESETS)" }
+            app_set_toast(mut st, msg, now_ns)
+        }
+    }
+}
+
+priv fn app_glass_rename_preset(mut st: LauncherState, host: HostHandle, id: u64, raw_name: str, now_ns: u64) needs { AppServices } {
+    let prev_slots = st.panel.glass_slots.clone()
+    let .Some(_) = GlassSlots.rename_preset(mut st.panel.glass_slots, id, raw_name) else {
+        if st.panel.glass_slots.presets_read_failed {
+            app_set_toast(mut st, "Couldn't rename preset", now_ns)
+        }
+        return ()
+    }
+    let next_name = st.panel.glass_slots.preset_name(GlassPreset.Saved { id: id.to_u16() })
+    if st.is_live() && !save_glass_presets(st.home, st.panel.glass_slots) {
+        st.panel.glass_slots = prev_slots
+        app_sync_glass(mut st, host)
+        app_set_toast(mut st, "Couldn't rename preset", now_ns)
+        return ()
+    }
+    if st.is_live() {
+        st.panel.glass_slots.has_presets_file = true
+        st.panel.glass_slots.migrated_legacy = false
+    }
+    app_sync_glass(mut st, host)
+    app_set_toast(mut st, "Renamed to $next_name", now_ns)
+    st.dirty = true
+}
+
+priv fn app_glass_delete_preset(mut st: LauncherState, host: HostHandle, id: u64, now_ns: u64) needs { AppServices } {
+    let prev_slots = st.panel.glass_slots.clone()
+    let .Some(removed) = GlassSlots.delete_preset(mut st.panel.glass_slots, id) else {
+        if st.panel.glass_slots.presets_read_failed {
+            app_set_toast(mut st, "Couldn't delete preset", now_ns)
+        }
+        return ()
+    }
+    if st.is_live() && !save_glass_presets(st.home, st.panel.glass_slots) {
+        st.panel.glass_slots = prev_slots
+        app_sync_glass(mut st, host)
+        app_set_toast(mut st, "Couldn't delete ${removed.name}", now_ns)
+        return ()
+    }
+    if st.is_live() {
+        st.panel.glass_slots.has_presets_file = true
+        st.panel.glass_slots.migrated_legacy = false
+    }
+    let was_active = glass_preset_id(st.panel.glass.preset) == id
+        || (st.panel.glass.preset is GlassPreset.Custom && prev_slots.editing_id == id)
+    if was_active {
+        st.panel.glass = GlassConfig { backdrop: st.panel.glass.backdrop, ..GlassConfig.for_preset_in(GlassPreset.Dusk, st.panel.glass_slots.theme) }
+        st.panel.glass_slots.editing_id = 0
+        if st.is_live() {
+            let _ = save_glass_config(st.home, st.panel.glass_slots, st.panel.glass)
+        }
+    }
+    app_sync_glass(mut st, host)
+    app_set_toast(mut st, "Deleted ${removed.name}", now_ns)
+    st.dirty = true
+}
+
+priv fn app_handle_glass_menu(mut st: LauncherState, host: HostHandle, kind: HostMenuEvent, arg: i32, now_ns: u64) needs { AppServices } {
+    match kind {
+        HostMenuEvent.GlassChanged => {
+            st.panel.glass = app_read_glass(st, host)
+            app_clear_toast(mut st)
+            st.dirty = true
+        }
+        HostMenuEvent.GlassSave => {
+            let target = if arg > 0 { arg.to_u64() } else { 0 }
+            app_glass_save_preset(mut st, host, target, now_ns)
+        }
+        HostMenuEvent.GlassNew => {
+            let name = host_read_glass_preset_name(host)
+            app_glass_new_preset(mut st, host, name, now_ns)
+        }
+        HostMenuEvent.GlassRename => {
+            let name = host_read_glass_preset_name(host)
+            if arg > 0 { app_glass_rename_preset(mut st, host, arg.to_u64(), name, now_ns) }
+        }
+        HostMenuEvent.GlassDelete => {
+            if arg > 0 { app_glass_delete_preset(mut st, host, arg.to_u64(), now_ns) }
+        }
+        HostMenuEvent.GlassCopy => {
+            st.panel.glass = app_read_glass(st, host)
+            let name = st.panel.glass_slots.preset_name(st.panel.glass.preset)
+            let summary = GlassConfig.copy_summary(st.panel.glass, name)
+            app_copy_to_clipboard(mut st, host, summary, "Copied glass values", now_ns)
+        }
+        HostMenuEvent.GlassPreset => {
+            if arg > 0 && GlassSlots.select(st.panel.glass_slots, arg.to_u64()) is .Some(g) {
+                app_apply_glass_preset(mut st, host, g)
+            }
+        }
+        _ => ()
+    }
+}

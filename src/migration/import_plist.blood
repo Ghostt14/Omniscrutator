@@ -1,0 +1,625 @@
+/// Pure-Blood XML property-list importers for macOS Text Replacements (plus `NSUserReplacementItems`
+/// JSON) and TextExpander (`.textexpander` `snippetPlists` / legacy `snippetsTE2`).
+///
+/// Reuses the strict XML plist scanner from `launcher_import_parse.blood` (rejects `<!ENTITY`,
+/// DOCTYPE internal subsets, NUL bytes, and deep nesting). Never executes scripts.
+namespace switchblade
+
+priv const PLIST_BINARY_ISSUE: str = "Binary plist is not supported; convert to XML with plutil -convert xml1"
+
+priv fn plist_has_entity_decl(text: str) -> bool {
+    if text.len() < 8 { return false }
+    let i: u64 = 0
+    while i + 8 <= text.len() {
+        if text.byte(i) == '<' && text.byte(i + 1) == '!' && mig_starts_ci(text[i..text.len()], "<!entity") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Validate size, NUL-freedom, binary-plist magic, and XML prolog, returning `(body, cursor)`
+/// positioned at the root value element inside `<plist>`.
+priv fn plist_open_root(raw: str) -> Result<(str, u64), str> {
+    if raw.len() > MIGRATION_MAX_RAW_BYTES {
+        return .Err("Choose an export file up to 1 MiB")
+    }
+    if std.text.find_byte_in(raw, 0, raw.len(), 0) < raw.len() {
+        return .Err("Invalid XML plist: contains NUL byte")
+    }
+    let text = mig_strip_bom(raw)
+    if text.starts_with("bplist00") {
+        return .Err(PLIST_BINARY_ISSUE)
+    }
+    if plist_has_entity_decl(text) {
+        return .Err("Invalid XML plist: entity declarations are not allowed")
+    }
+    let at: u64 = 0
+    if !li_xml_skip_ws_comments(text, mut at) { return .Err("Malformed XML plist") }
+    while at < text.len() && std.text.matches_at(text, at, "<?") {
+        let end = std.text.find_sub_in(text, at + 2, text.len(), "?>") ?? return .Err("Malformed XML plist")
+        at = end + 2
+        if !li_xml_skip_ws_comments(text, mut at) { return .Err("Malformed XML plist") }
+    }
+    if std.text.matches_at(text, at, "<!DOCTYPE") {
+        if !li_xml_skip_doctype(text, mut at) || !li_xml_skip_ws_comments(text, mut at) {
+            return .Err("Malformed or unsafe XML plist DOCTYPE")
+        }
+    }
+    let (root_tag, root_sc) = li_xml_read_open_tag(text, mut at) ?? return .Err("Malformed XML plist")
+    if root_tag != "plist" || root_sc || !li_xml_skip_ws_comments(text, mut at) {
+        return .Err("Expected a <plist> root element")
+    }
+    .Ok((text, at))
+}
+
+priv fn plist_finish_root(text: str, mut at: u64) -> bool {
+    li_xml_skip_ws_comments(text, mut at)
+        && li_xml_read_close_tag(text, mut at, "plist")
+        && li_xml_skip_ws_comments(text, mut at)
+        && at == text.len()
+}
+
+priv fn plist_read_bool_or_int_flag(text: str, mut at: u64) -> Option<bool> {
+    if std.text.matches_at(text, at, "<true") {
+        let (name, sc) = li_xml_read_open_tag(text, mut at) ?? return .None
+        return if name == "true" && sc { .Some(true) } else { .None }
+    }
+    if std.text.matches_at(text, at, "<false") {
+        let (name, sc) = li_xml_read_open_tag(text, mut at) ?? return .None
+        return if name == "false" && sc { .Some(false) } else { .None }
+    }
+    let raw = li_xml_read_elem_text(text, mut at, "integer") ?? return .None
+    let t = std.text.trim(raw)
+    if t == "0" { .Some(false) } else if t == "1" { .Some(true) } else { .None }
+}
+
+priv fn plist_push_replacement(shortcut: str, phrase: str, has_sc: bool, has_ph: bool, enabled: bool, mut batch: MigrationBatch) {
+    let label = if std.text.trim(shortcut).len() > 0 { import_line(shortcut) } else { "Text replacement" }
+    if !enabled {
+        batch.rejected += 1
+        batch.skips.push("Skip   $label   ·   Disabled replacement")
+        return ()
+    }
+    if !has_sc || !has_ph {
+        batch.rejected += 1
+        batch.skips.push("Skip   $label   ·   Missing shortcut or phrase")
+        return ()
+    }
+    let kw = match mig_clean_keyword(MigOptStr.Present { value: shortcut.clone() }) {
+        .Some(k) => k
+        .None => {
+            batch.rejected += 1
+            batch.skips.push("Skip   $label   ·   Invalid snippet keyword")
+            return ()
+        }
+    }
+    let norm = if phrase.contains("\r\n") { std.text.replace(phrase, "\r\n", "\n") } else { phrase.clone() }
+    let name_raw = mig_derive_name(kw, norm) ?? ""
+    let name = match mig_clean_name(MigOptStr.Present { value: name_raw }) {
+        .Some(n) => n
+        .None => {
+            batch.rejected += 1
+            batch.skips.push("Skip   $label   ·   Missing or invalid snippet name")
+            return ()
+        }
+    }
+    match mig_build_plain_snippet(name, kw, norm) {
+        .Some(item) => batch.items.push(item)
+        .None => {
+            batch.rejected += 1
+            batch.skips.push("Skip   $label   ·   Missing or invalid snippet fields")
+        }
+    }
+}
+
+priv fn plist_read_macos_array(text: str, mut at: u64, mut batch: MigrationBatch) -> Result<(), str> {
+    let (tag, sc) = li_xml_read_open_tag(text, mut at) ?? return .Err("Malformed XML plist array")
+    if tag != "array" { return .Err("Expected <array> of text replacements") }
+    if sc { return .Ok(()) }
+    while true {
+        if !li_xml_skip_ws_comments(text, mut at) { return .Err("Malformed XML plist") }
+        if std.text.matches_at(text, at, "</") {
+            if !li_xml_read_close_tag(text, mut at, "array") { return .Err("Malformed XML plist array") }
+            return .Ok(())
+        }
+        if batch.items.len() + batch.rejected >= MIGRATION_MAX_ITEMS {
+            return .Err("Choose at most 2,000 entries")
+        }
+        let (dtag, dsc) = li_xml_read_open_tag(text, mut at) ?? return .Err("Malformed XML plist entry")
+        if dtag != "dict" { return .Err("Expected <dict> inside text replacements array") }
+        let shortcut = ""
+        let phrase = ""
+        let has_sc = false
+        let has_ph = false
+        let enabled = true
+        let keys_seen: u64 = 0
+        if !dsc {
+            while true {
+                if !li_xml_skip_ws_comments(text, mut at) { return .Err("Malformed XML plist dict") }
+                if std.text.matches_at(text, at, "</") {
+                    if !li_xml_read_close_tag(text, mut at, "dict") { return .Err("Malformed XML plist dict") }
+                    break ()
+                }
+                keys_seen += 1
+                if keys_seen > MIGRATION_MAX_OBJECT_KEYS { return .Err("XML plist dict has too many keys") }
+                let key = li_xml_read_elem_text(text, mut at, "key") ?? return .Err("Malformed XML plist key")
+                if !li_xml_skip_ws_comments(text, mut at) { return .Err("Malformed XML plist value") }
+                if key == "shortcut" || key == "replace" {
+                    shortcut = li_xml_read_elem_text(text, mut at, "string") ?? return .Err("Expected string for $key")
+                    has_sc = true
+                } else if key == "phrase" || key == "with" {
+                    phrase = li_xml_read_elem_text(text, mut at, "string") ?? return .Err("Expected string for $key")
+                    has_ph = true
+                } else if key == "on" {
+                    enabled = plist_read_bool_or_int_flag(text, mut at) ?? return .Err("Invalid 'on' flag in plist")
+                } else if !li_xml_skip_value(text, mut at) {
+                    return .Err("Malformed XML plist value")
+                }
+            }
+        }
+        plist_push_replacement(shortcut, phrase, has_sc, has_ph, enabled, mut batch)
+    }
+    .Ok(())
+}
+
+/// True when a JSON payload looks like macOS `NSUserReplacementItems` / `NSUserDictionaryReplacementItems`
+/// or an array of `{"shortcut": ..., "phrase": ...}` objects.
+priv fn import_looks_like_macos_json(trimmed: str) -> bool {
+    if !mig_raw_container_ok(trimmed) { return false }
+    let root = json_parse(trimmed) ?? return false
+    match root {
+        std.json.Value.Object { .. } => {
+            json_has(root, "NSUserReplacementItems") || json_has(root, "NSUserDictionaryReplacementItems")
+        }
+        std.json.Value.List { items } => {
+            if items.len() == 0 { return false }
+            let first = items[0]
+            (json_has(first, "shortcut") && json_has(first, "phrase"))
+                || (json_has(first, "replace") && json_has(first, "with") && !json_has(first, "text"))
+        }
+        _ => false
+    }
+}
+
+priv fn plist_decode_macos_json(trimmed: str) -> MigrationBatch {
+    if !mig_raw_container_ok(trimmed) { return MigrationBatch { issue: "Malformed JSON" } }
+    let root = json_parse(trimmed) ?? return MigrationBatch { issue: "Malformed JSON" }
+    let list_val = match root {
+        std.json.Value.List { .. } => root
+        std.json.Value.Object { .. } => {
+            if !mig_obj_within_key_limit(root) { return MigrationBatch {} }
+            match json_get(root, "NSUserReplacementItems") {
+                .Some(v) => v
+                .None => json_get(root, "NSUserDictionaryReplacementItems") ?? return MigrationBatch {}
+            }
+        }
+        _ => return MigrationBatch {}
+    }
+    let batch = MigrationBatch {}
+    if list_val is std.json.Value.List { items } {
+        if items.len() > MIGRATION_MAX_ITEMS {
+            return MigrationBatch { issue: "Choose at most 2,000 entries" }
+        }
+        for i: u64 in 0..items.len() {
+            let obj = items[i]
+            if !mig_obj_within_key_limit(obj) {
+                batch.rejected += 1
+                continue
+            }
+            let sc_opt = mig_pick_str(obj, "shortcut", "replace")
+            let ph_opt = mig_pick_str(obj, "phrase", "with")
+            let enabled = match json_get(obj, "on") {
+                .None | .Some(std.json.Value.Null) => true
+                .Some(std.json.Value.Bool { value }) => value
+                .Some(std.json.Value.Number { value: n }) => !plist_json_number_is_zero(n.text)
+                _ => false
+            }
+            match (sc_opt, ph_opt) {
+                (MigOptStr.Present { value: sc }, MigOptStr.Present { value: ph }) => {
+                    plist_push_replacement(sc, ph, true, true, enabled, mut batch)
+                }
+                _ => plist_push_replacement("", "", false, false, enabled, mut batch)
+            }
+        }
+    }
+    batch
+}
+
+priv fn plist_json_number_is_zero(text: str) -> bool {
+    for i: u64 in 0..text.len() {
+        let b = text.byte(i)
+        if b == 'e' || b == 'E' { break () }
+        if b >= '1' && b <= '9' { return false }
+    }
+    text.len() > 0
+}
+
+/// Decode macOS Text Replacements from XML `.plist` (drag-out array or `NSUserReplacementItems` /
+/// `NSUserDictionaryReplacementItems` dict) or matching JSON.
+priv fn import_macos_plist_decode(raw: str) -> MigrationBatch {
+    if raw.len() > MIGRATION_MAX_RAW_BYTES {
+        return MigrationBatch { issue: "Choose an export file up to 1 MiB" }
+    }
+    let trimmed = std.text.trim(mig_strip_bom(raw))
+    if trimmed.len() > 0 && (trimmed.byte(0) == '{' || trimmed.byte(0) == '[') {
+        return plist_decode_macos_json(trimmed)
+    }
+    let (text, at) = match plist_open_root(raw) {
+        .Ok(pair) => pair
+        .Err(msg) => return MigrationBatch { issue: msg }
+    }
+    let batch = MigrationBatch {}
+    if std.text.matches_at(text, at, "<array") {
+        if plist_read_macos_array(text, mut at, mut batch) is .Err(msg) {
+            return MigrationBatch { issue: msg }
+        }
+    } else if std.text.matches_at(text, at, "<dict") {
+        let (dtag, dsc) = li_xml_read_open_tag(text, mut at) ?? return MigrationBatch { issue: "Malformed XML plist" }
+        if dtag != "dict" { return MigrationBatch { issue: "Malformed XML plist" } }
+        let found = false
+        if !dsc {
+            while true {
+                if !li_xml_skip_ws_comments(text, mut at) { return MigrationBatch { issue: "Malformed XML plist" } }
+                if std.text.matches_at(text, at, "</") {
+                    if !li_xml_read_close_tag(text, mut at, "dict") { return MigrationBatch { issue: "Malformed XML plist" } }
+                    break ()
+                }
+                let key = li_xml_read_elem_text(text, mut at, "key") ?? return MigrationBatch { issue: "Malformed XML plist key" }
+                if !li_xml_skip_ws_comments(text, mut at) { return MigrationBatch { issue: "Malformed XML plist value" } }
+                if !found && (key == "NSUserReplacementItems" || key == "NSUserDictionaryReplacementItems") {
+                    found = true
+                    if plist_read_macos_array(text, mut at, mut batch) is .Err(msg) {
+                        return MigrationBatch { issue: msg }
+                    }
+                } else if !li_xml_skip_value(text, mut at) {
+                    return MigrationBatch { issue: "Malformed XML plist value" }
+                }
+            }
+        }
+        if !found {
+            return MigrationBatch { issue: "No macOS text replacements found in plist" }
+        }
+    } else {
+        return MigrationBatch { issue: "Expected <array> or <dict> in macOS text replacements plist" }
+    }
+    if !plist_finish_root(text, mut at) {
+        return MigrationBatch { issue: "Malformed XML plist: trailing content or missing </plist>" }
+    }
+    batch
+}
+
+/// Whether a TextExpander `%date:<fmt>%` UTS #35 pattern uses only letters supported by `snippet_format_datetime`.
+priv fn te_valid_uts35(fmt: str) -> bool {
+    if fmt.len() == 0 { return false }
+    let quoted = false
+    for j: u64 in 0..fmt.len() {
+        let b = fmt.byte(j)
+        if b == '\n' || b == '\r' { return false }
+        if b == '\'' {
+            quoted = !quoted
+        } else if !quoted && std.text.is_ascii_alpha(b) && !snip_pattern_letter(b) {
+            return false
+        }
+    }
+    !quoted
+}
+
+/// Rewrite `%date:<Unicode Date Format>%` starting at `at`, returning the byte past the closing `%`.
+priv fn te_rewrite_date_macro(norm: str, at: u64, mut buf: std.bytes.Bytes) -> Result<u64, str> {
+    let start = at + 6
+    let close = start
+    while close < norm.len() && norm.byte(close) != '%' { close += 1 }
+    if close >= norm.len() { return .Err("uses unsupported TextExpander macro") }
+    let fmt = norm[start..close]
+    if !te_valid_uts35(fmt) { return .Err("uses unsupported TextExpander macro") }
+    if fmt == "yyyy-MM-dd" {
+        buf.push_str("{date}")
+    } else if fmt == "HH:mm" {
+        buf.push_str("{time}")
+    } else if fmt == "EEEE" {
+        buf.push_str("{day}")
+    } else {
+        buf.push_str("{date format=\"")
+        for j: u64 in 0..fmt.len() {
+            let b = fmt.byte(j)
+            if b == '"' || b == '\\' { buf.push_byte('\\') }
+            buf.push_byte(b)
+        }
+        buf.push_str("\"}")
+    }
+    .Ok(close + 1)
+}
+
+/// Map a single-letter TextExpander date/time macro (e.g. `Y` in `%Y`) to a Switchblade placeholder.
+priv fn te_date_token(b: u8) -> Option<str> {
+    match b {
+        'Y' => .Some("{date format=\"yyyy\"}")
+        'y' => .Some("{date format=\"yy\"}")
+        'B' => .Some("{date format=\"MMMM\"}")
+        'b' => .Some("{date format=\"MMM\"}")
+        'm' => .Some("{date format=\"MM\"}")
+        'A' => .Some("{day}")
+        'a' => .Some("{date format=\"EEE\"}")
+        'd' => .Some("{date format=\"dd\"}")
+        'e' => .Some("{date format=\"d\"}")
+        'H' => .Some("{time format=\"HH\"}")
+        'I' => .Some("{time format=\"hh\"}")
+        'M' => .Some("{time format=\"mm\"}")
+        'S' => .Some("{time format=\"ss\"}")
+        'p' => .Some("{time format=\"a\"}")
+        _ => .None
+    }
+}
+
+/// Map an unpadded `%1<x>` TextExpander date/time macro (e.g. `%1m`, `%1d`, `%1I`).
+priv fn te_unpadded_date_token(b: u8) -> Option<str> {
+    match b {
+        'm' => .Some("{date format=\"M\"}")
+        'd' => .Some("{date format=\"d\"}")
+        'H' => .Some("{time format=\"H\"}")
+        'I' => .Some("{time format=\"h\"}")
+        'M' => .Some("{time format=\"m\"}")
+        'S' => .Some("{time format=\"s\"}")
+        _ => .None
+    }
+}
+
+priv fn te_is_unsupported_date_byte(b: u8) -> bool {
+    match b {
+        '@' | 'z' | 'Z' | 'j' | 'U' | 'W' | 'V' | 'w' | 'u'
+        | 'c' | 'x' | 'X' | 'r' | 'R' | 'T' | 'D' | 'F' | 'C'
+        | 'G' | 'g' | 'h' | 'k' | 'l' | 'P' => true
+        _ => false
+    }
+}
+
+/// TextExpander single-byte cursor-movement, selection-range, and delimiter codes.
+priv fn te_is_unsupported_special_byte(b: u8) -> bool {
+    match b {
+        '>' | '<' | '^' | 'v' | '+' | '-' | '\\' => true
+        _ => false
+    }
+}
+
+/// True when `s` starts with a TextExpander fill-in tag (`%filltext`, `%fillarea`, `%fillpopup`)
+/// either with options (`:`) or with none (`%`).
+priv fn te_is_fill_tag(s: str, at: u64, tag: str) -> bool {
+    if !std.text.matches_at(s, at, tag) { return false }
+    let after = at + tag.len()
+    after < s.len() && (s.byte(after) == ':' || s.byte(after) == '%')
+}
+
+/// Rewrite safe TextExpander plain-text macros (`%%` -> `%`, `%|` -> `{cursor}`,
+/// `%clipboard` -> `{clipboard}`, and supported date/time macros). Returns `.Err` on unsupported
+/// fill-in, nested-snippet, key, cursor/selection/delimiter, script, or date/time macros.
+priv fn te_rewrite_plain(raw: str) -> Result<str, str> {
+    let norm = if raw.contains("\r\n") { std.text.replace(raw, "\r\n", "\n") } else { raw.clone() }
+    let buf = std.bytes.Bytes.with_capacity(norm.len())
+    let i: u64 = 0
+    while i < norm.len() {
+        if norm.byte(i) == '%' && i + 1 < norm.len() {
+            let next = norm.byte(i + 1)
+            if next == '%' {
+                buf.push_byte('%')
+                i += 2
+                continue
+            }
+            if next == '|' {
+                buf.push_str("{cursor}")
+                i += 2
+                continue
+            }
+            if std.text.matches_at(norm, i, "%clipboard") {
+                buf.push_str("{clipboard}")
+                i += 10
+                continue
+            }
+            if te_is_fill_tag(norm, i, "%filltext")
+                || te_is_fill_tag(norm, i, "%fillarea")
+                || te_is_fill_tag(norm, i, "%fillpopup")
+                || std.text.matches_at(norm, i, "%fillpart")
+                || mig_starts_ci(norm[i..norm.len()], "%snippet:")
+                || std.text.matches_at(norm, i, "%key:")
+                || std.text.matches_at(norm, i, "%script:")
+                || std.text.matches_at(norm, i, "%time:")
+                || std.text.matches_at(norm, i, "%datetime:") {
+                return .Err("uses unsupported TextExpander macro")
+            }
+            if std.text.matches_at(norm, i, "%date:") {
+                match te_rewrite_date_macro(norm, i, mut buf) {
+                    .Ok(after) => { i = after; continue }
+                    .Err(msg) => return .Err(msg)
+                }
+            }
+            if std.text.matches_at(norm, i, "%Y-%m-%d") {
+                buf.push_str("{date}")
+                i += 8
+                continue
+            }
+            if std.text.matches_at(norm, i, "%H:%M:%S") {
+                buf.push_str("{time format=\"HH:mm:ss\"}")
+                i += 8
+                continue
+            }
+            if std.text.matches_at(norm, i, "%H:%M") {
+                buf.push_str("{time}")
+                i += 5
+                continue
+            }
+            if next == '1' && i + 2 < norm.len() {
+                let sub = norm.byte(i + 2)
+                if te_unpadded_date_token(sub) is .Some(rep) {
+                    buf.push_str(rep)
+                    i += 3
+                    continue
+                }
+                if sub == 'p' {
+                    return .Err("uses unsupported TextExpander macro")
+                }
+            }
+            if te_date_token(next) is .Some(rep) {
+                buf.push_str(rep)
+                i += 2
+                continue
+            }
+            if te_is_unsupported_date_byte(next) || te_is_unsupported_special_byte(next) {
+                return .Err("uses unsupported TextExpander macro")
+            }
+        }
+        buf.push_byte(norm.byte(i))
+        i += 1
+    }
+    .Ok(bytes_into_str(buf))
+}
+
+priv fn te_read_snippets_array(text: str, mut at: u64, mut batch: MigrationBatch, mut skipped_special: u64) -> Result<(), str> {
+    let (tag, sc) = li_xml_read_open_tag(text, mut at) ?? return .Err("Malformed TextExpander snippet array")
+    if tag != "array" { return .Err("Expected <array> for TextExpander snippets") }
+    if sc { return .Ok(()) }
+    while true {
+        if !li_xml_skip_ws_comments(text, mut at) { return .Err("Malformed TextExpander plist") }
+        if std.text.matches_at(text, at, "</") {
+            if !li_xml_read_close_tag(text, mut at, "array") { return .Err("Malformed TextExpander snippet array") }
+            return .Ok(())
+        }
+        if batch.items.len() + batch.rejected >= MIGRATION_MAX_ITEMS {
+            return .Err("Choose at most 2,000 entries")
+        }
+        let (dtag, dsc) = li_xml_read_open_tag(text, mut at) ?? return .Err("Malformed TextExpander snippet")
+        if dtag != "dict" { return .Err("Expected <dict> for TextExpander snippet") }
+        let abbr = ""
+        let label = ""
+        let plain = ""
+        let has_plain = false
+        let snip_type: u64 = 0
+        let bad_type = false
+        let keys_seen: u64 = 0
+        if !dsc {
+            while true {
+                if !li_xml_skip_ws_comments(text, mut at) { return .Err("Malformed TextExpander dict") }
+                if std.text.matches_at(text, at, "</") {
+                    if !li_xml_read_close_tag(text, mut at, "dict") { return .Err("Malformed TextExpander dict") }
+                    break ()
+                }
+                keys_seen += 1
+                if keys_seen > MIGRATION_MAX_OBJECT_KEYS { return .Err("TextExpander dict has too many keys") }
+                let key = li_xml_read_elem_text(text, mut at, "key") ?? return .Err("Malformed TextExpander key")
+                if !li_xml_skip_ws_comments(text, mut at) { return .Err("Malformed TextExpander value") }
+                if key == "abbreviation" {
+                    abbr = li_xml_read_elem_text(text, mut at, "string") ?? return .Err("Expected string for abbreviation")
+                } else if key == "label" {
+                    label = li_xml_read_elem_text(text, mut at, "string") ?? return .Err("Expected string for label")
+                } else if key == "plainText" {
+                    plain = li_xml_read_elem_text(text, mut at, "string") ?? return .Err("Expected string for plainText")
+                    has_plain = true
+                } else if key == "snippetType" {
+                    let raw_t = std.text.trim(li_xml_read_elem_text(text, mut at, "integer") ?? return .Err("Expected integer for snippetType"))
+                    match parse_u64(raw_t) {
+                        .Some(v) => snip_type = v
+                        .None => bad_type = true
+                    }
+                } else if !li_xml_skip_value(text, mut at) {
+                    return .Err("Malformed TextExpander value")
+                }
+            }
+        }
+        let disp = if std.text.trim(label).len() > 0 {
+            import_line(label)
+        } else if std.text.trim(abbr).len() > 0 {
+            import_line(abbr)
+        } else {
+            "TextExpander snippet"
+        }
+        if bad_type || snip_type != 0 {
+            skipped_special += 1
+            batch.rejected += 1
+            batch.skips.push("Skip   $disp   ·   Non-plain-text or script snippet")
+            continue
+        }
+        if !has_plain {
+            batch.rejected += 1
+            batch.skips.push("Skip   $disp   ·   Missing plainText")
+            continue
+        }
+        let rewritten = match te_rewrite_plain(plain) {
+            .Ok(v) => v
+            .Err(reason) => {
+                skipped_special += 1
+                batch.rejected += 1
+                batch.skips.push("Skip   $disp   ·   $reason")
+                continue
+            }
+        }
+        let kw_opt = if abbr.len() == 0 { MigOptStr.Missing } else { MigOptStr.Present { value: abbr } }
+        let kw = match mig_clean_keyword(kw_opt) {
+            .Some(k) => k
+            .None => {
+                batch.rejected += 1
+                batch.skips.push("Skip   $disp   ·   Invalid snippet keyword")
+                continue
+            }
+        }
+        let name_src = if mig_trim_ws(label).len() > 0 { label } else { mig_derive_name(kw, rewritten) ?? "" }
+        let name = match mig_clean_name(MigOptStr.Present { value: name_src }) {
+            .Some(n) => n
+            .None => {
+                batch.rejected += 1
+                batch.skips.push("Skip   $disp   ·   Missing or invalid snippet name")
+                continue
+            }
+        }
+        match mig_build_plain_snippet(name, kw, rewritten) {
+            .Some(item) => batch.items.push(item)
+            .None => {
+                batch.rejected += 1
+                batch.skips.push("Skip   $disp   ·   Missing or invalid snippet fields")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Decode a TextExpander `.textexpander` XML plist (`snippetPlists` or legacy `snippetsTE2`).
+priv fn import_textexpander_decode(raw: str) -> MigrationBatch {
+    let (text, at) = match plist_open_root(raw) {
+        .Ok(pair) => pair
+        .Err(msg) => return MigrationBatch { issue: msg }
+    }
+    let (dtag, dsc) = li_xml_read_open_tag(text, mut at) ?? return MigrationBatch { issue: "Malformed TextExpander plist" }
+    if dtag != "dict" { return MigrationBatch { issue: "Expected <dict> root in TextExpander plist" } }
+    let batch = MigrationBatch {}
+    let skipped_special: u64 = 0
+    let found = false
+    if !dsc {
+        while true {
+            if !li_xml_skip_ws_comments(text, mut at) { return MigrationBatch { issue: "Malformed TextExpander plist" } }
+            if std.text.matches_at(text, at, "</") {
+                if !li_xml_read_close_tag(text, mut at, "dict") { return MigrationBatch { issue: "Malformed TextExpander plist" } }
+                break ()
+            }
+            let key = li_xml_read_elem_text(text, mut at, "key") ?? return MigrationBatch { issue: "Malformed TextExpander key" }
+            if !li_xml_skip_ws_comments(text, mut at) { return MigrationBatch { issue: "Malformed TextExpander value" } }
+            if !found && (key == "snippetPlists" || key == "snippetsTE2") {
+                found = true
+                if te_read_snippets_array(text, mut at, mut batch, mut skipped_special) is .Err(msg) {
+                    return MigrationBatch { issue: msg }
+                }
+            } else if !li_xml_skip_value(text, mut at) {
+                return MigrationBatch { issue: "Malformed TextExpander value" }
+            }
+        }
+    }
+    if !found {
+        return MigrationBatch { issue: "No snippetPlists or snippetsTE2 array found in TextExpander plist" }
+    }
+    if !plist_finish_root(text, mut at) {
+        return MigrationBatch { issue: "Malformed TextExpander plist: trailing content or missing </plist>" }
+    }
+    if skipped_special > 0 {
+        let noun = if skipped_special == 1 { "snippet" } else { "snippets" }
+        batch.warnings.push("Skipped $skipped_special TextExpander $noun (script, rich text, or unsupported macro)")
+    }
+    batch
+}

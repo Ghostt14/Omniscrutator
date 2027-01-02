@@ -1,0 +1,377 @@
+/// Capability-checked dispatch for `plugin.HostCall` requests.
+namespace plugin.host
+
+priv const DEFAULT_HTTP_TIMEOUT_MS: u32 = 15_000
+priv const MAX_HTTP_TIMEOUT_MS: u32 = 120_000
+
+priv fn err_reply(kind: plugin.ErrorKind, detail: str) -> plugin.HostReply {
+    .Err(plugin.Error { kind: kind, detail: detail.clone() })
+}
+
+priv fn allocate_req_id(mut inst: PluginInstance) -> plugin.ReqId {
+    let id = plugin.ReqId { raw: inst.next_req_id }
+    inst.next_req_id += 1
+    id
+}
+
+priv fn has_in_flight_http(inst: PluginInstance, raw_id: u64) -> bool {
+    for i in 0..inst.in_flight_http.len() {
+        if inst.in_flight_http[i] == raw_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_in_flight_http(mut inst: PluginInstance, raw_id: u64) -> bool {
+    let kept: Vec<u64> = Vec.with_capacity<u64>(inst.in_flight_http.len())
+    let removed: bool = false
+    for i in 0..inst.in_flight_http.len() {
+        let current: u64 = inst.in_flight_http[i]
+        if current == raw_id {
+            removed = true
+        } else {
+            kept.push(current)
+        }
+    }
+    if removed {
+        inst.in_flight_http = move kept
+    }
+    removed
+}
+
+priv fn http_method_allowed(method: str) -> bool {
+    method == "GET"
+        || method == "HEAD"
+        || method == "POST"
+        || method == "PUT"
+        || method == "PATCH"
+        || method == "DELETE"
+}
+
+priv fn can_write_clipboard(grant: plugin.ClipboardGrant) -> bool {
+    grant is .Write || grant is .ReadWrite
+}
+
+priv fn check_clip_image(clip: plugin.Clip, grants: plugin.Grants, user_gesture: bool) -> Option<plugin.HostReply> {
+    if clip.image_url.is_empty() { return .None }
+    if !user_gesture {
+        return .Some(err_reply(.Denied, "clipboard image requires a user gesture"))
+    }
+    if clip.concealed {
+        return .Some(err_reply(.InvalidInput, "concealed clipboard images are not supported"))
+    }
+    if !plugin.image_url_valid(clip.image_url) {
+        return .Some(err_reply(.InvalidInput, "image URL must be a valid public https:// URL"))
+    }
+    if !plugin.image_url_allowed(clip.image_url, grants.http) {
+        return .Some(err_reply(.Denied, "image URL host is not in plugin allowlist"))
+    }
+    .None
+}
+
+priv fn dispatch_http_send(
+    mut inst: PluginInstance,
+    request: plugin.HttpRequest,
+    mut outcome: TurnOutcome,
+) -> plugin.HostReply {
+    if !http_method_allowed(request.method) {
+        return err_reply(.InvalidInput, "unsupported HTTP method")
+    }
+    let full_url = plugin.append_query_params(request.url, request.query)
+    if !plugin.url_host_allowed(full_url, inst.grants.http) {
+        return err_reply(.Denied, "HTTP host is not in plugin allowlist")
+    }
+
+    let headers: Vec<plugin.Header> = Vec.with_capacity<plugin.Header>(request.headers.len() + 1)
+    for i in 0..request.headers.len() {
+        let header = request.headers[i]
+        if !plugin.header_name_valid(header.name)
+            || !plugin.header_value_valid(header.value)
+            || plugin.header_is_reserved(header.name) {
+            return err_reply(.InvalidInput, "invalid or reserved HTTP header")
+        }
+        headers.push(plugin.Header {
+            name: header.name.clone(),
+            value: header.value.clone(),
+        })
+    }
+
+    if !request.secret_header.is_empty() || !request.secret_key.is_empty() {
+        if !inst.grants.secrets {
+            return err_reply(.Denied, "secrets capability not granted")
+        }
+        if request.secret_header.is_empty() || request.secret_key.is_empty() {
+            return err_reply(.InvalidInput, "secret_header and secret_key must both be set")
+        }
+        if !plugin.header_name_valid(request.secret_header)
+            || plugin.header_is_reserved(request.secret_header) {
+            return err_reply(.InvalidInput, "invalid or reserved secret header name")
+        }
+        if inst.secrets.is_corrupt() {
+            return err_reply(.Io, inst.secrets.load_error())
+        }
+        let .Some(secret_bytes) = inst.secrets.get(request.secret_key) else {
+            return err_reply(.NotFound, "requested secret not found")
+        }
+        let secret_text: str = try { std.text.from_utf8(secret_bytes)? } catch {
+            std.Malformed { .. } => return err_reply(.InvalidInput, "secret is not valid UTF-8"),
+        }
+        let combined = "${request.secret_prefix}${secret_text}"
+        if !plugin.header_value_valid(combined) {
+            return err_reply(.InvalidInput, "secret header value contains invalid characters")
+        }
+        headers.push(plugin.Header {
+            name: request.secret_header.clone(),
+            value: move combined,
+        })
+    }
+
+    if inst.in_flight_http.len() >= plugin.MAX_HTTP_IN_FLIGHT {
+        return err_reply(.RateLimited, "too many in-flight HTTP requests (max 16)")
+    }
+
+    let req_id = allocate_req_id(mut inst)
+    inst.in_flight_http.push(req_id.raw)
+    let timeout_ms: u32 = if request.timeout_ms == 0 {
+        DEFAULT_HTTP_TIMEOUT_MS
+    } else if request.timeout_ms > MAX_HTTP_TIMEOUT_MS {
+        MAX_HTTP_TIMEOUT_MS
+    } else {
+        request.timeout_ms
+    }
+    outcome.effects.push(.HttpSend(OutboundHttp {
+        req_id: req_id,
+        method: request.method.clone(),
+        url: move full_url,
+        headers: move headers,
+        body: request.body.clone(),
+        stream: request.sink is .Stream,
+        timeout_ms: timeout_ms,
+    }))
+    .Req(req_id)
+}
+
+/// Execute a decoded `HostCall` against `inst`, enforcing capability grants and recording effects.
+priv fn dispatch_host_call(
+    mut inst: PluginInstance,
+    call: plugin.HostCall,
+    turn: TurnInput,
+    user_gesture: bool,
+    mut outcome: TurnOutcome,
+) -> plugin.HostReply needs { Entropy } {
+    match call {
+        .HttpSend(request) => dispatch_http_send(mut inst, request, mut outcome),
+        .HttpCancel(req_id) => {
+            if remove_in_flight_http(mut inst, req_id.raw) {
+                outcome.effects.push(.HttpCancel(req_id))
+            }
+            .Ok
+        },
+        .ClipRead { max_bytes } => {
+            if !(inst.grants.clipboard is .ReadWrite) {
+                return err_reply(.Denied, "clipboard read capability not granted")
+            }
+            let limit: u64 = max_bytes.to_u64()
+            .Clip(plugin.Clip {
+                text: truncate_utf8(turn.clipboard_text, limit),
+                html: truncate_utf8(turn.clipboard_html, limit),
+                concealed: false,
+            })
+        },
+        .ClipWrite { clip, ttl_ms } => {
+            if !can_write_clipboard(inst.grants.clipboard) {
+                return err_reply(.Denied, "clipboard write capability not granted")
+            }
+            if check_clip_image(clip, inst.grants, user_gesture) is .Some(err) {
+                return err
+            }
+            outcome.effects.push(.ClipWrite { clip: clip.clone(), ttl_ms: ttl_ms })
+            .Ok
+        },
+        .ClipPaste { clip, hide } => {
+            if !can_write_clipboard(inst.grants.clipboard) {
+                return err_reply(.Denied, "clipboard write capability not granted")
+            }
+            if !user_gesture {
+                return err_reply(.Denied, "clipboard paste requires a user gesture")
+            }
+            if check_clip_image(clip, inst.grants, user_gesture) is .Some(err) {
+                return err
+            }
+            let req_id = allocate_req_id(mut inst)
+            outcome.effects.push(.ClipPaste {
+                req_id: req_id,
+                clip: clip.clone(),
+                hide: hide,
+            })
+            .Req(req_id)
+        },
+        .StoreGet { key } => {
+            if !inst.grants.store {
+                return err_reply(.Denied, "store capability not granted")
+            }
+            if inst.kv.is_corrupt() {
+                return err_reply(.Io, inst.kv.load_error())
+            }
+            .OptBytes(inst.kv.get(key))
+        },
+        .StoreCommit { ops, expect_rev } => {
+            if !inst.grants.store {
+                return err_reply(.Denied, "store capability not granted")
+            }
+            match inst.kv.commit(ops, expect_rev) {
+                .Ok(rev) => {
+                    outcome.effects.push(.StoreDirty)
+                    .Rev(rev)
+                },
+                .Err(error) => .Err(move error),
+            }
+        },
+        .StoreScan { prefix, after, limit } => {
+            if !inst.grants.store {
+                return err_reply(.Denied, "store capability not granted")
+            }
+            if inst.kv.is_corrupt() {
+                return err_reply(.Io, inst.kv.load_error())
+            }
+            .Entries(inst.kv.scan(prefix, after, limit))
+        },
+        .StoreClearPrefix { prefix } => {
+            if !inst.grants.store {
+                return err_reply(.Denied, "store capability not granted")
+            }
+            if inst.kv.is_corrupt() {
+                return err_reply(.Io, inst.kv.load_error())
+            }
+            let previous: u64 = inst.kv.rev()
+            let updated: u64 = inst.kv.clear_prefix(prefix)
+            if updated != previous {
+                outcome.effects.push(.StoreDirty)
+            }
+            .Rev(updated)
+        },
+        .StoreUsage => {
+            if !inst.grants.store {
+                return err_reply(.Denied, "store capability not granted")
+            }
+            if inst.kv.is_corrupt() {
+                return err_reply(.Io, inst.kv.load_error())
+            }
+            let (used, limit) = inst.kv.usage()
+            .Usage { used: used, limit: limit }
+        },
+        .NotifyToast { message } => {
+            if !inst.grants.notify {
+                return err_reply(.Denied, "notify capability not granted")
+            }
+            outcome.effects.push(.Toast {
+                message: plugin.sanitize_text(message, false),
+            })
+            .Ok
+        },
+        .ShellOpenUrl { url } => {
+            if !plugin.url_scheme_allowed(url, inst.grants.open_schemes) {
+                return err_reply(.Denied, "URL scheme is not allowed")
+            }
+            outcome.effects.push(.OpenUrl { url: url.clone() })
+            .Ok
+        },
+        .ShellClosePanel => {
+            outcome.effects.push(.ClosePanel)
+            .Ok
+        },
+        .TimerAfter { ms } => match inst.timers.after(turn.mono_ms, ms) {
+            .Ok(id) => .Timer(id),
+            .Err(error) => .Err(move error),
+        },
+        .TimerEvery { ms } => match inst.timers.every(turn.mono_ms, ms) {
+            .Ok(id) => .Timer(id),
+            .Err(error) => .Err(move error),
+        },
+        .TimerCancel(id) => {
+            inst.timers.cancel(id)
+            .Ok
+        },
+        .ClockNow => .Clock { now_ms: turn.now_ms, mono_ms: turn.mono_ms },
+        .RandomBytes { count } => {
+            if count > plugin.MAX_RANDOM_BYTES {
+                return err_reply(.InvalidInput, "random byte request exceeds MAX_RANDOM_BYTES")
+            }
+            if count == 0 {
+                .Bytes([])
+            } else {
+                let bytes = Entropy.bytes(count)
+                if bytes.len() != count.to_u64() {
+                    return err_reply(.Io, "entropy source failed to return requested byte count")
+                }
+                .Bytes(move bytes)
+            }
+        },
+        .BudgetRemaining => .Fuel(inst.store.get_fuel()),
+        .BudgetYield => {
+            outcome.effects.push(.YieldRequested)
+            .Ok
+        },
+        .LogWrite { level, message } => {
+            inst.logs.push(level, message, turn.now_ms)
+            .Ok
+        },
+        .SecretGet { key } => {
+            if !inst.grants.secrets {
+                return err_reply(.Denied, "secrets capability not granted")
+            }
+            if inst.secrets.is_corrupt() {
+                return err_reply(.Io, inst.secrets.load_error())
+            }
+            match inst.secrets.get(key) {
+                .None => .OptText(.None),
+                .Some(raw) => {
+                    let text: str = try { std.text.from_utf8(raw)? } catch {
+                        std.Malformed { .. } => return err_reply(.InvalidInput, "secret is not valid UTF-8"),
+                    }
+                    .OptText(.Some(move text))
+                },
+            }
+        },
+        .SecretSet { key, value } => {
+            if !inst.grants.secrets {
+                return err_reply(.Denied, "secrets capability not granted")
+            }
+            let ops: Vec<plugin.StoreOp> = [
+                plugin.StoreOp {
+                    key: key.clone(),
+                    value: .Some(std.bytes.of_str(value)),
+                },
+            ]
+            match inst.secrets.commit(ops, .None) {
+                .Ok(_) => {
+                    outcome.effects.push(.SecretsDirty)
+                    .Ok
+                },
+                .Err(error) => .Err(move error),
+            }
+        },
+        .SecretDelete { key } => {
+            if !inst.grants.secrets {
+                return err_reply(.Denied, "secrets capability not granted")
+            }
+            let existed: bool = inst.secrets.get(key).is_some()
+            let ops: Vec<plugin.StoreOp> = [
+                plugin.StoreOp {
+                    key: key.clone(),
+                    value: .None,
+                },
+            ]
+            match inst.secrets.commit(ops, .None) {
+                .Ok(_) => {
+                    if existed {
+                        outcome.effects.push(.SecretsDirty)
+                    }
+                    .Ok
+                },
+                .Err(error) => .Err(move error),
+            }
+        },
+    }
+}

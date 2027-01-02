@@ -1,0 +1,769 @@
+/// Unit tests for `switchblade [ctl] config` and the `switchblade_config_*` MCP tools:
+/// CLI parsing, registry invariants, validation, offline locking/persistence/fail-closed reads,
+/// secret non-leakage, live side effects, and strict MCP argument validation.
+namespace switchblade
+
+priv fn cfg_test_data(resp: str) -> std.json.Value {
+    json_get(json_parse(resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+}
+
+priv fn cfg_test_set_req(key: str, val_json: str) -> str {
+    "{\"op\":\"config.set\",\"key\":${jstr(key)},\"value\":$val_json}"
+}
+
+priv fn cfg_test_get_req(key: str) -> str {
+    ctl_req_json("config.get", CtlConfigGetArgs { key: key.clone() })
+}
+
+test "ctl_parse_config_cli handles list, get, set, reset and rejects invalid invocations" {
+    assert cli_is_subcommand_word("config")
+    assert CTL_USAGE.contains("config list|get|set|reset")
+    assert ctl_config_cli_help().contains("preserves pins, aliases, hotkeys, hidden")
+    assert control_parse_op("config.list") == ControlOp.ConfigList
+    assert control_parse_op("config.get") == ControlOp.ConfigGet
+    assert control_parse_op("config.set") == ControlOp.ConfigSet
+    assert control_parse_op("config.reset") == ControlOp.ConfigReset
+
+    assert ctl_parse_config_cli(["config"]) == .Ok("{\"op\":\"config.list\"}")
+    assert ctl_parse_config_cli(["config", "list"]) == .Ok("{\"op\":\"config.list\"}")
+    assert ctl_parse_config_cli(["config", "list", "--json"]) == .Ok("{\"op\":\"config.list\"}")
+
+    let g1 = ctl_parse_config_cli(["config", "get", "appearance"])
+    let g2 = ctl_parse_config_cli(["config", "get", "appearance", "--json"])
+    let g3 = ctl_parse_config_cli(["config", "get", "--json", "appearance"])
+    assert g1 is .Ok && g1 == g2 && g1 == g3
+
+    let s1 = ctl_parse_config_cli(["config", "set", "default_currency", "PLN"])
+    assert s1 is .Ok
+    if s1 is .Ok(raw) {
+        let v = json_parse(raw) ?? std.json.Value.Null
+        assert json_str(v, "op") == "config.set"
+        assert json_str(v, "key") == "default_currency"
+        assert json_str(v, "value") == "PLN"
+    }
+
+    let r1 = ctl_parse_config_cli(["config", "reset", "ui_scale"])
+    assert r1 is .Ok
+    if r1 is .Ok(raw) {
+        let v = json_parse(raw) ?? std.json.Value.Null
+        assert json_str(v, "op") == "config.reset"
+        assert json_str(v, "key") == "ui_scale"
+        assert !json_bool(v, "all", true)
+    }
+
+    let ra = ctl_parse_config_cli(["config", "reset", "--all"])
+    assert ra is .Ok
+    if ra is .Ok(raw) {
+        let v = json_parse(raw) ?? std.json.Value.Null
+        assert json_str(v, "op") == "config.reset"
+        assert json_bool(v, "all", false)
+        assert !json_has(v, "key")
+    }
+
+    assert ctl_parse_config_cli(["config", "list", "--extra"]) is .Err
+    assert ctl_parse_config_cli(["config", "get"]) is .Err
+    assert ctl_parse_config_cli(["config", "get", "--bad"]) is .Err
+    assert ctl_parse_config_cli(["config", "get", "a", "b"]) is .Err
+    assert ctl_parse_config_cli(["config", "set", "appearance"]) is .Err
+    assert ctl_parse_config_cli(["config", "set", "--bad", "dark"]) is .Err
+    assert ctl_parse_config_cli(["config", "set", "appearance", "dark", "extra"]) is .Err
+    assert ctl_parse_config_cli(["config", "reset"]) is .Err
+    assert ctl_parse_config_cli(["config", "reset", "--nope"]) is .Err
+    assert ctl_parse_config_cli(["config", "reset", "appearance", "--all"]) is .Err
+    assert ctl_parse_config_cli(["config", "bogus"]) is .Err
+}
+
+test "config registry has unique keys, valid metadata, and defaults matching fresh OverrideStore" {
+    assert CONFIG_SPECS.len() == CONFIG_SPEC_COUNT
+    let seen: Map<str, bool> = Map.new()
+    for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+        let snap = ConfigSnapshot {
+            ov: OverrideStore.new(),
+            glass: GlassConfig.for_preset_in(GlassPreset.Dusk, Theme.Dark),
+            platform,
+            login_item: false,
+        }
+        let raw = config_list_json(snap)
+        let parsed = json_parse(raw) ?? std.json.Value.Null
+        assert parsed is std.json.Value.List { items } && items.len() == CONFIG_SPEC_COUNT
+        for i: u64 in 0..CONFIG_SPEC_COUNT {
+            let spec = CONFIG_SPECS[i]
+            if platform is Platform.MacOS {
+                assert !seen.contains(spec.key)
+                seen.insert(spec.key.clone(), true)
+                assert spec.desc.len() > 0
+            }
+            let val_j = config_value_json(spec.id, snap)
+            let def_j = config_default_json(spec.id, platform)
+            assert val_j == def_j
+            let allowed = config_allowed(spec.id, platform)
+            if spec.kind is ConfigType.Enum {
+                assert allowed.len() >= 2
+                let entry = json_parse(config_entry_json(i, snap)) ?? std.json.Value.Null
+                assert json_has(entry, "allowed")
+            } else {
+                assert allowed.len() == 0
+                let entry = json_parse(config_entry_json(i, snap)) ?? std.json.Value.Null
+                assert !json_has(entry, "allowed")
+            }
+        }
+    }
+    // Windows omits macOS-only hyperkey summon quick-press.
+    let ov = OverrideStore.new()
+    let hk_ix = config_find_idx("hyperkey.quick_press") ?? 999
+    assert hk_ix < CONFIG_SPEC_COUNT
+    let win_res = config_set_on_overrides(mut ov, hk_ix, std.json.Value.Str { value: "summon" }, Platform.Windows)
+    assert win_res is .Err
+    let mac_res = config_set_on_overrides(mut ov, hk_ix, std.json.Value.Str { value: "summon" }, Platform.MacOS)
+    assert mac_res is .Ok && ov.hyperkey.quick == HyperkeyQuick.Summon
+}
+
+test "offline ctl config round-trips, validates strictly, locks, preserves user items, and never leaks secrets" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ctl_cfg")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            // Empty home fails closed on mutation.
+            let no_home = ctl_dispatch_offline("", cfg_test_set_req("appearance", "\"dark\""))
+            assert !ctl_response_is_ok(no_home)
+
+            // Initial list succeeds without creating overrides.tsv.
+            let list0 = ctl_dispatch_offline(home, "{\"op\":\"config.list\"}")
+            assert ctl_response_is_ok(list0)
+            assert cfg_test_data(list0) is std.json.Value.List { items } && items.len() == CONFIG_SPEC_COUNT
+            assert host_read_config(home, "overrides.tsv") is ConfigRead.Missing
+
+            // Seed pins, aliases, hotkeys, hidden, and internal first-run flags.
+            let seed = OverrideStore.new()
+            let _ = OverrideStore.toggle_pin(mut seed, "cmd:clipboard")
+            OverrideStore.set_alias(mut seed, "cb", "cmd:clipboard")
+            let _ = OverrideStore.hide(mut seed, "cmd:camera")
+            OverrideStore.set_hotkey(mut seed, "cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⌘⇧V")
+            seed.onboarding_done = true
+            seed.onboarding_done_set = true
+            seed.contacts_opened = true
+            seed.contacts_opened_set = true
+            assert host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(seed))
+
+            // Set representative keys and verify {key, value, previous, changed} + advisory lock file.
+            let r_cur = ctl_dispatch_offline(home, cfg_test_set_req("default_currency", "\"pln\""))
+            assert ctl_response_is_ok(r_cur)
+            let d_cur = cfg_test_data(r_cur)
+            assert json_str(d_cur, "key") == "default_currency"
+            assert json_str(d_cur, "value") == "PLN"
+            assert json_str(d_cur, "previous") == "USD"
+            assert json_bool(d_cur, "changed", false)
+            let ov_lock = "${host_cache_dir(home, "locks")}/overrides.tsv.lock"
+            assert (try std.sys.Fs.lstat(ov_lock)).is_ok()
+
+            // Setting the same value reports changed: false.
+            let r_cur_dup = ctl_dispatch_offline(home, cfg_test_set_req("default_currency", "\"PLN\""))
+            assert ctl_response_is_ok(r_cur_dup) && !json_bool(cfg_test_data(r_cur_dup), "changed", true)
+
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.ignore_secrets", "\"false\"")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.files", "false")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("hyperkey.enabled", "true")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("hyperkey.key", "\"rshift\""))) && load_override_store(home).hyperkey.key == HyperkeyKey.RightShift
+            let want_quick = if Platform.detect().is_windows() {
+                assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("hyperkey.quick_press", "\"summon\"")))
+                assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("hyperkey.quick_press", "\"escape\"")))
+                HyperkeyQuick.Escape
+            } else {
+                assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("hyperkey.quick_press", "\"summon\"")))
+                HyperkeyQuick.Summon
+            }
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("window_gaps", "12")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("almost_maximize_size", "80")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("window_cycling", "\"displays\"")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.max_bytes", "\"2gb\"")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.max_items", "5000")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.retention", "\"1h\""))) && load_override_store(home).clip_retention == ClipRetention.Hour
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.retention", "\"1d\""))) && load_override_store(home).clip_retention == ClipRetention.Day
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.retention", "\"30d\"")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.ignored_apps", "\"com.example.One, com.example.Two\"")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.ignored_patterns", "[\"Bearer *\",\"tok_*\"]")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.file_include_folders", "[\"~/Pictures/\",\"~/.config/switchblade\",\"~/Pictures\"]")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.file_ignore_patterns", "[\"*.ts\",\"build\\\\*\"]")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.fallbacks", "\"files, define, g\"")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("extensions.disabled", "[\"ext:demo\",\"ext:demo/cmd\"]")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("glass.preset", "\"obsidian\"")))
+            let g_lock = "${host_cache_dir(home, "locks")}/glass.tsv.lock"
+            assert (try std.sys.Fs.lstat(g_lock)).is_ok()
+
+            // Verify persisted round-trip from disk.
+            let loaded = load_override_store(home)
+            assert loaded.default_currency == "PLN"
+            assert !loaded.ignore_secrets
+            assert !loaded.files_in_search
+            assert loaded.hyperkey.enabled && loaded.hyperkey.quick == want_quick
+            assert loaded.window_gaps_pt == 12
+            assert loaded.almost_maximize_pct == 80
+            assert loaded.window_cycling == WinHalfCycle.Displays
+            assert loaded.clip_max_bytes == ClipMaxBytes.Gb2
+            assert loaded.clip_max_items == ClipMaxItems.FiveThousand
+            assert loaded.clip_retention == ClipRetention.Month
+            assert loaded.ignored_apps_custom && loaded.clip_ignore == ["com.example.one", "com.example.two"]
+            assert loaded.ignored_patterns == ["Bearer *", "tok_*"]
+            assert loaded.file_include_folders == ["~/Pictures", "~/.config/switchblade"]
+            assert loaded.file_ignore_patterns == ["*.ts", "build/*"]
+            assert OverrideStore.fallback_keys(loaded) == [fallback_search_files_key(), fallback_define_key(), "ql:g"]
+            assert loaded.ext_off == ["ext:demo", "ext:demo/cmd"]
+            let g_get = cfg_test_data(ctl_dispatch_offline(home, cfg_test_get_req("glass.preset")))
+            assert json_str(g_get, "value") == "obsidian"
+
+            // Strict validation rejects bad keys and values with helpful messages.
+            let bad_key = ctl_dispatch_offline(home, cfg_test_get_req("does.not.exist"))
+            assert !ctl_response_is_ok(bad_key) && bad_key.contains("unknown config key")
+            let bad_enum = ctl_dispatch_offline(home, cfg_test_set_req("appearance", "\"purple\""))
+            assert !ctl_response_is_ok(bad_enum) && bad_enum.contains("system, dark, light")
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.files", "\"yes\"")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.files", "1")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("window_gaps", "65")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("window_gaps", "-1")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("window_gaps", "4.5")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("almost_maximize_size", "75")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("window_cycling", "\"both\"")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("almost_maximize_size", "\"70\"")))
+            assert load_override_store(home).almost_maximize_pct == 70
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("default_currency", "\"XXX\"")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("default_currency", "\"US\"")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("default_currency", "\"123\"")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("extensions.disabled", "\"demo\"")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.ignored_apps", "\"[bad\"")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.file_include_folders", "[\"/\"]")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.file_include_folders", "[\"relative/dir\"]")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.file_include_folders", "[\"~/../etc\"]")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.file_include_folders", "[\"~/bad\\npath\"]")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.file_ignore_patterns", "[\"/\"]")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.fallbacks", "\"cmd:unknown\"")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"config.reset\"}"))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"config.reset\",\"key\":\"appearance\",\"all\":true}"))
+
+            // Single-key reset removes the override row (e.g. DC\t).
+            let r_rst = ctl_dispatch_offline(home, ctl_req_json("config.reset", CtlConfigResetArgs { key: "default_currency" }))
+            assert ctl_response_is_ok(r_rst)
+            let d_rst = cfg_test_data(r_rst)
+            assert json_str(d_rst, "value") == "USD" && json_str(d_rst, "previous") == "PLN" && json_bool(d_rst, "changed", false)
+            assert !host_read_config_text(home, "overrides.tsv").contains("DC\t")
+
+            // reset --all restores defaults and preserves pins, aliases, hotkeys, hidden, and onboarding.
+            let r_all = ctl_dispatch_offline(home, ctl_req_json("config.reset", CtlConfigResetArgs { all: true }))
+            assert ctl_response_is_ok(r_all) && json_bool(cfg_test_data(r_all), "changed", false)
+            let after = load_override_store(home)
+            assert after.ignore_secrets && after.files_in_search && after.window_gaps_pt == 0
+            assert after.almost_maximize_pct == 90 && after.window_cycling == WinHalfCycle.Sizes
+            assert !after.hyperkey.enabled && after.hyperkey.quick == HyperkeyQuick.Nothing
+            assert !after.ignored_apps_custom && after.ignored_patterns.len() == 0 && after.file_include_folders.len() == 0 && after.file_ignore_patterns.len() == 0
+            assert after.ext_off.len() == 0
+            assert OverrideStore.is_pinned(after, "cmd:clipboard")
+            assert OverrideStore.get_alias(after, "cmd:clipboard") == "cb"
+            assert OverrideStore.is_hidden(after, "cmd:camera")
+            assert OverrideStore.get_hotkey(after, "cmd:clipboard") is .Some
+            assert after.onboarding_done && after.contacts_opened
+            assert json_str(cfg_test_data(ctl_dispatch_offline(home, cfg_test_get_req("glass.preset"))), "value") == "dusk"
+
+            // Unreadable (invalid UTF-8) overrides.tsv fails closed for list, get, set, reset, and reset --all.
+            let bad_utf8: Vec<u8> = [0xff, 0xfe, 0xfd]
+            std.sys.Fs.write(host_config_path(home, "overrides.tsv"), bad_utf8)?
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"config.list\"}"))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_get_req("appearance")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("appearance", "\"dark\"")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, ctl_req_json("config.reset", CtlConfigResetArgs { key: "appearance" })))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, ctl_req_json("config.reset", CtlConfigResetArgs { all: true })))
+            assert (std.sys.Fs.read(host_config_path(home, "overrides.tsv")) ?? []) == bad_utf8
+        }
+    }
+}
+
+test "live ctl config applies side effects immediately in demo mode without touching disk" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.dirty = false
+        st.panel.system_dark = true
+        st.panel.glass_slots.theme = Theme.Dark
+        st.live.link_in_flight_url = "https://example.invalid/preview"
+        st.panel.labs_root_expanded = true
+        st.rows = [
+            DisplayRow { kind: DisplayRowKind.Entry, title: "notes.txt", subtitle: "", kind_label: "File", copy_text: "" },
+            DisplayRow { kind: DisplayRowKind.Clipboard, title: "copied", subtitle: "", kind_label: "Clipboard", copy_text: "" },
+            DisplayRow { kind: DisplayRowKind.Command, title: "Settings", subtitle: "", kind_label: "Command", copy_text: "" },
+        ]
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("appearance", "\"light\""), 10))
+        assert st.overrides.appearance == AppearanceMode.Light && st.panel.glass_slots.theme == Theme.Light && st.dirty
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("glass.preset", "\"mist\""), 20))
+        assert st.panel.glass.preset == GlassPreset.Mist
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("clipboard.enabled", "false"), 30))
+        assert !st.overrides.clip_enabled && !st.clipboard.recording
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("clipboard.max_bytes", "\"5gb\""), 40))
+        assert st.clipboard.max_bytes == ClipMaxBytes.Gb5
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("clipboard.link_previews", "false"), 50))
+        assert st.live.link_in_flight_url == ""
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("auto_updates", "false"), 60))
+        assert !st.rt.updater.automatic
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("default_panel", "\"compact\""), 70))
+        assert st.overrides.labs_focused_search && !st.panel.labs_root_expanded
+
+        st.rt.idx_stale = false
+        app_open_file_include_folders_page(mut st)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.file_include_folders", "[\"~/Pictures/\"]"), 75))
+        assert st.overrides.file_include_folders == ["~/Pictures"] && st.rt.idx_stale && !app_file_scan_due(st)
+        assert st.panel.settings.page is SettingsPage.FileIncludeFolders { items, .. } && items == ["~/Pictures"]
+        st.panel.settings.page = SettingsPage.None
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.files", "false"), 80))
+        assert st.rows.len() == 2
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.clipboard", "false"), 90))
+        assert st.rows.len() == 1 && st.rows[0].title == "Settings"
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("hyperkey.quick_press", "\"summon\""), 100))
+        assert st.overrides.hyperkey.quick == HyperkeyQuick.Summon
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("ui_scale", "\"large\""), 110))
+        assert st.overrides.ui_scale == "large"
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("config.reset", CtlConfigResetArgs { all: true }), 120))
+        assert st.overrides.appearance == AppearanceMode.System && st.panel.glass_slots.theme == Theme.Dark
+        assert st.panel.glass.preset == GlassPreset.Dusk
+        assert st.clipboard.recording && st.rt.updater.automatic && st.overrides.ui_scale == "default"
+    }
+}
+
+test "MCP switchblade_config_* tools enforce strict arguments and dispatch end to end" {
+    // Strict argument checks on mcp_build_ctl_request.
+    assert mcp_build_ctl_request("switchblade_config_list", std.json.Value.Null) == .Some("{\"op\":\"config.list\"}")
+    assert mcp_build_ctl_request("switchblade_config_list", json_parse("{\"extra\":1}") ?? std.json.Value.Null) is .None
+
+    assert mcp_build_ctl_request("switchblade_config_get", json_parse("{\"key\":\"ui_scale\"}") ?? std.json.Value.Null) is .Some
+    assert mcp_build_ctl_request("switchblade_config_get", json_parse("{}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_get", json_parse("{\"key\":\"\"}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_get", json_parse("{\"key\":12}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_get", json_parse("{\"key\":\"ui_scale\",\"extra\":true}") ?? std.json.Value.Null) is .None
+
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"search.files\",\"value\":false}") ?? std.json.Value.Null) is .Some
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"window_gaps\",\"value\":8}") ?? std.json.Value.Null) is .Some
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"window_gaps\",\"value\":8.0}") ?? std.json.Value.Null) is .Some
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"default_currency\",\"value\":\"PLN\"}") ?? std.json.Value.Null) is .Some
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"search.fallbacks\",\"value\":[\"ql:g\"]}") ?? std.json.Value.Null) is .Some
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"search.files\"}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"search.files\",\"value\":null}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"search.files\",\"value\":{}}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"window_gaps\",\"value\":1.5}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"window_gaps\",\"value\":-2}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"search.fallbacks\",\"value\":[1]}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_set", json_parse("{\"key\":\"ui_scale\",\"value\":\"large\",\"x\":1}") ?? std.json.Value.Null) is .None
+
+    assert mcp_build_ctl_request("switchblade_config_reset", json_parse("{\"key\":\"ui_scale\"}") ?? std.json.Value.Null) is .Some
+    assert mcp_build_ctl_request("switchblade_config_reset", json_parse("{\"all\":true}") ?? std.json.Value.Null) is .Some
+    assert mcp_build_ctl_request("switchblade_config_reset", json_parse("{}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_reset", json_parse("{\"all\":false}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_reset", json_parse("{\"key\":\"ui_scale\",\"all\":true}") ?? std.json.Value.Null) is .None
+    assert mcp_build_ctl_request("switchblade_config_reset", json_parse("{\"key\":\"ui_scale\",\"extra\":1}") ?? std.json.Value.Null) is .None
+
+    // End-to-end JSON-RPC dispatch.
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_mcp_cfg")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            let set_r = mcp_handle_line(home, "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_config_set\",\"arguments\":{\"key\":\"default_currency\",\"value\":\"PLN\"}}}") ?? ""
+            assert set_r.contains("\"isError\":false") && set_r.contains("PLN")
+
+            let get_r = mcp_handle_line(home, "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_config_get\",\"arguments\":{\"key\":\"default_currency\"}}}") ?? ""
+            assert get_r.contains("\"isError\":false") && get_r.contains("PLN")
+
+            let bad_r = mcp_handle_line(home, "", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_config_set\",\"arguments\":{\"key\":\"appearance\",\"value\":\"bogus\"}}}") ?? ""
+            assert bad_r.contains("\"isError\":true") && bad_r.contains("system, dark, light")
+
+            let inv_r = mcp_handle_line(home, "", "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_config_reset\",\"arguments\":{\"key\":\"appearance\",\"all\":true}}}") ?? ""
+            assert inv_r.contains("-32602")
+
+            let rst_r = mcp_handle_line(home, "", "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_config_reset\",\"arguments\":{\"key\":\"default_currency\"}}}") ?? ""
+            assert rst_r.contains("\"isError\":false") && rst_r.contains("USD")
+        }
+    }
+}
+
+test "ctl config summon_hotkey accepts presets and custom chords, rejects invalid or conflicting values, and resets" {
+    let ov = OverrideStore.new()
+    let ix = config_find_idx("summon_hotkey") ?? 999
+    assert ix < CONFIG_SPEC_COUNT
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "ctrl+space" }, Platform.MacOS) is .Ok
+    assert ov.summon_hotkey == SummonHotkey.CtrlSpace && cfg_summon_slug(ov.summon_hotkey, Platform.MacOS) == "ctrl+space"
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "ctrl+space" }, Platform.Windows) is .Ok
+    assert ov.summon_hotkey == SummonHotkey.CmdSpace
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "alt+space" }, Platform.Windows) is .Ok
+    assert ov.summon_hotkey == SummonHotkey.OptSpace
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "cmd+shift+space" }, Platform.MacOS) is .Ok
+    assert ov.summon_hotkey == SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CMD | MOD_SHIFT }
+    assert cfg_summon_slug(ov.summon_hotkey, Platform.MacOS) == "cmd+shift+space"
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "f13" }, Platform.MacOS) is .Ok
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "cmd+p" }, Platform.MacOS) is .Ok
+    assert ov.summon_hotkey == SummonHotkey.Custom { mac_keycode: 35, mods: MOD_CMD } && cfg_summon_slug(ov.summon_hotkey, Platform.MacOS) == "cmd+p"
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "ctrl+p" }, Platform.Windows) is .Ok
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "cmd+q" }, Platform.MacOS) is .Err
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "cmd+w" }, Platform.MacOS) is .Err
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "space" }, Platform.MacOS) is .Err
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "ctrl+space\n" }, Platform.MacOS) is .Err
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Bool { value: true }, Platform.MacOS) is .Err
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "auto" }, Platform.MacOS) is .Ok
+    assert ov.summon_hotkey == SummonHotkey.Auto
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.panel.spotlight_owns_cmd_space = true
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⌘⇧V")
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"ctrl+space\""), 10))
+        assert st.overrides.summon_hotkey == SummonHotkey.CtrlSpace && st.panel.active_summon_hotkey == SummonHotkey.CtrlSpace
+        let got = ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 20)
+        assert ctl_response_is_ok(got) && got.contains("\"ctrl+space\"")
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"cmd+shift+space\""), 30))
+        assert st.panel.active_summon_hotkey == SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CMD | MOD_SHIFT }
+
+        // Conflict with existing custom hotkey is rejected and keeps the prior summon hotkey.
+        let conflict = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"cmd+shift+v\""), 40)
+        assert !ctl_response_is_ok(conflict) && conflict.contains("conflicts")
+        assert st.panel.active_summon_hotkey == SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CMD | MOD_SHIFT }
+
+        let rst = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("config.reset", CtlConfigResetArgs { key: "summon_hotkey" }), 50)
+        assert ctl_response_is_ok(rst) && st.overrides.summon_hotkey == SummonHotkey.Auto && st.panel.active_summon_hotkey == SummonHotkey.OptSpace
+    }
+}
+
+test "ctl config hotkey_toggle_visibility defaults to false, sets, rejects non-bool, and resets cleanly" {
+    let ix = config_find_idx("hotkey_toggle_visibility") ?? 999
+    assert ix < CONFIG_SPEC_COUNT
+    assert CONFIG_SPECS[ix].platform == "macos" && CONFIG_SPECS[ix].kind is ConfigType.Bool
+
+    let ov = OverrideStore.new()
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "maybe" }, Platform.MacOS) is .Err
+    assert !ov.hotkey_toggle_visibility
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Bool { value: true }, Platform.MacOS) is .Ok
+    assert ov.hotkey_toggle_visibility && OverrideStore.encode_tsv(ov).contains("HV\t1\n")
+    config_reset_on_overrides(mut ov, ConfigKey.HotkeyToggleVisibility, Platform.MacOS)
+    assert !ov.hotkey_toggle_visibility && !OverrideStore.encode_tsv(ov).contains("HV\t")
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Settings, true)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("hotkey_toggle_visibility", "true"), 10))
+        assert st.overrides.hotkey_toggle_visibility
+        let got = ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("hotkey_toggle_visibility"), 20)
+        assert ctl_response_is_ok(got) && got.contains("\"value\":true")
+        let rst = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("config.reset", CtlConfigResetArgs { key: "hotkey_toggle_visibility" }), 30)
+        assert ctl_response_is_ok(rst) && !st.overrides.hotkey_toggle_visibility
+    }
+}
+
+test "ctl config emoji_skin_tone defaults to default, sets all tones, rejects invalid, and resets cleanly" {
+    let ix = config_find_idx("emoji_skin_tone") ?? 999
+    assert ix < CONFIG_SPEC_COUNT
+    assert CONFIG_SPECS[ix].platform == "" && CONFIG_SPECS[ix].kind is ConfigType.Enum
+
+    let ov = OverrideStore.new()
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "purple" }, Platform.MacOS) is .Err
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Bool { value: true }, Platform.MacOS) is .Err
+    assert ov.emoji_skin_tone == EmojiSkinTone.Default
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "Medium-Dark" }, Platform.MacOS) is .Ok
+    assert ov.emoji_skin_tone == EmojiSkinTone.MediumDark && OverrideStore.encode_tsv(ov).contains("ET\tmedium-dark\n")
+    config_reset_on_overrides(mut ov, ConfigKey.EmojiSkinTone, Platform.MacOS)
+    assert ov.emoji_skin_tone == EmojiSkinTone.Default && !OverrideStore.encode_tsv(ov).contains("ET\t")
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.emojis = builtin_emojis()
+        app_set_query_plain(mut st, ":thumbs_up:")
+        app_refresh_results(mut st, mut vs, host)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("emoji_skin_tone", "\"medium\""), 10))
+        assert st.overrides.emoji_skin_tone == EmojiSkinTone.Medium
+        assert st.rows.any(|r: DisplayRow| -> bool { r.uri_key == "emoji:👍" && r.emoji_glyph == "👍🏽" })
+        let got = ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("emoji_skin_tone"), 20)
+        assert ctl_response_is_ok(got) && got.contains("\"value\":\"medium\"")
+        let rst = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("config.reset", CtlConfigResetArgs { key: "emoji_skin_tone" }), 30)
+        assert ctl_response_is_ok(rst) && st.overrides.emoji_skin_tone == EmojiSkinTone.Default
+    }
+}
+
+test "summon_hotkey config and status slugs round-trip on macOS, Linux, and Windows (#681)" {
+    let chords: Vec<SummonHotkey> = [
+        SummonHotkey.Auto,
+        SummonHotkey.CmdSpace,
+        SummonHotkey.OptSpace,
+        SummonHotkey.CtrlSpace,
+        SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CMD | MOD_SHIFT },
+        SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CTRL | MOD_CMD },
+        SummonHotkey.Custom { mac_keycode: 40, mods: MOD_CTRL | MOD_ALT },
+        SummonHotkey.Custom { mac_keycode: 40, mods: MOD_HYPER },
+        SummonHotkey.Custom { mac_keycode: 105, mods: 0 },
+    ]
+    for p in [Platform.MacOS, Platform.Linux, Platform.Windows] {
+        for hk in chords {
+            let slug = summon_hotkey_slug_for(hk, p)
+            assert parse_summon_hotkey(slug, p) == .Some(hk)
+        }
+    }
+    assert summon_hotkey_slug_for(SummonHotkey.CtrlSpace, Platform.MacOS) == "ctrl+space"
+    assert summon_hotkey_slug_for(SummonHotkey.CtrlSpace, Platform.Linux) == "super+space"
+    assert summon_hotkey_slug_for(SummonHotkey.CtrlSpace, Platform.Windows) == "win+space"
+    assert summon_hotkey_slug_for(SummonHotkey.CmdSpace, Platform.Linux) == "ctrl+space"
+    assert summon_hotkey_slug_for(SummonHotkey.CmdSpace, Platform.Windows) == "ctrl+space"
+    assert summon_hotkey_slug_for(SummonHotkey.OptSpace, Platform.Linux) == "alt+space"
+    assert summon_hotkey_slug_for(SummonHotkey.OptSpace, Platform.Windows) == "alt+space"
+    // Portable overrides.tsv encoding stays on macOS-bit names.
+    assert summon_hotkey_encode_tsv(SummonHotkey.CtrlSpace) == "ctrl+space"
+    assert summon_hotkey_encode_tsv(SummonHotkey.CmdSpace) == "cmd+space"
+
+    let ix = config_find_idx("summon_hotkey") ?? 999
+    assert ix < CONFIG_SPEC_COUNT
+
+    // Offline set -> get -> set(returned value) preserves Super/Win+Space and Ctrl+Space distinctly.
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ctl_hk")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            for case_pair in [(Platform.Linux, "super+space"), (Platform.Windows, "win+space")] {
+                let (p, want_super) = case_pair
+                let s1 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "super+space" }), p)
+                assert ctl_response_is_ok(s1) && json_str(cfg_test_data(s1), "value") == want_super
+                let got1 = match ctl_config_offline_snapshot(home, p) {
+                    .Ok(snap1) => {
+                        assert snap1.ov.summon_hotkey == SummonHotkey.CtrlSpace
+                        json_str(json_parse(config_entry_json(ix, snap1)) ?? std.json.Value.Null, "value")
+                    }
+                    .Err(_) => { assert false; "" }
+                }
+                assert got1 == want_super
+
+                // Reapplying the exact reported value is a no-op and keeps CtrlSpace (Super/Win+Space).
+                let s2 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: got1 }), p)
+                assert ctl_response_is_ok(s2)
+                assert !json_bool(cfg_test_data(s2), "changed", true)
+                assert json_str(cfg_test_data(s2), "value") == want_super
+                assert ctl_config_offline_snapshot(home, p) is .Ok(snap2) && snap2.ov.summon_hotkey == SummonHotkey.CtrlSpace
+
+                // Physical Ctrl+Space stays distinct and also round-trips with changed: false.
+                let c1 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "ctrl+space" }), p)
+                assert ctl_response_is_ok(c1) && json_bool(cfg_test_data(c1), "changed", false)
+                assert json_str(cfg_test_data(c1), "value") == "ctrl+space"
+                let c2 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "ctrl+space" }), p)
+                assert ctl_response_is_ok(c2) && !json_bool(cfg_test_data(c2), "changed", true)
+                assert ctl_config_offline_snapshot(home, p) is .Ok(snap3) && snap3.ov.summon_hotkey == SummonHotkey.CmdSpace
+
+                // Combined Super/Win+Ctrl+Space must not emit ctrl+cmd+space on Linux/Windows.
+                let want_sc = if p.is_windows() { "win+ctrl+space" } else { "super+ctrl+space" }
+                let want_sc_hk = SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CTRL | MOD_CMD }
+                let sc1 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "super+ctrl+space" }), p)
+                assert ctl_response_is_ok(sc1) && json_str(cfg_test_data(sc1), "value") == want_sc
+                let got_sc = match ctl_config_offline_snapshot(home, p) {
+                    .Ok(snap_sc) => {
+                        assert snap_sc.ov.summon_hotkey == want_sc_hk
+                        json_str(json_parse(config_entry_json(ix, snap_sc)) ?? std.json.Value.Null, "value")
+                    }
+                    .Err(_) => { assert false; "" }
+                }
+                assert got_sc == want_sc
+                let sc2 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: got_sc }), p)
+                assert ctl_response_is_ok(sc2) && !json_bool(cfg_test_data(sc2), "changed", true)
+                assert ctl_config_offline_snapshot(home, p) is .Ok(snap_sc2) && snap_sc2.ov.summon_hotkey == want_sc_hk
+            }
+
+            // Offline config rejects bare F12 on Windows only.
+            let wf12 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "f12" }), Platform.Windows)
+            assert !ctl_response_is_ok(wf12)
+            let lf12 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "f12" }), Platform.Linux)
+            assert ctl_response_is_ok(lf12)
+        }
+
+        // Live ctl status and config report platform-native slugs and catch Windows keypad Enter conflicts.
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        for case_pair in [(Platform.Linux, "super+space"), (Platform.Windows, "win+space")] {
+            let (p, want_super) = case_pair
+            st.platform = p
+            st.panel.active_summon_hotkey = SummonHotkey.CtrlSpace
+            st.overrides.summon_hotkey = SummonHotkey.CtrlSpace
+            let status_d = cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json("status"), 10))
+            assert json_str(status_d, "summon_hotkey") == want_super
+            let get_d = cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 20))
+            let val = json_str(get_d, "value")
+            assert val == want_super
+            let reapply = cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", jstr(val)), 30))
+            assert !json_bool(reapply, "changed", true) && st.overrides.summon_hotkey == SummonHotkey.CtrlSpace
+        }
+        st.platform = Platform.Windows
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:clipboard", KEYCODE_KEYPAD_ENTER, MOD_CMD, "⌘↵")
+        let conflict = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"ctrl+return\""), 40)
+        assert !ctl_response_is_ok(conflict) && conflict.contains("conflicts")
+    }
+}
+
+/// Test-only `Store` layer whose config writes fail without touching disk.
+priv layer Store.FailConfigWrites: Store {
+    fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; false }
+    fn read_private(path: str) -> str { let _ = path; "" }
+    fn read_private_checked(path: str) -> ConfigRead { let _ = path; ConfigRead.Missing }
+    fn read_private_bytes(_path: str) -> BytesRead { BytesRead.Missing }
+    fn write_private(path: str, text: str) -> bool { let _ = path; let _ = text; false }
+    fn write_private_bytes(_path: str, _data: [u8]) -> bool { false }
+    fn unlink(path: str) { let _ = path }
+}
+
+test "live ctl config summon_hotkey rolls back on failed save so retry persists (#696)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ctl_hk_696")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.platform = Platform.Windows
+            st.overrides.summon_hotkey = SummonHotkey.OptSpace
+            st.panel.active_summon_hotkey = SummonHotkey.OptSpace
+            st.panel.active_hotkey_registered = true
+            assert host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(st.overrides))
+            let f9 = SummonHotkey.Custom { mac_keycode: 101, mods: 0 }
+
+            // Failed save restores both the in-memory preference and the active registered shortcut.
+            provide { Store.FailConfigWrites } {
+                let fail = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"f9\""), 10)
+                assert !ctl_response_is_ok(fail) && fail.contains("failed to persist overrides")
+            }
+            assert st.overrides.summon_hotkey == SummonHotkey.OptSpace && st.panel.active_summon_hotkey == SummonHotkey.OptSpace && st.panel.active_hotkey_registered
+            assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 20)), "value") == "alt+space"
+            assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json("status"), 25)), "summon_hotkey") == "alt+space"
+            assert load_override_store(home).summon_hotkey == SummonHotkey.OptSpace
+
+            // Rollback genuinely re-registers the previous chord: if the old chord is refused, registered flips false.
+            provide { Store.FailConfigWrites, Input.Stub(InputStubConfig { summon: InputSummonPolicy.OnlyChord { keycode: KEYCODE_SPACE, mods: MOD_CMD } }) } {
+                let fail_cmd = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"ctrl+space\""), 30)
+                assert !ctl_response_is_ok(fail_cmd) && fail_cmd.contains("failed to persist overrides")
+            }
+            assert st.overrides.summon_hotkey == SummonHotkey.OptSpace && st.panel.active_summon_hotkey == SummonHotkey.OptSpace && !st.panel.active_hotkey_registered
+
+            // Starting unbound and failing to save keeps the shortcut unbound rather than leaving F9 registered.
+            provide { Store.FailConfigWrites } {
+                let fail_unbound = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"f9\""), 35)
+                assert !ctl_response_is_ok(fail_unbound)
+            }
+            assert !st.panel.active_hotkey_registered && st.overrides.summon_hotkey == SummonHotkey.OptSpace
+            st.panel.active_hotkey_registered = true
+
+            // Retrying the same command once saving works applies and persists F9 with changed: true.
+            let retry = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"f9\""), 40)
+            assert ctl_response_is_ok(retry) && json_bool(cfg_test_data(retry), "changed", false)
+            assert json_str(cfg_test_data(retry), "value") == "f9"
+            assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9 && st.panel.active_hotkey_registered
+            assert load_override_store(home).summon_hotkey == f9
+
+            // Single-key reset also rolls back when persisting fails, then succeeds on retry.
+            let rst_req = ctl_req_json("config.reset", CtlConfigResetArgs { key: "summon_hotkey" })
+            provide { Store.FailConfigWrites } {
+                let fail_rst = ctl_dispatch_live(mut st, mut vs, host, rst_req, 50)
+                assert !ctl_response_is_ok(fail_rst) && fail_rst.contains("failed to persist overrides")
+            }
+            assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9
+            let ok_rst = ctl_dispatch_live(mut st, mut vs, host, rst_req, 60)
+            assert ctl_response_is_ok(ok_rst) && json_bool(cfg_test_data(ok_rst), "changed", false)
+            assert st.overrides.summon_hotkey == SummonHotkey.Auto && st.panel.active_summon_hotkey == SummonHotkey.OptSpace
+            assert load_override_store(home).summon_hotkey == SummonHotkey.Auto
+        }
+    }
+}
+
+test "live ctl config reset --all rejects summon hotkey conflicts and rolls back failed saves (#697)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let f9 = SummonHotkey.Custom { mac_keycode: 101, mods: 0 }
+            let rst_one = ctl_req_json("config.reset", CtlConfigResetArgs { key: "summon_hotkey" })
+            let rst_all = ctl_req_json("config.reset", CtlConfigResetArgs { all: true })
+            for platform in [Platform.Linux, Platform.Windows] {
+                let tmp = std.os.temp_dir("/tmp", "sb_ctl_hk_697")?
+                defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+                let home = resolve_store_home("/Users/demo", tmp)
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Root, false)
+                st.home = home.clone()
+                st.platform = platform
+                st.panel.system_dark = true
+                st.overrides = OverrideStore.decode_tsv("K\tf9\nH\tcmd:clipboard\t4\t49\t⌥Space\nZ\tlarge\n")
+                st.panel.active_summon_hotkey = f9
+                st.panel.active_hotkey_registered = true
+                st.panel.glass = GlassConfig.for_preset_in(GlassPreset.Obsidian, Theme.Dark)
+                assert host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(st.overrides))
+                assert host_write_config_text(home, "glass.tsv", GlassConfig.encode_tsv(st.panel.glass))
+
+                // Both single-key reset and reset --all surface the conflict without altering memory or disk.
+                let one = ctl_dispatch_live(mut st, mut vs, host, rst_one, 10)
+                assert !ctl_response_is_ok(one) && one.contains("summon hotkey conflicts with existing shortcut for cmd:clipboard")
+                let blocked = ctl_dispatch_live(mut st, mut vs, host, rst_all, 20)
+                assert !ctl_response_is_ok(blocked) && blocked.contains("summon hotkey conflicts with existing shortcut for cmd:clipboard")
+                assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9 && st.panel.active_hotkey_registered
+                assert st.overrides.ui_scale == "large" && st.panel.glass.preset == GlassPreset.Obsidian
+                assert OverrideStore.get_hotkey(st.overrides, "cmd:clipboard") is .Some
+                assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 30)), "value") == "f9"
+                assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json("status"), 35)), "summon_hotkey") == "f9"
+                let disk_blocked = load_override_store(home)
+                assert disk_blocked.summon_hotkey == f9 && disk_blocked.ui_scale == "large"
+                assert OverrideStore.get_hotkey(disk_blocked, "cmd:clipboard") is .Some
+                assert GlassConfig.decode_tsv(host_read_config_text(home, "glass.tsv")).preset == GlassPreset.Obsidian
+
+                // With the conflict cleared, a failed overrides or glass write rolls back the summon hotkey.
+                assert OverrideStore.clear_hotkey(mut st.overrides, "cmd:clipboard")
+                assert host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(st.overrides))
+                provide { Store.FailConfigWrites } {
+                    let fail_ov = ctl_dispatch_live(mut st, mut vs, host, rst_all, 40)
+                    assert !ctl_response_is_ok(fail_ov) && fail_ov.contains("failed to persist overrides")
+                }
+                assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9
+                assert st.overrides.ui_scale == "large" && st.panel.glass.preset == GlassPreset.Obsidian
+
+                let glass_path = host_config_path(home, "glass.tsv")
+                std.sys.Fs.remove(glass_path)?
+                std.sys.Fs.make_dir_all(glass_path)?
+                let fail_g = ctl_dispatch_live(mut st, mut vs, host, rst_all, 50)
+                assert !ctl_response_is_ok(fail_g) && fail_g.contains("failed to persist glass config")
+                assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9
+                let disk_after_g = load_override_store(home)
+                assert disk_after_g.summon_hotkey == f9 && disk_after_g.ui_scale == "large"
+                std.os.remove_all(glass_path)?
+                assert host_write_config_text(home, "glass.tsv", GlassConfig.encode_tsv(st.panel.glass))
+
+                // Once free and writable, reset --all succeeds, saves auto, and activates Alt+Space.
+                let ok = ctl_dispatch_live(mut st, mut vs, host, rst_all, 60)
+                assert ctl_response_is_ok(ok) && json_bool(cfg_test_data(ok), "changed", false)
+                assert ok.contains("\"summon_hotkey\"")
+                assert st.overrides.summon_hotkey == SummonHotkey.Auto && st.panel.active_summon_hotkey == SummonHotkey.OptSpace
+                assert st.overrides.ui_scale == "default" && st.panel.glass.preset == GlassPreset.Dusk
+                assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 70)), "value") == "auto"
+                assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json("status"), 75)), "summon_hotkey") == "alt+space"
+                let disk_ok = load_override_store(home)
+                assert disk_ok.summon_hotkey == SummonHotkey.Auto && disk_ok.ui_scale == "default"
+            }
+        }
+    }
+}

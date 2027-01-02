@@ -1,0 +1,247 @@
+/// The ⌘K popover's hotkey recorder: the item it records a global shortcut for, what its
+/// body shows (a quiet prompt, the chord held right now, or the current one), why the last chord was
+/// refused, and its geometry. `app_open_hotkey_recorder` swaps the actions list for it; Esc swaps back.
+namespace switchblade
+
+/// The recorder that replaces the ⌘K popover's rows while `active`. A closing popover keeps it, so the
+/// sub-view fades out with the surface; `ActionsMenuState.open_with` drops it.
+pub struct HotkeyRecorderState {
+    pub active: bool = false
+    /// The item's override key: a `cmd:` slug, an `app:` path, or a `snip:`, `script:`, `ext:` or `bt:` key.
+    pub key: str = ""
+    pub title: str = ""
+    /// The item's icon: an app or extension bundle path when there is one, else the SF Symbol `symbol`.
+    pub icon_path: str = ""
+    pub symbol: str = "keyboard"
+    /// The item's current chord label (`✦←`), empty when it has none.
+    pub existing: str = ""
+    /// Why the last chord was refused (reserved, needs a modifier, already in use), shown inline.
+    pub note: str = ""
+    /// A chord awaiting confirmation (with its canonical `label` for persistence): an owner's
+    /// stable key for a conflict transfer, or empty for a soft-reserved chord warning.
+    pub pending: Option<UserHotkey> = .None
+    /// Display label for `pending` (via `app_hotkey_label`), kept separate so confirming never
+    /// persists a folded label or applies `app_hotkey_label` twice.
+    pub pending_label: str = ""
+    pub before: Vec<UserHotkey> = []
+    pub release_mask: u32 = 0
+    /// The modifiers held right now as a chord label (`⌃⌘`, `✦`), empty when none are.
+    pub held: str = ""
+    /// The user's Carbon hotkeys are unregistered while the recorder listens, until they are synced again.
+    pub suspended: bool = false
+    /// For the Summon Hotkey recorder, true when an explicit override is saved and ⌫ can reset to default.
+    pub summon_can_reset: bool = false
+    /// Double-tap bare modifier detector (macOS and Windows; #1157).
+    pub dt: RecorderDoubleTap = RecorderDoubleTap {}
+}
+
+/// Matches SB_DT_MAX_TAP_MS (250 ms) and SB_DT_MAX_GAP_MS (300 ms) in double_tap_core.h.
+priv const REC_DT_MAX_TAP_NS: u64 = 250_000_000
+priv const REC_DT_MAX_GAP_NS: u64 = 300_000_000
+
+/// Phase of the hotkey recorder's bare double-tap modifier detector (#1157).
+@derive(Eq, Copy)
+pub enum RecorderDtPhase {
+    Idle,
+    FirstDown,
+    WaitSecond,
+    SecondDown,
+    WaitRelease,
+}
+
+/// Pure double-tap modifier detector for the hotkey recorder, mirroring `double_tap_core.h`.
+@derive(Eq, Copy)
+pub struct RecorderDoubleTap {
+    pub phase: RecorderDtPhase = RecorderDtPhase.Idle
+    pub target: u32 = 0
+    pub down_ns: u64 = 0
+    pub up_ns: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RecorderDoubleTap.reset(mut d: RecorderDoubleTap) {
+    d.phase = RecorderDtPhase.Idle
+    d.target = 0
+    d.down_ns = 0
+    d.up_ns = 0
+}
+
+/// Cancel an in-progress tap or gap because a key or mouse button fired. While a modifier is
+/// held, wait until all modifiers are released before starting a new tap.
+@budget(max_heap_allocs: 0)
+pub fn RecorderDoubleTap.cancel(mut d: RecorderDoubleTap) {
+    if d.phase is RecorderDtPhase.FirstDown | RecorderDtPhase.SecondDown | RecorderDtPhase.WaitRelease {
+        d.phase = RecorderDtPhase.WaitRelease
+        d.target = 0
+        d.down_ns = 0
+        d.up_ns = 0
+    } else {
+        RecorderDoubleTap.reset(mut d)
+    }
+}
+
+/// Step with the current modifier mask; returns the single portable modifier bit on the clean
+/// release of a supported second tap, or 0 otherwise.
+@budget(max_heap_allocs: 0)
+pub fn RecorderDoubleTap.on_mods(mut d: RecorderDoubleTap, platform: Platform, mods_raw: u32, now_ns: u64) -> u32 {
+    let m = mods_raw & SUMMON_MOD_MASK
+    if m == 0 {
+        match d.phase {
+            RecorderDtPhase.FirstDown => {
+                if now_ns >= d.down_ns && now_ns - d.down_ns <= REC_DT_MAX_TAP_NS {
+                    d.phase = RecorderDtPhase.WaitSecond
+                    d.up_ns = now_ns
+                } else {
+                    RecorderDoubleTap.reset(mut d)
+                }
+                return 0
+            }
+            RecorderDtPhase.SecondDown => {
+                let fire = if now_ns >= d.down_ns && now_ns - d.down_ns <= REC_DT_MAX_TAP_NS { d.target } else { 0 }
+                RecorderDoubleTap.reset(mut d)
+                return fire
+            }
+            RecorderDtPhase.WaitSecond | RecorderDtPhase.WaitRelease | RecorderDtPhase.Idle => {
+                RecorderDoubleTap.reset(mut d)
+                return 0
+            }
+        }
+    }
+    if !hotkey_is_single_mod(m) || !summon_double_tap_supported(platform, m) {
+        d.phase = RecorderDtPhase.WaitRelease
+        d.target = 0
+        d.down_ns = 0
+        d.up_ns = 0
+        return 0
+    }
+    match d.phase {
+        RecorderDtPhase.Idle => {
+            d.phase = RecorderDtPhase.FirstDown
+            d.target = m
+            d.down_ns = now_ns
+        }
+        RecorderDtPhase.WaitSecond => {
+            if m == d.target && now_ns >= d.up_ns && now_ns - d.up_ns <= REC_DT_MAX_GAP_NS {
+                d.phase = RecorderDtPhase.SecondDown
+            } else {
+                d.phase = RecorderDtPhase.FirstDown
+                d.target = m
+                d.up_ns = 0
+            }
+            d.down_ns = now_ns
+        }
+        RecorderDtPhase.FirstDown | RecorderDtPhase.SecondDown => {
+            if m != d.target {
+                d.phase = RecorderDtPhase.WaitRelease
+                d.target = 0
+                d.down_ns = 0
+                d.up_ns = 0
+            }
+        }
+        RecorderDtPhase.WaitRelease => ()
+    }
+    0
+}
+
+/// Height of the recorder's item line and footer, the popover's filter-field height.
+priv const REC_LINE_H: f32 = POP_INPUT_H
+/// Height of the body between them, where the hint or the chord's keycaps sit.
+priv const REC_BODY_H: f32 = 64.0
+/// Vertical step between the body's stacked lines (keycaps and optional inline note).
+priv const REC_BODY_STEP: f32 = 26.0
+
+/// True while the popover shows the recorder and it takes every key.
+@budget(max_heap_allocs: 0)
+pub fn ActionsMenuState.recording(m: ActionsMenuState) -> bool {
+    m.open && m.rec.active
+}
+
+/// The recorder for `key` titled `title`, its current chord `existing`, and its icon.
+pub struct HotkeyRecorderTarget { pub key: str, pub title: str, pub existing: str, pub icon_path: str, pub symbol: str }
+
+pub fn HotkeyRecorderState.for_item(target: HotkeyRecorderTarget) -> HotkeyRecorderState {
+    HotkeyRecorderState {
+        active: true,
+        key: target.key.clone(),
+        title: target.title.clone(),
+        icon_path: target.icon_path.clone(),
+        symbol: if target.symbol.len() > 0 { target.symbol.clone() } else { "keyboard" },
+        existing: normalize_hotkey_label(target.existing),
+        suspended: true,
+    }
+}
+
+/// The chord the body shows as keycaps: the held modifiers while any are down, else the current
+/// shortcut; empty means the prompt shows instead.
+pub fn HotkeyRecorderState.chord(r: HotkeyRecorderState) -> str {
+    if r.pending is .Some(owner) {
+        return if r.pending_label.len() > 0 { r.pending_label.clone() } else { owner.label.clone() }
+    }
+    if r.held.len() > 0 { r.held.clone() } else { r.existing.clone() }
+}
+
+/// True when the recorder is editing the global Summon Hotkey rather than a per-item shortcut.
+@budget(max_heap_allocs: 0)
+pub fn HotkeyRecorderState.is_summon(r: HotkeyRecorderState) -> bool {
+    r.key == SUMMON_RECORDER_KEY
+}
+
+/// True when the footer offers Delete (or Reset for the Summon Hotkey).
+@budget(max_heap_allocs: 0)
+pub fn HotkeyRecorderState.can_remove(r: HotkeyRecorderState) -> bool {
+    if r.is_summon() { r.summon_can_reset && r.pending is .None }
+    else { r.existing.len() > 0 && r.pending is .None }
+}
+
+/// True when `pending` is a soft-reserved warning or Windows override prompt rather than a conflict transfer.
+@budget(max_heap_allocs: 0)
+pub fn HotkeyRecorderState.pending_warn(r: HotkeyRecorderState) -> bool {
+    r.pending is .Some(owner) && owner.key.len() == 0
+}
+
+/// True when `pending` asks to override a Windows-owned or already-taken hotkey (#1619).
+@budget(max_heap_allocs: 0)
+pub fn HotkeyRecorderState.pending_override(r: HotkeyRecorderState) -> bool {
+    r.pending is .Some(owner) && owner.key.len() == 0 && owner.force_override
+}
+
+/// Footer label for the recorder's ↵ confirmation control while `pending` is set.
+@budget(max_heap_allocs: 0)
+pub fn HotkeyRecorderState.confirm_label(r: HotkeyRecorderState) -> str {
+    if r.pending_override() { "Override" } else if r.pending_warn() { "Bind" } else { "Replace" }
+}
+
+/// Footer label for the recorder's ⌫ control.
+@budget(max_heap_allocs: 0)
+pub fn HotkeyRecorderState.remove_label(r: HotkeyRecorderState) -> str {
+    if r.is_summon() { "Reset" } else { "Delete" }
+}
+
+/// How held modifiers `mods` read as keycaps: Hyper collapses to `✦` (`format_hotkey_key_label`).
+priv fn hotkey_held_label(mods: u32) -> str {
+    format_hotkey_key_label(mods & (MOD_CMD | MOD_ALT | MOD_CTRL | MOD_SHIFT), "")
+}
+
+/// Height of the popover while it shows the recorder: item line, body, footer.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_recorder_pop_h() -> f32 {
+    REC_LINE_H * 2.0 + REC_BODY_H
+}
+
+/// Top of the keycaps in popover coordinates. Only an inline warning shifts them up.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_recorder_caps_y(r: HotkeyRecorderState) -> f32 {
+    let stack_h = if r.note.len() > 0 { 18.0 + REC_BODY_STEP } else { 18.0 }
+    REC_LINE_H + (REC_BODY_H - stack_h) * 0.5
+}
+
+/// The recorder a `--headless-card` proof name opens on `Switch Window`, with made-up state:
+/// `hotkey` (nothing recorded), `hotkey-hyper` (its ✦← shortcut) and `hotkey-error` (a refused chord).
+priv fn hotkey_recorder_proof(name: str) -> Option<(str, str)> {
+    match name {
+        "hotkey" => .Some(("", ""))
+        "hotkey-hyper" => .Some(("✦←", ""))
+        "hotkey-error" => .Some(("", "⌘Q is reserved — try adding ⇧ or ⌥"))
+        _ => .None
+    }
+}

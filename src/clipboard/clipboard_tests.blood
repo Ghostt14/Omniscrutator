@@ -1,0 +1,764 @@
+/// Unit tests for Switchblade clipboard history: recording, dedup, pinning, eviction, previews, filtering,
+/// clip kinds and filter tabs, image clips, TSV persistence, and preview-pane lines.
+namespace switchblade
+
+/// Synthetic clipboard entries have no corresponding PNG to measure.
+pub fn ClipboardHistory.record_image(mut h: ClipboardHistory, image_path: str, img_w: u32, img_h: u32, now_s: i64) -> bool {
+    ClipboardHistory.record_image_sized(mut h, image_path, img_w, img_h, 0, now_s)
+}
+
+priv const CLIP_TEST_NOW: i64 = 1_700_000_000i64
+
+priv fn clip_test_history() -> ClipboardHistory {
+    let h: ClipboardHistory = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut h, true)
+    h
+}
+
+priv fn clip_test_repeat_ascii(n: u64) -> str {
+    let chunk: str = std.text.repeat("a", 64)
+    let blocks: u64 = n / 64
+    let rem: u64 = n % 64
+    let out: str = std.text.repeat(chunk, blocks)
+    if rem > 0 {
+        out.push(std.text.repeat("a", rem))
+    }
+    out
+}
+
+test "a fresh clipboard history starts empty with recording disabled" {
+    let h: ClipboardHistory = ClipboardHistory.new()
+    assert !h.recording
+    assert h.next_id == 1
+    assert h.items.len() == 0
+    assert !ClipboardHistory.record(mut h, "ignored while off", 100)
+    assert h.items.len() == 0
+    assert h.next_id == 1
+
+    ClipboardHistory.set_recording(mut h, true)
+    assert ClipboardHistory.record(mut h, "captured while on", 200)
+    assert h.items.len() == 1
+
+    ClipboardHistory.set_recording(mut h, false)
+    assert !ClipboardHistory.record(mut h, "ignored after pause", 300)
+    assert h.items.len() == 1
+    assert h.items[0].text == "captured while on"
+}
+
+test "recording stores newest entries first and rejects blank or oversized text" {
+    let h: ClipboardHistory = clip_test_history()
+    assert !ClipboardHistory.record(mut h, "", 10)
+    assert !ClipboardHistory.record(mut h, "   ", 11)
+    assert !ClipboardHistory.record(mut h, "\r\n\t  ", 12)
+
+    let too_big: str = clip_test_repeat_ascii(CLIP_MAX_BYTES + 1)
+    assert !ClipboardHistory.record(mut h, too_big, 13)
+    assert h.items.len() == 0
+
+    let exact_max: str = clip_test_repeat_ascii(CLIP_MAX_BYTES)
+    assert ClipboardHistory.record(mut h, exact_max, 20)
+    assert ClipboardHistory.record(mut h, "  Hello\n  World", 30)
+    assert h.items.len() == 2
+    assert h.items[0].id == ClipId { raw: 2 }
+    assert h.items[0].text == "  Hello\n  World"
+    assert h.items[0].preview == "Hello World"
+    assert clip_has_term(h.items[0], "  hello\n  world", clip_probe("  hello\n  world"))
+    assert h.items[0].copied_at_s == 30
+    assert !h.items[0].pinned
+    assert h.items[0].char_count == 15
+    assert h.items[0].line_count == 2
+    assert h.items[1].id == ClipId { raw: 1 }
+    assert h.items[1].text.len() == CLIP_MAX_BYTES
+}
+
+test "recording duplicate text moves it to the top and preserves pin state and id" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record(mut h, "alpha", 100)
+    assert ClipboardHistory.record(mut h, "beta", 200)
+    assert ClipboardHistory.record(mut h, "gamma", 300)
+    let alpha_id: ClipId = h.items[2].id
+    assert ClipboardHistory.toggle_pin(mut h, alpha_id)
+    let id_before: u32 = h.next_id
+
+    assert ClipboardHistory.record(mut h, "alpha", 500)
+    assert h.items.len() == 3
+    assert h.next_id == id_before
+    assert h.items[0].text == "alpha"
+    assert h.items[0].id == alpha_id
+    assert h.items[0].pinned
+    assert h.items[0].copied_at_s == 500
+    assert h.items[1].text == "gamma"
+    assert h.items[2].text == "beta"
+
+    assert ClipboardHistory.record(mut h, "alpha", 600)
+    assert h.items[0].copied_at_s == 600
+    assert h.items.len() == 3
+}
+
+test "retention caps unpinned history at the configured max, evicting oldest unpinned first" {
+    let h: ClipboardHistory = clip_test_history()
+    h.max_items = ClipMaxItems.FiveHundred
+    assert ClipboardHistory.record(mut h, "pinned-oldest", 1)
+    let pinned_id: ClipId = h.items[0].id
+    assert ClipboardHistory.toggle_pin(mut h, pinned_id)
+
+    for i: u64 in 1..502 {
+        assert ClipboardHistory.record(mut h, "clip-$i", i.to_i64() + 10)
+    }
+    assert h.items.len() == 501
+    assert h.items[0].text == "clip-501"
+    assert h.items[500].text == "pinned-oldest"
+    assert h.items[500].pinned
+    assert h.items[499].text == "clip-2"
+}
+
+
+test "preview collapses whitespace, trims edges, and leaves 96-byte text intact" {
+    assert clip_make_preview("   hello\r\n\t  world   ") == "hello world"
+    assert clip_make_preview(" \t\r\n ") == ""
+    assert clip_make_preview("a\n\n\tb   c") == "a b c"
+
+    let exact_96: str = clip_test_repeat_ascii(96)
+    let exact_preview: str = clip_make_preview(exact_96)
+    assert exact_preview.len() == 96
+    assert !std.text.ends_with(exact_preview, "…")
+
+    let padded_96: str = "$exact_96   \n\t"
+    let padded_preview: str = clip_make_preview(padded_96)
+    assert padded_preview.len() == 96
+    assert !std.text.ends_with(padded_preview, "…")
+
+    let over_97: str = clip_test_repeat_ascii(97)
+    let cut_preview: str = clip_make_preview(over_97)
+    assert cut_preview.len() == 96
+    assert std.text.ends_with(cut_preview, "…")
+
+    let lead_92: str = clip_test_repeat_ascii(92)
+    let space_at_cut: str = "$lead_92 bbbbb"
+    let trimmed_preview: str = clip_make_preview(space_at_cut)
+    assert trimmed_preview.len() == 95
+    assert std.text.ends_with(trimmed_preview, "…")
+    assert trimmed_preview.byte(91) == 'a'
+}
+
+test "preview truncates multi-byte UTF-8 text cleanly on scalar boundaries" {
+    let cjk_body: str = std.text.repeat("日", 40)
+    let cjk: str = "a$cjk_body"
+    let cjk_preview: str = clip_make_preview(cjk)
+    assert cjk_preview.len() == 94
+    assert std.text.char_count(cjk_preview) == 32
+    assert std.text.ends_with(cjk_preview, "…")
+
+    let emoji: str = std.text.repeat("🚀", 30)
+    let emoji_preview: str = clip_make_preview(emoji)
+    assert emoji_preview.len() == 95
+    assert std.text.char_count(emoji_preview) == 24
+    assert std.text.ends_with(emoji_preview, "…")
+}
+
+test "multi-term filtering matches case-insensitively and floats pinned items first" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record(mut h, "SELECT * FROM users", 10)
+    assert ClipboardHistory.record(mut h, "https://example.com/users/profile", 20)
+    assert ClipboardHistory.record(mut h, "git commit -m 'Fix Users sync'", 30)
+    assert ClipboardHistory.record(mut h, "SELECT id FROM builds", 40)
+
+    let sql_id: ClipId = h.items[3].id
+    assert ClipboardHistory.toggle_pin(mut h, sql_id)
+
+    let all: Vec<u64> = ClipboardHistory.filter_by(h, "", ClipFilter.All)
+    assert all.len() == 4
+    assert all[0] == 3
+    assert all[1] == 0
+    assert all[2] == 1
+    assert all[3] == 2
+
+    let blank_q: Vec<u64> = ClipboardHistory.filter_by(h, "   ", ClipFilter.All)
+    assert blank_q.len() == 4
+    assert blank_q[0] == 3
+
+    let selects: Vec<u64> = ClipboardHistory.filter_by(h, "select", ClipFilter.All)
+    assert selects.len() == 2
+    assert selects[0] == 3
+    assert selects[1] == 0
+
+    let multi: Vec<u64> = ClipboardHistory.filter_by(h, "USERS   select", ClipFilter.All)
+    assert multi.len() == 1
+    assert multi[0] == 3
+
+    let sync_hits: Vec<u64> = ClipboardHistory.filter_by(h, "users sync", ClipFilter.All)
+    assert sync_hits.len() == 1
+    assert sync_hits[0] == 1
+
+    assert ClipboardHistory.filter_by(h, "missing-term", ClipFilter.All).len() == 0
+}
+
+test "toggle_pin, delete, and clear_unpinned manage entries by ClipId" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record(mut h, "one", 1)
+    assert ClipboardHistory.record(mut h, "two", 2)
+    assert ClipboardHistory.record(mut h, "three", 3)
+
+    let id_one: ClipId = h.items[2].id
+    let id_two: ClipId = h.items[1].id
+    let id_three: ClipId = h.items[0].id
+    let missing: ClipId = ClipId { raw: 999 }
+
+    assert !ClipboardHistory.toggle_pin(mut h, missing)
+    assert ClipboardHistory.toggle_pin(mut h, id_two)
+    assert h.items[1].pinned
+    assert ClipboardHistory.toggle_pin(mut h, id_two)
+    assert !h.items[1].pinned
+
+    assert ClipboardHistory.toggle_pin(mut h, id_one)
+    assert ClipboardHistory.toggle_pin(mut h, id_three)
+
+    assert !ClipboardHistory.delete(mut h, missing)
+    assert ClipboardHistory.delete(mut h, id_three)
+    assert h.items.len() == 2
+    assert h.items[0].text == "two"
+    assert h.items[1].text == "one"
+
+    ClipboardHistory.clear_unpinned(mut h)
+    assert h.items.len() == 1
+    assert h.items[0].text == "one"
+    assert h.items[0].pinned
+}
+
+test "relative time and meta label format seconds, minutes, hours, days, and line counts" {
+    assert clip_relative_time(1000, 900) == "just now"
+    assert clip_relative_time(1000, 1000) == "just now"
+    assert clip_relative_time(1000, 1004) == "just now"
+    assert clip_relative_time(1000, 1005) == "5s ago"
+    assert clip_relative_time(1000, 1045) == "45s ago"
+    assert clip_relative_time(1000, 1060) == "1m ago"
+    assert clip_relative_time(1000, 1180) == "3m ago"
+    assert clip_relative_time(1000, 8200) == "2h ago"
+    assert clip_relative_time(1000, 1000 + 5 * 86400) == "5d ago"
+
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record(mut h, "x", 1000)
+    assert h.items[0].char_count == 1 && h.items[0].line_count == 1
+
+    let forty_two: str = clip_test_repeat_ascii(42)
+    assert ClipboardHistory.record(mut h, forty_two, 1000)
+    assert h.items[0].char_count == 42
+
+    assert ClipboardHistory.record(mut h, "git status\n", 1000)
+    assert h.items[0].line_count == 1 && h.items[0].char_count == 11
+
+    assert ClipboardHistory.record(mut h, "line one\nline two", 1000)
+    assert h.items[0].line_count == 2
+
+    assert ClipboardHistory.record(mut h, "a\r\nb\r\nc", 1000)
+    assert h.items[0].line_count == 3
+}
+
+test "poll decode accepts exact CLIP_MAX_BYTES and rejects oversized reads before UTF-8 tail trim" {
+    assert CLIP_POLL_CAP == CLIP_MAX_BYTES + 5
+    let raw = std.bytes.Bytes.with_capacity(CLIP_POLL_CAP)
+    for _: u64 in 0..CLIP_MAX_BYTES { raw.push_byte('a') }
+    let exact = clip_decode_poll_text(raw.view_of(), CLIP_MAX_BYTES)
+    assert (exact ?? "").len() == CLIP_MAX_BYTES
+    // Trailing invalid byte must not be trimmed back down to CLIP_MAX_BYTES by host_bytes_to_str.
+    raw.push_byte(0xff)
+    assert clip_decode_poll_text(raw.view_of(), CLIP_MAX_BYTES + 1) is .None
+    // Multi-byte UTF-8 scalars past CLIP_MAX_BYTES are also rejected without storing a prefix.
+    let h = clip_test_history()
+    let base = clip_test_repeat_ascii(CLIP_MAX_BYTES)
+    assert !ClipboardHistory.record(mut h, "${base}Z", 10)
+    assert !ClipboardHistory.record(mut h, "${base}é", 20)
+    assert !ClipboardHistory.record(mut h, "${base}😀", 30)
+    assert h.items.len() == 0
+    assert ClipboardHistory.record(mut h, base, 40)
+    assert h.items.len() == 1 && h.items[0].text.len() == CLIP_MAX_BYTES
+}
+
+test "poll cap exceeds record cap and promote + clip_row_for_id preserve identity" {
+    assert CLIP_POLL_CAP > CLIP_MAX_BYTES
+    let h = ClipboardHistory.demo(1000)
+    let id = h.items[3].id
+    assert ClipboardHistory.promote(mut h, id, 1200)
+    assert h.items[0].id == id
+    assert h.items[0].copied_at_s == 1200
+    let _ = ClipboardHistory.toggle_pin(mut h, h.items[2].id)
+    assert ClipboardHistory.is_pinned(h, h.items[2].id)
+    let rows = ClipboardHistory.filter_by(h, "", ClipFilter.All)
+    assert clip_row_for_id(h, rows, h.items[2].id) == 0
+}
+
+test "demo fixtures provide nine distinct synthetic developer and rich-link clips with recording off" {
+    let h: ClipboardHistory = ClipboardHistory.demo(CLIP_TEST_NOW)
+    assert !h.recording
+    assert h.items.len() == 9
+    for i: u64 in 0..9 {
+        assert h.items[i].preview.len() > 0
+        assert h.items[i].preview.len() <= CLIP_PREVIEW_MAX_BYTES
+        if i > 0 {
+            assert h.items[i - 1].copied_at_s > h.items[i].copied_at_s
+            assert !(h.items[i - 1].id == h.items[i].id)
+        }
+    }
+    assert ClipboardHistory.filter_by(h, "clamp_u64", ClipFilter.All).len() == 1
+    assert ClipboardHistory.filter_by(h, "https:// mtlrendercommandencoder", ClipFilter.All).len() == 1
+    assert ClipboardHistory.filter_by(h, "liquid glass", ClipFilter.Links).len() == 2
+    assert ClipboardHistory.filter_by(h, "aurora", ClipFilter.Links).len() == 1
+    assert ClipboardHistory.filter_by(h, "arm64-apple-darwin", ClipFilter.All).len() == 1
+    assert ClipboardHistory.filter_by(h, "git log", ClipFilter.All).len() == 1
+    assert ClipboardHistory.filter_by(h, "#2e3440", ClipFilter.All).len() == 1
+    assert ClipboardHistory.filter_by(h, "select builds", ClipFilter.All).len() == 1
+}
+
+priv fn clip_test_kind(text: str, want: ClipKind) -> bool {
+    (classify_clip_text(text) == want)
+}
+
+test "clip kinds compare, label and symbolize every variant" {
+    assert (ClipKind.Text == ClipKind.Text)
+    assert (ClipKind.Image == ClipKind.Image)
+    assert (ClipKind.Link != ClipKind.Code)
+    assert (ClipKind.Color != ClipKind.Text)
+    assert clip_kind_label(ClipKind.Text) == "Text"
+    assert clip_kind_label(ClipKind.Link) == "Link"
+    assert clip_kind_label(ClipKind.Code) == "Code"
+    assert clip_kind_label(ClipKind.Color) == "Color"
+    assert clip_kind_label(ClipKind.Image) == "Image"
+    assert clip_kind_symbol(ClipKind.Text) == "doc.text"
+    assert clip_kind_symbol(ClipKind.Link) == "link"
+    assert clip_kind_symbol(ClipKind.Code) == "chevron.left.forwardslash.chevron.right"
+    assert clip_kind_symbol(ClipKind.Color) == "paintpalette"
+    assert clip_kind_symbol(ClipKind.Image) == "photo"
+}
+
+test "classify_clip_text recognizes single-line links" {
+    assert clip_test_kind("https://example.com/docs?q=1", ClipKind.Link)
+    assert clip_test_kind("  http://localhost:8080/  \n", ClipKind.Link)
+    assert clip_test_kind("https://a.example/x y", ClipKind.Text)
+    assert clip_test_kind("https://a.example\nhttps://b.example", ClipKind.Text)
+    assert clip_test_kind("ftp://files.example", ClipKind.Text)
+    assert clip_test_kind("see https://example.com", ClipKind.Text)
+}
+
+test "classify_clip_text recognizes hex and functional colors" {
+    assert clip_test_kind("#fff", ClipKind.Color)
+    assert clip_test_kind("#ffff", ClipKind.Color)
+    assert clip_test_kind("#2E3440", ClipKind.Color)
+    assert clip_test_kind(" #11223344 ", ClipKind.Color)
+    assert clip_test_kind("#12", ClipKind.Text)
+    assert clip_test_kind("#123456789", ClipKind.Text)
+    assert clip_test_kind("#ggg", ClipKind.Text)
+    assert clip_test_kind("#12345g", ClipKind.Text)
+    assert clip_test_kind("rgb(46, 52, 64)", ClipKind.Color)
+    assert clip_test_kind("hsl(220, 16%, 22%)", ClipKind.Color)
+    assert clip_test_kind("oklch(70% 0.1 200)", ClipKind.Color)
+    assert clip_test_kind("RGB(1, 2, 3)", ClipKind.Color)
+    assert clip_test_kind("hsl(220, 16%, 22%", ClipKind.Text)
+}
+
+test "classify_clip_text recognizes code and falls back to text" {
+    assert clip_test_kind("git status", ClipKind.Code)
+    assert clip_test_kind("curl -s https://example.com", ClipKind.Code)
+    assert clip_test_kind("{ \"a\": 1 }", ClipKind.Code)
+    assert clip_test_kind("fn main() {\n}", ClipKind.Code)
+    assert clip_test_kind("SELECT id\nFROM builds", ClipKind.Code)
+    assert clip_test_kind("import os\nprint(os.name)", ClipKind.Code)
+    assert clip_test_kind("def go():\n    pass", ClipKind.Code)
+    assert clip_test_kind("const x = 1\nconst y = 2", ClipKind.Code)
+    assert clip_test_kind("xs.map(x =>\n  x + 1)", ClipKind.Code)
+    assert clip_test_kind("SELECT * FROM users", ClipKind.Text)
+    assert clip_test_kind("fn main() {}", ClipKind.Text)
+    assert clip_test_kind("hello\nworld", ClipKind.Text)
+    assert clip_test_kind("plain note", ClipKind.Text)
+}
+
+test "recorded clips carry their kind and the demo fixtures classify as expected" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record(mut h, "https://example.com", 1)
+    assert (h.items[0].kind == ClipKind.Link)
+    assert h.items[0].image_path.len() == 0
+    assert h.items[0].img_w == 0
+    assert h.items[0].img_h == 0
+
+    let d: ClipboardHistory = ClipboardHistory.demo(CLIP_TEST_NOW)
+    assert (d.items[0].kind == ClipKind.Code)
+    assert (d.items[1].kind == ClipKind.Link)
+    assert (d.items[2].kind == ClipKind.Link)
+    assert (d.items[3].kind == ClipKind.Link)
+    assert (d.items[4].kind == ClipKind.Link)
+    assert (d.items[5].kind == ClipKind.Code)
+    assert (d.items[6].kind == ClipKind.Code)
+    assert (d.items[7].kind == ClipKind.Color)
+    assert (d.items[8].kind == ClipKind.Code)
+}
+
+test "clip filters compare, label, cycle and map from tab indices" {
+    assert (ClipFilter.All == ClipFilter.All)
+    assert (ClipFilter.Links != ClipFilter.Code)
+    assert clip_filter_label(ClipFilter.All) == "All"
+    assert clip_filter_label(ClipFilter.Pinned) == "Pinned"
+    assert clip_filter_label(ClipFilter.Links) == "Links"
+    assert clip_filter_label(ClipFilter.Code) == "Code"
+    assert clip_filter_label(ClipFilter.Images) == "Images"
+    assert (clip_filter_next(ClipFilter.All) == ClipFilter.Pinned)
+    assert (clip_filter_next(ClipFilter.Pinned) == ClipFilter.Links)
+    assert (clip_filter_next(ClipFilter.Links) == ClipFilter.Code)
+    assert (clip_filter_next(ClipFilter.Code) == ClipFilter.Images)
+    assert (clip_filter_next(ClipFilter.Images) == ClipFilter.All)
+    assert (clip_filter_from_idx(0) == ClipFilter.All)
+    assert (clip_filter_from_idx(1) == ClipFilter.Pinned)
+    assert (clip_filter_from_idx(2) == ClipFilter.Links)
+    assert (clip_filter_from_idx(3) == ClipFilter.Code)
+    assert (clip_filter_from_idx(4) == ClipFilter.Images)
+    assert (clip_filter_from_idx(99) == ClipFilter.All)
+}
+
+test "filter_by restricts each tab, applies the query and floats pinned first" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record(mut h, "plain note", 10)
+    assert ClipboardHistory.record(mut h, "https://example.com/docs", 20)
+    assert ClipboardHistory.record(mut h, "fn main() {\n    run()\n}", 30)
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/shot.png", 1920, 1080, 40)
+    assert ClipboardHistory.record(mut h, "#ff0000", 50)
+    let link_id: ClipId = h.items[3].id
+    assert ClipboardHistory.toggle_pin(mut h, link_id)
+
+    let all: Vec<u64> = ClipboardHistory.filter_by(h, "", ClipFilter.All)
+    assert all.len() == 5
+    assert all[0] == 3
+    assert all[1] == 0
+    assert all[2] == 1
+    assert all[3] == 2
+    assert all[4] == 4
+
+
+    let pinned: Vec<u64> = ClipboardHistory.filter_by(h, "", ClipFilter.Pinned)
+    assert pinned.len() == 1
+    assert pinned[0] == 3
+
+    let links: Vec<u64> = ClipboardHistory.filter_by(h, "", ClipFilter.Links)
+    assert links.len() == 1
+    assert links[0] == 3
+
+    let code: Vec<u64> = ClipboardHistory.filter_by(h, "", ClipFilter.Code)
+    assert code.len() == 1
+    assert code[0] == 2
+
+    let images: Vec<u64> = ClipboardHistory.filter_by(h, "", ClipFilter.Images)
+    assert images.len() == 1
+    assert images[0] == 1
+
+    assert ClipboardHistory.filter_by(h, "MAIN run", ClipFilter.Code).len() == 1
+    assert ClipboardHistory.filter_by(h, "main", ClipFilter.Links).len() == 0
+    assert ClipboardHistory.filter_by(h, "1920x1080", ClipFilter.Images).len() == 1
+    assert ClipboardHistory.filter_by(h, "image", ClipFilter.All).len() == 1
+    assert ClipboardHistory.filter_by(h, "shot.png", ClipFilter.All).len() == 0
+    assert ClipboardHistory.filter_by(h, "missing", ClipFilter.Images).len() == 0
+    assert ClipboardHistory.filter_by(h, "docs", ClipFilter.Pinned).len() == 1
+    assert ClipboardHistory.filter_by(h, "note", ClipFilter.Pinned).len() == 0
+}
+
+test "record_image stores an image clip and rejects empty paths, zero sizes and paused recording" {
+    let off: ClipboardHistory = ClipboardHistory.new()
+    assert !ClipboardHistory.record_image(mut off, "/tmp/switchblade-demo/a.png", 10, 10, 1)
+    assert off.items.len() == 0
+
+    let h: ClipboardHistory = clip_test_history()
+    assert !ClipboardHistory.record_image(mut h, "", 10, 10, 1)
+    assert !ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/a.png", 0, 10, 1)
+    assert !ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/a.png", 10, 0, 1)
+    assert h.items.len() == 0
+    assert h.next_id == 1
+
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/Shot.png", 1920, 1080, 1000)
+    assert h.items.len() == 1
+    let e: ClipEntry = h.items[0].clone()
+    assert e.id == ClipId { raw: 1 }
+    assert (e.kind == ClipKind.Image)
+    assert e.text == "/tmp/switchblade-demo/Shot.png"
+    assert e.image_path == "/tmp/switchblade-demo/Shot.png"
+    assert e.preview == "Image (1920×1080)"
+    assert e.lower == "image 1920x1080"
+    assert e.img_w == 1920
+    assert e.img_h == 1080
+    assert e.char_count == 0
+    assert e.line_count == 0
+    assert e.copied_at_s == 1000
+    assert !e.pinned
+    assert clip_relative_time(e.copied_at_s, 1120) == "2m ago"
+}
+
+test "record_image dedupes by path and never merges with a text clip of the same path" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/a.png", 64, 32, 10)
+    let img_id: ClipId = h.items[0].id
+    assert ClipboardHistory.toggle_pin(mut h, img_id)
+    assert ClipboardHistory.record(mut h, "between", 20)
+    let id_before: u32 = h.next_id
+
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/a.png", 64, 32, 30)
+    assert h.items.len() == 2
+    assert h.next_id == id_before
+    assert h.items[0].id == img_id
+    assert h.items[0].pinned
+    assert h.items[0].copied_at_s == 30
+    assert h.items[1].text == "between"
+
+    assert ClipboardHistory.record(mut h, "/tmp/switchblade-demo/a.png", 40)
+    assert h.items.len() == 3
+    assert (h.items[0].kind == ClipKind.Text)
+    assert (h.items[1].kind == ClipKind.Image)
+}
+
+test "record_image applies the same configured retention as text" {
+    let h: ClipboardHistory = clip_test_history()
+    h.max_items = ClipMaxItems.FiveHundred
+    assert ClipboardHistory.record(mut h, "pinned text", 1)
+    let keep: ClipId = h.items[0].id
+    assert ClipboardHistory.toggle_pin(mut h, keep)
+    for i: u64 in 0..505 {
+        assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/img-$i.png", 8, 8, i.to_i64() + 10)
+    }
+    assert h.items.len() == 501
+    assert h.items[500].text == "pinned text"
+    assert h.items[500].pinned
+    assert (h.items[0].kind == ClipKind.Image)
+}
+
+test "clip_preview_lines splits lines, drops carriage returns and expands tabs" {
+    let a: Vec<str> = clip_preview_lines("one\ntwo\r\nthree", 10, 20)
+    assert a.len() == 3
+    assert a[0] == "one"
+    assert a[1] == "two"
+    assert a[2] == "three"
+
+    let tabs: Vec<str> = clip_preview_lines("\tindent\tx", 10, 40)
+    assert tabs.len() == 1
+    assert tabs[0] == "  indent  x"
+
+    let blanks: Vec<str> = clip_preview_lines("a\n\nb", 10, 20)
+    assert blanks.len() == 3
+    assert blanks[1].len() == 0
+
+    let trailing: Vec<str> = clip_preview_lines("ends\n", 10, 20)
+    assert trailing.len() == 1
+    assert trailing[0] == "ends"
+
+    assert clip_preview_lines("", 10, 20).len() == 0
+    assert clip_preview_lines("text", 0, 20).len() == 0
+
+    let capped: Vec<str> = clip_preview_lines("1\n2\n3\n4", 2, 20)
+    assert capped.len() == 2
+    assert capped[0] == "1"
+    assert capped[1] == "2"
+}
+
+test "clip_preview_lines wraps at spaces, hard-cuts long words and keeps indentation" {
+    let hard: Vec<str> = clip_preview_lines("abcdefghij", 10, 4)
+    assert hard.len() == 3
+    assert hard[0] == "abcd"
+    assert hard[1] == "efgh"
+    assert hard[2] == "ij"
+
+    let hard_capped: Vec<str> = clip_preview_lines("abcdefghij", 2, 4)
+    assert hard_capped.len() == 2
+    assert hard_capped[1] == "efgh"
+
+    let words: Vec<str> = clip_preview_lines("hello world again", 10, 8)
+    assert words.len() == 3
+    assert words[0] == "hello"
+    assert words[1] == "world"
+    assert words[2] == "again"
+
+    let fits: Vec<str> = clip_preview_lines("hello world again", 10, 11)
+    assert fits.len() == 2
+    assert fits[0] == "hello world"
+    assert fits[1] == "again"
+
+    let indented: Vec<str> = clip_preview_lines("    abcdefgh", 10, 6)
+    assert indented.len() == 2
+    assert indented[0] == "    ab"
+    assert indented[1] == "cdefgh"
+
+    let zero_cols: Vec<str> = clip_preview_lines("ab", 10, 0)
+    assert zero_cols.len() == 2
+    assert zero_cols[0] == "a"
+}
+
+test "clip_preview_lines wraps multi-byte text on UTF-8 scalar boundaries" {
+    let cjk: Vec<str> = clip_preview_lines("日本語テキスト", 10, 3)
+    assert cjk.len() == 3
+    assert cjk[0] == "日本語"
+    assert cjk[1] == "テキス"
+    assert cjk[2] == "ト"
+
+    let emoji: Vec<str> = clip_preview_lines("🚀🚀🚀🚀🚀", 10, 2)
+    assert emoji.len() == 3
+    assert emoji[0].len() == 8
+    assert std.text.char_count(emoji[2]) == 1
+}
+
+test "overflow eviction records evicted image paths and drain_evicted_images clears them" {
+    let h: ClipboardHistory = clip_test_history()
+    h.max_items = ClipMaxItems.FiveHundred
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/pinned.png", 64, 64, 1)
+    let pin_id = h.items[0].id
+    assert ClipboardHistory.toggle_pin(mut h, pin_id)
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/evict-1.png", 32, 32, 2)
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/evict-2.png", 32, 32, 3)
+    for i: u64 in 0..500 {
+        assert ClipboardHistory.record(mut h, "fill-${i}", i.to_i64() + 10)
+    }
+    let evicted: Vec<str> = ClipboardHistory.drain_evicted_images(mut h)
+    assert evicted.len() == 2
+    assert evicted[0] == "/tmp/switchblade-demo/evict-1.png"
+    assert evicted[1] == "/tmp/switchblade-demo/evict-2.png"
+    assert ClipboardHistory.drain_evicted_images(mut h).len() == 0
+}
+
+test "image OCR text makes image clips searchable and survives re-recording dedupe" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/ocr.png", 1280, 720, 100)
+    assert ClipboardHistory.record(mut h, "other clip", 110)
+    assert ClipboardHistory.pending_ocr_paths(h).len() == 1
+    assert ClipboardHistory.filter_by(h, "deadbolt", ClipFilter.All).len() == 0
+
+    assert ClipboardHistory.set_image_ocr(mut h, "/tmp/switchblade-demo/ocr.png", "Deadbolt Error 42\nRetry now")
+    assert !ClipboardHistory.set_image_ocr(mut h, "/tmp/switchblade-demo/missing.png", "nope")
+    assert ClipboardHistory.pending_ocr_paths(h).len() == 0
+
+    let all_hits: Vec<u64> = ClipboardHistory.filter_by(h, "deadbolt", ClipFilter.All)
+    assert all_hits.len() == 1 && all_hits[0] == 1
+    let img_hits: Vec<u64> = ClipboardHistory.filter_by(h, "deadbolt retry", ClipFilter.Images)
+    assert img_hits.len() == 1 && img_hits[0] == 1
+
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/ocr.png", 1280, 720, 200)
+    assert h.items[0].ocr_done
+    assert h.items[0].ocr_text == "Deadbolt Error 42\nRetry now"
+    assert ClipboardHistory.filter_by(h, "deadbolt", ClipFilter.Images).len() == 1
+}
+
+test "pinned clipboard items never count toward the cap or get evicted" {
+    let h = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut h, true)
+    h.max_items = ClipMaxItems.FiveHundred
+    for i: u64 in 0..500 {
+        let _ = ClipboardHistory.record_image(mut h, "/tmp/pin_${i}.png", 64, 64, (1000 + i).to_i64())
+        let id = h.items[0].id
+        assert ClipboardHistory.toggle_pin(mut h, id)
+    }
+    let _ = ClipboardHistory.record(mut h, "extra unpinned clip", 5000)
+    assert h.items.len() == 501
+    assert h.evicted_image_paths.len() == 0
+}
+
+test "image_bytes populates from disk and enforce_limits evicts unpinned PNGs over the 512 MiB byte budget" {
+    provide { std.sys.Host } {
+        let dir: str = provide { std.os.Libc } { std.os.temp_dir("/tmp", "sb_clip_png_budget")? }
+        let png_path: str = "$dir/sample.png"
+        let payload: Vec<u8> = std.bytes.of_str(std.text.repeat("x", 4096))
+        std.sys.Fs.write(png_path, payload)?
+        let h = clip_test_history()
+        let on_disk = clip_stat_image_bytes(png_path)
+        assert ClipboardHistory.record_image_sized(mut h, png_path, 64, 64, on_disk, 100)
+        std.sys.Fs.remove_tree(dir)?
+        assert h.items.len() == 1
+        assert h.items[0].image_bytes == 4096
+    }
+
+    let bh = clip_test_history()
+    bh.max_items = ClipMaxItems.Unlimited
+    assert ClipboardHistory.record_image_sized(mut bh, "/fixture/pinned-big.png", 1024, 1024, 150_000_000, 10)
+    let pin_id = bh.items[0].id
+    assert ClipboardHistory.toggle_pin(mut bh, pin_id)
+
+    assert ClipboardHistory.record_image_sized(mut bh, "/fixture/unpinned-old.png", 1024, 1024, 200_000_000, 20)
+    let old_id = bh.items[0].id
+
+    assert ClipboardHistory.record_image_sized(mut bh, "/fixture/unpinned-mid.png", 1024, 1024, 200_000_000, 30)
+    let mid_id = bh.items[0].id
+
+    // Pinned bytes do not count. The third unpinned image evicts the oldest on capture.
+    assert bh.items.len() == 3
+    let _ = clip_stack_push(mut bh, old_id)
+    assert ClipboardHistory.record_image_sized(mut bh, "/fixture/unpinned-new.png", 1024, 1024, 200_000_000, 40)
+    let new_id = bh.items[0].id
+
+    let _ = clip_stack_push(mut bh, new_id)
+    assert bh.items.len() == 3
+    assert ClipboardHistory.enforce_limits(mut bh) == 0
+    assert clip_find_id(bh.items, old_id) is .None
+    assert clip_find_id(bh.items, pin_id) is .Some
+    assert clip_find_id(bh.items, mid_id) is .Some
+    assert clip_find_id(bh.items, new_id) is .Some
+    assert bh.paste_stack.len() == 1 && bh.paste_stack[0] == new_id
+    let evicted = ClipboardHistory.drain_evicted_images(mut bh)
+    assert evicted.len() == 1 && evicted[0] == "/fixture/unpinned-old.png"
+}
+
+test "pinned image clips render both their thumbnail and a trailing pin indicator in Clipboard view" {
+    provide { TextMeasure.Proportional } {
+        let h = clip_test_history()
+        assert ClipboardHistory.record_image(mut h, "/fixture/pinned-thumb.png", 800, 600, 100)
+        let img_id = h.items[0].id
+        assert ClipboardHistory.toggle_pin(mut h, img_id)
+        let ix = ClipboardHistory.filter_by(h, "", ClipFilter.All)
+        let vs = LauncherViewState.new()
+        let full = ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H)
+        let _ = render_clipboard_view(
+            mut vs,
+            h,
+            CatalogIndex.demo(),
+            ix,
+            FrameOptions { mode: ViewMode.Clipboard, headless: true, reduced_motion: true },
+            false,
+            "",
+            0.0,
+            0,
+            0.0,
+            GlassConfig {},
+            ActionsMenuState {},
+            "",
+            200,
+            0,
+            full,
+        )
+        let row_thumb_x = row_icon_rect(CLIP_LIST_TOP).x
+        let saw_row_thumb = false
+        let saw_trailing_pin = false
+        for ic in vs.icons {
+            let rx = std.simd.f32x4.to_array(ic.rect)[0]
+            let rw = std.simd.f32x4.to_array(ic.rect)[2]
+            if ic.kind == ICON_IMAGE_FILE && (rx - row_thumb_x).abs() < 0.5 && rw < 30.0 {
+                saw_row_thumb = true
+            }
+            if ic.kind == ICON_SF_SYMBOL && rx > SPLIT_CONTENT_RIGHT - 20.0 && rw <= 12.0 {
+                saw_trailing_pin = true
+            }
+        }
+        assert saw_row_thumb
+        assert saw_trailing_pin
+    }
+}
+
+test "macOS paste-back checks Secure Event Input, tags TransientType, and restores snapshotted pasteboard items" {
+    provide { std.sys.Host } {
+        let desktop: str = std.sys.Fs.read_text("libs/switchblade_host/mac/desktop_mac.m")?
+        for needle in [
+            "IsSecureEventInputEnabled()",
+            "org.nspasteboard.TransientType",
+            "pasteboard_snapshot_items(pb)",
+            "pasteboard_restore_if_unchanged(d, written_cc)",
+            "pb.changeCount != written_cc",
+        ] {
+            assert desktop.contains(needle)
+        }
+    }
+}
+
+test "clipboard size label uses singular for one character" {
+    assert clip_size_label(1, 0) == "0 chars"
+    assert clip_size_label(1, 1) == "1 char"
+    assert clip_size_label(1, 2) == "2 chars"
+    assert clip_size_label(2, 1) == "2 lines · 1 char"
+    assert clip_size_label(2, 5) == "2 lines · 5 chars"
+}

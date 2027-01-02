@@ -1,0 +1,688 @@
+/// Pure-Blood TOML 1.0 scanner, value parser, and key/table conflict tracker for `switchblade.toml`.
+namespace switchblade
+
+priv const TOML_MAX_DEPTH: u32 = 16
+
+priv struct TomlEntry {
+    key: Vec<str>
+    val: TomlVal
+    line: u32
+}
+
+priv enum TomlVal {
+    Str { v: str },
+    Bool { v: bool },
+    Int { v: u64 },
+    /// Valid TOML 1.0 scalar not consumed by any current manifest key (negative int, float, date/time).
+    Other,
+    Array { items: Vec<TomlVal> },
+    Table { entries: Vec<TomlEntry> },
+    Invalid,
+}
+
+priv struct TomlCursor {
+    src: str
+    pos: u64 = 0
+    line: u32 = 1
+}
+
+@derive(Eq, Copy)
+priv enum TomlNodeKind {
+    /// Scalar, static array, or inline table: closed against redefinition or extension.
+    Closed,
+    /// Super-table created implicitly by a `[a.b]` or `[[a.b]]` header; may still be opened once via `[a]`.
+    ImplicitHeader,
+    /// Table explicitly opened with a `[a]` header.
+    ExplicitHeader,
+    /// Table created by a dotted key `a.b = v`; accepts sibling dotted keys and sub-table headers, not `[a]`.
+    Dotted,
+    /// Array of tables opened by `[[a]]`.
+    ArrayOfTables,
+}
+
+priv struct TomlKeyTracker {
+    nodes: Map<str, TomlNodeKind> = Map.new()
+    aot_counts: Map<str, u64> = Map.new()
+}
+
+priv fn toml_path_push(base: str, seg: str) -> str {
+    "$base${seg.len()}:$seg;"
+}
+
+priv fn toml_path_elem(aot_path: str, idx: u64) -> str {
+    "$aot_path#$idx;"
+}
+
+priv fn toml_key_display(parts: Vec<str>) -> str {
+    std.text.join(parts, ".")
+}
+
+/// Walk intermediate segments of a `[...]` or `[[...]]` header, stepping into the latest element of any array of tables.
+priv fn toml_walk_header_parents(
+    mut tr: TomlKeyTracker,
+    parts: Vec<str>,
+    hdr_disp: str,
+    line: u32,
+    mut diags: Vec<ExtDiagnostic>,
+) -> Option<str> {
+    let cur: str = ""
+    let last_idx = parts.len() - 1
+    for i: u64 in 0..last_idx {
+        cur = toml_path_push(cur, parts[i])
+        match tr.nodes.lookup(cur) {
+            .None => tr.nodes.insert(cur.clone(), TomlNodeKind.ImplicitHeader)
+            .Some(TomlNodeKind.ImplicitHeader | TomlNodeKind.ExplicitHeader | TomlNodeKind.Dotted) => ()
+            .Some(TomlNodeKind.ArrayOfTables) => {
+                let n = tr.aot_counts.lookup(cur) ?? 1
+                cur = toml_path_elem(cur, n - 1)
+            }
+            .Some(TomlNodeKind.Closed) => {
+                ext_push_err(mut diags, line, "ext.manifest.duplicate_table", "duplicate table '$hdr_disp'")
+                return .None
+            }
+        }
+    }
+    .Some(cur)
+}
+
+/// Register a standard `[hdr]` table header and return its canonical scope prefix.
+priv fn toml_record_table(
+    mut tr: TomlKeyTracker,
+    parts: Vec<str>,
+    hdr: str,
+    line: u32,
+    mut diags: Vec<ExtDiagnostic>,
+) -> Option<str> {
+    let disp = "[$hdr]"
+    let parent = toml_walk_header_parents(mut tr, parts, disp, line, mut diags) ?? return .None
+    let cur = toml_path_push(parent, parts[parts.len() - 1])
+    match tr.nodes.lookup(cur) {
+        .None | .Some(TomlNodeKind.ImplicitHeader) => {
+            tr.nodes.insert(cur.clone(), TomlNodeKind.ExplicitHeader)
+            .Some(cur)
+        }
+        .Some(_) => {
+            ext_push_err(mut diags, line, "ext.manifest.duplicate_table", "duplicate table '$disp'")
+            .None
+        }
+    }
+}
+
+/// Register an `[[hdr]]` array-of-tables header and return the new element's canonical scope prefix.
+priv fn toml_record_array_table(
+    mut tr: TomlKeyTracker,
+    parts: Vec<str>,
+    hdr: str,
+    line: u32,
+    mut diags: Vec<ExtDiagnostic>,
+) -> Option<str> {
+    let disp = "[[$hdr]]"
+    let parent = toml_walk_header_parents(mut tr, parts, disp, line, mut diags) ?? return .None
+    let cur = toml_path_push(parent, parts[parts.len() - 1])
+    match tr.nodes.lookup(cur) {
+        .None => {
+            tr.nodes.insert(cur.clone(), TomlNodeKind.ArrayOfTables)
+            tr.aot_counts.insert(cur.clone(), 1)
+            .Some(toml_path_elem(cur, 0))
+        }
+        .Some(TomlNodeKind.ArrayOfTables) => {
+            let n = tr.aot_counts.lookup(cur) ?? 0
+            tr.aot_counts.insert(cur.clone(), n + 1)
+            .Some(toml_path_elem(cur, n))
+        }
+        .Some(_) => {
+            ext_push_err(mut diags, line, "ext.manifest.duplicate_table", "duplicate table '$disp'")
+            .None
+        }
+    }
+}
+
+/// Register a bare, quoted, or dotted key assignment under `base`. Returns `false` on duplicate or conflict.
+priv fn toml_record_kv(
+    mut tr: TomlKeyTracker,
+    base: str,
+    parts: Vec<str>,
+    key_disp: str,
+    scope: str,
+    line: u32,
+    mut diags: Vec<ExtDiagnostic>,
+) -> bool {
+    let cur = base.clone()
+    let last_idx = parts.len() - 1
+    for i: u64 in 0..last_idx {
+        cur = toml_path_push(cur, parts[i])
+        match tr.nodes.lookup(cur) {
+            .None | .Some(TomlNodeKind.ImplicitHeader) => tr.nodes.insert(cur.clone(), TomlNodeKind.Dotted)
+            .Some(TomlNodeKind.Dotted) => ()
+            .Some(_) => {
+                ext_push_err(mut diags, line, "ext.manifest.duplicate_key", "duplicate key '$key_disp' in $scope")
+                return false
+            }
+        }
+    }
+    cur = toml_path_push(cur, parts[last_idx])
+    if tr.nodes.contains(cur) {
+        ext_push_err(mut diags, line, "ext.manifest.duplicate_key", "duplicate key '$key_disp' in $scope")
+        return false
+    }
+    tr.nodes.insert(cur, TomlNodeKind.Closed)
+    true
+}
+
+priv fn toml_skip_inline_ws(mut c: TomlCursor) {
+    while c.pos < c.src.len() {
+        let b = c.src.byte(c.pos)
+        if b == ' ' || b == '\t' || b == '\r' { c.pos = c.pos + 1 } else { break () }
+    }
+}
+
+priv fn toml_skip_to_eol(mut c: TomlCursor) {
+    while c.pos < c.src.len() && c.src.byte(c.pos) != '\n' { c.pos = c.pos + 1 }
+    if c.pos < c.src.len() && c.src.byte(c.pos) == '\n' {
+        c.pos = c.pos + 1
+        c.line = c.line + 1
+    }
+}
+
+priv fn toml_skip_ws_and_comments(mut c: TomlCursor) {
+    while c.pos < c.src.len() {
+        let b = c.src.byte(c.pos)
+        if b == ' ' || b == '\t' || b == '\r' {
+            c.pos = c.pos + 1
+        } else if b == '\n' {
+            c.pos = c.pos + 1
+            c.line = c.line + 1
+        } else if b == '#' {
+            toml_skip_to_eol(mut c)
+        } else {
+            break ()
+        }
+    }
+}
+
+priv fn toml_is_key_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn toml_skip_hspace(mut c: TomlCursor) {
+    while c.pos < c.src.len() && (c.src.byte(c.pos) == ' ' || c.src.byte(c.pos) == '\t') {
+        c.pos = c.pos + 1
+    }
+}
+
+/// Consume a TOML multiline basic string line-ending backslash and following whitespace/newlines.
+priv fn toml_skip_line_continuation(mut c: TomlCursor) -> bool {
+    let j = c.pos + 1
+    while j < c.src.len() && (c.src.byte(j) == ' ' || c.src.byte(j) == '\t') { j = j + 1 }
+    let at_nl = j < c.src.len() && (c.src.byte(j) == '\n'
+        || (c.src.byte(j) == '\r' && j + 1 < c.src.len() && c.src.byte(j + 1) == '\n'))
+    if !at_nl { return false }
+    while j < c.src.len() {
+        let b = c.src.byte(j)
+        if b == ' ' || b == '\t' {
+            j = j + 1
+        } else if b == '\n' {
+            j = j + 1
+            c.line = c.line + 1
+        } else if b == '\r' && j + 1 < c.src.len() && c.src.byte(j + 1) == '\n' {
+            j = j + 2
+            c.line = c.line + 1
+        } else {
+            break ()
+        }
+    }
+    c.pos = j
+    true
+}
+
+priv fn toml_parse_string(mut c: TomlCursor, mut diags: Vec<ExtDiagnostic>) -> Option<str> {
+    let q = c.src.byte(c.pos)
+    let start_line = c.line
+    let triple = c.pos + 2 < c.src.len() && c.src.byte(c.pos + 1) == q && c.src.byte(c.pos + 2) == q
+    c.pos = c.pos + (if triple { 3 } else { 1 })
+    if triple && c.pos < c.src.len() {
+        if c.src.byte(c.pos) == '\r' && c.pos + 1 < c.src.len() && c.src.byte(c.pos + 1) == '\n' {
+            c.pos = c.pos + 2
+            c.line = c.line + 1
+        } else if c.src.byte(c.pos) == '\n' {
+            c.pos = c.pos + 1
+            c.line = c.line + 1
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let literal = q == '\''
+    while c.pos < c.src.len() {
+        let b = c.src.byte(c.pos)
+        if triple {
+            if b == q && c.pos + 2 < c.src.len() && c.src.byte(c.pos + 1) == q && c.src.byte(c.pos + 2) == q {
+                let extra: u64 = 0
+                while extra < 2 && c.pos + 3 + extra < c.src.len() && c.src.byte(c.pos + 3 + extra) == q {
+                    buf.push_byte(q)
+                    extra = extra + 1
+                }
+                c.pos = c.pos + 3 + extra
+                return .Some(bytes_into_str(buf))
+            }
+            if b == '\n' { c.line = c.line + 1 }
+            if !literal && b == '\\' {
+                if c.pos + 1 >= c.src.len() {
+                    ext_push_err(mut diags, c.line, "ext.manifest.syntax", "trailing escape in string")
+                    return .None
+                }
+                if toml_parse_escape(mut c, mut buf, mut diags, c.line) { continue }
+                if toml_skip_line_continuation(mut c) { continue }
+                ext_push_err(mut diags, c.line, "ext.manifest.syntax", "unsupported string escape")
+                c.pos = c.pos + 1
+                continue
+            }
+            if b != '\r' { buf.push_byte(b) }
+            c.pos = c.pos + 1
+        } else {
+            if b == q {
+                c.pos = c.pos + 1
+                return .Some(bytes_into_str(buf))
+            }
+            if b == '\n' || b == '\r' {
+                ext_push_err(mut diags, start_line, "ext.manifest.syntax", "unterminated string literal")
+                return .None
+            }
+            if !literal && b == '\\' {
+                if c.pos + 1 >= c.src.len() {
+                    ext_push_err(mut diags, start_line, "ext.manifest.syntax", "trailing escape in string")
+                    return .None
+                }
+                if toml_parse_escape(mut c, mut buf, mut diags, start_line) { continue }
+                ext_push_err(mut diags, start_line, "ext.manifest.syntax", "unsupported string escape")
+                c.pos = c.pos + 2
+                continue
+            }
+            buf.push_byte(b)
+            c.pos = c.pos + 1
+        }
+    }
+    ext_push_err(mut diags, start_line, "ext.manifest.syntax", "unterminated string literal")
+    .None
+}
+
+/// Parse a TOML simple or dotted key (bare or single-line quoted segments separated by `.`).
+priv fn toml_parse_key_path(mut c: TomlCursor, line: u32, err_msg: str, mut diags: Vec<ExtDiagnostic>) -> Option<Vec<str>> {
+    let parts: Vec<str> = []
+    while true {
+        toml_skip_hspace(mut c)
+        if c.pos >= c.src.len() {
+            ext_push_err(mut diags, line, "ext.manifest.syntax", err_msg)
+            return .None
+        }
+        let b = c.src.byte(c.pos)
+        if b == '"' || b == '\'' {
+            if c.pos + 2 < c.src.len() && c.src.byte(c.pos + 1) == b && c.src.byte(c.pos + 2) == b {
+                ext_push_err(mut diags, line, "ext.manifest.syntax", err_msg)
+                return .None
+            }
+            let seg = toml_parse_string(mut c, mut diags) ?? return .None
+            parts.push(seg)
+        } else {
+            let start = c.pos
+            while c.pos < c.src.len() && toml_is_key_byte(c.src.byte(c.pos)) { c.pos = c.pos + 1 }
+            if c.pos == start {
+                ext_push_err(mut diags, line, "ext.manifest.syntax", err_msg)
+                return .None
+            }
+            parts.push(c.src[start..c.pos].clone())
+        }
+        toml_skip_hspace(mut c)
+        if c.pos < c.src.len() && c.src.byte(c.pos) == '.' {
+            c.pos = c.pos + 1
+            continue
+        }
+        break ()
+    }
+    .Some(parts)
+}
+
+priv fn toml_parse_array(mut c: TomlCursor, depth: u32, mut diags: Vec<ExtDiagnostic>) -> TomlVal {
+    let start_line = c.line
+    c.pos = c.pos + 1
+    let items: Vec<TomlVal> = []
+    while c.pos < c.src.len() {
+        toml_skip_ws_and_comments(mut c)
+        if c.pos >= c.src.len() { break () }
+        if c.src.byte(c.pos) == ']' {
+            c.pos = c.pos + 1
+            return TomlVal.Array { items }
+        }
+        let item = toml_parse_value_depth(mut c, depth + 1, mut diags)
+        if item is TomlVal.Invalid { return TomlVal.Invalid }
+        items.push(move item)
+        toml_skip_ws_and_comments(mut c)
+        if c.pos < c.src.len() && c.src.byte(c.pos) == ',' {
+            c.pos = c.pos + 1
+        } else if c.pos < c.src.len() && c.src.byte(c.pos) == ']' {
+            c.pos = c.pos + 1
+            return TomlVal.Array { items }
+        } else {
+            ext_push_err(mut diags, c.line, "ext.manifest.syntax", "expected ',' or ']' in array")
+            return TomlVal.Invalid
+        }
+    }
+    ext_push_err(mut diags, start_line, "ext.manifest.syntax", "unclosed '[' array")
+    TomlVal.Invalid
+}
+
+/// Parse a TOML 1.0 inline table `{ k = v, ... }` (no newlines between braces and no trailing comma).
+priv fn toml_parse_inline_table(mut c: TomlCursor, depth: u32, mut diags: Vec<ExtDiagnostic>) -> TomlVal {
+    let start_line = c.line
+    c.pos = c.pos + 1
+    let entries: Vec<TomlEntry> = []
+    let inner = TomlKeyTracker {}
+    toml_skip_hspace(mut c)
+    if c.pos < c.src.len() && c.src.byte(c.pos) == '}' {
+        c.pos = c.pos + 1
+        return TomlVal.Table { entries }
+    }
+    while c.pos < c.src.len() {
+        toml_skip_hspace(mut c)
+        if c.pos >= c.src.len() { break () }
+        let b = c.src.byte(c.pos)
+        if b == '\n' || b == '\r' {
+            ext_push_err(mut diags, c.line, "ext.manifest.syntax", "newlines are not allowed in inline tables")
+            return TomlVal.Invalid
+        }
+        if b == '}' {
+            ext_push_err(mut diags, c.line, "ext.manifest.syntax", "trailing comma is not allowed in inline tables")
+            return TomlVal.Invalid
+        }
+        let entry_line = c.line
+        let key = toml_parse_key_path(mut c, entry_line, "expected key name in inline table", mut diags)
+            ?? return TomlVal.Invalid
+        let key_disp = toml_key_display(key)
+        toml_skip_hspace(mut c)
+        if c.pos >= c.src.len() || c.src.byte(c.pos) != '=' {
+            ext_push_err(mut diags, entry_line, "ext.manifest.syntax", "expected '=' after key '$key_disp'")
+            return TomlVal.Invalid
+        }
+        c.pos = c.pos + 1
+        let val = toml_parse_value_depth(mut c, depth + 1, mut diags)
+        if val is TomlVal.Invalid { return TomlVal.Invalid }
+        if toml_record_kv(mut inner, "", key, key_disp, "inline table", entry_line, mut diags) {
+            entries.push(TomlEntry { key: move key, val: move val, line: entry_line })
+        }
+        toml_skip_hspace(mut c)
+        if c.pos >= c.src.len() { break () }
+        let sep = c.src.byte(c.pos)
+        if sep == '}' {
+            c.pos = c.pos + 1
+            return TomlVal.Table { entries }
+        }
+        if sep == ',' {
+            c.pos = c.pos + 1
+            continue
+        }
+        if sep == '\n' || sep == '\r' {
+            ext_push_err(mut diags, c.line, "ext.manifest.syntax", "newlines are not allowed in inline tables")
+        } else {
+            ext_push_err(mut diags, c.line, "ext.manifest.syntax", "expected ',' or '}' in inline table")
+        }
+        return TomlVal.Invalid
+    }
+    ext_push_err(mut diags, start_line, "ext.manifest.syntax", "unclosed '{' inline table")
+    TomlVal.Invalid
+}
+
+priv fn toml_parse_value_depth(mut c: TomlCursor, depth: u32, mut diags: Vec<ExtDiagnostic>) -> TomlVal {
+    if depth > TOML_MAX_DEPTH {
+        ext_push_err(mut diags, c.line, "ext.manifest.syntax", "TOML nesting exceeds maximum depth")
+        return TomlVal.Invalid
+    }
+    toml_skip_hspace(mut c)
+    if c.pos >= c.src.len() {
+        ext_push_err(mut diags, c.line, "ext.manifest.syntax", "missing value after '='")
+        return TomlVal.Invalid
+    }
+    let b = c.src.byte(c.pos)
+    if b == '\n' || b == '\r' || b == '#' || b == ',' || b == '}' || b == ']' {
+        ext_push_err(mut diags, c.line, "ext.manifest.syntax", "missing value after '='")
+        return TomlVal.Invalid
+    }
+    if b == '"' || b == '\'' {
+        match toml_parse_string(mut c, mut diags) {
+            .Some(s) => TomlVal.Str { v: s }
+            .None => TomlVal.Invalid
+        }
+    } else if b == '[' {
+        toml_parse_array(mut c, depth, mut diags)
+    } else if b == '{' {
+        toml_parse_inline_table(mut c, depth, mut diags)
+    } else {
+        let start = c.pos
+        while c.pos < c.src.len() {
+            let ch = c.src.byte(c.pos)
+            if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '#'
+                || ch == ',' || ch == '}' || ch == ']' {
+                break ()
+            }
+            c.pos = c.pos + 1
+        }
+        let raw = c.src[start..c.pos].clone()
+        if toml_is_date(raw) && c.pos + 1 < c.src.len()
+            && c.src.byte(c.pos) == ' ' && std.text.is_ascii_digit(c.src.byte(c.pos + 1)) {
+            let t_start = c.pos + 1
+            c.pos = t_start
+            while c.pos < c.src.len() && !toml_is_bare_delim(c.src.byte(c.pos)) {
+                c.pos = c.pos + 1
+            }
+            let t_raw = c.src[t_start..c.pos]
+            if toml_is_time_and_offset(t_raw, true) {
+                return TomlVal.Other
+            }
+            ext_push_err(mut diags, c.line, "ext.manifest.syntax", "invalid TOML value '$raw $t_raw'")
+            return TomlVal.Invalid
+        }
+        match toml_parse_bare(raw) {
+            .Some(v) => v
+            .None => {
+                ext_push_err(mut diags, c.line, "ext.manifest.syntax", "invalid TOML value '$raw'")
+                TomlVal.Invalid
+            }
+        }
+    }
+}
+
+priv fn toml_is_bare_delim(ch: u8) -> bool {
+    ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '#'
+        || ch == ',' || ch == '}' || ch == ']'
+}
+
+priv fn toml_is_radix_digit(b: u8, radix: u32) -> bool {
+    if radix == 2 { b == '0' || b == '1' }
+    else if radix == 8 { b >= '0' && b <= '7' }
+    else if radix == 16 { std.text.is_ascii_hexdigit(b) }
+    else { std.text.is_ascii_digit(b) }
+}
+
+/// Non-empty digit run in `radix` where each `_` sits strictly between two digits.
+priv fn toml_digits_ok(s: str, radix: u32) -> bool {
+    if s.len() == 0 { return false }
+    let prev_us = true
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b == '_' {
+            if prev_us { return false }
+            prev_us = true
+        } else if toml_is_radix_digit(b, radix) {
+            prev_us = false
+        } else {
+            return false
+        }
+    }
+    !prev_us
+}
+
+priv fn toml_dec_int_ok(s: str) -> bool {
+    if s == "0" { return true }
+    s.len() > 0 && s.byte(0) >= '1' && s.byte(0) <= '9' && toml_digits_ok(s, 10)
+}
+
+priv fn toml_strip_sign(s: str) -> str {
+    if s.len() > 0 && (s.byte(0) == '+' || s.byte(0) == '-') { s[1..s.len()].clone() } else { s.clone() }
+}
+
+priv fn toml_is_float(s: str) -> bool {
+    let body = toml_strip_sign(s)
+    if body == "inf" || body == "nan" { return true }
+    let exp_at: Option<u64> = for i: u64 in 0..body.len() {
+        let b = body.byte(i)
+        if b == 'e' || b == 'E' { break .Some(i) }
+    } else { .None }
+    let has_exp = exp_at is .Some
+    let mant = match exp_at {
+        .Some(ei) => {
+            let exp_body = toml_strip_sign(body[(ei + 1)..body.len()].clone())
+            if !toml_digits_ok(exp_body, 10) { return false }
+            body[0..ei].clone()
+        }
+        .None => body,
+    }
+    let dot_at: Option<u64> = for i: u64 in 0..mant.len() {
+        if mant.byte(i) == '.' { break .Some(i) }
+    } else { .None }
+    match dot_at {
+        .Some(di) => toml_dec_int_ok(mant[0..di]) && toml_digits_ok(mant[(di + 1)..mant.len()], 10)
+        .None => has_exp && toml_dec_int_ok(mant)
+    }
+}
+
+priv fn toml_parse_fixed_u64(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    for i: u64 in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    parsed
+}
+
+priv fn toml_is_date(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    let y = toml_parse_fixed_u64(s[0..4]) ?? return false
+    let m = toml_parse_fixed_u64(s[5..7]) ?? return false
+    let d = toml_parse_fixed_u64(s[8..10]) ?? return false
+    if m < 1 || m > 12 || d < 1 { return false }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    let max_d: u64 = if m == 2 { if leap { 29 } else { 28 } }
+        else if m == 4 || m == 6 || m == 9 || m == 11 { 30 }
+        else { 31 }
+    d <= max_d
+}
+
+priv fn toml_is_time_and_offset(s: str, allow_offset: bool) -> bool {
+    if s.len() < 8 || s.byte(2) != ':' || s.byte(5) != ':' { return false }
+    let hh = toml_parse_fixed_u64(s[0..2]) ?? return false
+    let mm = toml_parse_fixed_u64(s[3..5]) ?? return false
+    let ss = toml_parse_fixed_u64(s[6..8]) ?? return false
+    if hh > 23 || mm > 59 || ss > 60 { return false }
+    let pos: u64 = 8
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1
+        let f_start = pos
+        while pos < s.len() && std.text.is_ascii_digit(s.byte(pos)) { pos += 1 }
+        if pos == f_start { return false }
+    }
+    if pos == s.len() { return true }
+    if !allow_offset { return false }
+    let tz = s.byte(pos)
+    if tz == 'Z' || tz == 'z' { return pos + 1 == s.len() }
+    if (tz == '+' || tz == '-') && pos + 6 == s.len() && s.byte(pos + 3) == ':' {
+        let oh = toml_parse_fixed_u64(s[(pos + 1)..(pos + 3)]) ?? return false
+        let om = toml_parse_fixed_u64(s[(pos + 4)..(pos + 6)]) ?? return false
+        return oh <= 23 && om <= 59
+    }
+    false
+}
+
+/// Parse one unquoted TOML 1.0 scalar token (boolean, integer, float, or RFC 3339 date/time).
+priv fn toml_parse_bare(raw: str) -> Option<TomlVal> {
+    if raw == "true" { return .Some(TomlVal.Bool { v: true }) }
+    if raw == "false" { return .Some(TomlVal.Bool { v: false }) }
+    if raw.len() > 2 && raw.byte(0) == '0' {
+        let p = raw.byte(1)
+        let radix: u32 = if p == 'x' { 16 } else if p == 'o' { 8 } else if p == 'b' { 2 } else { 0 }
+        if radix > 0 {
+            let rest = raw[2..raw.len()].clone()
+            if !toml_digits_ok(rest, radix) { return .None }
+            let clean = std.text.replace(rest, "_", "")
+            let n: Option<u64> = try std.num.parse_u64_radix(clean, radix.to_u8())
+            let v = n ?? return .None
+            return .Some(TomlVal.Int { v })
+        }
+    }
+    if raw.len() > 1 && raw.byte(0) == '-' && toml_dec_int_ok(raw[1..raw.len()]) {
+        let clean = std.text.replace(raw, "_", "")
+        let parsed: Option<i64> = try std.num.parse_i64(clean)
+        return if parsed is .Some { .Some(TomlVal.Other) } else { .None }
+    }
+    let pos_body = if raw.len() > 1 && raw.byte(0) == '+' { raw[1..raw.len()].clone() } else { raw.clone() }
+    if toml_dec_int_ok(pos_body) {
+        let clean = std.text.replace(pos_body, "_", "")
+        let parsed: Option<u64> = try std.num.parse_u64(clean)
+        let n = parsed ?? return .None
+        return .Some(TomlVal.Int { v: n })
+    }
+    if toml_is_float(raw) || toml_is_date(raw) || toml_is_time_and_offset(raw, false) {
+        return .Some(TomlVal.Other)
+    }
+    if raw.len() > 11 && (raw.byte(10) == 'T' || raw.byte(10) == 't')
+        && toml_is_date(raw[0..10]) && toml_is_time_and_offset(raw[11..raw.len()], true) {
+        return .Some(TomlVal.Other)
+    }
+    .None
+}
+
+priv fn toml_parse_value(mut c: TomlCursor, mut diags: Vec<ExtDiagnostic>) -> TomlVal {
+    toml_parse_value_depth(mut c, 0, mut diags)
+}
+
+priv fn ext_expect_str(val: TomlVal, line: u32, key: str, mut diags: Vec<ExtDiagnostic>) -> Option<str> {
+    match val {
+        TomlVal.Str { v } => .Some(v.clone())
+        TomlVal.Invalid => .None
+        _ => {
+            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$key' must be a string")
+            .None
+        }
+    }
+}
+
+priv fn ext_expect_bool(val: TomlVal, line: u32, key: str, mut diags: Vec<ExtDiagnostic>) -> Option<bool> {
+    match val {
+        TomlVal.Bool { v } => .Some(v)
+        TomlVal.Invalid => .None
+        _ => {
+            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$key' must be a boolean")
+            .None
+        }
+    }
+}
+
+priv fn ext_expect_str_list(val: TomlVal, line: u32, key: str, mut diags: Vec<ExtDiagnostic>) -> Option<Vec<str>> {
+    match val {
+        TomlVal.Array { items } => {
+            let out: Vec<str> = []
+            for item in items {
+                match item {
+                    TomlVal.Str { v } => out.push(v.clone())
+                    TomlVal.Invalid => return .None
+                    _ => {
+                        ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$key' must be an array of strings")
+                        return .None
+                    }
+                }
+            }
+            .Some(out)
+        }
+        TomlVal.Invalid => .None
+        _ => {
+            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$key' must be an array of strings")
+            .None
+        }
+    }
+}

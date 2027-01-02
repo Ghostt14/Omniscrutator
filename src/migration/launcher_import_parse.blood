@@ -1,0 +1,739 @@
+/// Pure-Blood validation and extraction for Raycast JSON exports and Alfred `.alfredsnippets`
+/// ZIP archives, including stored and raw-DEFLATE entries, CRC-32 checks, XML/binary `info.plist`
+/// affix extraction, and bounded single-line JSONL emission.
+namespace switchblade
+
+priv const LAUNCHER_IMPORT_PREFIX_BYTES: u64 = 2
+priv const LAUNCHER_IMPORT_MAX_INPUT_BYTES: u64 = 8_388_608
+priv const LAUNCHER_IMPORT_MAX_OUT_BYTES: u64 = 2_097_152
+priv const LAUNCHER_IMPORT_MAX_ZIP_ENTRIES: u64 = 8_192
+priv const LAUNCHER_IMPORT_MAX_ENTRY_BYTES: u64 = 1_048_576
+priv const LAUNCHER_IMPORT_MAX_PLIST_BYTES: u64 = 65_536
+priv const LAUNCHER_IMPORT_MAX_UNCOMP_BYTES: u64 = 16_777_216
+priv const LAUNCHER_IMPORT_MAX_AFFIX_BYTES: u64 = 256
+priv const LAUNCHER_IMPORT_MAX_JSON_DEPTH: u64 = 128
+priv const LAUNCHER_IMPORT_MAX_NAME_BYTES: u64 = 1_024
+
+@derive(Copy)
+priv struct LiEocd {
+    entries: u64
+    cd_size: u64
+    cd_off: u64
+}
+
+priv struct LiZipEntry {
+    name: str
+    name_off: u64
+    flags: u16
+    method: u16
+    crc: u32
+    comp_size: u64
+    uncomp_size: u64
+    lfh_off: u64
+}
+
+priv struct LiJsonField {
+    key: str
+    val: std.json.Value
+}
+
+priv fn li_strip_bom_off(data: [u8]) -> u64 {
+    if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3 } else { 0 }
+}
+
+priv fn li_json_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn li_json_depth_ok(data: [u8], max_depth: u64) -> bool {
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    for i: u64 in 0..data.len() {
+        let c = data[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else if c == '"' {
+            in_str = true
+        } else if c == '{' || c == '[' {
+            depth += 1
+            if depth > max_depth { return false }
+        } else if c == '}' || c == ']' {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+    }
+    !in_str && depth == 0
+}
+
+priv fn li_validate_json_doc(body: [u8]) -> bool {
+    if body.len() == 0 || !li_json_depth_ok(body, LAUNCHER_IMPORT_MAX_JSON_DEPTH) { return false }
+    let opts = std.json.ParseOptions {
+        max_depth: LAUNCHER_IMPORT_MAX_JSON_DEPTH,
+        surrogates: .Reject,
+    }
+    (try std.json.Doc.parse_bytes_with(body, opts)).is_ok()
+}
+
+/// Validate one raw Raycast JSON payload (non-empty, NUL-free UTF-8, optional leading UTF-8 BOM,
+/// top-level JSON object or array, nesting within `LAUNCHER_IMPORT_MAX_JSON_DEPTH`, and within
+/// `min(cap, LAUNCHER_IMPORT_MAX_OUT_BYTES)`). Preserves the exact bytes including any BOM.
+priv fn launcher_import_parse_json_bytes(data: [u8], cap: u64) -> Option<str> {
+    let limit = std.num.min(cap, LAUNCHER_IMPORT_MAX_OUT_BYTES)
+    if data.len() == 0 || limit == 0 || data.len() > limit { return .None }
+    if std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { return .None }
+    let text = (try std.bytes.to_str(data)).ok() ?? return .None
+    let body = data[li_strip_bom_off(data)..data.len()]
+    let ws: u64 = 0
+    while ws < body.len() && li_json_is_ws(body[ws]) { ws += 1 }
+    if ws >= body.len() || (body[ws] != '{' && body[ws] != '[') { return .None }
+    if !li_validate_json_doc(body) { return .None }
+    .Some(text)
+}
+
+/// Internal NUL-delimited tags returned by `launcher_import_decode_framed` so `import_items`
+/// preserves format hints and specific decode errors without colliding with NUL-free payloads.
+priv const LAUNCHER_IMPORT_CSV_TAG: str = "CSV\0"
+priv const LAUNCHER_IMPORT_TSV_TAG: str = "TSV\0"
+priv const LAUNCHER_IMPORT_RAY_TAG: str = "RAY\0"
+priv const LAUNCHER_IMPORT_ERR_TAG: str = "ERR\0"
+priv const LAUNCHER_IMPORT_ERR_RAYCONFIG_TOO_LARGE: i64 = -2
+
+/// Decode a raw framed import buffer prefixed with `"J\n"` (JSON), `"R\n"` (`.rayconfig`),
+/// `"A\n"` (Alfred ZIP), `"C\n"` (CSV), `"V\n"` (TSV), or `"T\n"` (other NUL-free UTF-8 text
+/// export such as Espanso YAML or XML plist). Returns `"ERROR"` (or `ERR\0<issue>` for `.rayconfig`)
+/// when the frame header is invalid or the payload fails validation.
+priv fn launcher_import_decode_framed(raw: [u8]) -> str {
+    if raw.len() <= LAUNCHER_IMPORT_PREFIX_BYTES || raw[1] != '\n' { return "ERROR" }
+    let payload = raw[LAUNCHER_IMPORT_PREFIX_BYTES..raw.len()]
+    if raw[0] == 'J' {
+        if payload.len() > LAUNCHER_IMPORT_MAX_OUT_BYTES { return "ERROR" }
+        launcher_import_parse_json_bytes(payload, LAUNCHER_IMPORT_MAX_OUT_BYTES) ?? "ERROR"
+    } else if raw[0] == 'R' {
+        match import_rayconfig_unwrap(payload) {
+            .Ok(text) => "$LAUNCHER_IMPORT_RAY_TAG$text"
+            .Err(issue) => "$LAUNCHER_IMPORT_ERR_TAG$issue"
+        }
+    } else if raw[0] == 'A' {
+        if payload.len() > LAUNCHER_IMPORT_MAX_INPUT_BYTES { return "ERROR" }
+        launcher_import_parse_alfred_zip_bytes(payload, LAUNCHER_IMPORT_MAX_OUT_BYTES) ?? "ERROR"
+    } else if raw[0] == 'T' || raw[0] == 'C' || raw[0] == 'V' {
+        if payload.len() == 0 || payload.len() > MIGRATION_MAX_RAW_BYTES { return "ERROR" }
+        if std.bytes.find_byte(payload, 0, payload.len(), 0) < payload.len() { return "ERROR" }
+        let text = (try std.bytes.to_str(payload)).ok() ?? return "ERROR"
+        if raw[0] == 'C' {
+            "$LAUNCHER_IMPORT_CSV_TAG$text"
+        } else if raw[0] == 'V' {
+            "$LAUNCHER_IMPORT_TSV_TAG$text"
+        } else {
+            text
+        }
+    } else {
+        "ERROR"
+    }
+}
+
+priv fn li_zip_name_safe(name: [u8]) -> Option<bool> {
+    if name.len() == 0 || name.len() > LAUNCHER_IMPORT_MAX_NAME_BYTES { return .None }
+    if name[0] == '/' { return .None }
+    for i: u64 in 0..name.len() {
+        let b = name[i]
+        if b < ' ' || b == 0x7f || b == '\\' { return .None }
+    }
+    let is_dir = name[name.len() - 1] == '/'
+    let scan_len = if is_dir { name.len() - 1 } else { name.len() }
+    if scan_len == 0 { return .None }
+    if is_dir && name[scan_len - 1] == '/' { return .None }
+    let i: u64 = 0
+    while i < scan_len {
+        let start = i
+        while i < scan_len && name[i] != '/' { i += 1 }
+        let seg = i - start
+        if seg == 0 { return .None }
+        if seg == 1 && name[start] == '.' { return .None }
+        if seg == 2 && name[start] == '.' && name[start + 1] == '.' { return .None }
+        if i < scan_len { i += 1 }
+    }
+    .Some(is_dir)
+}
+
+priv fn li_find_eocd(zip: [u8]) -> Option<LiEocd> {
+    if zip.len() < 22 { return .None }
+    let max_back = zip.len() - 22
+    let min_off: u64 = if max_back > 65_535 { max_back - 65_535 } else { 0 }
+    let off = max_back
+    loop {
+        if std.bytes.load_u32_le(zip, off) == 0x0605_4b50 {
+            let comment_len = std.bytes.load_u16_le(zip, off + 20).to_u64()
+            if off + 22 + comment_len == zip.len() {
+                let disk = std.bytes.load_u16_le(zip, off + 4)
+                let cd_disk = std.bytes.load_u16_le(zip, off + 6)
+                let entries_disk = std.bytes.load_u16_le(zip, off + 8)
+                let entries_total = std.bytes.load_u16_le(zip, off + 10)
+                let cd_size = std.bytes.load_u32_le(zip, off + 12)
+                let cd_off = std.bytes.load_u32_le(zip, off + 16)
+                if disk != 0 || cd_disk != 0 || entries_disk != entries_total { return .None }
+                if entries_total == 0xffff || cd_size == 0xffff_ffff || cd_off == 0xffff_ffff {
+                    return .None
+                }
+                let cd_off_u = cd_off.to_u64()
+                let cd_size_u = cd_size.to_u64()
+                if cd_off_u > off || cd_size_u > off - cd_off_u { return .None }
+                return .Some(LiEocd {
+                        entries: entries_total.to_u64(),
+                        cd_size: cd_size_u,
+                        cd_off: cd_off_u,
+                    })
+            }
+        }
+        if off == min_off { break () }
+        off -= 1
+    }
+    .None
+}
+
+priv fn li_zip_extract(zip: [u8], cd_off: u64, e: LiZipEntry, max_bytes: u64) -> Option<Vec<u8>> {
+    if e.uncomp_size > max_bytes || (e.flags & 0x2061) != 0 { return .None }
+    if e.lfh_off > cd_off || cd_off - e.lfh_off < 30 { return .None }
+    let lfh = e.lfh_off
+    if std.bytes.load_u32_le(zip, lfh) != 0x0403_4b50 { return .None }
+    if (std.bytes.load_u16_le(zip, lfh + 6) & 0x2061) != 0 { return .None }
+    if std.bytes.load_u16_le(zip, lfh + 8) != e.method { return .None }
+    if (e.flags & 0x0008) == 0 {
+        if std.bytes.load_u32_le(zip, lfh + 14) != e.crc
+            || std.bytes.load_u32_le(zip, lfh + 18).to_u64() != e.comp_size
+            || std.bytes.load_u32_le(zip, lfh + 22).to_u64() != e.uncomp_size {
+            return .None
+        }
+    }
+    let lfh_name_len = std.bytes.load_u16_le(zip, lfh + 26).to_u64()
+    let lfh_extra_len = std.bytes.load_u16_le(zip, lfh + 28).to_u64()
+    if lfh_name_len != e.name.len() { return .None }
+    let hdr_len = 30 + lfh_name_len + lfh_extra_len
+    if hdr_len > cd_off - lfh { return .None }
+    if !std.bytes.eq(zip[lfh + 30..lfh + 30 + lfh_name_len], zip[e.name_off..e.name_off + e.name.len()]) {
+        return .None
+    }
+    let data_off = lfh + hdr_len
+    if e.comp_size > cd_off - data_off { return .None }
+    let src = zip[data_off..data_off + e.comp_size]
+
+    if e.method == 0 {
+        if e.comp_size != e.uncomp_size || std.hash.crc32(src) != e.crc { return .None }
+        let out: Vec<u8> = Vec.with_capacity(e.uncomp_size)
+        out.push_bytes(src)
+        return .Some(out)
+    }
+    if e.method != 8 { return .None }
+
+    // Hard-cap output to declared uncomp_size so bombs fail closed before finishing.
+    let opts = std.compress.deflate.Options {
+        max_out: e.uncomp_size,
+        max_blocks: std.u64.MAX,
+        size_hint: std.num.min(e.uncomp_size, 65_536),
+    }
+    let out: Vec<u8> = []
+    let res = (try std.compress.deflate.inflate_consumed_into(src, opts, std.compress.deflate.WINDOW, mut out)).ok() ?? return .None
+    if res.consumed != e.comp_size || res.written != e.uncomp_size { return .None }
+    if std.hash.crc32(out.view_of()) != e.crc { return .None }
+    .Some(out)
+}
+
+priv fn li_affix_ok(s: str) -> bool {
+    s.len() <= LAUNCHER_IMPORT_MAX_AFFIX_BYTES && std.text.find_byte_in(s, 0, s.len(), 0) == s.len()
+}
+
+priv fn li_all_ascii_digits(s: str, hex: bool) -> bool {
+    if s.len() == 0 { return false }
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if hex {
+            if !std.text.is_ascii_hexdigit(b) { return false }
+        } else if !std.text.is_ascii_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn li_xml_unescape(raw: str) -> Option<str> {
+    if std.text.find_byte_in(raw, 0, raw.len(), '&') == raw.len() {
+        return .Some(raw.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let amp = std.text.find_byte_in(raw, i, raw.len(), '&')
+        if amp > i { out.push_str(raw[i..amp]) }
+        if amp >= raw.len() { break () }
+        let semi = std.text.find_byte_in(raw, amp + 1, raw.len(), ';')
+        if semi >= raw.len() { return .None }
+        let ent = raw[amp + 1..semi]
+        if ent == "amp" {
+            out.push_byte('&')
+        } else if ent == "lt" {
+            out.push_byte('<')
+        } else if ent == "gt" {
+            out.push_byte('>')
+        } else if ent == "quot" {
+            out.push_byte('"')
+        } else if ent == "apos" {
+            out.push_byte('\'')
+        } else if ent.starts_with("#x") || ent.starts_with("#X") {
+            let num = ent[2..ent.len()]
+            if num.len() > 8 || !li_all_ascii_digits(num, true) { return .None }
+            let cp = (try std.num.parse_u64_radix(num, 16)).ok() ?? return .None
+            if cp == 0 || cp > 0x10_ffff || (cp >= 0xd800 && cp <= 0xdfff) { return .None }
+            let _ = out.push_scalar(cp.to_u32())
+        } else if ent.starts_with("#") {
+            let num = ent[1..ent.len()]
+            if num.len() > 10 || !li_all_ascii_digits(num, false) { return .None }
+            let cp = (try std.num.parse_u64_radix(num, 10)).ok() ?? return .None
+            if cp == 0 || cp > 0x10_ffff || (cp >= 0xd800 && cp <= 0xdfff) { return .None }
+            let _ = out.push_scalar(cp.to_u32())
+        } else {
+            return .None
+        }
+        i = semi + 1
+    }
+    .Some(bytes_into_str(out))
+}
+
+priv fn li_xml_skip_ws_comments(s: str, mut at: u64) -> bool {
+    while at < s.len() {
+        if std.text.is_ascii_space(s.byte(at)) {
+            at += 1
+        } else if std.text.matches_at(s, at, "<!--") {
+            let end = std.text.find_sub_in(s, at + 4, s.len(), "-->") ?? return false
+            at = end + 3
+        } else {
+            break ()
+        }
+    }
+    true
+}
+
+priv fn li_xml_skip_doctype(s: str, mut at: u64) -> bool {
+    if !std.text.matches_at(s, at, "<!DOCTYPE") || at + 9 >= s.len() || !std.text.is_ascii_space(s.byte(at + 9)) {
+        return false
+    }
+    let i = at + 9
+    let quote: u8 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '[' || b == '<' {
+            return false
+        } else if b == '>' {
+            at = i + 1
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn li_xml_read_open_tag(s: str, mut at: u64) -> Option<(str, bool)> {
+    if at >= s.len() || s.byte(at) != '<' { return .None }
+    let i = at + 1
+    if i >= s.len() || s.byte(i) == '/' || s.byte(i) == '!' || s.byte(i) == '?' { return .None }
+    let start = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == ':' { i += 1 } else { break () }
+    }
+    if i == start { return .None }
+    let name = s[start..i].clone()
+    if i < s.len() && !std.text.is_ascii_space(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '/' {
+        return .None
+    }
+    let quote: u8 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+            i += 1
+        } else if b == '"' || b == '\'' {
+            quote = b
+            i += 1
+        } else if b == '<' {
+            return .None
+        } else if b == '/' {
+            if i + 1 >= s.len() || s.byte(i + 1) != '>' { return .None }
+            at = i + 2
+            return .Some((name, true))
+        } else if b == '>' {
+            at = i + 1
+            return .Some((name, false))
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn li_xml_read_close_tag(s: str, mut at: u64, want: str) -> bool {
+    if !std.text.matches_at(s, at, "</") || !std.text.matches_at(s, at + 2, want) { return false }
+    let i = at + 2 + want.len()
+    while i < s.len() && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+    if i >= s.len() || s.byte(i) != '>' { return false }
+    at = i + 1
+    true
+}
+
+priv fn li_xml_read_elem_text(s: str, mut at: u64, want: str) -> Option<str> {
+    let (name, sc) = li_xml_read_open_tag(s, mut at) ?? return .None
+    if name != want { return .None }
+    if sc { return .Some("") }
+    let lt = std.text.find_byte_in(s, at, s.len(), '<')
+    if lt >= s.len() { return .None }
+    let inner = s[at..lt].clone()
+    at = lt
+    if !li_xml_read_close_tag(s, mut at, want) { return .None }
+    li_xml_unescape(inner)
+}
+
+priv fn li_xml_is_plist_tag(name: str, allow_key: bool) -> bool {
+    match name {
+        "string" | "integer" | "real" | "date" | "data" | "true" | "false" | "dict" | "array" => true
+        "key" => allow_key
+        _ => false
+    }
+}
+
+priv fn li_xml_skip_value(s: str, mut at: u64) -> bool {
+    let (name, sc) = li_xml_read_open_tag(s, mut at) ?? return false
+    if !li_xml_is_plist_tag(name, false) { return false }
+    if sc { return true }
+    let stack: Vec<str> = [name]
+    while stack.len() > 0 {
+        let lt = std.text.find_byte_in(s, at, s.len(), '<')
+        if lt >= s.len() { return false }
+        at = lt
+        if std.text.matches_at(s, at, "<!--") {
+            let end = std.text.find_sub_in(s, at + 4, s.len(), "-->") ?? return false
+            at = end + 3
+        } else if std.text.matches_at(s, at, "</") {
+            let want = (try stack.pop()).ok() ?? return false
+            if !li_xml_read_close_tag(s, mut at, want) { return false }
+        } else {
+            let (child, child_sc) = li_xml_read_open_tag(s, mut at) ?? return false
+            if !li_xml_is_plist_tag(child, true) { return false }
+            if !child_sc {
+                if stack.len() >= LAUNCHER_IMPORT_MAX_JSON_DEPTH { return false }
+                stack.push(child)
+            }
+        }
+    }
+    true
+}
+
+priv fn li_parse_xml_plist_affixes(raw: [u8]) -> Option<(str, str)> {
+    if std.bytes.find_byte(raw, 0, raw.len(), 0) < raw.len() { return .None }
+    let text = (try std.bytes.to_str(raw[li_strip_bom_off(raw)..raw.len()])).ok() ?? return .None
+    let at: u64 = 0
+    if !li_xml_skip_ws_comments(text, mut at) { return .None }
+    while at < text.len() && std.text.matches_at(text, at, "<?") {
+        let end = std.text.find_sub_in(text, at + 2, text.len(), "?>") ?? return .None
+        at = end + 2
+        if !li_xml_skip_ws_comments(text, mut at) { return .None }
+    }
+    if at < text.len() && std.text.matches_at(text, at, "<!DOCTYPE") {
+        if !li_xml_skip_doctype(text, mut at) || !li_xml_skip_ws_comments(text, mut at) {
+            return .None
+        }
+    }
+    let (root_tag, root_sc) = li_xml_read_open_tag(text, mut at) ?? return .None
+    if root_tag != "plist" || root_sc || !li_xml_skip_ws_comments(text, mut at) { return .None }
+    let (dict_tag, dict_sc) = li_xml_read_open_tag(text, mut at) ?? return .None
+    if dict_tag != "dict" { return .None }
+    let prefix = ""
+    let suffix = ""
+    if !dict_sc {
+        loop {
+            if !li_xml_skip_ws_comments(text, mut at) { return .None }
+            if std.text.matches_at(text, at, "</dict") {
+                if !li_xml_read_close_tag(text, mut at, "dict") { return .None }
+                break ()
+            }
+            let key = li_xml_read_elem_text(text, mut at, "key") ?? return .None
+            if !li_xml_skip_ws_comments(text, mut at) { return .None }
+            if key == "snippetkeywordprefix" || key == "snippetkeywordsuffix" {
+                let val = li_xml_read_elem_text(text, mut at, "string") ?? return .None
+                if !li_affix_ok(val) { return .None }
+                if key == "snippetkeywordprefix" { prefix = val } else { suffix = val }
+            } else if !li_xml_skip_value(text, mut at) {
+                return .None
+            }
+        }
+    }
+    if !li_xml_skip_ws_comments(text, mut at) || !li_xml_read_close_tag(text, mut at, "plist") {
+        return .None
+    }
+    if !li_xml_skip_ws_comments(text, mut at) || at != text.len() { return .None }
+    .Some((prefix, suffix))
+}
+
+priv fn li_bplist_int_size_ok(size: u64) -> bool {
+    size == 1 || size == 2 || size == 4 || size == 8
+}
+
+priv fn li_be_uint(raw: [u8], off: u64, size: u64) -> Option<u64> {
+    if off > raw.len() || raw.len() - off < size { return .None }
+    match size {
+        1 => .Some(raw[off].to_u64())
+        2 => .Some(std.bytes.load_u16_be(raw, off).to_u64())
+        4 => .Some(std.bytes.load_u32_be(raw, off).to_u64())
+        8 => .Some(std.bytes.load_u64_be(raw, off))
+        _ => .None
+    }
+}
+
+priv fn li_bplist_obj_off(raw: [u8], tbl_off: u64, off_size: u64, num_objs: u64, idx: u64) -> Option<u64> {
+    if idx >= num_objs { return .None }
+    let o = li_be_uint(raw, tbl_off + idx * off_size, off_size) ?? return .None
+    if o < 8 || o >= tbl_off { return .None }
+    .Some(o)
+}
+
+priv fn li_bplist_count(raw: [u8], tbl_off: u64, off: u64, low: u8) -> Option<(u64, u64)> {
+    if low < 0x0f { return .Some((low.to_u64(), off + 1)) }
+    if off + 1 >= tbl_off { return .None }
+    let m = raw[off + 1]
+    if (m & 0xf0) != 0x10 { return .None }
+    let exp = (m & 0x0f).to_u64()
+    if exp > 3 { return .None }
+    let one: u64 = 1
+    let sz = one << exp
+    if sz > tbl_off - (off + 2) { return .None }
+    let v = li_be_uint(raw, off + 2, sz) ?? return .None
+    .Some((v, off + 2 + sz))
+}
+
+priv fn li_bplist_read_str(raw: [u8], tbl_off: u64, off: u64) -> Option<str> {
+    if off >= tbl_off { return .None }
+    let marker = raw[off]
+    let hi = marker & 0xf0
+    let lo = marker & 0x0f
+    if hi == 0x50 {
+        let (cnt, start) = li_bplist_count(raw, tbl_off, off, lo) ?? return .None
+        if cnt > tbl_off - start { return .None }
+        let slice = raw[start..start + cnt]
+        if std.bytes.find_non_ascii(slice, 0, slice.len()) < slice.len() { return .None }
+        return (try std.bytes.to_str(slice)).ok()
+    }
+    if hi == 0x60 {
+        let (cnt, start) = li_bplist_count(raw, tbl_off, off, lo) ?? return .None
+        if cnt > (tbl_off - start) / 2 { return .None }
+        let units: Vec<u16> = Vec.with_capacity(cnt)
+        for i: u64 in 0..cnt { units.push(std.bytes.load_u16_be(raw, start + i * 2)) }
+        return (try std.utf16.utf16_to_utf8_strict(units.view_of())).ok()
+    }
+    .None
+}
+
+priv fn li_parse_bplist_affixes(raw: [u8]) -> Option<(str, str)> {
+    if raw.len() < 40 { return .None }
+    let tr = raw.len() - 32
+    let off_size = raw[tr + 6].to_u64()
+    let ref_size = raw[tr + 7].to_u64()
+    if !li_bplist_int_size_ok(off_size) || !li_bplist_int_size_ok(ref_size) { return .None }
+    let num_objs = std.bytes.load_u64_be(raw, tr + 8)
+    let top_obj = std.bytes.load_u64_be(raw, tr + 16)
+    let tbl_off = std.bytes.load_u64_be(raw, tr + 24)
+    if num_objs == 0 || top_obj >= num_objs || tbl_off < 8 || tbl_off > tr { return .None }
+    if num_objs > (tr - tbl_off) / off_size { return .None }
+    let root_off = li_bplist_obj_off(raw, tbl_off, off_size, num_objs, top_obj) ?? return .None
+    let marker = raw[root_off]
+    if (marker & 0xf0) != 0xd0 { return .None }
+    let (cnt, start) = li_bplist_count(raw, tbl_off, root_off, marker & 0x0f) ?? return .None
+    if cnt > (tbl_off - start) / (2 * ref_size) { return .None }
+    let vals_start = start + cnt * ref_size
+    let prefix = ""
+    let suffix = ""
+    for i: u64 in 0..cnt {
+        let kref = li_be_uint(raw, start + i * ref_size, ref_size) ?? return .None
+        let vref = li_be_uint(raw, vals_start + i * ref_size, ref_size) ?? return .None
+        let koff = li_bplist_obj_off(raw, tbl_off, off_size, num_objs, kref) ?? return .None
+        let voff = li_bplist_obj_off(raw, tbl_off, off_size, num_objs, vref) ?? return .None
+        let key = li_bplist_read_str(raw, tbl_off, koff) ?? return .None
+        if key == "snippetkeywordprefix" || key == "snippetkeywordsuffix" {
+            let val = li_bplist_read_str(raw, tbl_off, voff) ?? return .None
+            if !li_affix_ok(val) { return .None }
+            if key == "snippetkeywordprefix" { prefix = val } else { suffix = val }
+        }
+    }
+    .Some((prefix, suffix))
+}
+
+priv fn li_parse_info_plist(raw: [u8]) -> Option<(str, str)> {
+    if raw.len() == 0 || raw.len() > LAUNCHER_IMPORT_MAX_PLIST_BYTES { return .None }
+    let entity: [u8; 8] = ['<', '!', 'E', 'N', 'T', 'I', 'T', 'Y']
+    if raw.len() >= 8 && std.bytes.find(raw, 0, raw.len(), entity) < raw.len() { return .None }
+    let bplist: [u8; 8] = ['b', 'p', 'l', 'i', 's', 't', '0', '0']
+    if raw.len() >= 8 && std.bytes.eq(raw[0..8], bplist) {
+        return li_parse_bplist_affixes(raw)
+    }
+    li_parse_xml_plist_affixes(raw)
+}
+
+priv fn li_obj_set_sorted(v: std.json.Value, rep_key: str, rep_val: std.json.Value, drop_key: str) -> std.json.Value {
+    let fields: Vec<LiJsonField> = []
+    let seen: Map<str, bool> = Map.new()
+    seen.insert(rep_key.clone(), true)
+    if drop_key.len() > 0 { seen.insert(drop_key.clone(), true) }
+    if v is std.json.Value.Object { keys, values } {
+        let i = std.num.min(keys.len(), values.len())
+        while i > 0 {
+            i -= 1
+            if !seen.contains(keys[i]) {
+                seen.insert(keys[i].clone(), true)
+                fields.push(LiJsonField { key: keys[i].clone(), val: values[i].clone() })
+            }
+        }
+    }
+    fields.push(LiJsonField { key: rep_key.clone(), val: rep_val.clone() })
+    fields.sort_by(|a: LiJsonField, b: LiJsonField| -> std.Ordering { std.Ord.cmp(a.key, b.key) })
+    let ob = std.json.object()
+    for i: u64 in 0..fields.len() { ob.push(fields[i].key, fields[i].val) }
+    ob.finish()
+}
+
+priv fn li_format_alfred_snippet(raw: [u8], prefix: str, suffix: str) -> Option<str> {
+    if raw.len() == 0 || std.bytes.find_byte(raw, 0, raw.len(), 0) < raw.len() { return .None }
+    let body = raw[li_strip_bom_off(raw)..raw.len()]
+    if !li_validate_json_doc(body) { return .None }
+    let parsed = (try std.json.decode_value_bytes(body, LAUNCHER_IMPORT_MAX_JSON_DEPTH)).ok() ?? return .None
+    if !(parsed is std.json.Value.Object { .. }) { return .None }
+    let inner = mig_alfred_snippet_get(parsed) ?? return .None
+    if !(inner is std.json.Value.Object { .. }) { return .None }
+    if !(json_get(inner, "snippet") is .Some(std.json.Value.Str { .. })) {
+        return .None
+    }
+    match json_get(inner, "name") {
+        .None => ()
+        .Some(std.json.Value.Str { .. }) => ()
+        _ => return .None
+    }
+    let kw: str = match json_get(inner, "keyword") {
+        .None => ""
+        .Some(std.json.Value.Str { value: s }) => s.clone()
+        _ => return .None
+    }
+    let dont_expand = match json_get(inner, "dontautoexpand") {
+        .None => false
+        .Some(std.json.Value.Bool { value: b }) => b
+        _ => return .None
+    }
+    let final_kw = if !dont_expand && kw.len() > 0 { "$prefix$kw$suffix" } else { "" }
+    let new_inner = li_obj_set_sorted(inner, "keyword", std.json.Value.Str { value: final_kw }, "")
+    let new_outer = li_obj_set_sorted(parsed, "alfredsnippet", new_inner, "AlfredSnippet")
+    let line = std.json.encode<std.json.Value>(new_outer)
+    if line.len() == 0 || line.contains("\n") || line.contains("\r") { return .None }
+    .Some(line)
+}
+
+/// Validate and unpack one Alfred `.alfredsnippets` ZIP archive into `"ALFRED\n"` followed by
+/// newline-joined compact JSON objects (sorted bytewise by entry name, with `info.plist` affixes
+/// applied when `dontautoexpand` is absent/false and `keyword` is non-empty).
+priv fn launcher_import_parse_alfred_zip_bytes(data: [u8], cap: u64) -> Option<str> {
+    let max_out = std.num.min(cap, LAUNCHER_IMPORT_MAX_OUT_BYTES)
+    if data.len() == 0 || data.len() > LAUNCHER_IMPORT_MAX_INPUT_BYTES || max_out <= 7 { return .None }
+    let eocd = li_find_eocd(data) ?? return .None
+    if eocd.entries == 0 || eocd.entries > LAUNCHER_IMPORT_MAX_ZIP_ENTRIES { return .None }
+
+    let pos: u64 = 0
+    let total_uncomp: u64 = 0
+    let plist_entry: Option<LiZipEntry> = .None
+    let snippets: Vec<LiZipEntry> = []
+    let seen: Map<str, bool> = Map.new()
+
+    for _: u64 in 0..eocd.entries {
+        if eocd.cd_size - pos < 46 { return .None }
+        let base = eocd.cd_off + pos
+        if std.bytes.load_u32_le(data, base) != 0x0201_4b50 { return .None }
+        let ver_made = std.bytes.load_u16_le(data, base + 4)
+        let flags = std.bytes.load_u16_le(data, base + 8)
+        let method = std.bytes.load_u16_le(data, base + 10)
+        let crc = std.bytes.load_u32_le(data, base + 16)
+        let comp_size = std.bytes.load_u32_le(data, base + 20)
+        let uncomp_size = std.bytes.load_u32_le(data, base + 24)
+        let name_len = std.bytes.load_u16_le(data, base + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(data, base + 30).to_u64()
+        let comment_len = std.bytes.load_u16_le(data, base + 32).to_u64()
+        let ext_attr = std.bytes.load_u32_le(data, base + 38)
+        let lfh_off = std.bytes.load_u32_le(data, base + 42)
+        let rec_len = 46 + name_len + extra_len + comment_len
+        if rec_len > eocd.cd_size - pos { return .None }
+        pos += rec_len
+
+        if comp_size == 0xffff_ffff || uncomp_size == 0xffff_ffff || lfh_off == 0xffff_ffff {
+            return .None
+        }
+        if (ver_made >> 8) == 3 && ((ext_attr >> 16) & 0xf000) == 0xa000 { return .None }
+        let uncomp_u = uncomp_size.to_u64()
+        if uncomp_u > LAUNCHER_IMPORT_MAX_UNCOMP_BYTES - total_uncomp { return .None }
+        total_uncomp += uncomp_u
+
+        let name_off = base + 46
+        let name_bytes = data[name_off..name_off + name_len]
+        let is_dir = li_zip_name_safe(name_bytes) ?? return .None
+        let name = (try std.bytes.to_str(name_bytes)).ok() ?? return .None
+        if is_dir || name.starts_with("__MACOSX/") || name.contains("/") { continue }
+        if name == ".DS_Store" || name.starts_with("._") { continue }
+
+        let lower = std.text.lower(name)
+        let entry = LiZipEntry {
+            name,
+            name_off,
+            flags,
+            method,
+            crc,
+            comp_size: comp_size.to_u64(),
+            uncomp_size: uncomp_u,
+            lfh_off: lfh_off.to_u64(),
+        }
+        if lower == "info.plist" {
+            if plist_entry is .Some { return .None }
+            plist_entry = .Some(entry)
+        } else if lower.ends_with(".json") {
+            if seen.contains(lower) { return .None }
+            seen.insert(lower, true)
+            snippets.push(entry)
+        }
+    }
+    if pos != eocd.cd_size || snippets.len() == 0 { return .None }
+
+    let (prefix, suffix): (str, str) = match plist_entry {
+        .Some(pe) => {
+            let plist_raw = li_zip_extract(data, eocd.cd_off, pe, LAUNCHER_IMPORT_MAX_PLIST_BYTES) ?? return .None
+            li_parse_info_plist(plist_raw.view_of()) ?? return .None
+        }
+        .None => ("", "")
+    }
+
+    snippets.sort_by(|a: LiZipEntry, b: LiZipEntry| -> std.Ordering { std.Ord.cmp(a.name, b.name) })
+
+    let out = std.bytes.Bytes.with_capacity(std.num.min(max_out, 512))
+    out.push_str("ALFRED\n")
+    for i: u64 in 0..snippets.len() {
+        let raw = li_zip_extract(data, eocd.cd_off, snippets[i], LAUNCHER_IMPORT_MAX_ENTRY_BYTES) ?? return .None
+        let line = li_format_alfred_snippet(raw.view_of(), prefix, suffix) ?? return .None
+        let sep: u64 = if i > 0 { 1 } else { 0 }
+        if line.len() > max_out || sep > max_out - line.len() || sep + line.len() > max_out - out.len() {
+            return .None
+        }
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(line)
+    }
+    (try std.bytes.to_str(out.view_of())).ok()
+}

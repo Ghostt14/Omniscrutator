@@ -1,0 +1,551 @@
+/// Parsing, validation, deduplication, and review planning for Raycast 2.x `.rayconfig`
+/// `clipboardHistory.clipboardEntries` backups.
+///
+/// Preserves strictly-boolean `pinned` flags, ISO-8601 `createdAt` timestamps (with optional
+/// fractional seconds and timezone offsets), plain text (classified into Text/Link/Code/Color by
+/// `clip_make_entry`), and existing local PNG image references (with optional OCR text). Missing
+/// image files are counted as unavailable and never imported as text. Non-PNG images and
+/// `text/uri-list` file entries are skipped with clear reasons.
+namespace switchblade
+
+/// Matches `CLIP_DECODE_MAX_ROWS` to keep a single imported backup bounded.
+priv const RAYCONFIG_MAX_CLIP_ENTRIES: u64 = 20_000
+/// Matches `CLIP_IMG_MAX_*` in `libs/switchblade_host/mac/sys_media_mac.m`.
+priv const CLIP_IMPORT_MAX_IMAGE_BYTES: u64 = 16_777_216
+priv const CLIP_IMPORT_MAX_SIDE_PX: u64 = 8_192
+priv const CLIP_IMPORT_MAX_TOTAL_PX: u64 = 33_554_432
+priv const CLIP_IMPORT_MAX_PREVIEW_LINES: u64 = 50
+priv const CLIP_IMPORT_MAX_PATH_BYTES: u64 = 4_096
+
+@derive(Eq)
+pub struct MigrationClip {
+    pub text: str = ""
+    pub image_path: str = ""
+    pub image_mime: str = ""
+    pub ocr_text: str = ""
+    pub copied_at_s: i64 = 0
+    pub has_timestamp: bool = false
+    pub pinned: bool = false
+    pub skip_reason: str = ""
+}
+
+pub struct ClipImportPlan {
+    pub ready: u64 = 0
+    pub added_pinned: u64 = 0
+    pub added_unpinned: u64 = 0
+    pub pinned_existing: u64 = 0
+    pub duplicates: u64 = 0
+    pub unavailable_images: u64 = 0
+    pub skipped: u64 = 0
+    pub would_expire: u64 = 0
+    pub would_evict: u64 = 0
+    pub missing_timestamps: u64 = 0
+    /// Count-only warnings safe for `ctl import` JSON output (never contains clip contents).
+    pub warnings: Vec<str> = []
+    /// Human-readable review text for the interactive macOS review modal.
+    pub review: str = ""
+    pub after: ClipboardHistory
+}
+
+pub fn ClipImportPlan.empty() -> ClipImportPlan {
+    ClipImportPlan { after: ClipboardHistory.new() }
+}
+
+pub fn ClipImportPlan.total_skipped(p: ClipImportPlan) -> u64 {
+    p.duplicates + p.unavailable_images + p.skipped + p.would_expire
+}
+
+priv fn rc_is_leap_year(y: u64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+priv fn rc_days_in_month(y: u64, m: u64) -> u64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if rc_is_leap_year(y) { 29 } else { 28 }
+        _ => 0
+    }
+}
+
+priv fn rc_parse_digits(s: str, off: u64, len: u64) -> Option<u64> {
+    if off + len > s.len() { return .None }
+    let v: u64 = 0
+    for i: u64 in off..(off + len) {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    .Some(v)
+}
+
+/// Parse an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM|±HHMM)`) into Unix seconds.
+priv fn rc_parse_iso8601_epoch_s(raw: str) -> Option<i64> {
+    let s = std.text.trim(raw)
+    if s.len() < 20 { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' || (s.byte(10) != 'T' && s.byte(10) != 't')
+        || s.byte(13) != ':' || s.byte(16) != ':' {
+        return .None
+    }
+    let y = rc_parse_digits(s, 0, 4) ?? return .None
+    let m = rc_parse_digits(s, 5, 2) ?? return .None
+    let d = rc_parse_digits(s, 8, 2) ?? return .None
+    let h = rc_parse_digits(s, 11, 2) ?? return .None
+    let mi = rc_parse_digits(s, 14, 2) ?? return .None
+    let sc = rc_parse_digits(s, 17, 2) ?? return .None
+    if y < 1970 || m < 1 || m > 12 || d < 1 || d > rc_days_in_month(y, m)
+        || h > 23 || mi > 59 || sc > 60 {
+        return .None
+    }
+    let pos: u64 = 19
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1
+        let start = pos
+        while pos < s.len() && std.text.is_ascii_digit(s.byte(pos)) { pos += 1 }
+        if pos == start { return .None }
+    }
+    if pos >= s.len() { return .None }
+    let tz_off_s: i64 = 0
+    let tz_b = s.byte(pos)
+    if tz_b == 'Z' || tz_b == 'z' {
+        if pos + 1 != s.len() { return .None }
+    } else if tz_b == '+' || tz_b == '-' {
+        let rem = s.len() - (pos + 1)
+        let oh = rc_parse_digits(s, pos + 1, 2) ?? return .None
+        let om = if rem == 5 && s.byte(pos + 3) == ':' {
+            rc_parse_digits(s, pos + 4, 2) ?? return .None
+        } else if rem == 4 {
+            rc_parse_digits(s, pos + 3, 2) ?? return .None
+        } else {
+            return .None
+        }
+        if oh > 23 || om > 59 { return .None }
+        let mag = (oh * 3600 + om * 60).to_i64()
+        tz_off_s = if tz_b == '+' { mag } else { 0 - mag }
+    } else {
+        return .None
+    }
+    let days = days_from_civil(y.to_i64(), m, d)
+    let utc = days * DT_DAY_S + h.to_i64() * 3600 + mi.to_i64() * 60 + sc.to_i64() - tz_off_s
+    .Some(utc)
+}
+
+priv fn rc_percent_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { return .None }
+            let hi = std.num.digit_value(s.byte(i + 1))
+            let lo = std.num.digit_value(s.byte(i + 2))
+            if hi >= 16 || lo >= 16 { return .None }
+            let dec: u8 = (hi << 4) | lo
+            if dec == 0 { return .None }
+            out.push_byte(dec)
+            i += 3
+        } else {
+            if b == 0 { return .None }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    (try std.bytes.to_str(out.view_of())).ok()
+}
+
+/// Normalize a Raycast `contentType: "url"` local image reference (plain absolute POSIX path,
+/// Windows drive-absolute path when `win` is true, or `file://` URL with empty/`localhost` host).
+/// Rejects NUL, control bytes, UNC/`//` remote paths, NTFS alternate data streams, relative paths,
+/// and `..` traversal segments.
+priv fn rc_normalize_image_path_on(raw: str, win: bool) -> Option<str> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0 || trimmed.len() > CLIP_IMPORT_MAX_PATH_BYTES { return .None }
+    let path = if trimmed.starts_with("file://") {
+        let rest = trimmed[7..trimmed.len()]
+        let body = if rest.starts_with("localhost/") {
+            rest[9..rest.len()]
+        } else if rest.starts_with("/") {
+            rest
+        } else {
+            return .None
+        }
+        let decoded = rc_percent_decode(body) ?? return .None
+        if win && decoded.len() >= 4 && decoded.byte(0) == '/' && is_win_drive_prefix(decoded[1..decoded.len()]) && is_path_sep(decoded.byte(3)) {
+            decoded[1..decoded.len()].clone()
+        } else {
+            decoded
+        }
+    } else {
+        trimmed
+    }
+    if path.len() == 0 || path.len() > CLIP_IMPORT_MAX_PATH_BYTES || mig_has_ctrl(path) {
+        return .None
+    }
+    if is_win_unc_path(path) || path.starts_with("//") || (win && path.starts_with("/\\")) {
+        return .None
+    }
+    let is_posix_abs = path.byte(0) == '/'
+    let is_win_drive_abs = win && path.len() >= 3 && is_win_drive_prefix(path) && is_path_sep(path.byte(2))
+    if !is_posix_abs && !is_win_drive_abs { return .None }
+    if is_win_drive_abs {
+        if !win_path_chars_ok(path) { return .None }
+        for i: u64 in 2..path.len() {
+            if path.byte(i) == ':' { return .None }
+        }
+    }
+    if win {
+        if bm_has_dotdot_segment(path) { return .None }
+    } else {
+        for seg in std.text.split(path, "/") {
+            if seg == ".." { return .None }
+        }
+    }
+    .Some(path)
+}
+
+priv fn rc_normalize_image_path(raw: str) -> Option<str> {
+    rc_normalize_image_path_on(raw, std.os.windows())
+}
+
+priv fn rc_parse_clipboard_entry(obj: std.json.Value) -> MigrationClip {
+    if !(obj is std.json.Value.Object { .. }) {
+        return MigrationClip { skip_reason: "Malformed clipboard entry" }
+    }
+    // Strictly boolean `true`; missing, false, numbers, or strings stay unpinned.
+    let pinned = match json_get(obj, "pinned") {
+        .Some(std.json.Value.Bool { value }) => value
+        _ => false
+    }
+    let (copied_at_s, has_timestamp): (i64, bool) = match json_get(obj, "createdAt") {
+        .Some(std.json.Value.Str { value }) => match rc_parse_iso8601_epoch_s(value) {
+            .Some(ts) => (ts, true)
+            .None => (0, false)
+        }
+        _ => (0, false)
+    }
+    let text = ""
+    let has_text = false
+    let img_raw = ""
+    let img_mime = ""
+    let has_img = false
+    let has_uri_list = false
+    let ocr = ""
+    if json_get(obj, "items") is .Some(std.json.Value.List { items }) {
+        for ii: u64 in 0..items.len() {
+            if json_get(items[ii], "representations") is .Some(std.json.Value.List { items: reps }) {
+                for ri: u64 in 0..reps.len() {
+                    let rep = reps[ri]
+                    let mime = std.text.lower(std.text.trim(json_str(rep, "mimeType")))
+                    let ctype = std.text.lower(std.text.trim(json_str(rep, "contentType")))
+                    let content = match json_get(rep, "content") {
+                        .Some(std.json.Value.Str { value }) => value.clone()
+                        _ => ""
+                    }
+                    if !has_text && mime.starts_with("text/plain") && ctype != "url" && content.len() > 0 {
+                        text = content
+                        has_text = true
+                    } else if ocr.len() == 0 && mime == "application/vnd.raycast.ocr" {
+                        let t = std.text.trim(content)
+                        if t.len() > 0 && t.len() <= CLIP_MAX_BYTES && std.text.find_byte_in(t, 0, t.len(), 0) == t.len() {
+                            ocr = t
+                        }
+                    } else if !has_img && mime.starts_with("image/") && ctype == "url" && content.len() > 0 {
+                        img_raw = content
+                        img_mime = mime
+                        has_img = true
+                    } else if mime == "text/uri-list" && content.len() > 0 {
+                        has_uri_list = true
+                    }
+                }
+            }
+        }
+    }
+    if has_text {
+        if text.len() > CLIP_MAX_BYTES {
+            return MigrationClip { pinned, copied_at_s, has_timestamp, skip_reason: "Clip exceeds 256 KiB limit" }
+        }
+        if clip_is_blank(text) {
+            return MigrationClip { pinned, copied_at_s, has_timestamp, skip_reason: "Empty clip" }
+        }
+        if std.text.find_byte_in(text, 0, text.len(), 0) < text.len() {
+            return MigrationClip { pinned, copied_at_s, has_timestamp, skip_reason: "Clip contains NUL bytes" }
+        }
+        return MigrationClip { text, copied_at_s, has_timestamp, pinned }
+    }
+    if has_img {
+        let norm = match rc_normalize_image_path(img_raw) {
+            .Some(p) => p
+            .None => return MigrationClip { pinned, copied_at_s, has_timestamp, skip_reason: "Invalid image path" }
+        }
+        return MigrationClip { image_path: norm, image_mime: img_mime, ocr_text: ocr, copied_at_s, has_timestamp, pinned }
+    }
+    let reason = if has_uri_list { "Copied file entries are not supported" } else { "Unsupported clipboard format" }
+    MigrationClip { pinned, copied_at_s, has_timestamp, skip_reason: reason }
+}
+
+/// Parse `clipboardHistory.clipboardEntries` from an unwrapped Raycast 2.x `.rayconfig` object.
+priv fn rc_parse_clipboard_entries(root: std.json.Value) -> Result<Vec<MigrationClip>, str> {
+    let ch = match json_get(root, "clipboardHistory") {
+        .None | .Some(std.json.Value.Null) => return .Ok([])
+        .Some(v) => v
+    }
+    if !(ch is std.json.Value.Object { .. }) { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    let list = match json_get(ch, "clipboardEntries") {
+        .None | .Some(std.json.Value.Null) => return .Ok([])
+        .Some(std.json.Value.List { items }) => items
+        .Some(_) => return .Err(RAYCONFIG_INVALID_ISSUE)
+    }
+    if list.len() > RAYCONFIG_MAX_CLIP_ENTRIES {
+        return .Err("Choose a backup with at most 20,000 clipboard entries")
+    }
+    let out: Vec<MigrationClip> = Vec.with_capacity(list.len())
+    for i: u64 in 0..list.len() {
+        out.push(rc_parse_clipboard_entry(list[i]))
+    }
+    .Ok(out)
+}
+
+@derive(Eq, Copy)
+priv enum RcImageProbe {
+    Ok { w: u32, h: u32, bytes: u64 },
+    Unavailable,
+    UnsupportedFormat,
+    TooLarge,
+}
+
+/// Validate a local PNG image reference without following symlinks.
+priv fn rc_probe_png_file(path: str) -> RcImageProbe needs { std.sys.Fs } {
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return RcImageProbe.Unavailable
+    }
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 {
+        return RcImageProbe.Unavailable
+    }
+    if meta.len > CLIP_IMPORT_MAX_IMAGE_BYTES { return RcImageProbe.TooLarge }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return RcImageProbe.Unavailable
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hdr = std.bytes.Bytes.with_capacity(24)
+    let got = try { std.sys.Fs.read_at(fd, 0, 24, mut hdr)? } catch {
+        std.sys.IoError { .. } => return RcImageProbe.Unavailable
+    }
+    if got < 24 || hdr.len() < 24 { return RcImageProbe.UnsupportedFormat }
+    let raw: Vec<u8> = Vec.with_capacity(24)
+    raw.push_bytes(hdr.view_range(0, 24))
+    let (w, h) = ctl_png_dimensions(raw) ?? return RcImageProbe.UnsupportedFormat
+    if w > CLIP_IMPORT_MAX_SIDE_PX || h > CLIP_IMPORT_MAX_SIDE_PX || w * h > CLIP_IMPORT_MAX_TOTAL_PX {
+        return RcImageProbe.TooLarge
+    }
+    RcImageProbe.Ok { w: w.to_u32(), h: h.to_u32(), bytes: meta.len }
+}
+
+priv fn rc_clip_push_preview(mut lines: Vec<str>, line: str) {
+    if lines.len() < CLIP_IMPORT_MAX_PREVIEW_LINES {
+        lines.push(line.clone())
+    }
+}
+
+priv fn rc_clip_plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { "$n $one" } else { "$n $many" }
+}
+
+/// Stable sort of `items` newest-first by `copied_at_s` descending.
+priv fn rc_sort_clips_newest_first(mut items: Vec<ClipEntry>) {
+    let n = items.len()
+    if n < 2 { return () }
+    let order: Vec<(i64, u64)> = Vec.with_capacity(n)
+    for i: u64 in 0..n {
+        order.push((items[i].copied_at_s, i))
+    }
+    std.Vec.sort_by(mut order, |a: (i64, u64), b: (i64, u64)| -> std.Ordering {
+        if a.0 > b.0 { std.Ordering.Less }
+        else if a.0 < b.0 { std.Ordering.Greater }
+        else if a.1 < b.1 { std.Ordering.Less }
+        else if a.1 > b.1 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let sorted: Vec<ClipEntry> = Vec.with_capacity(n)
+    for pair in order {
+        sorted.push(items[pair.1].clone())
+    }
+    items = sorted
+}
+
+/// Merge parsed `clips` into a copy of `base`, preserving pins and timestamps, deduplicating
+/// against existing history and within the batch, probing local PNG references, and honoring
+/// `base`'s retention and item/byte caps with explicit preview warnings.
+priv fn import_clipboard_plan(clips: Vec<MigrationClip>, base: ClipboardHistory, now_s: i64) -> ClipImportPlan needs { std.sys.Fs } {
+    let h = base.clone()
+    let ret_secs = h.retention.secs()
+    let added_pinned: u64 = 0
+    let added_unpinned: u64 = 0
+    let pinned_existing: u64 = 0
+    let duplicates: u64 = 0
+    let unavailable_images: u64 = 0
+    let skipped: u64 = 0
+    let unsupported_images: u64 = 0
+    let oversized_images: u64 = 0
+    let would_expire: u64 = 0
+    let missing_timestamps: u64 = 0
+    let saw_image = false
+    let preview_lines: Vec<str> = []
+
+    for c in clips {
+        if c.skip_reason.len() > 0 {
+            skipped += 1
+            rc_clip_push_preview(mut preview_lines, "Skip   Clipboard entry   ·   ${c.skip_reason}")
+            continue
+        }
+        let at = if c.has_timestamp { c.copied_at_s } else { missing_timestamps += 1; now_s }
+        if c.image_path.len() > 0 {
+            saw_image = true
+            if clip_find_image(h.items, c.image_path) is .Some(idx) {
+                if c.pinned && !h.items[idx].pinned {
+                    h.items[idx].pinned = true
+                    pinned_existing += 1
+                    rc_clip_push_preview(mut preview_lines, "Pin    Image (${h.items[idx].img_w}×${h.items[idx].img_h})   ·   Already saved")
+                } else {
+                    duplicates += 1
+                }
+                continue
+            }
+            if !c.pinned && ret_secs > 0 && now_s - at >= ret_secs {
+                would_expire += 1
+                continue
+            }
+            if c.image_mime.len() > 0 && c.image_mime != "image/png" {
+                skipped += 1
+                unsupported_images += 1
+                rc_clip_push_preview(mut preview_lines, "Skip   Image   ·   Unsupported image format (PNG only)")
+                continue
+            }
+            match rc_probe_png_file(c.image_path) {
+                RcImageProbe.Unavailable => {
+                    unavailable_images += 1
+                    rc_clip_push_preview(mut preview_lines, "Skip   Image   ·   Image file unavailable")
+                }
+                RcImageProbe.UnsupportedFormat => {
+                    skipped += 1
+                    unsupported_images += 1
+                    rc_clip_push_preview(mut preview_lines, "Skip   Image   ·   Unsupported image format (PNG only)")
+                }
+                RcImageProbe.TooLarge => {
+                    skipped += 1
+                    oversized_images += 1
+                    rc_clip_push_preview(mut preview_lines, "Skip   Image   ·   Exceeds 16 MiB or 8192 px limit")
+                }
+                RcImageProbe.Ok { w, h: ih, bytes } => {
+                    let id = clip_next_id(mut h)
+                    let e = clip_make_image_entry(id, c.image_path, w, ih, bytes, at)
+                    e.pinned = c.pinned
+                    if c.ocr_text.len() > 0 {
+                        e.ocr_done = true
+                        e.ocr_text = c.ocr_text.clone()
+                        e.lower = clip_image_lower(w, ih, e.ocr_text)
+                    }
+                    h.items.push(e)
+                    if c.pinned { added_pinned += 1 } else { added_unpinned += 1 }
+                    let tag = if c.pinned { "Pinned image" } else { "Image" }
+                    rc_clip_push_preview(mut preview_lines, "Add    $tag (${w}×${ih})")
+                }
+            }
+            continue
+        }
+        if clip_find_text(h.items, c.text) is .Some(idx) {
+            if c.pinned && !h.items[idx].pinned {
+                h.items[idx].pinned = true
+                pinned_existing += 1
+                rc_clip_push_preview(mut preview_lines, "Pin    ${import_line(c.text)}   ·   Already saved")
+            } else {
+                duplicates += 1
+            }
+            continue
+        }
+        if !c.pinned && ret_secs > 0 && now_s - at >= ret_secs {
+            would_expire += 1
+            continue
+        }
+        let id = clip_next_id(mut h)
+        let e = clip_make_entry(id, c.text, at)
+        e.pinned = c.pinned
+        let kind_lbl = clip_kind_label(e.kind)
+        h.items.push(e)
+        if c.pinned { added_pinned += 1 } else { added_unpinned += 1 }
+        let tag = if c.pinned { "Pinned $kind_lbl" } else { kind_lbl }
+        rc_clip_push_preview(mut preview_lines, "Add    $tag   ·   ${import_line(c.text)}")
+    }
+
+    let would_evict: u64 = 0
+    let ready = added_pinned + added_unpinned + pinned_existing
+    if added_pinned + added_unpinned > 0 {
+        rc_sort_clips_newest_first(mut h.items)
+        would_evict = ClipboardHistory.enforce_limits(mut h)
+    }
+
+    let warnings: Vec<str> = []
+    if unavailable_images > 0 {
+        warnings.push("${rc_clip_plural(unavailable_images, "image", "images")} unavailable on this machine and skipped")
+    }
+    if unsupported_images > 0 {
+        warnings.push("${rc_clip_plural(unsupported_images, "non-PNG image", "non-PNG images")} skipped (PNG only)")
+    }
+    if oversized_images > 0 {
+        warnings.push("${rc_clip_plural(oversized_images, "image", "images")} skipped (exceeds 16 MiB or 8192 px limit)")
+    }
+    if would_expire > 0 {
+        warnings.push("${rc_clip_plural(would_expire, "unpinned clip", "unpinned clips")} older than your ${base.retention.label()} retention limit skipped; pinned clips are kept")
+    }
+    if would_evict > 0 {
+        warnings.push("${rc_clip_plural(would_evict, "oldest unpinned clip", "oldest unpinned clips")} removed to fit your clipboard item or storage limit; pinned clips are kept")
+    }
+    if missing_timestamps > 0 {
+        warnings.push("${rc_clip_plural(missing_timestamps, "clip", "clips")} had no valid timestamp and used the current time")
+    }
+
+    let summary = "Clipboard: $ready ready ($added_pinned pinned, $added_unpinned unpinned"
+    if pinned_existing > 0 { summary = "$summary, $pinned_existing existing pinned" }
+    summary = "$summary) · $duplicates duplicate · $skipped skipped"
+    if unavailable_images > 0 {
+        summary = "$summary · ${rc_clip_plural(unavailable_images, "image", "images")} unavailable"
+    }
+    if would_expire > 0 {
+        summary = "$summary · $would_expire expired"
+    }
+
+    let sections: Vec<str> = [summary]
+    if warnings.len() > 0 {
+        sections.push(std.text.join(warnings, "\n"))
+    }
+    if ready > 0 {
+        let note = "Source app metadata is not included in Raycast clipboard exports."
+        if saw_image {
+            note = "$note Imported PNG clips reference their existing local files."
+        }
+        sections.push(note)
+    }
+    if preview_lines.len() > 0 {
+        let total_shown = preview_lines.len()
+        let body = std.text.join(preview_lines, "\n")
+        if clips.len() > total_shown + duplicates + would_expire {
+            body = "$body\n… (showing first $total_shown entries)"
+        }
+        sections.push(body)
+    }
+
+    ClipImportPlan {
+        ready,
+        added_pinned,
+        added_unpinned,
+        pinned_existing,
+        duplicates,
+        unavailable_images,
+        skipped,
+        would_expire,
+        would_evict,
+        missing_timestamps,
+        warnings,
+        review: std.text.join(sections, "\n\n"),
+        after: h,
+    }
+}

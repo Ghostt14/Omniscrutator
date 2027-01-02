@@ -1,0 +1,216 @@
+/// Application controller for Switch Window's macOS "Pair with Current" action and grouped Restore.
+/// Calls only the existing `host_windows` / `host_desktop` seams and delegates planning, rollback, and
+/// undo state to `window_pairs.blood`.
+namespace switchblade
+
+priv fn app_win_batch_drive(host: HostHandle, mut tx: WinBatchTxn) needs { Windows } {
+    while true {
+        let step = WinBatchTxn.next(tx)
+        match step {
+            WinBatchStep.Apply { id, rect } => {
+                let ok = host_window_set_frame_strict(host, id.wid, id.pid, rect)
+                WinBatchTxn.record(mut tx, ok)
+            }
+            WinBatchStep.Revert { id, rect } => {
+                let ok = host_window_set_frame_strict(host, id.wid, id.pid, rect)
+                WinBatchTxn.record(mut tx, ok)
+            }
+            WinBatchStep.Done { .. } => break ()
+        }
+    }
+}
+
+/// Confirm every attempted window returned to its `before` frame after a failed batch. If a failed
+/// apply or revert left a window displaced, attempt one explicit revert before checking again;
+/// otherwise downgrade `RolledBack` to `PartialRollback` so the toast never overclaims recovery.
+priv fn app_win_batch_confirm_rollback(host: HostHandle, mut tx: WinBatchTxn) needs { Windows } {
+    if !(tx.phase is WinBatchPhase.RolledBack) { return () }
+    let wins = win_metrics_parse_windows(host_window_metrics_read_pairs(host))
+    if win_batch_verify_restored(tx, wins) { return () }
+    let n = std.num.min(tx.attempted_count, tx.moves.len())
+    let retried = false
+    let i: u64 = n
+    while i > 0 {
+        i = i - 1
+        let m = tx.moves[i]
+        let displaced = match win_snapshot_find(wins, m.id) {
+            .Some(s) => !win_rects_close(s.frame, m.before, WIN_PAIR_UNCHANGED_TOL_PT)
+            .None => false
+        }
+        if displaced {
+            let _ = host_window_set_frame_strict(host, m.id.wid, m.id.pid, m.before)
+            retried = true
+        }
+    }
+    if retried {
+        let retry_wins = win_metrics_parse_windows(host_window_metrics_read_pairs(host))
+        win_batch_confirm_rollback(mut tx, retry_wins)
+    } else {
+        tx.phase = WinBatchPhase.PartialRollback
+    }
+}
+
+/// Pair the selected window (`sel`) side by side with the originating window on the originating display.
+priv fn app_windows_pair_with_current(mut st: LauncherState, host: HostHandle, sel: OpenWindow, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.platform.is_macos() {
+        app_set_toast(mut st, WinRejectReason.UnsupportedPlatform.message(), now_ns)
+        return ()
+    }
+    let gap = st.overrides.window_gaps_pt.to_f32()
+    if !st.is_live() {
+        let plan: WinPairPlan = match win_pair_plan(WinGeometry.demo(), win_metrics_demo_windows(), sel, gap) {
+            WinPairPlanResult.Ready { plan: p } => p.clone()
+            WinPairPlanResult.Rejected { reason } => {
+                app_set_toast(mut st, reason.message(), now_ns)
+                return ()
+            }
+        }
+        let members: Vec<WinGroupMember> = []
+        for m in plan.moves {
+            members.push(WinGroupMember { id: m.id, before: m.before, applied: m.after })
+        }
+        win_group_commit(mut st.live.win_layout, members, now_ns)
+        app_set_toast(mut st, win_pair_success_toast(plan.origin_app, plan.selected_app), now_ns)
+        return ()
+    }
+    if (host_permissions_status() & 3) != 1 {
+        st.overlay.card = PanelCard.AxPrimer { copied: "", emoji: false, window_mgmt: true }
+        app_set_toast(mut st, WinRejectReason.NoAccessibility.message(), now_ns)
+        st.dirty = true
+        return ()
+    }
+    let raw = host_window_metrics_read_pairs(host)
+    let geom: WinGeometry = match win_geometry_parse_tsv(raw) {
+        .Some(g) => g
+        .None => {
+            app_set_toast(mut st, WinRejectReason.NoDisplays.message(), now_ns)
+            return ()
+        }
+    }
+    let wins = win_metrics_parse_windows(raw)
+    let plan: WinPairPlan = match win_pair_plan(geom, wins, sel, gap) {
+        WinPairPlanResult.Ready { plan: p } => p
+        WinPairPlanResult.Rejected { reason } => {
+            app_set_toast(mut st, reason.message(), now_ns)
+            return ()
+        }
+    }
+    let tx = WinBatchTxn.new(plan.moves)
+    app_win_batch_drive(host, mut tx)
+    if tx.phase is WinBatchPhase.Committed {
+        let after_raw = host_window_metrics_read_pairs(host)
+        let after_displays: Vec<WinDisplay> = match win_geometry_parse_tsv(after_raw) {
+            .Some(ag) => ag.displays.clone()
+            .None => []
+        }
+        let after_wins = win_metrics_parse_windows(after_raw)
+        match win_batch_verify(plan.moves, after_displays, after_wins) {
+            WinVerifyResult.Ok { members } => {
+                win_group_commit(mut st.live.win_layout, members, now_ns)
+                st.live.windows.cmd_tab_hold = false
+                st.live.windows.hover = SwitcherHover.Unanchored
+                if host_window_focus(host, sel.wid, sel.pid) {
+                    st.panel.reset_to_root_on_show = true
+                    app_hide(mut st, host)
+                } else {
+                    app_notify_hud(mut st, host, "Couldn't focus window", AUDIO_TOAST_TTL_MS, now_ns)
+                }
+                return ()
+            }
+            WinVerifyResult.Failed => {
+                WinBatchTxn.begin_rollback(mut tx)
+                app_win_batch_drive(host, mut tx)
+            }
+        }
+    }
+    app_win_batch_confirm_rollback(host, mut tx)
+    app_notify_hud(mut st, host, win_batch_error_toast(tx.phase, false), AUDIO_TOAST_TTL_MS, now_ns)
+}
+
+priv fn app_win_groups_have_member(groups: Vec<WinLayoutGroup>, id: WinId) -> bool {
+    for g in groups {
+        for m in g.members {
+            if m.id == id { return true }
+        }
+    }
+    false
+}
+
+/// Try unwinding a committed pair/layout group on `Restore`. Returns true when handled (either restored
+/// or failed with a toast); returns false when no unchanged group applies so single-window Restore runs.
+priv fn app_try_restore_window_group(mut st: LauncherState, host: HostHandle, raw: str, geom: WinGeometry, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !st.platform.is_macos() || st.live.win_layout.groups.len() == 0 { return false }
+    let target_id: WinId = match geom.target {
+        .Some(t) => WinId { pid: t.pid, wid: t.wid }
+        .None => return false
+    }
+    if !win_id_valid(target_id) || !app_win_groups_have_member(st.live.win_layout.groups, target_id) {
+        return false
+    }
+    let incomplete = raw.contains("\nWTRUNC\n")
+    let displays = geom.displays.clone()
+    let wins = win_metrics_parse_windows(raw)
+    if wins.len() == 0 {
+        if !st.is_live() { return false }
+        let scan_raw = host_window_metrics_read_pairs(host)
+        incomplete = scan_raw.contains("\nWTRUNC\n")
+        match win_geometry_parse_tsv(scan_raw) {
+            .Some(sg) => {
+                displays = sg.displays.clone()
+                wins = win_metrics_parse_windows(scan_raw)
+            }
+            .None => {
+                app_notify_hud(mut st, host, "Couldn’t read the window list. Try Restore again.", AUDIO_TOAST_TTL_MS, now_ns)
+                return true
+            }
+        }
+    }
+    if incomplete {
+        let trial = st.live.win_layout.clone()
+        if win_group_plan_restore(mut trial, target_id, displays, wins) is WinGroupRestorePlan.None {
+            app_notify_hud(mut st, host, "Couldn’t verify both windows. Try Restore again.", AUDIO_TOAST_TTL_MS, now_ns)
+            return true
+        }
+    }
+    let (gen, moves): (u64, Vec<WinMove>) = match win_group_plan_restore(mut st.live.win_layout, target_id, displays, wins) {
+        WinGroupRestorePlan.Unwind { gen: g, moves: ms } => (g, ms.clone())
+        WinGroupRestorePlan.None => return false
+    }
+    let tx = WinBatchTxn.new(moves)
+    app_win_batch_drive(host, mut tx)
+    app_win_batch_confirm_rollback(host, mut tx)
+    match tx.phase {
+        WinBatchPhase.Committed => {
+            win_group_finish_restore(mut st.live.win_layout, gen, target_id, now_ns)
+            if st.visible {
+                st.panel.reset_to_root_on_show = true
+                app_hide(mut st, host)
+            }
+        }
+        WinBatchPhase.RolledBack => app_notify_hud(mut st, host, win_batch_error_toast(tx.phase, true), AUDIO_TOAST_TTL_MS, now_ns)
+        _ => {
+            win_group_drop_gen(mut st.live.win_layout, gen)
+            app_notify_hud(mut st, host, win_batch_error_toast(tx.phase, true), AUDIO_TOAST_TTL_MS, now_ns)
+        }
+    }
+    true
+}
+
+/// Synthetic/demo counterpart of `app_try_restore_window_group`.
+priv fn app_try_restore_window_group_demo(mut st: LauncherState, now_ns: u64) -> bool {
+    if !st.platform.is_macos() || st.live.win_layout.groups.len() == 0 { return false }
+    let geom = WinGeometry.demo()
+    let target_id: WinId = match geom.target {
+        .Some(t) => WinId { pid: t.pid, wid: t.wid }
+        .None => return false
+    }
+    let wins = win_group_demo_snapshots(st.live.win_layout)
+    match win_group_plan_restore(mut st.live.win_layout, target_id, geom.displays, wins) {
+        WinGroupRestorePlan.Unwind { gen, .. } => {
+            win_group_finish_restore(mut st.live.win_layout, gen, target_id, now_ns)
+            app_set_toast(mut st, "Window: Restored pair", now_ns)
+            true
+        }
+        WinGroupRestorePlan.None => false
+    }
+}

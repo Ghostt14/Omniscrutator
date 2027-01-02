@@ -1,0 +1,447 @@
+/// Async HTTP state machine for online GIF search, trending, bounded preview downloads, and
+/// deferred download-then-paste/copy/save actions over the shared `HttpRouter`.
+namespace switchblade
+
+/// True when the current GIF view should fetch/show online results (search or trending).
+priv fn gif_wants_online(g: GifState, query: str) -> bool {
+    if !g.config.online_ready() || g.request is .Some || g.filter is GifFilter.Library { return false }
+    let q = std.text.trim(query)
+    if q.len() > 0 { return true }
+    g.filter is GifFilter.Online || (g.filter is GifFilter.All && g.items.len() == 0)
+}
+
+/// True when `g.online.items` match the active provider and trimmed `query`.
+priv fn gif_online_matches(g: GifState, query: str) -> bool {
+    gif_wants_online(g, query)
+        && g.online.has_fetched
+        && g.online.fetched_provider == g.config.provider
+        && g.online.fetched_query == std.text.trim(query)
+}
+
+/// True when at least one currently displayed hit is an online GIF (for footer attribution).
+@budget(max_heap_allocs: 0)
+priv fn gif_showing_online(g: GifState) -> bool {
+    let local_n = g.items.len()
+    for i in 0..g.hits.len() {
+        if g.hits[i] >= local_n { return true }
+    }
+    false
+}
+
+priv fn gif_online_cancel_req(mut http: HttpRouter, host: HostHandle, req_id: u64) needs { Http } {
+    if req_id == 0 { return () }
+    HttpRouter.remove(mut http, req_id)
+    let _ = host_http_cancel(host, req_id)
+}
+
+priv fn app_gif_cancel_search(mut st: LauncherState, host: HostHandle) needs { Http } {
+    let rid = st.live.gif.online.search_req_id
+    if rid != 0 {
+        st.live.gif.online.search_req_id = 0
+        gif_online_cancel_req(mut st.live.http, host, rid)
+    }
+    st.live.gif.online.loading = false
+    st.live.gif.online.due_ns = 0
+}
+
+priv fn app_gif_cancel_previews(mut st: LauncherState, host: HostHandle) needs { Http } {
+    if st.live.gif.online.previews.len() == 0 { return () }
+    let list = std.mem.take(mut st.live.gif.online.previews)
+    for p in list {
+        gif_online_cancel_req(mut st.live.http, host, p.req_id)
+    }
+}
+
+/// Cancel a pending download-then-paste/copy/save action; returns `true` if one was active.
+priv fn app_gif_cancel_pending_action(mut st: LauncherState, host: HostHandle) -> bool needs { Http } {
+    let prev = std.mem.take(mut st.live.gif.online.pending_action)
+    match prev {
+        .Some(pa) => {
+            gif_online_cancel_req(mut st.live.http, host, pa.req_id)
+            st.dirty = true
+            true
+        }
+        .None => false
+    }
+}
+
+/// Cancel every in-flight online GIF search, preview fetch, and pending action download.
+priv fn app_gif_online_cancel_all(mut st: LauncherState, host: HostHandle) needs { Http } {
+    app_gif_cancel_search(mut st, host)
+    app_gif_cancel_previews(mut st, host)
+    let _ = app_gif_cancel_pending_action(mut st, host)
+}
+
+/// Drop a failed online search or preview fetch so the next visit retries instead of caching the error.
+priv fn gif_online_clear_error(mut o: GifOnlineState) {
+    for i in 0..o.items.len() {
+        o.items[i].preview_failed = false
+    }
+    if o.error.len() == 0 { return () }
+    o.error = ""
+    o.has_fetched = false
+}
+
+/// Reset cached online results after a provider/key change or explicit reload.
+priv fn app_gif_online_reset(mut st: LauncherState, host: HostHandle) needs { Http } {
+    app_gif_online_cancel_all(mut st, host)
+    st.live.gif.online.items = []
+    st.live.gif.online.has_fetched = false
+    st.live.gif.online.fetched_query = ""
+    st.live.gif.online.fetched_provider = GifProvider.Off
+    st.live.gif.online.error = ""
+    st.live.gif.online.pending_query = ""
+}
+
+priv fn app_gif_start_search(mut st: LauncherState, host: HostHandle, query: str) needs { Http } {
+    app_gif_cancel_search(mut st, host)
+    let provider = st.live.gif.config.provider
+    let key = st.live.gif.config.active_key()
+    let spec = gif_online_api_spec(provider, key, query) ?? return ()
+    let seq = st.live.gif.online.search_seq + 1
+    st.live.gif.online.search_seq = seq
+    let req_id = HttpRouter.alloc_id(mut st.live.http)
+    let empty: [u8; 0] = []
+    if !host_http_send(host, req_id, spec, empty) {
+        st.live.gif.online.has_fetched = true
+        st.live.gif.online.fetched_query = query.clone()
+        st.live.gif.online.fetched_provider = provider
+        st.live.gif.online.error = gif_online_http_error(provider, 0)
+        st.dirty = true
+        return ()
+    }
+    HttpRouter.register(mut st.live.http, req_id, HttpOwner.GifSearch { seq })
+    st.live.gif.online.search_req_id = req_id
+    st.live.gif.online.search_query = query.clone()
+    st.live.gif.online.search_provider = provider
+    st.live.gif.online.loading = true
+    st.live.gif.online.error = ""
+    st.dirty = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gif_preview_in_flight(previews: Vec<GifPreviewFetch>, url: str) -> bool {
+    for i in 0..previews.len() {
+        if previews[i].url == url { return true }
+    }
+    false
+}
+
+priv fn app_gif_try_queue_preview(mut st: LauncherState, host: HostHandle, online_ix: u64) needs { Http, std.sys.Fs } {
+    if online_ix >= st.live.gif.online.items.len() { return () }
+    if st.live.gif.online.items[online_ix].path.len() > 0 || st.live.gif.online.items[online_ix].preview_failed { return () }
+    let url = st.live.gif.online.items[online_ix].preview_url.clone()
+    if url.len() == 0 || gif_preview_in_flight(st.live.gif.online.previews, url) { return () }
+    if gif_cache_lookup(st.home, url) is .Some(cached) {
+        st.live.gif.online.items[online_ix].path = cached
+        st.dirty = true
+        return ()
+    }
+    if st.live.gif.online.previews.len() >= GIF_ONLINE_MAX_PREVIEWS_IN_FLIGHT { return () }
+    let spec = gif_online_media_spec(url, false) ?? {
+        st.live.gif.online.items[online_ix].preview_failed = true
+        return ()
+    }
+    let seq = st.live.gif.online.media_seq + 1
+    st.live.gif.online.media_seq = seq
+    let req_id = HttpRouter.alloc_id(mut st.live.http)
+    let empty: [u8; 0] = []
+    if host_http_send(host, req_id, spec, empty) {
+        HttpRouter.register(mut st.live.http, req_id, HttpOwner.GifMedia { seq })
+        st.live.gif.online.previews.push(GifPreviewFetch { req_id, seq, url })
+    } else {
+        st.live.gif.online.items[online_ix].preview_failed = true
+    }
+}
+
+/// Start up to `GIF_ONLINE_MAX_PREVIEWS_IN_FLIGHT` preview downloads for visible online tiles, selected first.
+priv fn app_gif_pump_previews(mut st: LauncherState, host: HostHandle) needs { Http, std.sys.Fs } {
+    if !st.is_live() || !st.visible || !(st.mode is ViewMode.Gif) { return () }
+    let n = std.num.min(st.live.gif.hits.len(), st.live.gif.layout.tiles.len())
+    if n == 0 || st.live.gif.online.items.len() == 0 { return () }
+    let local_n = st.live.gif.items.len()
+    let vp_h = LIST_BOTTOM - LIST_TOP
+    if st.selected < n && gif_tile_visible(st.live.gif.layout.tiles[st.selected], st.scroll_y, vp_h, 0.0) {
+        let raw = st.live.gif.hits[st.selected]
+        if raw >= local_n { app_gif_try_queue_preview(mut st, host, raw - local_n) }
+    }
+    for i in 0..n {
+        if i == st.selected { continue }
+        if !gif_tile_visible(st.live.gif.layout.tiles[i], st.scroll_y, vp_h, 0.0) { continue }
+        let raw = st.live.gif.hits[i]
+        if raw >= local_n { app_gif_try_queue_preview(mut st, host, raw - local_n) }
+    }
+}
+
+/// Drive debounced online GIF search/trending and visible preview downloads.
+priv fn app_gif_online_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, std.sys.Fs } {
+    if !st.is_live() || !st.visible || !(st.mode is ViewMode.Gif) {
+        app_gif_online_cancel_all(mut st, host)
+        return ()
+    }
+    if !st.live.gif.loaded { return () }
+    if st.live.gif.online.last_query != st.query {
+        st.live.gif.online.last_query = st.query.clone()
+        let _ = app_gif_cancel_pending_action(mut st, host)
+    }
+    if !gif_wants_online(st.live.gif, st.query) {
+        app_gif_cancel_search(mut st, host)
+        app_gif_cancel_previews(mut st, host)
+        gif_online_clear_error(mut st.live.gif.online)
+        return ()
+    }
+    let q = std.text.trim(st.query)
+    let provider = st.live.gif.config.provider
+    let in_flight_same = st.live.gif.online.search_req_id != 0
+        && st.live.gif.online.search_provider == provider
+        && st.live.gif.online.search_query == q
+    let fetched_same = st.live.gif.online.has_fetched
+        && st.live.gif.online.fetched_provider == provider
+        && st.live.gif.online.fetched_query == q
+    if !in_flight_same && !fetched_same {
+        if st.live.gif.online.due_ns == 0 || st.live.gif.online.pending_query != q {
+            app_gif_cancel_search(mut st, host)
+            app_gif_cancel_previews(mut st, host)
+            st.live.gif.online.pending_query = q.clone()
+            st.live.gif.online.due_ns = if q.len() == 0 { now_ns } else { now_ns + GIF_ONLINE_DEBOUNCE_NS }
+            gif_online_clear_error(mut st.live.gif.online)
+        }
+        if now_ns >= st.live.gif.online.due_ns {
+            st.live.gif.online.due_ns = 0
+            app_gif_start_search(mut st, host, q)
+        }
+    } else if !in_flight_same && (st.live.gif.online.search_req_id != 0 || st.live.gif.online.due_ns != 0) {
+        app_gif_cancel_search(mut st, host)
+        st.live.gif.online.pending_query = ""
+        st.dirty = true
+    } else if st.live.gif.online.due_ns != 0 {
+        st.live.gif.online.due_ns = 0
+        st.live.gif.online.pending_query = ""
+        st.dirty = true
+    }
+    app_gif_pump_previews(mut st, host)
+}
+
+/// Handle a routed `HttpOwner.GifSearch { seq }` frame; stale or non-terminal frames are ignored.
+priv fn app_gif_on_search_http(mut st: LauncherState, host: HostHandle, seq: u64, ev: HttpEvent, now_ns: u64) needs { Http, std.sys.Fs } {
+    let _ = now_ns
+    if ev.kind is HttpEventKind.Headers | HttpEventKind.Chunk { return () }
+    if seq != st.live.gif.online.search_seq || st.live.gif.online.search_req_id == 0 { return () }
+    let provider = st.live.gif.online.search_provider
+    let q = st.live.gif.online.search_query.clone()
+    st.live.gif.online.search_req_id = 0
+    st.live.gif.online.loading = false
+    st.live.gif.online.has_fetched = true
+    st.live.gif.online.fetched_query = q
+    st.live.gif.online.fetched_provider = provider
+    let parsed: Result<Vec<GifItem>, str> = if ev.kind is HttpEventKind.Response && ev.status == 200 && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0 {
+        match (try std.text.from_utf8_slice(ev.body.view_of())).ok() {
+            .Some(text) => match provider {
+                GifProvider.Klipy => gif_parse_klipy_response(text)
+                GifProvider.Giphy => gif_parse_giphy_response(text)
+                GifProvider.Off => .Ok([])
+            }
+            .None => .Err("${provider.label()} returned an unreadable response")
+        }
+    } else if ev.kind is HttpEventKind.Response && ev.status == 200 {
+        .Err("${provider.label()} response was too large")
+    } else {
+        .Err(gif_online_http_error(provider, if ev.kind is HttpEventKind.Response { ev.status } else { 0 }))
+    }
+    match parsed {
+        .Ok(items) => {
+            let hydrated = items
+            if st.is_live() {
+                for i in 0..hydrated.len() {
+                    if gif_cache_lookup(st.home, hydrated[i].preview_url) is .Some(cached) {
+                        hydrated[i].path = cached
+                    }
+                }
+            }
+            st.live.gif.online.items = hydrated
+            st.live.gif.online.error = ""
+        }
+        .Err(msg) => {
+            st.live.gif.online.items = []
+            st.live.gif.online.error = gif_redact_secrets(msg, st.live.gif.config)
+        }
+    }
+    app_gif_rebuild_hits(mut st.live.gif, st.query)
+    if st.live.gif.hits.len() == 0 {
+        st.selected = 0
+        st.scroll_y = 0.0
+    } else if st.selected >= st.live.gif.hits.len() {
+        st.selected = st.live.gif.hits.len() - 1
+    }
+    app_gif_pump_previews(mut st, host)
+    st.dirty = true
+}
+
+/// Begin or immediately run Paste / Copy / Save on an online GIF using its cached full rendition.
+priv fn app_gif_run_online_action(mut st: LauncherState, host: HostHandle, kind: GifPendingActionKind, it: GifItem, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.is_live() {
+        app_set_toast(mut st, "Online GIF downloads are disabled in demo", now_ns)
+        return ()
+    }
+    let _ = app_gif_cancel_pending_action(mut st, host)
+    let url = if it.full_url.len() > 0 { it.full_url.clone() } else { it.preview_url.clone() }
+    let q = std.text.trim(st.query)
+    if gif_cache_lookup(st.home, url) is .Some(cached) {
+        app_gif_finish_online_action(mut st, host, kind, it, q, cached, now_ns)
+        return ()
+    }
+    let spec = gif_online_media_spec(url, true) ?? {
+        app_set_toast(mut st, "Couldn’t download GIF", now_ns)
+        return ()
+    }
+    let seq = st.live.gif.online.media_seq + 1
+    st.live.gif.online.media_seq = seq
+    let req_id = HttpRouter.alloc_id(mut st.live.http)
+    let empty: [u8; 0] = []
+    if !host_http_send(host, req_id, spec, empty) {
+        app_set_toast(mut st, "Couldn’t download GIF", now_ns)
+        return ()
+    }
+    HttpRouter.register(mut st.live.http, req_id, HttpOwner.GifMedia { seq })
+    st.live.gif.online.pending_action = .Some(GifPendingAction { kind, req_id, seq, item: it.clone(), query: q })
+    app_set_toast(mut st, "Downloading GIF…", now_ns)
+    st.dirty = true
+}
+
+/// Arm a newly queued online GIF copy (started after `before_media_seq`) to close the active GIF
+/// panel and show the floating HUD once its download and clipboard write succeed.
+priv fn app_gif_mark_pending_copy_shortcut(mut st: LauncherState, before_media_seq: u64) {
+    let taken = std.mem.take(mut st.live.gif.online.pending_action)
+    if taken is .Some(pa) {
+        let next = pa
+        if next.kind is GifPendingActionKind.Copy && next.seq > before_media_seq {
+            next.close_on_copy = true
+            next.panel_seq = st.panel.session_seq
+        }
+        st.live.gif.online.pending_action = .Some(next)
+    }
+}
+
+priv fn gif_save_tags(it: GifItem, query: str) -> str {
+    let parts: Vec<str> = []
+    let t = std.text.lower(gif_index_field(it.name))
+    if t.len() > 0 && t != "gif" { parts.push(t.clone()) }
+    let q = std.text.lower(gif_index_field(query))
+    if q.len() > 0 && !t.contains(q) { parts.push(q) }
+    let extra = std.text.lower(gif_index_field(it.tags))
+    if extra.len() > 0 && parts.len() < 2 { parts.push(extra) }
+    std.text.join(parts, " ")
+}
+
+priv fn gif_save_base_name(it: GifItem) -> str {
+    let from_title = gif_slug(it.name)
+    if from_title.len() > 0 && from_title != "gif" { return from_title }
+    let from_id = gif_slug(it.remote_id)
+    if from_id.len() > 0 { "gif-$from_id" } else { "gif" }
+}
+
+/// True when two GIF entries refer to the same local file or the same online result
+/// (even before its preview has been cached to `path`).
+priv fn gif_same_item(a: GifItem, b: GifItem) -> bool {
+    if a.is_online() != b.is_online() { return false }
+    if !a.is_online() { return a.path.len() > 0 && a.path == b.path }
+    if a.provider != b.provider { return false }
+    if a.remote_id.len() > 0 || b.remote_id.len() > 0 { return a.remote_id == b.remote_id }
+    if a.full_url.len() > 0 || b.full_url.len() > 0 { return a.full_url == b.full_url }
+    a.preview_url.len() > 0 && a.preview_url == b.preview_url
+}
+
+priv fn gif_restore_item_selection(g: GifState, prev_sel: u64, prev_item: Option<GifItem>) -> u64 {
+    let n = g.hits.len()
+    if n == 0 { return 0 }
+    if prev_item is .Some(want) {
+        for i: u64 in 0..n {
+            if GifState.item_at(g, i) is .Some(cand) && gif_same_item(cand, want) { return i }
+        }
+    }
+    std.num.min(prev_sel, n - 1)
+}
+
+priv fn app_gif_finish_online_action(mut st: LauncherState, host: HostHandle, kind: GifPendingActionKind, it: GifItem, query: str, cached_path: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    match kind {
+        GifPendingActionKind.Paste => {
+            if !app_paste_back_file(mut st, host, cached_path, it.name, true, now_ns) {
+                app_set_toast(mut st, "Couldn’t paste ${it.name}", now_ns)
+            }
+        }
+        GifPendingActionKind.Copy => {
+            if !host_write_clipboard_file(host, cached_path) {
+                app_set_toast(mut st, "Couldn’t copy ${it.name}", now_ns)
+            } else {
+                app_set_copy_toast(mut st, "Copied ${it.name}", now_ns)
+            }
+        }
+        GifPendingActionKind.Save => {
+            let spec = GifImportSpec {
+                base: gif_save_base_name(it),
+                src: cached_path.clone(),
+                tags: gif_save_tags(it, query),
+                source: it.link_url(),
+            }
+            let (dest, err) = gif_import_file(st.live.gif.root, st.live.gif.repo_layout, spec, GifImportHow.Copy)
+            if dest.len() == 0 {
+                app_set_toast(mut st, err, now_ns)
+                return ()
+            }
+            let prev_sel = st.selected
+            let prev_item = GifState.selected_item(st.live.gif, prev_sel)
+            gif_load_library(mut st.live.gif, st.home, st_user_home(st))
+            app_gif_rebuild_hits(mut st.live.gif, st.query)
+            st.selected = gif_restore_item_selection(st.live.gif, prev_sel, prev_item)
+            app_set_toast(mut st, "Saved ${gif_file_leaf(dest)}", now_ns)
+        }
+    }
+    st.dirty = true
+}
+
+/// Handle a routed `HttpOwner.GifMedia { seq }` frame for either a pending action or a preview tile.
+priv fn app_gif_on_media_http(mut st: LauncherState, host: HostHandle, seq: u64, ev: HttpEvent, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if ev.kind is HttpEventKind.Headers | HttpEventKind.Chunk { return () }
+    let ok_body = st.is_live() && ev.kind is HttpEventKind.Response && ev.status == 200 && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0
+    if st.live.gif.online.pending_action is .Some(pa) && pa.seq == seq {
+        let taken = std.mem.take(mut st.live.gif.online.pending_action)
+        if taken is .Some(act) {
+            let url = if act.item.full_url.len() > 0 { act.item.full_url.clone() } else { act.item.preview_url.clone() }
+            let saved: Option<str> = if ok_body { gif_cache_write(st.home, url, ev.body.view_of()) } else { .None }
+            match saved {
+                .Some(path) => {
+                    let before_seq = st.overlay.copy_seq
+                    let same_session = act.close_on_copy
+                        && st.visible
+                        && st.mode is ViewMode.Gif
+                        && st.panel.session_seq == act.panel_seq
+                    app_gif_finish_online_action(mut st, host, act.kind, act.item, act.query, path, now_ns)
+                    if same_session {
+                        app_finish_copy_shortcut(mut st, host, before_seq, now_ns)
+                    }
+                }
+                .None => app_set_toast(mut st, "Couldn’t download GIF", now_ns)
+            }
+            st.dirty = true
+        }
+        return ()
+    }
+    let found_url = ""
+    let kept: Vec<GifPreviewFetch> = []
+    for p in st.live.gif.online.previews {
+        if p.seq == seq { found_url = p.url.clone() } else { kept.push(p.clone()) }
+    }
+    if found_url.len() == 0 { return () }
+    st.live.gif.online.previews = kept
+    let saved: Option<str> = if ok_body { gif_cache_write(st.home, found_url, ev.body.view_of()) } else { .None }
+    for i in 0..st.live.gif.online.items.len() {
+        if st.live.gif.online.items[i].preview_url == found_url {
+            match saved {
+                .Some(path) => st.live.gif.online.items[i].path = path.clone()
+                .None => st.live.gif.online.items[i].preview_failed = true
+            }
+        }
+    }
+    app_gif_pump_previews(mut st, host)
+    st.dirty = true
+}

@@ -1,0 +1,749 @@
+namespace ui.engine_memo_tests
+
+fn piece(mut v: ui.slab.View<u64>, stamp: u64) -> bool {
+    if v.begin_memo("channels", stamp) is .Some(m) {
+        let group = v.col("rows", .Fill, .Fill, 1.0)
+        v.text("title", if stamp == 0 { "Before" } else { "After" })
+        v.button("open", "Open", stamp)
+        v.end(move group)
+        v.end_memo(move m)
+        return true
+    }
+    false
+}
+
+test "a stable region replays until its stamp changes or a declaration omits it" {
+    let v = ui.slab.View.new<u64>(16, 300.0, 200.0)
+    assert piece(mut v, 0)
+    v.finish_build()
+    v.begin()
+    assert !piece(mut v, 0)
+    assert v.decl.len() == 3 && v.decl.end[0] == 3
+    assert v.decl.text_len[1] == 6 && v.msgs[0] == 0
+    v.begin()
+    assert piece(mut v, 1)
+    assert v.decl.text_len[1] == 5 && v.msgs[0] == 1
+    v.begin()
+    assert !piece(mut v, 1)
+    v.begin()
+    v.begin()
+    assert piece(mut v, 1)
+    v.reset_memo()
+    v.begin()
+    assert piece(mut v, 1)
+}
+
+/// A visible toggle changes one row between two stable groups. The input,
+/// draft draw, membership, layout, paint, accessibility and GPU encoding
+/// are all inside the measured interval.
+@derive(Copy)
+struct Channels { memo: bool, checked: bool = false, received: u64 = 0 }
+
+fn controls(mut v: ui.slab.View<u64>, i: u64, checked: bool) {
+    v.text_box("title", "Channel", .Fill, .Fill, ui.slab.Font.body())
+    v.text_box("detail", "Notifications", .Fixed(128.0), .Fill, ui.slab.Font.sized(12.0, 0))
+    v.button_box("toggle", if checked { "On" } else { "Off" }, .Fixed(50.0), .Fill, ui.slab.Font.body(), i)
+    v.style(ui.slab.Style { tone: if checked { .Selected } else { .Raised }, radius: 6.0 })
+    v.describe_switch(checked)
+}
+
+fn channel_rows(mut v: ui.slab.View<u64>, s: Channels, lo: u64, hi: u64) {
+    for i in lo..hi {
+        let row = v.row_ix(i, .Fill, .Fixed(36.0), 8.0)
+        controls(mut v, i, i == 5 && s.checked)
+        v.end(move row)
+    }
+}
+
+impl ui.slab.App<u64> for Channels {
+    fn draw(s: Channels, mut v: ui.slab.View<u64>) {
+        let feed = v.scroll("channels", .Fill, .Fill, 2.0)
+        if s.memo {
+            if v.begin_memo("above", 0) is .Some(a) {
+                channel_rows(mut v, s, 0, 5)
+                v.end_memo(move a)
+            }
+            channel_rows(mut v, s, 5, 6)
+            if v.begin_memo("below", 0) is .Some(b) {
+                channel_rows(mut v, s, 6, 64)
+                v.end_memo(move b)
+            }
+        } else { channel_rows(mut v, s, 0, 64) }
+        v.end(move feed)
+    }
+
+    fn on(mut s: Channels, msg: u64) -> ui.Cmd<u64> {
+        s.received = msg
+        if msg == 5 { s.checked = !s.checked }
+        ui.Cmd.none<u64>()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn toggle(mut w: ui.slab.Window<u64>, mut app: Channels, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    let old = app.checked
+    w.input(mut app, .Activate(ui.key("channels").index(5).child("toggle")))
+    assert old != app.checked
+    assert w.step_host(app, mut sh) == .Rebuild(.Msg)
+}
+
+fn sparse(model: Channels, measure: bool) -> u64 needs { ui.WindowHost } {
+    let app = model
+    let w = ui.slab.Window.open<u64>(272, 640.0, 608.0)
+    let sh = if measure {
+        ui.WindowShell.open(640, 608, "Channels", .Dark, .Headless {})
+    } else { ui.WindowShell.headless(.Dark) }
+    defer sh.close()
+    if measure { assert sh.is_open() }
+    w.prefer(.Instant)
+    let _ = w.step_host(app, mut sh)
+    assert w.slab.v.decl.len() == 257
+    for _ in 0..4u64 { toggle(mut w, mut app, mut sh) }
+    let count: u64 = if measure { 101 } else { 3 }
+    let batch: u64 = if measure { 10 } else { 2 }
+    let times = Vec.with_capacity<u64>(count)
+    let base = std.perf.heap_allocs()
+    for _ in 0..count {
+        let start = std.perf.now_ns()
+        for _ in 0..batch { toggle(mut w, mut app, mut sh) }
+        times.push((std.perf.now_ns() - start) / batch)
+    }
+    let allocs = std.perf.heap_allocs() - base
+    assert app.received == 5 && !app.checked && w.slab.laid.all_probes() <= 1
+    assert sh.core.fb.quads.len() > 0 && sh.core.fb.runs.len() > 0
+    if measure {
+        times.sort()
+        let _ = dbg("sparse64 memo=${app.memo} ns=${times[50]} p95=${times[95]} quads=${sh.core.fb.quads.len()} runs=${sh.core.fb.runs.len()}")
+    }
+    allocs
+}
+
+test "a sparse toggle among 64 channel rows replays controls with no warm allocations" {
+    provide { std.sys.SystemEnv, ui.WindowHost } {
+        let measure = (std.sys.Env.var("UI_MEMO_PROFILE") ?? "") == "1"
+        if measure { assert sparse(Channels { memo: false }, true) == 0 }
+        assert sparse(Channels { memo: true }, measure) == 0
+    }
+}
+
+/// Compare every field of the two packed, no-padding GPU records. Widening
+/// finite binary16 values to binary32 preserves all their bits, including -0.
+fn same32(a: simd<f32, 4>, b: simd<f32, 4>) {
+    let x = std.simd.f32x4.to_array(a)
+    let y = std.simd.f32x4.to_array(b)
+    for i in 0..4u64 { assert x[i].to_bits() == y[i].to_bits() }
+}
+
+fn same16(a: simd<f16, 4>, b: simd<f16, 4>) {
+    let x = std.simd.f16x4.to_array(a)
+    let y = std.simd.f16x4.to_array(b)
+    for i in 0..4u64 { assert x[i].to_f32().to_bits() == y[i].to_f32().to_bits() }
+}
+
+fn same_gpu(a: ui.FrameBuffers, b: ui.FrameBuffers) {
+    assert a.quads.len() > 0 && a.quads.len() == b.quads.len()
+    assert a.runs.len() > 0 && a.runs.len() == b.runs.len()
+    for i in 0..a.quads.len() {
+        let x = a.quads[i]
+        let y = b.quads[i]
+        same32(x.rect, y.rect)
+        same32(x.clip, y.clip)
+        assert x.kind == y.kind && x.flags == y.flags
+        same16(x.radii, y.radii)
+        same16(x.border, y.border)
+        same16(x.fill, y.fill)
+        same16(x.second_ink, y.second_ink)
+        same16(x.shadow, y.shadow)
+    }
+    for i in 0..a.runs.len() {
+        let x = a.runs[i]
+        let y = b.runs[i]
+        same32(x.rect, y.rect)
+        same32(x.clip, y.clip)
+        assert x.byte_off == y.byte_off && x.byte_len == y.byte_len && x.size_milli == y.size_milli
+        assert x.face == y.face && x.align == y.align
+        for j in 0..4u64 { assert x.rgba[j] == y.rgba[j] }
+        let s = std.simd.f32x2.to_array(x.shift)
+        let t = std.simd.f32x2.to_array(y.shift)
+        for j in 0..2u64 { assert s[j].to_bits() == t[j].to_bits() }
+        assert x.loose.to_bits() == y.loose.to_bits() && x.fade_y.to_bits() == y.fade_y.to_bits()
+    }
+}
+
+fn same_shown(a: ui.slab.Shown, b: ui.slab.Shown) {
+    assert a.id == b.id && a.kind == b.kind && a.laid == b.laid && a.presented == b.presented
+    assert a.clip == b.clip && a.alpha == b.alpha && a.state == b.state && a.style == b.style
+    assert a.tags == b.tags && a.clips == b.clips && a.focus_anchor == b.focus_anchor
+    assert a.live.len() == 0 && b.live.len() == 0 && a.lives.len() == 0 && b.lives.len() == 0
+    assert a.exiting_from == b.exiting_from && a.cancel_ime == b.cancel_ime && a.moving == b.moving
+    assert a.scrolling == b.scrolling && a.bounds_settled == b.bounds_settled
+}
+
+fn same_access(a: ui.slab.Access, b: ui.slab.Access) {
+    let x = Vec.with_capacity<ui.slab.A11yNode>(32)
+    let y = Vec.with_capacity<ui.slab.A11yNode>(32)
+    let u = Vec.with_capacity<u64>(32)
+    let v = Vec.with_capacity<u64>(32)
+    let text = Vec.with_capacity<u8>(256)
+    let other = Vec.with_capacity<u8>(256)
+    let focus = a.pack_full(mut x, mut u, mut text)
+    assert focus == b.pack_full(mut y, mut v, mut other)
+    assert x.len() > 0 && x == y && text.len() > 0 && text == other
+    let change = a.pack_update(mut x, mut u, mut text)
+    assert change == b.pack_update(mut y, mut v, mut other)
+    assert x == y && text == other && u == v
+}
+
+@derive(Copy)
+struct Panel {
+    memo: bool = true
+    prefix: bool = false
+    expect_hit: bool = false
+    stamp: u64 = 0
+    payload: u64 = 42
+    last: u64 = 0
+}
+
+fn list(mut v: ui.slab.View<u64>, label: str) {
+    let at = ui.slab.ListAt { end: 1, count: 1, ..ui.slab.ListAt.none() }
+    let rows = v.list("list", .Fill, .Fixed(22.0), at)
+    v.item(0, label, ui.slab.Font.body())
+    v.end(move rows)
+}
+
+fn contents(s: Panel, mut v: ui.slab.View<u64>) {
+    let card = v.col("card", .Fill, .Fixed(120.0), 3.0)
+    v.style(ui.slab.Style { tone: .Raised, radius: 6.0 })
+    v.pad(ui.slab.Insets.all(4.0))
+    v.clip()
+    v.shared("surface")
+    v.spring_size()
+    v.key(.Home, ui.slab.Mods {}, s.payload + 1)
+    v.button_box("send", "Send é", .Fill, .Fixed(24.0), ui.slab.Font.body(), s.payload)
+    v.style(ui.slab.Style { tone: .Selected, radius: 6.0 })
+    v.describe(ui.slab.SELECTED, "pending ✓")
+    let grid = v.grid("grid", .Fill, .Fixed(30.0), 4.0)
+    v.track(grid, .Fixed(24.0))
+    v.track(grid, .Fr(1.0))
+    v.sf_symbol("icon", "bell", 16.0, 12.0, 0, .StyleInk)
+    v.decorative()
+    v.text("caption", "Notification")
+    v.end(move grid)
+    list(mut v, "Channel")
+    v.image("photo", ui.slab.Size { w: 8.0, h: 8.0 }, ui.ImageId { raw: 7 })
+    v.end(move card)
+    v.text("after", "Second root")
+}
+
+fn draw_contents(s: Panel, mut v: ui.slab.View<u64>) {
+    if !s.memo { contents(s, mut v) }
+    else if v.begin_memo("channels", s.stamp) is .Some(g) {
+        assert !s.expect_hit
+        contents(s, mut v)
+        v.end_memo(move g)
+    } else { assert s.expect_hit }
+}
+
+impl ui.slab.App<u64> for Panel {
+    fn draw(s: Panel, mut v: ui.slab.View<u64>) {
+        let root = v.col("root", .Fill, .Fill, 3.0)
+        if s.prefix {
+            let top = v.grid("top", .Fill, .Fixed(26.0), 0.0)
+            v.track(top, .Fr(1.0))
+            v.button("before", "Insert before", 900)
+            v.style(ui.slab.Style { tone: .Sunken })
+            v.describe_switch(false)
+            v.key(.End, ui.slab.Mods {}, 901)
+            v.end(move top)
+            list(mut v, "Shift every address")
+        }
+        let panel = v.col("panel", .Fill, .Fixed(170.0), 2.0)
+        draw_contents(s, mut v)
+        v.end(move panel)
+        v.button("tail", "Done", 999)
+        v.end(move root)
+    }
+
+    fn on(mut s: Panel, msg: u64) -> ui.Cmd<u64> {
+        s.last = msg
+        ui.Cmd.none<u64>()
+    }
+}
+
+fn send_id() -> ui.Id { ui.key("root").child("panel").child("card").child("send") }
+
+test "replay rebases both roots, slots, tracks, labels and accessibility bytes exactly like a cold declaration" {
+    let w = ui.slab.Window.open<u64>(48, 400.0, 350.0)
+    let plain = ui.slab.Window.open<u64>(48, 400.0, 350.0)
+    w.prefer(.Instant)
+    plain.prefer(.Instant)
+    let sh = ui.WindowShell.headless(.Dark)
+    let other = ui.WindowShell.headless(.Dark)
+    let text = ui.slab.OutlineText {}
+    for frame in 0..4u64 {
+        let app = Panel { prefix: frame % 2 != 0, expect_hit: frame > 0 }
+        w.pending = .Rebuild(.Msg)
+        plain.pending = .Rebuild(.Msg)
+        let _ = w.step(app, mut sh, text)
+        let _ = plain.step(Panel { memo: false, ..app }, mut other, text)
+        assert w.slab.v.decl.id == plain.slab.v.decl.id
+        assert w.slab.v.decl.parent == plain.slab.v.decl.parent && w.slab.v.decl.end == plain.slab.v.decl.end
+        assert w.slab.v.decl.text_at == plain.slab.v.decl.text_at && w.slab.v.decl.bytes == plain.slab.v.decl.bytes
+        assert w.slab.v.decl.keys == plain.slab.v.decl.keys && w.slab.v.decl.msg == plain.slab.v.decl.msg
+        assert w.slab.v.decl.sprung == plain.slab.v.decl.sprung && w.slab.v.decl.tracks == plain.slab.v.decl.tracks
+        assert w.slab.v.decl.icons == plain.slab.v.decl.icons && w.slab.v.decl.images == plain.slab.v.decl.images
+        assert w.slab.v.decl.owner_gen == plain.slab.v.decl.owner_gen
+        same_shown(w.slab.shown, plain.slab.shown)
+        assert w.slab.out.hits.len() >= 2 && w.slab.out.hits == plain.slab.out.hits
+        same_access(w.a11y, plain.a11y)
+        same_gpu(sh.core.fb, other.core.fb)
+        assert w.control(send_id()) == plain.control(send_id())
+    }
+}
+
+test "memo actions use the acknowledged message block, live enablement and the current code image" {
+    let w = ui.slab.Window.open<u64>(48, 400.0, 350.0)
+    let sh = ui.WindowShell.headless(.Dark)
+    let app = Panel {}
+    let id = send_id()
+    let text = ui.slab.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(app, mut sh, text)
+    app.prefix = true
+    app.expect_hit = true
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step(app, mut sh, text)
+    let .Some(p) = w.control(id) else { assert false; return }
+    w.input(mut app, .Activate(id))
+    assert app.last == 42 && w.staged
+    w.input(mut app, .Key { key: .Home })
+    assert app.last == 43
+    let _ = w.step(app, mut sh, text)
+    w.auto_confirm = false
+    app.expect_hit = false
+    app.stamp = 1
+    app.payload = 72
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step(app, mut sh, text)
+    let .Some(stamp) = w.prepared_stamp() else { assert false; return }
+    let receipt = ui_authority.Submission { stamp, device_gen: 1, fence: 1 }
+    assert w.submit_present(receipt)
+    app.expect_hit = true
+    w.input(mut app, .Activate(id))
+    assert app.last == 42
+    assert w.confirm_present(receipt, .Displayed)
+    w.input(mut app, .Key { key: .Home })
+    assert app.last == 73
+    w.auto_confirm = true
+    assert w.authorize(.Enable { id, enabled: false })
+    let _ = w.step(app, mut sh, text)
+    assert ui_authority.admit(w.authority, p) is .None && w.control(id) is .None
+    w.input(mut app, .Activate(id))
+    assert app.last == 73
+    assert w.authorize(.Enable { id, enabled: true })
+    let _ = w.step(app, mut sh, text)
+    w.input(mut app, .Activate(id))
+    assert app.last == 72
+    // A new code image can assign a different payload to the same stamp.
+    w.resume_morph([])
+    app.expect_hit = false
+    app.payload = 91
+    let _ = w.step(app, mut sh, text)
+    app.expect_hit = true
+    w.input(mut app, .Activate(id))
+    assert app.last == 91
+}
+
+fn at_size(mut v: ui.slab.View<u64>, parent: str) -> bool {
+    let p = v.col(parent, .Fill, .Fill, 0.0)
+    let built = false
+    if v.begin_memo("measure", 17) is .Some(m) {
+        let width = v.width()
+        let height = v.height()
+        v.spacer("square", .Fixed(width), .Fixed(height))
+        v.end_memo(move m)
+        built = true
+    }
+    v.end(move p)
+    built
+}
+
+test "scope, window and both viewport dimensions invalidate; a hit still requests rebuilding on resize" {
+    let v = ui.slab.View.new<u64>(12, 100.0, 80.0)
+    assert at_size(mut v, "a")
+    v.begin()
+    assert !at_size(mut v, "a") && v.reads_viewport
+    v.vw = 120.0
+    v.begin()
+    assert at_size(mut v, "a") && v.decl.w[1] == .Fixed(120.0)
+    v.vh = 90.0
+    v.begin()
+    assert at_size(mut v, "a") && v.decl.h[1] == .Fixed(90.0)
+    v.begin()
+    assert at_size(mut v, "b")
+    assert v.decl.id[1] == ui.key("b").child("square")
+    v.window = 2
+    v.begin()
+    assert at_size(mut v, "b")
+}
+
+fn many_regions(mut v: ui.slab.View<u64>, names: Vec<str>, reverse: bool) -> u64 {
+    v.begin()
+    let root = v.col("root", .Fill, .Fill, 0.0)
+    let count: u64 = 0
+    for i in 0..names.len() {
+        let k = if reverse { names.len() - i - 1 } else { i }
+        if v.begin_memo(names[k], 0) is .Some(g) {
+            v.button(names[k], names[k], k)
+            v.end_memo(move g)
+            count += 1
+        }
+    }
+    v.end(move root)
+    v.finish_build()
+    count
+}
+
+test "distinct byte keys survive table growth and reordering without borrowing an old message offset" {
+    let names = Vec.with_capacity<str>(100)
+    for i in 0..100u64 { names.push("channel-$i") }
+    let v = ui.slab.View.new<u64>(112, 200.0, 200.0)
+    assert many_regions(mut v, names, false) == 100
+    let before = std.perf.heap_allocs()
+    assert many_regions(mut v, names, true) == 0
+    assert std.perf.heap_allocs() == before
+    for i in 0..100u64 {
+        let k = 99 - i
+        assert v.decl.id[i + 1] == ui.key("root").child(names[k])
+        assert v.decl.msg[i + 1] == .Some(i.to_u32()) && v.msgs[i] == k
+    }
+}
+
+fn static_label(mut v: ui.slab.View<u64>) {
+    v.begin()
+    v.text("note", "There are no channels.")
+    v.finish_build()
+}
+
+test "a static draw after 10000 memo keys reclaims every cached declaration and lookup slot" {
+    let names = Vec.with_capacity<str>(10_000)
+    for i in 0..10_000u64 { names.push("channel-$i") }
+    let v = ui.slab.View.new<u64>(10_008, 320.0, 320.0)
+    assert many_regions(mut v, names, false) == 10_000
+    let before = std.perf.heap_allocs()
+    assert many_regions(mut v, names, true) == 0 && v.msgs[0] == 9999
+    static_label(mut v)
+    // begin sees the previous complete draw. Once it saw no keys, even
+    // a very large historical high-water mark must cost no lookups.
+    static_label(mut v)
+    assert std.perf.heap_allocs() == before
+    assert v.memo.entries.len() == 0 && v.memo.buckets.len() == 0
+    assert v.decl.len() == 1 && v.msgs.len() == 0
+}
+
+test "nested memos cannot hide a changed inner stamp or edits to a node outside the slice" {
+    let v = ui.slab.View.new<u64>(16, 300.0, 100.0)
+    for i in 0..4u64 {
+        v.begin()
+        v.spacer("outer", .Fill, .Fill)
+        if v.begin_memo("tail", 0) is .Some(g) {
+            v.style(ui.slab.Style { radius: i.to_f32() })
+            v.end_memo(move g)
+        } else { assert false }
+        assert v.decl.style_of(0).radius == i.to_f32()
+        if v.begin_memo("wrap", 0) is .Some(outer) {
+            assert piece(mut v, i / 2) == (i % 2 == 0)
+            v.end_memo(move outer)
+        } else { assert false }
+        assert v.msgs[0] == i / 2
+        v.finish_build()
+    }
+}
+
+fn paint(count: u64, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    for i in 0..count {
+        let y = i.to_f32()
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(8.0, y), ui.canvas.StrokeStyle.plain(ui.Color.clear()))
+    }
+    c
+}
+
+test "a time-dependent canvas and an editor that moves between windows always run their producer" {
+    let v = ui.slab.View.new<u64>(16, 300.0, 200.0)
+    let .Some(book) = ui.slab.SharedDocument.new(ui.key("doc"), "Notes", ui_doc.HistoryLimit {}, 2) else { assert false; return }
+    let .Some(owner) = book.mount(ui.key("pane"), 2) else { assert false; return }
+    for i in 0..3u64 {
+        v.begin()
+        if i == 1 { assert book.lifetimes.move_owner(owner, ui_authority.Mount { window: 1 }) }
+        if v.begin_memo("editor", 0) is .Some(g) {
+            v.editor("body", "Body", book, owner)
+            v.end_memo(move g)
+        } else { assert false }
+        assert v.fields.len() == if i == 0 { 0u64 } else { 1u64 }
+        if v.begin_memo("paint", 0) is .Some(g) {
+            v.canvas("plot", ui.slab.Size { w: 8.0, h: 8.0 }, i, paint)
+            v.end_memo(move g)
+        } else { assert false }
+        assert v.decl.strokes.len() == i && v.decl.canvases.len() == 1
+        v.finish_build()
+    }
+}
+
+enum Edit { Type { change: ui.FieldChange }, Save { name: str } }
+
+fn changed(move change: ui.FieldChange) -> Edit { .Type(move change) }
+
+struct Editor { field: ui.TextField = ui.TextField {}, saved: bool = false }
+
+impl ui.slab.App<Edit> for Editor {
+    fn draw(s: Editor, mut v: ui.slab.View<Edit>) {
+        let root = v.col("form", .Fill, .Fill, 0.0)
+        if v.begin_memo("field", 0) is .Some(m) {
+            v.field("name", "Name", s.field, changed)
+            v.end_memo(move m)
+        }
+        if v.begin_memo("button", 0) is .Some(m) {
+            v.button("save", "Save", .Save("current"))
+            v.end_memo(move m)
+        }
+        v.end(move root)
+    }
+
+    fn on(mut s: Editor, msg: Edit) -> ui.Cmd<Edit> {
+        match msg {
+            .Type(change) => { let _ = s.field.apply_change(change) }
+            .Save(name) => s.saved = name == "current"
+        }
+        ui.Cmd.none<Edit>()
+    }
+}
+
+test "field requests run current app code and an adjacent memo owns its cloned action" {
+    let w = ui.slab.Window.open<Edit>(16, 240.0, 120.0)
+    let sh = ui.WindowShell.headless(.Dark)
+    let app = Editor {}
+    let text = ui.slab.OutlineText {}
+    let id = ui.key("form").child("name")
+    let _ = w.step(app, mut sh, text)
+    w.input(mut app, .Focus(id))
+    let change = ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: 0, caret: 0 }, text: "A" }
+    assert w.edit_field(mut app, id, change)
+    let _ = w.step(app, mut sh, text)
+    assert app.field.value == "A" && w.slab.v.decl.text_len[1] == 1
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step(app, mut sh, text)
+    assert w.slab.v.fields.len() == 1 && w.slab.v.fields[0].text_rev == app.field.rev
+    w.input(mut app, .Activate(ui.key("form").child("save")))
+    assert app.saved
+}
+
+/// More labels than the host's 1,024 exact probe slots. Zero probes here
+/// requires reusing the placed subtree, not just hitting the text cache.
+@derive(Copy)
+struct Paragraphs {
+    width: f32 = 320.0
+    lead: bool = false
+    pad: f32 = 0.0
+    rev: u64 = 0
+}
+
+impl ui.slab.App<u64> for Paragraphs {
+    fn draw(s: Paragraphs, mut v: ui.slab.View<u64>) {
+        let root = v.col("root", .Fill, .Fill, 0.0)
+        if s.lead { v.spacer("lead", .Fill, .Fixed(16.0)) }
+        let feed = v.scroll("feed", .Fixed(s.width), .Fill, 0.0)
+        if v.begin_memo("page", s.rev) is .Some(g) {
+            let article = v.col("article", .Fill, .Hug, 1.0)
+            for i in 0..1040u64 {
+                v.item(i, if s.rev == 0 { "Wrap these words" } else { "Short." }, ui.slab.Font.body())
+            }
+            v.button("last", "Done", 1)
+            v.end(move article)
+            v.end_memo(move g)
+        }
+        if s.pad > 0.0 { v.pad(ui.slab.Insets.all(s.pad)) }
+        v.end(move feed)
+        v.end(move root)
+    }
+    fn on(mut s: Paragraphs, msg: u64) -> ui.Cmd<u64> { ui.Cmd.none<u64>() }
+}
+
+fn check_layout(mut w: ui.slab.Window<u64>, app: Paragraphs, mut sh: ui.WindowShell,
+    mut reference: ui.slab.Laid) needs { ui.WindowHost } {
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_host(app, mut sh)
+    ui.slab.place_host_text(w.slab.v.decl, 400.0, 300.0, sh.host_text(), mut reference)
+    assert w.slab.laid.nat == reference.nat && w.slab.laid.target == reference.target
+    assert w.slab.laid.base == reference.base && w.slab.laid.line == reference.line
+    assert w.slab.laid.track_w == reference.track_w
+}
+
+test "host layout skips 1040 labels, repositions the region and reflows on width, stamp or padding changes" {
+    provide { ui.WindowHost } {
+        let app = Paragraphs {}
+        let w = ui.slab.Window.open<u64>(1056, 400.0, 300.0)
+        let sh = ui.WindowShell.headless(.Dark)
+        let reference = ui.slab.Laid.new(1056)
+        w.prefer(.Instant)
+        check_layout(mut w, app, mut sh, mut reference)
+        assert w.slab.laid.all_probes() > 1024
+        let before = std.perf.heap_allocs()
+        check_layout(mut w, app, mut sh, mut reference)
+        assert w.slab.laid.all_probes() == 0 && std.perf.heap_allocs() == before
+        app.width = 64.0
+        check_layout(mut w, app, mut sh, mut reference)
+        assert w.slab.laid.all_probes() > 0
+        check_layout(mut w, app, mut sh, mut reference)
+        assert w.slab.laid.all_probes() == 0
+        app.lead = true
+        check_layout(mut w, app, mut sh, mut reference)
+        assert w.slab.laid.all_probes() == 0 && w.slab.laid.target[3].y == 16.0
+        app.rev = 1
+        check_layout(mut w, app, mut sh, mut reference)
+        assert w.slab.laid.all_probes() > 0
+        app.pad = 12.0
+        check_layout(mut w, app, mut sh, mut reference)
+        assert w.slab.laid.all_probes() > 0
+        app.pad = 0.0
+        check_layout(mut w, app, mut sh, mut reference)
+        assert w.slab.laid.all_probes() == 0
+        // A custom text system has no host identity and may be impure.
+        w.pending = .Rebuild(.Msg)
+        let _ = w.step(app, mut sh, ui.slab.OutlineText {})
+        assert w.slab.laid.all_probes() > 1024
+    }
+}
+
+test "a style appended after a memo replaces only the last private slot on every replay" {
+    let v = ui.slab.View.new<u64>(16, 200.0, 100.0)
+    for i in 0..4u64 {
+        v.begin()
+        if v.begin_memo("cards", 0) is .Some(g) {
+            assert i == 0
+            v.spacer("first", .Fill, .Fill)
+            v.style(ui.slab.Style { tone: .Base })
+            v.spacer("second", .Fill, .Fill)
+            v.style(ui.slab.Style { tone: .Raised })
+            v.end_memo(move g)
+        }
+        let pad = ui.slab.Insets.all(i.to_f32())
+        v.pad(pad)
+        v.clip()
+        assert v.decl.styles.len() == 3
+        assert v.decl.style_of(0) == ui.slab.Style { tone: .Base }
+        assert v.decl.style_of(1) == ui.slab.Style { tone: .Raised, pad, clip_children: true }
+    }
+}
+
+@derive(Copy)
+struct Section { changed: bool, width: f32, height: f32, memo: bool }
+
+fn section_rows(mut v: ui.slab.View<u64>) {
+    let rows = v.col("rows", .Fill, .Fill, 1.0)
+    v.button_box("ok", "OK", .Fill, .Fixed(22.0), ui.slab.Font.body(), 10)
+    for i in 0..8u64 { v.item(i, "Wrap this line of text", ui.slab.Font.body()) }
+    v.spacer("rest", .Fill, .Fill)
+    v.end(move rows)
+}
+
+impl ui.slab.App<u64> for Section {
+    fn draw(s: Section, mut v: ui.slab.View<u64>) {
+        let root = v.col("root", .Fill, .Fill, 0.0)
+        let h: f32 = if s.changed { 32.0 } else { 18.0 }
+        v.text_box("head", if s.changed { "New" } else { "Old" }, .Fill, .Fixed(h), ui.slab.Font.body())
+        let panel = v.col("panel", .Fixed(s.width), .Fixed(s.height), 0.0)
+        v.clip()
+        if !s.memo { section_rows(mut v) }
+        else if v.begin_memo("rows", 0) is .Some(g) {
+            section_rows(mut v)
+            v.end_memo(move g)
+        }
+        v.end(move panel)
+        v.end(move root)
+    }
+
+    fn on(mut s: Section, msg: u64) -> ui.Cmd<u64> { ui.Cmd.none<u64>() }
+}
+
+test "changing a header and reflowing its memoized neighbor counts each fresh host probe once" {
+    provide { ui.WindowHost } {
+        let w = ui.slab.Window.open<u64>(24, 320.0, 320.0)
+        let plain = ui.slab.Window.open<u64>(24, 320.0, 320.0)
+        w.prefer(.Instant)
+        plain.prefer(.Instant)
+        let sh = ui.WindowShell.headless(.Dark)
+        let other = ui.WindowShell.headless(.Dark)
+        for i in 0..6u64 {
+            let width: f32 = if i == 2 || i == 3 { 70.0 } else { 300.0 }
+            let height: f32 = if i == 1 { 100.0 } else { 220.0 }
+            let app = Section { changed: i % 2 == 1, width, height, memo: true }
+            w.pending = .Rebuild(.Msg)
+            plain.pending = .Rebuild(.Msg)
+            let _ = w.step_host(app, mut sh)
+            let _ = plain.step_host_text(Section { memo: false, ..app }, mut other, ui.HostText.headless())
+            assert w.slab.laid.nat == plain.slab.laid.nat && w.slab.laid.target == plain.slab.laid.target
+            same_shown(w.slab.shown, plain.slab.shown)
+            assert w.slab.out.hits == plain.slab.out.hits && w.slab.out.hits.len() == 1
+            same_access(w.a11y, plain.a11y)
+            same_gpu(sh.core.fb, other.core.fb)
+            // A moved root still uses its measured text. The new heading
+            // missed the cache exactly once, even if row wrapping changed.
+            assert w.slab.laid.probes[1] == 1
+            if i == 1 || i == 3 || i == 5 { assert w.slab.laid.all_probes() == 1 }
+        }
+    }
+}
+
+@derive(Copy)
+struct Shelves { first: u64 }
+
+fn shelf_body(s: Shelves, i: u64, mut v: ui.slab.View<u64>) {
+    if v.begin_memo("body", 0) is .Some(g) {
+        assert s.first == 0
+        section_rows(mut v)
+        if i == 63 {
+            // A new placement of the survivor must miss the host's
+            // 1024-entry text cache even if its first few labels hit.
+            let notes = v.col("notes", .Fill, .Fixed(1.0), 0.0)
+            for j in 0..1040u64 { v.item(j, "Note", ui.slab.Font.body()) }
+            v.end(move notes)
+        }
+        v.end_memo(move g)
+    }
+}
+
+impl ui.slab.App<u64> for Shelves {
+    fn draw(s: Shelves, mut v: ui.slab.View<u64>) {
+        let list = v.scroll("shelves", .Fill, .Fill, 0.0)
+        for i in s.first..64u64 {
+            let shelf = v.col_ix(i, .Fill, .Fixed(220.0), 0.0)
+            shelf_body(s, i, mut v)
+            v.end(move shelf)
+        }
+        v.end(move list)
+    }
+    fn on(mut s: Shelves, msg: u64) -> ui.Cmd<u64> { ui.Cmd.none<u64>() }
+}
+
+test "a surviving region keeps its layout and binding when the other 63 are reclaimed" {
+    provide { ui.WindowHost } {
+        let w = ui.slab.Window.open<u64>(1824, 320.0, 320.0)
+        let sh = ui.WindowShell.headless(.Dark)
+        w.prefer(.Instant)
+        let _ = w.step_host(Shelves { first: 0 }, mut sh)
+        assert w.slab.v.memo.entries.len() == 64 && w.slab.laid.all_probes() > 1024
+        w.pending = .Rebuild(.Msg)
+        let _ = w.step_host(Shelves { first: 63 }, mut sh)
+        let id = ui.key("shelves").index(63).child("rows").child("ok")
+        let .Some(key) = w.control(id) else { assert false; return }
+        let before = std.perf.heap_allocs()
+        for _ in 0..3u64 {
+            w.pending = .Rebuild(.Msg)
+            let _ = w.step_host(Shelves { first: 63 }, mut sh)
+            assert w.control(id) is .Some(now) && now.target == key.target
+            assert w.slab.laid.all_probes() == 0
+        }
+        assert std.perf.heap_allocs() == before
+        assert w.slab.v.memo.entries.len() == 1 && w.slab.v.memo.buckets.len() <= 16
+    }
+}

@@ -1,0 +1,689 @@
+/// App-layer runtime controller for WASM plugin inline Root search (`mode = "inline"`)
+/// and Root widget strip refreshes (`[[widgets]]`).
+namespace switchblade
+
+priv fn plugin_read_clipboard_html(st: LauncherState, host: HostHandle) -> str needs { Clipboard } {
+    if !st.is_live() {
+        for c in st.clipboard.items { if !(c.kind is ClipKind.Image) { break c.html.clone() } } else { "" }
+    } else {
+        host_clipboard_read_rich(host, ClipRichFormat.Html)
+    }
+}
+
+priv fn plugin_root_make_turn(
+    st: LauncherState,
+    host: HostHandle,
+    grants: plugin.Grants,
+    now_ns: u64,
+) -> plugin.host.TurnInput needs { Clipboard, std.sys.Clock } {
+    let (clip_text, clip_html): (str, str) = if grants.clipboard is .ReadWrite {
+        let text = app_read_clipboard_context(st, host)
+        let html = if text.len() > 0 { plugin_read_clipboard_html(st, host) } else { "" }
+        (text, html)
+    } else {
+        ("", "")
+    }
+    plugin.host.TurnInput {
+        now_ms: now_epoch_ms(),
+        mono_ms: now_ns / 1_000_000,
+        clipboard_text: clip_text,
+        clipboard_html: clip_html,
+    }
+}
+
+priv fn plugin_root_toast(
+    mut st: LauncherState,
+    host: HostHandle,
+    title: str,
+    slug: str,
+    message: str,
+    now_ns: u64,
+) needs { Notify } {
+    let label = if title.len() > 0 { title.clone() } else { slug.clone() }
+    let text = if label.len() > 0 { "$label: $message" } else { message.clone() }
+    if st.visible {
+        app_set_toast(mut st, text, now_ns)
+    } else {
+        app_post_hud_toast(mut st, host, text, PLUGIN_HUD_TOAST_MS)
+    }
+}
+
+priv fn plugin_root_spawn(
+    st: LauncherState,
+    host: HostHandle,
+    slug: str,
+    version: str,
+    wasm_path: str,
+    grants: plugin.Grants,
+    trigger: plugin.Trigger,
+    now_ns: u64,
+) -> Option<(plugin.host.PluginInstance, plugin.host.TurnOutcome)> needs { AppServices, std.sys.Clock } {
+    if wasm_path.len() == 0 { return .None }
+    let bytes = Extensions.read_wasm(wasm_path)
+    if bytes.len() == 0 { return .None }
+    let kv = if grants.store { plugin_load_kv(plugin_kv_path(st.home, slug)) } else { plugin.host.PluginKv.new() }
+    let secrets = if grants.secrets { plugin_load_kv(plugin_secrets_path(st.home, slug)) } else { plugin.host.PluginKv.new() }
+    let turn = plugin_root_make_turn(st, host, grants, now_ns)
+    let init_ctx = plugin.InitContext {
+        trigger: trigger.clone(),
+        plugin: plugin.Info { slug: slug.clone(), version: version.clone() },
+        selection: .None,
+        env: plugin_abi_env(st),
+        now_ms: turn.now_ms,
+        mono_ms: turn.mono_ms,
+        last_trap: .None,
+    }
+    let cfg = plugin.host.Config {}
+    match plugin.host.PluginInstance.spawn(bytes.view_of(), grants, cfg, kv, secrets, init_ctx, turn) {
+        .Ok(pair) => .Some(pair)
+        .Err(_) => .None
+    }
+}
+
+priv struct PluginRootEffectContext {
+    slug: str
+    title: str
+    instance_id: u64
+    grants: plugin.Grants
+}
+
+/// Apply `outcome.effects` and drain depth-bounded follow-up events on a detached `inst`.
+/// Returns `(ok, want_hide, want_yield)`; when `!ok`, `inst` trapped and the caller must close it.
+priv fn plugin_root_drain_outcome(
+    mut st: LauncherState,
+    host: HostHandle,
+    ctx: PluginRootEffectContext,
+    mut inst: plugin.host.PluginInstance,
+    mut req_map: Vec<(u64, u64)>,
+    outcome: plugin.host.TurnOutcome,
+    now_ns: u64,
+    depth: u32,
+) -> (bool, bool, bool) needs { AppServices, std.sys.Clock } {
+    let store_dirty = false
+    let secrets_dirty = false
+    for eff in outcome.effects {
+        match eff {
+            .StoreDirty => store_dirty = true
+            .SecretsDirty => secrets_dirty = true
+            _ => ()
+        }
+    }
+    let save_failed = !plugin_root_persist_dirty(mut st, host, ctx, inst, store_dirty, secrets_dirty, now_ns)
+    let follow_ups: Vec<plugin.Event> = []
+    let want_hide = false
+    let open_failed = false
+    let clip_failed = false
+    let want_yield = false
+    for eff in outcome.effects {
+        match eff {
+            .HttpSend(h) => {
+                let flags: u64 = HTTP_NO_REDIRECT | (if h.stream { HTTP_STREAM } else { 0 })
+                let max_bytes: u64 = if h.stream { 0 } else { PLUGIN_HTTP_MAX_BYTES }
+                let headers: Vec<HttpHeader> = Vec.with_capacity<HttpHeader>(h.headers.len())
+                for hdr in h.headers {
+                    headers.push(HttpHeader { name: hdr.name.clone(), value: hdr.value.clone() })
+                }
+                let router_id = HttpRouter.alloc_id(mut st.live.http)
+                let spec = HttpSpec {
+                    method: h.method.clone(),
+                    url: h.url.clone(),
+                    flags,
+                    timeout_ms: h.timeout_ms.to_u64(),
+                    max_bytes,
+                    headers,
+                }
+                if host_http_send(host, router_id, spec, h.body.view_of()) {
+                    HttpRouter.register(mut st.live.http, router_id, HttpOwner.Plugin { instance_id: ctx.instance_id, plugin_req_id: h.req_id.raw })
+                    req_map.push((router_id, h.req_id.raw))
+                } else {
+                    follow_ups.push(.HttpDone {
+                        id: h.req_id,
+                        result: .Err(plugin.Error { kind: .Network, detail: "HTTP request failed to start" }),
+                    })
+                }
+            }
+            .HttpCancel(req_id) => {
+                if plugin_remove_req(mut req_map, req_id.raw) is .Some(router_id) {
+                    let _ = host_http_cancel(host, router_id)
+                    HttpRouter.remove(mut st.live.http, router_id)
+                }
+            }
+            .ClipWrite { clip, ttl_ms } => {
+                let _ = ttl_ms
+                let cctx = PluginClipContext { slug: ctx.slug.clone(), title: ctx.title.clone(), instance_id: ctx.instance_id, grants: ctx.grants.clone(), is_root: true }
+                if !plugin_apply_clip_write(mut st, host, cctx, clip, now_ns) { clip_failed = true }
+            }
+            .ClipPaste { req_id, clip, hide } => {
+                let cctx = PluginClipContext { slug: ctx.slug.clone(), title: ctx.title.clone(), instance_id: ctx.instance_id, grants: ctx.grants.clone(), is_root: true }
+                let (done, sub_hide) = plugin_apply_clip_paste(mut st, host, cctx, req_id, clip, hide, now_ns)
+                if done is .Some(.PasteDone { result: .Err(_), .. }) { clip_failed = true }
+                if sub_hide { want_hide = true }
+                if done is .Some(ev) { follow_ups.push(ev) }
+            }
+            .Toast { message } => if !clip_failed && !save_failed { plugin_root_toast(mut st, host, ctx.title, ctx.slug, message, now_ns) }
+            .OpenUrl { url } => {
+                if !Extensions.open_url(url) {
+                    open_failed = true
+                    plugin_root_toast(mut st, host, ctx.title, ctx.slug, "Couldn't open link", now_ns)
+                }
+            }
+            .ClosePanel => {
+                if st.visible { want_hide = true }
+            }
+            .StoreDirty | .SecretsDirty => ()
+            .YieldRequested => want_yield = true
+        }
+    }
+    for ev in outcome.pending_events {
+        follow_ups.push(ev.clone())
+    }
+    let keep_open = open_failed || clip_failed || save_failed
+    if depth < PLUGIN_MAX_EFFECT_DEPTH {
+        for ev in follow_ups {
+            let turn = plugin_root_make_turn(st, host, ctx.grants, now_ns)
+            match inst.send_event(ev, turn) {
+                .Ok(next_out) => {
+                    let (ok, sub_hide, sub_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, next_out, now_ns, depth + 1)
+                    if sub_hide { want_hide = true }
+                    if sub_yield { want_yield = true }
+                    if !ok { return (false, want_hide && !keep_open, want_yield) }
+                }
+                .Err(_) => return (false, want_hide && !keep_open, want_yield)
+            }
+        }
+    }
+    (true, want_hide && !keep_open, want_yield)
+}
+
+priv fn plugin_root_close_inline_entry(mut st: LauncherState, host: HostHandle, mut p: InlineProvider) needs { Http, Store } {
+    plugin_cancel_req_map(mut st.live.http, host, mut p.req_map)
+    p.instance_id = 0
+    p.yield_pending = false
+    p.next_timer_ms = .None
+    let taken = std.mem.replace(mut p.inst, Option<plugin.host.PluginInstance>.None)
+    if taken is .Some(inst) {
+        plugin_flush_logs(st.home, p.slug, inst)
+        inst.close()
+    }
+}
+
+priv fn plugin_root_close_widget_entry(mut st: LauncherState, host: HostHandle, mut e: PluginWidgetEntry) needs { Http, Store } {
+    plugin_cancel_req_map(mut st.live.http, host, mut e.req_map)
+    e.instance_id = 0
+    let taken = std.mem.replace(mut e.inst, Option<plugin.host.PluginInstance>.None)
+    if taken is .Some(inst) {
+        plugin_flush_logs(st.home, e.slug, inst)
+        inst.close()
+    }
+}
+
+/// Schedule or clear the 120 ms debounced inline Root query (called from `app_rebuild_rows`).
+priv fn app_plugin_inline_prepare(mut st: LauncherState, now_ns: u64) {
+    if std.text.trim(st.query).len() == 0 {
+        st.live.plugin_root.inline_pending_query = ""
+        st.live.plugin_root.inline_due_ns = 0
+        for i: u64 in 0..st.live.plugin_root.inline_providers.len() {
+            st.live.plugin_root.inline_providers[i].items.clear()
+            st.live.plugin_root.inline_providers[i].loading = false
+            st.live.plugin_root.inline_providers[i].last_query = ""
+        }
+        return ()
+    }
+    if st.query != st.live.plugin_root.inline_pending_query {
+        if plugin_has_enabled_inline(st.catalog.exts, st.overrides) {
+            st.live.plugin_root.inline_pending_query = st.query.clone()
+            st.live.plugin_root.inline_due_ns = now_ns + PLUGIN_INLINE_DEBOUNCE_NS
+        } else {
+            st.live.plugin_root.inline_pending_query = ""
+            st.live.plugin_root.inline_due_ns = 0
+        }
+    }
+}
+
+/// Merge fresh inline provider rows into `st.rows`.
+priv fn app_plugin_merge_inline_rows(mut st: LauncherState) {
+    plugin_merge_inline_rows(mut st.rows, st.live.plugin_root.inline_providers, st.query)
+}
+
+/// Close and drop all inline provider instances on panel hide, cancelling in-flight HTTP.
+priv fn app_plugin_root_on_hide(mut st: LauncherState, host: HostHandle) needs { Http, Store } {
+    st.live.plugin_root.inline_due_ns = 0
+    st.live.plugin_root.inline_pending_query = ""
+    st.live.plugin_root.inline_menu_actions.clear()
+    let old = std.mem.replace(mut st.live.plugin_root.inline_providers, [])
+    for i: u64 in 0..old.len() {
+        let p = std.mem.replace(mut old[i], InlineProvider {})
+        plugin_root_close_inline_entry(mut st, host, mut p)
+    }
+}
+
+priv fn app_plugin_inline_sync_providers(mut st: LauncherState, host: HostHandle) needs { Http, Store } {
+    let old = std.mem.replace(mut st.live.plugin_root.inline_providers, [])
+    let next: Vec<InlineProvider> = []
+    for cmd in st.catalog.exts.items {
+        if next.len() >= PLUGIN_INLINE_MAX_PROVIDERS { break () }
+        let command = match cmd.exec {
+            ExtExec.Wasm { command, inline, .. } => if inline { command.clone() } else { continue }
+            _ => continue
+        }
+        if !OverrideStore.ext_allows(st.overrides, cmd.uri_key) { continue }
+        let pi = cmd.pack_id.to_u64()
+        if pi >= st.catalog.exts.packs.len() { continue }
+        let pack = st.catalog.exts.packs[pi]
+        if pack.wasm_path.len() == 0 { continue }
+        let reused: Option<InlineProvider> = .None
+        for i: u64 in 0..old.len() {
+            if old[i].uri_key == cmd.uri_key
+                && old[i].wasm_path == pack.wasm_path
+                && old[i].version == pack.version
+                && old[i].grants == pack.wasm_grants
+            {
+                reused = .Some(std.mem.replace(mut old[i], InlineProvider {}))
+                break ()
+            }
+        }
+        match reused {
+            .Some(p) => next.push(move p)
+            .None => next.push(InlineProvider {
+                uri_key: cmd.uri_key.clone(),
+                slug: pack.slug.clone(),
+                pack_title: pack.title.clone(),
+                command,
+                wasm_path: pack.wasm_path.clone(),
+                version: pack.version.clone(),
+                symbol: cmd.symbol.clone(),
+                tint: cmd.tint,
+                grants: pack.wasm_grants.clone(),
+            })
+        }
+    }
+    for i: u64 in 0..old.len() {
+        if old[i].inst is .Some || old[i].req_map.len() > 0 {
+            let p = std.mem.replace(mut old[i], InlineProvider {})
+            plugin_root_close_inline_entry(mut st, host, mut p)
+        }
+    }
+    st.live.plugin_root.inline_providers = move next
+}
+
+
+priv fn app_plugin_root_rebuild_preserving_sel(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Root) { return () }
+    let prev_sel = st.selected
+    let was_visible = root_row_visible(st, prev_sel)
+    let prev: Option<DisplayRow> = if prev_sel < st.rows.len() {
+        .Some(st.rows[prev_sel].clone())
+    } else {
+        .None
+    }
+    app_rebuild_rows(mut st, host)
+    if prev is .Some(want) {
+        for i: u64 in 0..st.rows.len() {
+            if root_row_same(st.rows[i], want) {
+                st.selected = i
+                break ()
+            }
+        }
+    }
+    st.scroll_y = root_scroll_after_refresh(st, prev_sel, st.selected, was_visible)
+    st.dirty = true
+}
+
+priv fn app_plugin_inline_put_back(
+    mut st: LauncherState,
+    host: HostHandle,
+    idx: u64,
+    instance_id: u64,
+    slug: str,
+    ok: bool,
+    move inst: plugin.host.PluginInstance,
+    move req_map: Vec<(u64, u64)>,
+    rendered: Option<plugin.View>,
+    query_done: Option<str>,
+    want_yield: bool,
+) needs { Http, Store } {
+    let still_there = idx < st.live.plugin_root.inline_providers.len()
+        && st.live.plugin_root.inline_providers[idx].instance_id == instance_id
+    if !still_there || !ok {
+        plugin_cancel_req_map(mut st.live.http, host, mut req_map)
+        plugin_flush_logs(st.home, slug, inst)
+        inst.close()
+        if still_there {
+            st.live.plugin_root.inline_providers[idx].instance_id = 0
+            st.live.plugin_root.inline_providers[idx].items.clear()
+            st.live.plugin_root.inline_providers[idx].loading = false
+            st.live.plugin_root.inline_providers[idx].yield_pending = false
+            st.live.plugin_root.inline_providers[idx].next_timer_ms = .None
+            st.live.plugin_root.inline_providers[idx].trapped = true
+        }
+        return ()
+    }
+    if rendered is .Some(v) {
+        plugin_inline_store_view(mut st.live.plugin_root.inline_providers[idx], v)
+    }
+    if query_done is .Some(q) {
+        st.live.plugin_root.inline_providers[idx].last_query = q.clone()
+    }
+    if want_yield { st.live.plugin_root.inline_providers[idx].yield_pending = true }
+    st.live.plugin_root.inline_providers[idx].next_timer_ms = inst.next_timer_ms()
+    st.live.plugin_root.inline_providers[idx].req_map = move req_map
+    st.live.plugin_root.inline_providers[idx].inst = .Some(move inst)
+}
+
+priv fn app_plugin_inline_query_one(
+    mut st: LauncherState,
+    host: HostHandle,
+    idx: u64,
+    query: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if idx >= st.live.plugin_root.inline_providers.len() { return () }
+    if st.live.plugin_root.inline_providers[idx].trapped { return () }
+    let slug = st.live.plugin_root.inline_providers[idx].slug.clone()
+    let title = st.live.plugin_root.inline_providers[idx].pack_title.clone()
+    let command = st.live.plugin_root.inline_providers[idx].command.clone()
+    let wasm_path = st.live.plugin_root.inline_providers[idx].wasm_path.clone()
+    let version = st.live.plugin_root.inline_providers[idx].version.clone()
+    let grants = st.live.plugin_root.inline_providers[idx].grants.clone()
+    let req_map = std.mem.replace(mut st.live.plugin_root.inline_providers[idx].req_map, [])
+    let taken = std.mem.replace(mut st.live.plugin_root.inline_providers[idx].inst, Option<plugin.host.PluginInstance>.None)
+    let instance_id = st.live.plugin_root.inline_providers[idx].instance_id
+    let want_hide = false
+    let want_yield = false
+    let inst: plugin.host.PluginInstance = match taken {
+        .Some(existing) => existing
+        .None => {
+            instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+            st.live.plugin_root.inline_providers[idx].instance_id = instance_id
+            let spawned = plugin_root_spawn(st, host, slug, version, wasm_path, grants, .Inline { name: command }, now_ns)
+            let .Some((fresh, init_out)) = spawned else {
+                st.live.plugin_root.inline_providers[idx].instance_id = 0
+                st.live.plugin_root.inline_providers[idx].trapped = true
+                return ()
+            }
+            let ctx = PluginRootEffectContext { slug: slug.clone(), title: title.clone(), instance_id, grants: grants.clone() }
+            let (init_ok, init_hide, init_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut fresh, mut req_map, init_out, now_ns, 0)
+            if init_hide { want_hide = true }
+            if init_yield { want_yield = true }
+            if !init_ok {
+                app_plugin_inline_put_back(mut st, host, idx, instance_id, slug, false, move fresh, move req_map, .None, .None, false)
+                if want_hide && st.visible { app_hide(mut st, host) }
+                return ()
+            }
+            fresh
+        }
+    }
+    let ctx = PluginRootEffectContext { slug: slug.clone(), title, instance_id, grants: grants.clone() }
+    let turn = plugin_root_make_turn(st, host, grants, now_ns)
+    let ok = true
+    match inst.send_event(.Query { text: query.clone(), composing: false }, turn) {
+        .Ok(out) => {
+            let (ev_ok, ev_hide, ev_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
+            ok = ev_ok
+            if ev_hide { want_hide = true }
+            if ev_yield { want_yield = true }
+        }
+        .Err(_) => ok = false
+    }
+    let rendered: Option<plugin.View> = if ok {
+        let now_ms: i64 = now_epoch_ms()
+        match inst.render_view(plugin.SLOT_MAIN, now_ms) {
+            .Ok(v) => .Some(v)
+            .Err(_) => { ok = false; .None }
+        }
+    } else {
+        .None
+    }
+    app_plugin_inline_put_back(mut st, host, idx, instance_id, slug, ok, move inst, move req_map, rendered, .Some(query.clone()), want_yield)
+    if want_hide && st.visible { app_hide(mut st, host) }
+}
+
+priv fn app_plugin_inline_tick_providers(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let mono_ms = now_ns / 1_000_000
+    let count = st.live.plugin_root.inline_providers.len()
+    for i: u64 in 0..count {
+        if !st.visible || !(st.mode is ViewMode.Root) || i >= st.live.plugin_root.inline_providers.len() { return () }
+        if st.live.plugin_root.inline_providers[i].trapped || st.live.plugin_root.inline_providers[i].inst is .None { continue }
+        let instance_id = st.live.plugin_root.inline_providers[i].instance_id
+        if st.live.plugin_root.inline_providers[i].yield_pending {
+            st.live.plugin_root.inline_providers[i].yield_pending = false
+            app_plugin_inline_send_event(mut st, host, i, .Continue, now_ns, false)
+        }
+        let fired: u64 = 0
+        while fired < plugin.host.MAX_ACTIVE_TIMERS && st.visible && st.mode is ViewMode.Root {
+            if i >= st.live.plugin_root.inline_providers.len() || st.live.plugin_root.inline_providers[i].instance_id != instance_id || st.live.plugin_root.inline_providers[i].trapped { break () }
+            let .Some(due_ms) = st.live.plugin_root.inline_providers[i].next_timer_ms else { break () }
+            if mono_ms < due_ms { break () }
+            let (popped, next) = plugin_pop_due_timer(mut st.live.plugin_root.inline_providers[i].inst, mono_ms)
+            st.live.plugin_root.inline_providers[i].next_timer_ms = next
+            let .Some((id, dt_ms)) = popped else { break () }
+            fired += 1
+            app_plugin_inline_send_event(mut st, host, i, .Tick { id, now_ms: now_epoch_ms(), mono_ms, dt_ms }, now_ns, false)
+        }
+    }
+}
+
+/// Drain pending inline yields/timers, then run due debounced inline Root queries.
+priv fn app_plugin_root_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.visible || !(st.mode is ViewMode.Root) { return () }
+    app_plugin_inline_tick_providers(mut st, host, now_ns)
+    if !st.visible || !(st.mode is ViewMode.Root) { return () }
+    let due = st.live.plugin_root.inline_due_ns
+    if due == 0 || now_ns < due { return () }
+    if !(st.scope is SearchScope.Root) || st.input.active_arg is .Some {
+        return ()
+    }
+    st.live.plugin_root.inline_due_ns = 0
+    if std.text.trim(st.query).len() == 0 {
+        st.live.plugin_root.inline_pending_query = ""
+        return ()
+    }
+    let q = st.query.clone()
+    app_plugin_inline_sync_providers(mut st, host)
+    let count = st.live.plugin_root.inline_providers.len()
+    for i: u64 in 0..count {
+        if !st.visible || !(st.mode is ViewMode.Root) { break () }
+        app_plugin_inline_query_one(mut st, host, i, q, now_ns)
+    }
+    if st.visible && st.mode is ViewMode.Root {
+        app_plugin_root_rebuild_preserving_sel(mut st, host)
+    }
+}
+
+priv fn app_plugin_inline_send_event(
+    mut st: LauncherState,
+    host: HostHandle,
+    idx: u64,
+    event: plugin.Event,
+    now_ns: u64,
+    rerender: bool,
+) needs { AppServices, std.sys.Clock } {
+    if idx >= st.live.plugin_root.inline_providers.len() { return () }
+    let instance_id = st.live.plugin_root.inline_providers[idx].instance_id
+    let slug = st.live.plugin_root.inline_providers[idx].slug.clone()
+    let title = st.live.plugin_root.inline_providers[idx].pack_title.clone()
+    let grants = st.live.plugin_root.inline_providers[idx].grants.clone()
+    let req_map = std.mem.replace(mut st.live.plugin_root.inline_providers[idx].req_map, [])
+    let taken = std.mem.replace(mut st.live.plugin_root.inline_providers[idx].inst, Option<plugin.host.PluginInstance>.None)
+    let .Some(inst) = taken else {
+        st.live.plugin_root.inline_providers[idx].req_map = move req_map
+        return ()
+    }
+    let ctx = PluginRootEffectContext { slug: slug.clone(), title, instance_id, grants: grants.clone() }
+    let turn = plugin_root_make_turn(st, host, grants, now_ns)
+    let ok = true
+    let want_hide = false
+    let want_yield = false
+    let dirty = false
+    match inst.send_event(event, turn) {
+        .Ok(out) => {
+            dirty = out.dirty
+            let (ev_ok, ev_hide, ev_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
+            ok = ev_ok
+            want_hide = ev_hide
+            want_yield = ev_yield
+        }
+        .Err(_) => ok = false
+    }
+    let rendered: Option<plugin.View> = if ok && (rerender || dirty) {
+        let now_ms: i64 = now_epoch_ms()
+        match inst.render_view(plugin.SLOT_MAIN, now_ms) {
+            .Ok(v) => .Some(v)
+            .Err(_) => { ok = false; .None }
+        }
+    } else {
+        .None
+    }
+    let did_render = rendered is .Some
+    app_plugin_inline_put_back(mut st, host, idx, instance_id, slug, ok, move inst, move req_map, rendered, .None, want_yield)
+    if want_hide && st.visible {
+        app_hide(mut st, host)
+    } else if (did_render || !ok) && st.visible && st.mode is ViewMode.Root {
+        app_plugin_root_rebuild_preserving_sel(mut st, host)
+    }
+}
+
+priv fn app_plugin_inline_send_action(
+    mut st: LauncherState,
+    host: HostHandle,
+    uri_key: str,
+    action_id: str,
+    item_id: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    for i: u64 in 0..st.live.plugin_root.inline_providers.len() {
+        if st.live.plugin_root.inline_providers[i].uri_key == uri_key {
+            app_plugin_inline_send_event(mut st, host, i, .Action { id: action_id.clone(), item_id: item_id.clone() }, now_ns, false)
+            return ()
+        }
+    }
+}
+
+/// Trigger an inline Root plugin action, arming Root's two-step confirmation when `confirm` is set or `destructive` is true.
+priv fn app_plugin_inline_trigger_action(
+    mut st: LauncherState,
+    host: HostHandle,
+    uri_key: str,
+    action_id: str,
+    item_id: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let .Some(act) = plugin_inline_find_action(st.live.plugin_root, uri_key, item_id, action_id) else {
+        let _ = app_clear_system_confirm(mut st)
+        return ()
+    }
+    if app_try_arm_plugin_inline_confirm(mut st, uri_key, item_id, act, now_ns) { return () }
+    app_plugin_inline_send_action(mut st, host, uri_key, action_id, item_id, now_ns)
+}
+
+/// Activate an armed confirmation or the first non-destructive action on a `PluginInline` Root row (`Return` / click).
+priv fn app_plugin_inline_activate(
+    mut st: LauncherState,
+    host: HostHandle,
+    uri_key: str,
+    item_id: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if st.overlay.confirm_plugin is .Some(armed) && armed.uri_key == uri_key && armed.item_id == item_id {
+        if st.overlay.confirm_until_ns > 0 && now_ns <= st.overlay.confirm_until_ns {
+            let action_id = armed.action_id.clone()
+            app_plugin_inline_trigger_action(mut st, host, uri_key, action_id, item_id, now_ns)
+            return ()
+        }
+        let _ = app_clear_system_confirm(mut st)
+    }
+    let .Some((action_id, target_id, _)) = plugin_inline_primary_action(st.live.plugin_root, uri_key, item_id) else {
+        return ()
+    }
+    app_plugin_inline_trigger_action(mut st, host, uri_key, action_id, target_id, now_ns)
+}
+
+/// Dispatch a `⌘K` `RowActionKind.PluginAction { index }` chosen on a `PluginInline` Root row.
+priv fn app_plugin_inline_action(
+    mut st: LauncherState,
+    host: HostHandle,
+    index: u32,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let i = index.to_u64()
+    if i >= st.live.plugin_root.inline_menu_actions.len() { return () }
+    let (uri_key, action_id, item_id) = st.live.plugin_root.inline_menu_actions[i].clone()
+    app_plugin_inline_trigger_action(mut st, host, uri_key, action_id, item_id, now_ns)
+}
+
+/// Run the first inline plugin action whose shortcut matches `(key, mods)` on the selected Root row.
+priv fn app_plugin_inline_try_shortcut(
+    mut st: LauncherState,
+    host: HostHandle,
+    key: u32,
+    mods: KeyMods,
+    is_repeat: bool,
+    now_ns: u64,
+) -> bool needs { AppServices, std.sys.Clock } {
+    if !(root_selected_kind(st) is .Some(DisplayRowKind.PluginInline)) { return false }
+    let uri_key = st.rows[st.selected].plugin_uri.clone()
+    let item_id = st.rows[st.selected].plugin_item_id.clone()
+    if plugin_inline_shortcut_action(st.live.plugin_root, uri_key, item_id, key, mods) is .Some((action_id, target_id, _)) {
+        if !is_repeat {
+            app_plugin_inline_trigger_action(mut st, host, uri_key, action_id, target_id, now_ns)
+        }
+        return true
+    }
+    false
+}
+
+/// Route an `HttpEvent` for a non-view plugin `instance_id` (inline provider or widget refresh).
+/// Unknown / stale `instance_id` values are ignored.
+priv fn app_plugin_root_on_http(
+    mut st: LauncherState,
+    host: HostHandle,
+    instance_id: u64,
+    plugin_req_id: u64,
+    ev: HttpEvent,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if app_plugin_bg_on_http(mut st, host, instance_id, plugin_req_id, ev, now_ns) { return () }
+    let is_terminal = !(ev.kind is HttpEventKind.Headers || ev.kind is HttpEventKind.Chunk)
+    for i: u64 in 0..st.live.plugin_root.inline_providers.len() {
+        if st.live.plugin_root.inline_providers[i].instance_id == instance_id {
+            if is_terminal {
+                let _ = plugin_remove_req(mut st.live.plugin_root.inline_providers[i].req_map, plugin_req_id)
+            }
+            if st.live.plugin_root.inline_providers[i].inst is .None { return () }
+            let msg = plugin_http_event_to_abi(plugin_req_id, ev)
+            app_plugin_inline_send_event(mut st, host, i, msg, now_ns, is_terminal)
+            return ()
+        }
+    }
+    for i: u64 in 0..st.live.plugin_root.plugin_widgets.len() {
+        if st.live.plugin_root.plugin_widgets[i].instance_id == instance_id {
+            if is_terminal {
+                let _ = plugin_remove_req(mut st.live.plugin_root.plugin_widgets[i].req_map, plugin_req_id)
+            }
+            let slug = st.live.plugin_root.plugin_widgets[i].slug.clone()
+            let title = st.live.plugin_root.plugin_widgets[i].title.clone()
+            let grants = st.live.plugin_root.plugin_widgets[i].grants.clone()
+            let req_map = std.mem.replace(mut st.live.plugin_root.plugin_widgets[i].req_map, [])
+            let taken = std.mem.replace(mut st.live.plugin_root.plugin_widgets[i].inst, Option<plugin.host.PluginInstance>.None)
+            let .Some(inst) = taken else {
+                st.live.plugin_root.plugin_widgets[i].req_map = move req_map
+                return ()
+            }
+            let msg = plugin_http_event_to_abi(plugin_req_id, ev)
+            let turn = plugin_root_make_turn(st, host, grants, now_ns)
+            let ctx = PluginRootEffectContext { slug: slug.clone(), title, instance_id, grants }
+            let ok = match inst.send_event(msg, turn) {
+                .Ok(out) => {
+                    let (ev_ok, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
+                    ev_ok
+                }
+                .Err(_) => false
+            }
+            if app_plugin_widget_finish_turn(mut st, host, i, instance_id, slug, ok, move inst, move req_map) {
+                app_sync_live_widgets(mut st, now_epoch_s())
+                st.dirty = true
+            }
+            return ()
+        }
+    }
+}

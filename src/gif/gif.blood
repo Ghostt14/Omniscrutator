@@ -1,0 +1,496 @@
+/// GIF mode's input side: what a pasted query names (an X post, a direct video link, another site for
+/// yt-dlp, or a local file), its optional trim range and caption, the fxtwitter answer that resolves
+/// an X post to its video, and the plain-language errors for a missing or failing tool.
+namespace switchblade
+
+/// Where the video a conversion starts from lives.
+@derive(Eq)
+pub enum GifSource {
+    /// An X/Twitter status, resolved through api.fxtwitter.com. `media` is the 1-based `/video/N`
+    /// the link names, or 0 for the post's first video.
+    XPost { user: str, id: str, media: u64 },
+    /// A direct link to a video or GIF file, downloaded with curl.
+    Direct { url: str },
+    /// Any other web page (YouTube and the rest), downloaded with yt-dlp.
+    Site { url: str },
+    /// A file on this machine; `~/` is expanded by the caller.
+    Local { path: str },
+}
+
+/// One conversion request typed or pasted into GIF mode: `<source> [start-end] [caption…]`.
+@derive(Eq)
+pub struct GifRequest {
+    pub source: GifSource
+    /// Trim range in milliseconds; `end_ms` 0 means "to the end" (capped by `GIF_MAX_CLIP_MS`).
+    pub start_ms: u64 = 0
+    pub end_ms: u64 = 0
+    pub caption: str = ""
+}
+
+/// Clips without an explicit end stop here, so a long video never turns into a huge GIF.
+priv const GIF_MAX_CLIP_MS: u64 = 30_000
+
+priv const GIF_VIDEO_EXTS: [str; 6] = [".mp4", ".mov", ".webm", ".m4v", ".gif", ".mkv"]
+
+priv fn gif_lower_host(host: str) -> str {
+    let h = std.text.lower(host)
+    for prefix in ["www.", "mobile.", "m."] {
+        if h.starts_with(prefix) { return h[prefix.len()..h.len()].clone() }
+    }
+    h
+}
+
+priv fn gif_is_x_host(host: str) -> bool {
+    match host {
+        "x.com" | "twitter.com" | "fxtwitter.com" | "vxtwitter.com" | "fixupx.com" | "fixvx.com" | "twittpr.com" => true,
+        _ => false,
+    }
+}
+
+priv fn gif_all_digits(s: str) -> bool {
+    if s.len() == 0 || s.len() > 25 { return false }
+    for i: u64 in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// A handle as X spells one (letters, digits, `_`), or `i` for `x.com/i/status/…` links.
+priv fn gif_x_handle(s: str) -> bool {
+    if s.len() == 0 || s.len() > 30 { return false }
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+/// The path of an http(s) URL without its query or fragment, or `None` for anything else.
+priv fn gif_url_parts(url: str) -> Option<(str, str)> {
+    let low = std.text.lower(url)
+    let rest_start: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return .None }
+    let rest = url[rest_start..url.len()].clone()
+    let host_end: u64 = for i: u64 in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { break i }
+    } else {
+        rest.len()
+    }
+    let host_port = rest[0..host_end].clone()
+    let host = match (try std.text.find(host_port, ":")).ok() {
+        .Some(p) => host_port[0..p].clone()
+        .None => host_port
+    }
+    if host.len() == 0 || host.contains(" ") { return .None }
+    let tail = rest[host_end..rest.len()].clone()
+    let path_end: u64 = for i: u64 in 0..tail.len() {
+        let b = tail.byte(i)
+        if b == '?' || b == '#' { break i }
+    } else {
+        tail.len()
+    }
+    .Some((gif_lower_host(host), tail[0..path_end].clone()))
+}
+
+/// What `token` names as a video source, or `None` when it reads as a library search instead.
+priv fn gif_parse_source(raw: str) -> Option<GifSource> {
+    gif_parse_source_on(raw, std.os.windows())
+}
+
+/// Platform-parameterized `gif_parse_source`: on Windows, strips the leading `/` from
+/// drive-letter `file:///D:/...` URLs so the path is `D:/...`.
+priv fn gif_parse_source_on(raw: str, win: bool) -> Option<GifSource> {
+    let t = std.text.trim(raw)
+    if t.len() == 0 || t.contains("\n") || t.contains("\x00") { return .None }
+    let low = std.text.lower(t)
+    if low.starts_with("file://") {
+        let path = percent_decode_forgiving(t[7..t.len()].clone(), false)
+        if !path.starts_with("/") { return .None }
+        let local = if win && path.len() >= 4 && is_win_drive_prefix(path[1..path.len()]) && is_path_sep(path.byte(3)) {
+            path[1..path.len()].clone()
+        } else {
+            path
+        }
+        return .Some(GifSource.Local { path: local })
+    }
+    if t.starts_with("/") || t.starts_with("~/") || windows_path_absolute(t) { return .Some(GifSource.Local { path: t.clone() }) }
+    let url = if low.starts_with("http://") || low.starts_with("https://") { t.clone() }
+        else if low.starts_with("x.com/") || low.starts_with("twitter.com/") || low.starts_with("www.") { "https://$t" }
+        else { return .None }
+    let (host, path) = gif_url_parts(url) ?? return .None
+    if gif_is_x_host(host) {
+        let segs: Vec<str> = []
+        for s in std.text.split(path, "/") {
+            if s.len() > 0 { segs.push(s.clone()) }
+        }
+        if segs.len() >= 3 && gif_x_handle(segs[0]) && (segs[1] == "status" || segs[1] == "statuses") && gif_all_digits(segs[2]) {
+            let media: u64 = if segs.len() >= 5 && (segs[3] == "video" || segs[3] == "photo") { parse_u64(segs[4]) ?? 0 } else { 0 }
+            return .Some(GifSource.XPost { user: segs[0].clone(), id: segs[2].clone(), media })
+        }
+    }
+    let lpath = std.text.lower(path)
+    for ext in GIF_VIDEO_EXTS {
+        if lpath.ends_with(ext) { return .Some(GifSource.Direct { url }) }
+    }
+    .Some(GifSource.Site { url })
+}
+
+/// `12`, `1.5`, `0:07` or `1:02.25` as milliseconds.
+priv fn gif_parse_time_ms(raw: str) -> Option<u64> {
+    let t = std.text.trim(raw)
+    if t.len() == 0 || t.len() > 12 { return .None }
+    let total: u64 = 0
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let frac_ms: u64 = 0
+    let frac_scale: u64 = 0
+    let in_frac = false
+    for i: u64 in 0..t.len() {
+        let b = t.byte(i)
+        if std.text.is_ascii_digit(b) {
+            let d = (b - '0').to_u64()
+            if in_frac {
+                if frac_scale > 1 { frac_scale = frac_scale / 10; frac_ms = frac_ms + d * frac_scale }
+                else if frac_scale == 0 { frac_scale = 100; frac_ms = d * 100 }
+            } else {
+                cur = cur * 10 + d
+                digits = digits + 1
+            }
+        } else if b == ':' && !in_frac && digits > 0 {
+            total = (total + cur) * 60
+            cur = 0
+            digits = 0
+        } else if b == '.' && !in_frac && digits > 0 {
+            in_frac = true
+        } else {
+            return .None
+        }
+    }
+    if digits == 0 || (in_frac && frac_scale == 0) { return .None }
+    .Some((total + cur) * 1000 + frac_ms)
+}
+
+/// `2-8`, `0:02-0:08` or `3-` as a trim range in milliseconds; `None` unless it is one.
+priv fn gif_parse_range(raw: str) -> Option<(u64, u64)> {
+    let pos = (try std.text.find(raw, "-")).ok() ?? return .None
+    if pos == 0 { return .None }
+    let start = gif_parse_time_ms(raw[0..pos]) ?? return .None
+    let tail = raw[(pos + 1)..raw.len()].clone()
+    if tail.len() == 0 { return .Some((start, 0)) }
+    let end = gif_parse_time_ms(tail) ?? return .None
+    if end <= start { return .None }
+    .Some((start, end))
+}
+
+priv fn gif_unquote(s: str) -> str {
+    let t = std.text.trim(s)
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("“") && t.ends_with("”"))) {
+        let q = if t.starts_with("\"") { 1 } else { 3 }
+        std.text.trim(t[q..(t.len() - q)])
+    } else {
+        t
+    }
+}
+
+/// Parse `<source> [start-end] [caption…]`. A source with spaces goes in double quotes.
+priv fn gif_parse_request(query: str) -> Option<GifRequest> {
+    gif_parse_request_on(query, std.os.windows())
+}
+
+/// Platform-parameterized `gif_parse_request` for testing Windows and POSIX `file://` URLs.
+priv fn gif_parse_request_on(query: str, win: bool) -> Option<GifRequest> {
+    let q = std.text.trim(query)
+    if q.len() == 0 { return .None }
+    let (head, rest) = if q.starts_with("\"") {
+        let close = (try std.text.find(q[1..q.len()], "\"")).ok() ?? return .None
+        (q[1..(close + 1)].clone(), std.text.trim(q[(close + 2)..q.len()]))
+    } else {
+        match (try std.text.find(q, " ")).ok() {
+            .Some(sp) => (q[0..sp].clone(), std.text.trim(q[sp..q.len()]))
+            .None => (q.clone(), "")
+        }
+    }
+    let source = gif_parse_source_on(head, win) ?? return .None
+    .Some(gif_request_with_tail(source, rest))
+}
+
+/// Attach an optional `[start-end] [caption…]` tail to an already-resolved source.
+priv fn gif_request_with_tail(source: GifSource, rest: str) -> GifRequest {
+    let req = GifRequest { source: source.clone() }
+    let caption = rest.clone()
+    if caption.len() > 0 {
+        let (tok, after) = match (try std.text.find(caption, " ")).ok() {
+            .Some(sp) => (caption[0..sp].clone(), std.text.trim(caption[sp..caption.len()]))
+            .None => (caption.clone(), "")
+        }
+        if gif_parse_range(tok) is .Some((s, e)) {
+            req.start_ms = s
+            req.end_ms = e
+            caption = after
+        }
+    }
+    req.caption = gif_unquote(caption)
+    if req.caption.len() > 120 { req.caption = req.caption[0..utf8_floor(req.caption, 120)].clone() }
+    req
+}
+
+/// How long the clip runs, in milliseconds: the trim range, or up to `GIF_MAX_CLIP_MS`.
+pub fn GifRequest.duration_ms(r: GifRequest) -> u64 {
+    if r.end_ms > r.start_ms { r.end_ms - r.start_ms } else { GIF_MAX_CLIP_MS }
+}
+
+/// A short label for the footer and toasts: `@user's post`, the link's host, or the file name.
+pub fn GifSource.label(s: GifSource) -> str {
+    GifSource.label_on(s, std.os.windows())
+}
+
+/// Platform-parameterized `GifSource.label` (`\` separates local path components only when `win`).
+pub fn GifSource.label_on(s: GifSource, win: bool) -> str {
+    match s {
+        GifSource.XPost { user, media, .. } => if media > 1 { "@$user · video $media" } else { "@$user" }
+        GifSource.Direct { url } | GifSource.Site { url } => match gif_url_parts(url) {
+            .Some((host, _)) => host
+            .None => "link"
+        }
+        GifSource.Local { path } => gif_file_leaf_on(path, win)
+    }
+}
+
+/// The library name a conversion saves under before deduplication: the caption, else the source.
+priv fn gif_base_name(r: GifRequest) -> str {
+    gif_base_name_on(r, std.os.windows())
+}
+
+/// Platform-parameterized `gif_base_name` (`\` separates local path components only when `win`).
+priv fn gif_base_name_on(r: GifRequest, win: bool) -> str {
+    if r.caption.len() > 0 {
+        let s = gif_slug(r.caption)
+        if s.len() > 0 { return s }
+    }
+    let raw = match r.source {
+        GifSource.XPost { user, id, media } => if media > 1 { "$user-$id-$media" } else { "$user-$id" }
+        GifSource.Direct { url } | GifSource.Site { url } => {
+            let (host, path) = gif_url_parts(url) ?? ("gif", "")
+            let leaf = gif_file_stem_on(path, false)
+            let site = match (try std.text.find(host, ".")).ok() {
+                .Some(dot) => host[0..dot].clone()
+                .None => host.clone()
+            }
+            if leaf == "watch" { "$site-${gif_query_param(url, "v")}" } else if leaf.len() > 0 { leaf } else { host }
+        }
+        GifSource.Local { path } => gif_file_stem_on(path, win)
+    }
+    let s = gif_slug(raw)
+    if s.len() > 0 { s } else { "gif" }
+}
+
+/// The value of `key` in a URL's query string, or empty.
+priv fn gif_query_param(url: str, key: str) -> str {
+    let q = match (try std.text.find(url, "?")).ok() {
+        .Some(i) => url[(i + 1)..url.len()].clone()
+        .None => return ""
+    }
+    let q_end = (try std.text.find(q, "#")).ok() ?? q.len()
+    for pair in std.text.split(q[0..q_end].clone(), "&") {
+        if pair.starts_with("$key=") { return pair[(key.len() + 1)..pair.len()].clone() }
+    }
+    ""
+}
+
+/// The last path component, treating `\` as a separator only when `win` is true.
+/// Returns `""` for a bare root such as `/` or `C:\`.
+priv fn gif_file_leaf_on(path: str, win: bool) -> str {
+    let s = std.text.trim(path)
+    let end = path_trimmed_len_on(s, win)
+    let i = end
+    while i > 0 && !is_path_sep_on(s.byte(i - 1), win) { i = i - 1 }
+    s[i..end].clone()
+}
+
+/// The last path component using the host platform's separator rule.
+priv fn gif_file_leaf(path: str) -> str {
+    gif_file_leaf_on(path, std.os.windows())
+}
+
+/// The last path component without its extension, treating `\` as a separator only when `win`.
+priv fn gif_file_stem_on(path: str, win: bool) -> str {
+    let leaf = gif_file_leaf_on(path, win)
+    match (try std.text.rfind(leaf, ".")).ok() {
+        .Some(i) => if i > 0 { leaf[0..i].clone() } else { leaf }
+        .None => leaf
+    }
+}
+
+/// The last path component without its extension using the host platform's separator rule.
+priv fn gif_file_stem(path: str) -> str {
+    gif_file_stem_on(path, std.os.windows())
+}
+
+/// Lowercase ASCII words joined by `-`, at most 60 bytes: `"When it Builds!"` -> `when-it-builds`.
+priv fn gif_slug(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let dash = false
+    for i: u64 in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            let sep = dash && out.len() > 0
+            if out.len() + (if sep { 2 } else { 1 }) > 60 { break () }
+            if sep { out.push_byte('-') }
+            dash = false
+            out.push_byte(if std.text.is_ascii_upper(b) { b + 32 } else { b })
+        } else {
+            dash = true
+        }
+    }
+    bytes_into_str(out)
+}
+
+/// A tool GIF mode runs, for its install hint.
+@derive(Eq, Copy)
+pub enum GifTool {
+    Curl,
+    YtDlp,
+    Ffmpeg,
+}
+
+pub fn GifTool.name(t: GifTool) -> str {
+    match t {
+        GifTool.Curl => "curl"
+        GifTool.YtDlp => "yt-dlp"
+        GifTool.Ffmpeg => "ffmpeg"
+    }
+}
+
+priv fn gif_install_hint(tool: GifTool, platform: Platform) -> str {
+    let name = tool.name()
+    if platform.is_macos() { "Install it with: brew install $name" }
+    else if platform.is_windows() { "Install it with: winget install $name" }
+    else if tool is GifTool.YtDlp { "Install it with your package manager or: pipx install yt-dlp" }
+    else { "Install it with your package manager, e.g. sudo apt install $name" }
+}
+
+priv const GIF_TOO_LARGE_ERROR: str = "The video is larger than 200 MB."
+priv const GIF_EMPTY_RANGE_ERROR: str = "That time range is outside the video. Try an earlier start time."
+priv const GIF_NO_FRAMES_ERROR: str = "No video frames in that time range. Check that it’s inside the video."
+
+/// True when ffmpeg failed because the selected range produced zero video frames.
+priv fn gif_ffmpeg_empty_output(output: str) -> bool {
+    output.contains("Error writing trailer: Invalid argument")
+        || output.contains("Output file is empty, nothing was encoded")
+        || output.contains("Nothing was written into output file")
+}
+
+/// True when a run never started because its program is missing.
+priv fn gif_tool_missing(exit_code: u32, output: str) -> bool {
+    exit_code == 127 || std.text.trim(output).starts_with("Command not found")
+}
+
+/// True when yt-dlp aborted a download for exceeding `--max-filesize` (it still exits 0).
+priv fn gif_ytdlp_too_large(output: str) -> bool {
+    output.contains("larger than max-filesize")
+}
+
+/// What to tell the user when `tool` exited with `exit_code` and printed `output`.
+priv fn gif_tool_error(tool: GifTool, exit_code: u32, output: str, platform: Platform) -> str {
+    let name = tool.name()
+    if gif_tool_missing(exit_code, output) { return "$name isn’t installed. ${gif_install_hint(tool, platform)}" }
+    if exit_code == EXT_EXIT_TIMED_OUT { return "$name took too long. Try a shorter range." }
+    let first = script_first_line(output)
+    match tool {
+        GifTool.Curl => match exit_code {
+            6 | 7 => "Couldn’t reach the server. Check your connection."
+            22 => "The link answered with an error. Is the post public?"
+            28 => "The download timed out."
+            63 => GIF_TOO_LARGE_ERROR
+            _ => if first.len() > 0 { "Download failed: $first" } else { "Download failed (curl exit $exit_code)." }
+        }
+        GifTool.YtDlp => {
+            let err = gif_last_error_line(output)
+            if gif_ytdlp_too_large(output) { GIF_TOO_LARGE_ERROR }
+            else if output.contains("Unsupported URL") { "yt-dlp doesn’t support this site." }
+            else if err.len() > 0 { "yt-dlp: $err" }
+            else if first.len() > 0 { "yt-dlp: $first" }
+            else { "yt-dlp failed (exit $exit_code)." }
+        }
+        GifTool.Ffmpeg => if output.contains("No such filter: 'drawtext'") { "This ffmpeg can’t draw captions (no drawtext). Remove the caption or install an ffmpeg built with freetype." }
+            else if output.contains("Invalid data found") || output.contains("does not contain any stream") { "That file isn’t a video ffmpeg can read." }
+            else if output.contains("No such file or directory") { "The video file is missing." }
+            else if gif_ffmpeg_empty_output(output) { GIF_NO_FRAMES_ERROR }
+            else if first.len() > 0 { "ffmpeg: $first" }
+            else { "ffmpeg failed (exit $exit_code)." }
+    }
+}
+
+/// The text of the last `ERROR:` line yt-dlp printed (its warnings come first), cut to 120 bytes.
+priv fn gif_last_error_line(output: str) -> str {
+    let found = ""
+    for ln in std.text.split(output, "\n") {
+        let t = std.text.trim(strip_cr(ln))
+        if t.starts_with("ERROR:") { found = std.text.trim(t[6..t.len()].clone()) }
+    }
+    if found.len() <= 120 { found } else { "${found[0..utf8_floor(found, 119)]}…" }
+}
+
+/// The video an fxtwitter answer resolves to.
+@derive(Eq)
+pub enum FxPick {
+    Video { url: str, index: u64, count: u64 },
+    Failed { reason: str },
+}
+
+/// The fxtwitter API URL for an X post.
+priv fn gif_fxtwitter_url(user: str, id: str) -> str {
+    "https://api.fxtwitter.com/$user/status/$id"
+}
+
+/// Pick the video (or X "GIF", which is an MP4) at 1-based post position `media` (0: the first video)
+/// from an api.fxtwitter.com answer. X's `/video/N` counts all items in `tweet.media.all[]`
+/// (including photos); the returned `index` and `count` count only valid `video` and `gif` entries.
+priv fn gif_parse_fxtwitter(raw: str, media: u64) -> FxPick {
+    let root = json_parse(raw) ?? return .Failed { reason: "fxtwitter couldn’t read that post. It may be deleted or private." }
+    let code = json_u64(root, "code", 200)
+    if code != 200 {
+        let msg = json_trimmed(root, "message")
+        return .Failed { reason: if code == 404 { "That post doesn’t exist or is private." } else if msg.len() > 0 { "fxtwitter: $msg" } else { "fxtwitter answered $code." } }
+    }
+    let tweet = json_get(root, "tweet") ?? return .Failed { reason: "fxtwitter’s answer has no post." }
+    let all = match json_get(tweet, "media") {
+        .Some(m) => json_get(m, "all") ?? json_get(m, "videos") ?? std.json.Value.Null
+        .None => std.json.Value.Null
+    }
+    let first_url = ""
+    let picked_url = ""
+    let picked_index: u64 = 0
+    let count: u64 = 0
+    let total: u64 = 0
+    if all is std.json.Value.List { items } {
+        total = items.len()
+        for i: u64 in 0..total {
+            let item = items.get(i)
+            let kind = json_str(item, "type")
+            let url = json_trimmed(item, "url")
+            if (kind == "video" || kind == "gif") && url.starts_with("https://") {
+                count = count + 1
+                if count == 1 { first_url = url.clone() }
+                if i + 1 == media {
+                    picked_url = url
+                    picked_index = count
+                }
+            }
+        }
+    }
+    if count == 0 { return .Failed { reason: "This post has no video or GIF." } }
+    if media == 0 { return .Video { url: first_url, index: 1, count } }
+    if media > total {
+        let reason = if total > count {
+            "This post has only $total media items."
+        } else if count == 1 {
+            "This post has only one video."
+        } else {
+            "This post has only $count videos."
+        }
+        return .Failed { reason }
+    }
+    if picked_index == 0 { return .Failed { reason: "Item $media in this post isn’t a video or GIF." } }
+    .Video { url: picked_url, index: picked_index, count }
+}

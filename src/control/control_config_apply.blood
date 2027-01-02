@@ -1,0 +1,781 @@
+/// Live and offline dispatch, persistence, locking, and immediate side effects for `ctl config`
+/// and the `switchblade_config_*` MCP tools.
+namespace switchblade
+
+priv fn ctl_config_change_reply(key: str, value_json: str, prev_json: str, changed: bool) -> str {
+    ctl_ok_json("{\"key\":${jstr(key)},\"value\":$value_json,\"previous\":$prev_json,\"changed\":${jbool(changed)}}")
+}
+
+priv fn ctl_config_reset_all_reply(changed_keys: Vec<str>, changed: bool) -> str {
+    let preserved: Vec<str> = ["pins", "aliases", "hotkeys", "hidden", "launch_at_login", "clipboard.encrypt", "gif.klipy_key", "gif.giphy_key"]
+    ctl_ok_json("{\"reset\":\"all\",\"changed\":${jbool(changed)},\"changed_keys\":${std.json.encode<Vec<str>>(changed_keys)},\"preserved\":${std.json.encode<Vec<str>>(preserved)}}")
+}
+
+priv fn ctl_config_readonly_err(key: str) -> str {
+    ctl_err_json("$key is read-only")
+}
+
+/// Parse `config.reset` request: `.Ok(.None)` means `--all`, `.Ok(.Some(idx))` means a single key.
+priv fn ctl_config_parse_reset_req(req: std.json.Value) -> Result<Option<u64>, str> {
+    let all = match json_get(req, "all") {
+        .None | .Some(std.json.Value.Null) => false
+        .Some(std.json.Value.Bool { value }) => value
+        _ => return .Err("invalid 'all' field: expected boolean")
+    }
+    let key = match json_get(req, "key") {
+        .None | .Some(std.json.Value.Null) => ""
+        .Some(std.json.Value.Str { value }) => std.text.trim(value)
+        _ => return .Err("invalid 'key' field: expected string")
+    }
+    if all && key.len() > 0 { return .Err("specify either 'key' or 'all: true', not both") }
+    if !all && key.len() == 0 { return .Err("specify a config 'key' or pass 'all: true'") }
+    if all { return .Ok(.None) }
+    .Ok(.Some(config_lookup_idx(key)?))
+}
+
+priv fn ctl_config_read_gif(home: str) -> Result<(Option<str>, GifConfig), str> needs { std.sys.Fs } {
+    match host_read_config(home, GIF_CONFIG_FILE) {
+        ConfigRead.Text { text } => .Ok((.Some(text.clone()), gif_config_parse(text)))
+        ConfigRead.Missing => .Ok((.None, GifConfig {}))
+        ConfigRead.Failed => .Err("Could not read gif config")
+    }
+}
+
+priv fn ctl_config_live_snapshot(st: LauncherState) -> ConfigSnapshot needs { std.sys.Fs } {
+    let gcfg = if st.is_live() && !st.live.gif.loaded {
+        gif_config_parse(host_read_config_text(st.home, GIF_CONFIG_FILE))
+    } else {
+        st.live.gif.config.clone()
+    }
+    ConfigSnapshot {
+        ov: st.overrides.clone(),
+        glass: st.panel.glass,
+        platform: st.platform,
+        login_item: st.panel.login_item_enabled,
+        locale_currency: st.rt.locale_currency.clone(),
+        gif_provider: gcfg.provider,
+        gif_klipy_key_set: gcfg.klipy_key.len() > 0,
+        gif_giphy_key_set: gcfg.giphy_key.len() > 0,
+    }
+}
+
+priv fn ctl_config_summon_conflict(ov: OverrideStore, platform: Platform, next: SummonHotkey, spotlight_active: bool) -> Option<str> {
+    let target = summon_resolve_target(platform, next, spotlight_active)
+    let (kc, mods) = summon_hotkey_chord(target)
+    if OverrideStore.find_hotkey_key(ov, platform, kc, mods) is .Some(k) {
+        .Some("summon hotkey conflicts with existing shortcut for $k")
+    } else {
+        .None
+    }
+}
+
+priv fn ctl_config_apply_summon_live(mut st: LauncherState, host: HostHandle, next: SummonHotkey) -> Result<(), str> needs { AppServices } {
+    let sp = if st.platform.is_macos() && st.is_live() { host_spotlight_cmd_space_active() } else { st.panel.spotlight_owns_cmd_space }
+    if ctl_config_summon_conflict(st.overrides, st.platform, next, sp) is .Some(e) { return .Err(e) }
+    match app_apply_summon_hotkey(mut st, host, next, false) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id: ConfigKey, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    match id {
+        ConfigKey.MenuBarIcon => {
+            host_set_menu_bar_visible(host, st.overrides.show_menu_bar_icon)
+            app_sync_menu_bar_meeting(mut st, host, now_epoch_s())
+            if st.overrides.show_menu_bar_icon { app_prefetch_live_widgets(mut st, host) }
+        }
+        ConfigKey.DockIcon => {
+            host_set_dock_icon_visible(host, st.overrides.show_dock_icon)
+            if st.overrides.show_dock_icon && (st.overrides.app_icon != DEFAULT_APP_ICON || st.overrides.app_icon_blood) {
+                let _ = host_apply_app_icon(st.overrides.app_icon, st.overrides.app_icon_blood)
+            }
+        }
+        ConfigKey.MeetingNotifications => {
+            let on = st.overrides.meeting_notifications_on(st.platform)
+            if !on {
+                let _ = host_notify_meetings_sync(host, "")
+                st.live.schedule.last_notices_tsv = ""
+                st.live.schedule.scheduled_notice_keys = []
+            } else {
+                if st.is_live() && !st.live.asked_notify {
+                    st.live.asked_notify = true
+                    host_notify_ask(host)
+                }
+                if st.live.schedule.status is ScheduleStatus.Ready {
+                    app_sync_meeting_notices(mut st, host, now_epoch_s())
+                }
+            }
+        }
+        ConfigKey.MenuBarMeeting => app_apply_menu_bar_meeting_change(mut st, host, st.overrides.menu_bar_meeting.enabled)
+        ConfigKey.MenuBarMeetingLead | ConfigKey.MenuBarMeetingHideAfter | ConfigKey.MenuBarMeetingHideTitles | ConfigKey.MenuBarMeetingLinksOnly => app_apply_menu_bar_meeting_change(mut st, host, false)
+        ConfigKey.ScreenSharePrivate => host_set_screen_share_private(host, st.overrides.screen_share_private)
+        ConfigKey.AutoUpdates => {
+            st.rt.updater.automatic = st.overrides.auto_updates
+            app_sync_update_cmds(mut st)
+        }
+        ConfigKey.Appearance => app_sync_appearance(mut st, host)
+        ConfigKey.UiScale => if st.is_live() { let _ = host_set_ui_scale(host, ui_scale_milli(st.overrides.ui_scale)) }
+        ConfigKey.DefaultPanel => { st.panel.labs_root_expanded = false; if focused_compact(st) { st.live.strip_sel = .None } }
+        ConfigKey.AppIcon | ConfigKey.AppIconThread => {
+            let _ = host_apply_app_icon(st.overrides.app_icon, st.overrides.app_icon_blood)
+        }
+        ConfigKey.GlassPreset => app_sync_glass_preset(mut st, host)
+        ConfigKey.GlassBackdrop => app_sync_glass(mut st, host)
+        ConfigKey.SearchFiles => if !st.overrides.files_in_search && st.scope is SearchScope.Root {
+            st.rows.retain(|r: DisplayRow| -> bool { !(r.kind is DisplayRowKind.Entry) })
+            app_clamp_root_selection(mut st)
+        } else if st.overrides.files_in_search && st.mode is ViewMode.Root && st.scope is SearchScope.Root {
+            app_refresh_root_after_config(mut st, host)
+        }
+        ConfigKey.SearchFileIncludeFolders => {
+            app_on_include_folders_changed(mut st, host)
+            if st.panel.settings.page is SettingsPage.FileIncludeFolders { draft, .. } {
+                let d = draft.clone()
+                app_ignored_page_set(mut st, d, "")
+            }
+        }
+        ConfigKey.SearchFileIgnorePatterns => {
+            app_prune_excluded_file_rows(mut st)
+            st.rt.idx_stale = true
+            if st.panel.settings.page is SettingsPage.FileIgnorePatterns { draft, .. } {
+                let d = draft.clone()
+                app_ignored_page_set(mut st, d, "")
+            }
+        }
+        ConfigKey.SearchClipboard => if !st.overrides.clip_in_search {
+            st.rows.retain(|r: DisplayRow| -> bool { !(r.kind is DisplayRowKind.Clipboard) })
+            app_clamp_root_selection(mut st)
+        } else if st.mode is ViewMode.Root && st.scope is SearchScope.Root {
+            app_refresh_root_after_config(mut st, host)
+        }
+        ConfigKey.CmdTabSwitcher | ConfigKey.CmdGraveSwitcher => { let _ = host_set_cmd_tab_switcher(host, st.overrides.cmd_tab_switcher, st.overrides.cmd_grave_switcher) }
+        ConfigKey.HyperkeyEnabled | ConfigKey.HyperkeyKey | ConfigKey.HyperkeyShift | ConfigKey.HyperkeyQuickPress => {
+            app_hyperkey_sync(mut st, host)
+            if st.panel.settings.page is SettingsPage.Hyperkey { sel, .. } { app_hyperkey_page_show(mut st, sel) }
+        }
+        ConfigKey.SnippetsAutoExpand => app_sync_snippet_expander(st, host)
+        ConfigKey.ScriptsScanPath => app_apply_scripts_scan_path(mut st, host)
+        ConfigKey.ClipEnabled => app_set_clip_recording(mut st, host, st.overrides.clip_enabled)
+        ConfigKey.ClipLinkPreviews => if !st.overrides.link_previews { app_cancel_link_previews(mut st, host) }
+        ConfigKey.ClipRetention | ConfigKey.ClipMaxItems | ConfigKey.ClipMaxBytes => app_clip_apply_limits(mut st, host, now_epoch_s())
+        ConfigKey.ClipEnterAction => st.clipboard.enter_action = st.overrides.clip_enter_action
+        ConfigKey.ClipIgnoredApps => if st.panel.settings.page is SettingsPage.IgnoredApps { draft, .. } {
+            let d = draft.clone()
+            app_ignored_page_set(mut st, d, "")
+        }
+        ConfigKey.ClipIgnoredPatterns => if st.panel.settings.page is SettingsPage.IgnoredPatterns { draft, .. } {
+            let d = draft.clone()
+            app_ignored_page_set(mut st, d, "")
+        }
+        ConfigKey.ExtensionsDisabled => app_apply_extensions_disabled(mut st, host)
+        ConfigKey.SearchFallbacks => app_apply_fallbacks_config(mut st, host)
+        ConfigKey.CalcHistory => if st.mode is ViewMode.Root { app_refresh_root_after_config(mut st, host) }
+        ConfigKey.EmojiSkinTone => if st.mode is ViewMode.Root && is_emoji_shortcode_query(st.query) { app_rebuild_rows(mut st, host) }
+        ConfigKey.DefaultCurrency => {
+            if !st.overrides.default_currency_set { locale_apply_default_currency(mut st.overrides, st.rt.locale_currency) }
+            app_sync_currency_page(mut st)
+            if st.mode is ViewMode.Root && st.scope is SearchScope.Root { app_refresh_root_after_config(mut st, host) }
+        }
+        ConfigKey.SummonHotkey | ConfigKey.HotkeyToggleVisibility | ConfigKey.LaunchAtLogin | ConfigKey.WindowGaps | ConfigKey.AlmostMaximizeSize | ConfigKey.WindowCycling
+            | ConfigKey.Accent | ConfigKey.SearchHideRowTypes | ConfigKey.SearchInlineAutocomplete
+            | ConfigKey.ClipIgnoreSecrets | ConfigKey.ClipEncrypt
+            | ConfigKey.LabsExpandMotion => ()
+        ConfigKey.GifProvider | ConfigKey.GifKlipyKey | ConfigKey.GifGiphyKey => {
+            app_gif_online_reset(mut st, host)
+            if st.mode is ViewMode.Gif { app_gif_rebuild_hits(mut st.live.gif, st.query) }
+        }
+    }
+    st.dirty = true
+}
+
+priv fn ctl_config_login_item_result(prev: bool, status: LoginItemStatus) -> Result<(bool, str), str> {
+    match status {
+        LoginItemStatus.On => .Ok((true, ctl_config_change_reply("launch_at_login", "true", jbool(prev), !prev)))
+        LoginItemStatus.Off => .Ok((false, ctl_config_change_reply("launch_at_login", "false", jbool(prev), prev)))
+        LoginItemStatus.RequiresApproval => .Err("approve Switchblade in System Settings > Login Items to enable launch_at_login")
+        LoginItemStatus.Unsupported => .Err("launch_at_login is not supported on this platform or install")
+    }
+}
+
+priv fn ctl_config_mutate_login_live(mut st: LauncherState, want: bool) -> str needs { System } {
+    let prev = st.panel.login_item_enabled
+    if !st.is_live() {
+        st.panel.login_item_enabled = want
+        if want != prev { st.dirty = true }
+        return ctl_config_change_reply("launch_at_login", jbool(want), jbool(prev), want != prev)
+    }
+    match ctl_config_login_item_result(prev, host_system_login_item_set(want)) {
+        .Ok((now, reply)) => {
+            st.panel.login_item_enabled = now
+            if now != prev { st.dirty = true }
+            reply
+        }
+        .Err(msg) => ctl_err_json(msg)
+    }
+}
+
+priv fn ctl_config_mutate_one_live(mut st: LauncherState, host: HostHandle, idx: u64, val: Option<std.json.Value>, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let spec = CONFIG_SPECS[idx]
+    let id = spec.id
+    let key = spec.key
+    match spec.store {
+        ConfigStoreKind.ReadOnly => ctl_config_readonly_err(key)
+        ConfigStoreKind.LoginItem => {
+            let want = match val {
+                .Some(v) => match cfg_parse_bool(key, v) { .Ok(b) => b, .Err(e) => return ctl_err_json(e) }
+                .None => false
+            }
+            ctl_config_mutate_login_live(mut st, want)
+        }
+        ConfigStoreKind.Glass => {
+            let before = ctl_config_live_snapshot(st)
+            let prev_json = config_value_json(id, before)
+            let next_g = st.panel.glass
+            match val {
+                .Some(v) => if config_set_on_glass(mut next_g, id, v, st.panel.glass_slots.theme, st.platform) is .Err(e) {
+                    return ctl_err_json(e)
+                }
+                .None => config_reset_on_glass(mut next_g, id, st.panel.glass_slots.theme)
+            }
+            let after_snap = ConfigSnapshot { glass: next_g, ..before }
+            let next_json = config_value_json(id, after_snap)
+            let changed = next_json != prev_json
+            if changed {
+                if st.is_live() && !save_glass_config(st.home, st.panel.glass_slots, next_g) {
+                    return ctl_err_json("failed to persist glass config")
+                }
+                st.panel.glass = next_g
+                ctl_config_apply_live_effect(mut st, host, id, now_ns)
+            }
+            ctl_config_change_reply(key, next_json, prev_json, changed)
+        }
+        ConfigStoreKind.Gif => {
+            let (cur_raw, cur_cfg) = if st.is_live() {
+                match ctl_config_read_gif(st.home) { .Ok(pair) => pair, .Err(e) => return ctl_err_json(e) }
+            } else {
+                (Option<str>.None, st.live.gif.config.clone())
+            }
+            let before = ConfigSnapshot {
+                gif_provider: cur_cfg.provider,
+                gif_klipy_key_set: cur_cfg.klipy_key.len() > 0,
+                gif_giphy_key_set: cur_cfg.giphy_key.len() > 0,
+                ..ctl_config_live_snapshot(st)
+            }
+            let prev_json = config_value_json(id, before)
+            let next_cfg = cur_cfg.clone()
+            match val {
+                .Some(v) => if config_set_on_gif(mut next_cfg, id, key, v, st.platform) is .Err(e) {
+                    return ctl_err_json(e)
+                }
+                .None => config_reset_on_gif(mut next_cfg, id)
+            }
+            let changed = next_cfg != cur_cfg
+            let after_snap = ConfigSnapshot {
+                gif_provider: next_cfg.provider,
+                gif_klipy_key_set: next_cfg.klipy_key.len() > 0,
+                gif_giphy_key_set: next_cfg.giphy_key.len() > 0,
+                ..before
+            }
+            let next_json = config_value_json(id, after_snap)
+            if changed {
+                if st.is_live() && !host_write_private_config(st.home, GIF_CONFIG_FILE, gif_config_encode_over(cur_raw, cur_cfg, next_cfg)) {
+                    return ctl_err_json("failed to persist gif config")
+                }
+                st.live.gif.config = next_cfg
+                ctl_config_apply_live_effect(mut st, host, id, now_ns)
+            }
+            ctl_config_change_reply(key, next_json, prev_json, changed)
+        }
+        ConfigStoreKind.Overrides => {
+            if id is ConfigKey.ClipEncrypt {
+                let prev = st.overrides.clip_encrypt
+                let want = match val {
+                    .Some(v) => match cfg_parse_bool(key, v) { .Ok(b) => b, .Err(e) => return ctl_err_json(e) }
+                    .None => false
+                }
+                return match app_set_clip_encrypt(mut st, want) {
+                    .Ok(changed) => {
+                        if changed && !want { app_clip_queue_pending_ocr(st, host) }
+                        ctl_config_change_reply(key, jbool(st.overrides.clip_encrypt), jbool(prev), changed)
+                    }
+                    .Err(msg) => ctl_err_json(msg)
+                }
+            }
+            let before = ctl_config_live_snapshot(st)
+            let prev_json = config_value_json(id, before)
+            let prev_tsv = OverrideStore.encode_tsv(st.overrides)
+            let next_ov = st.overrides.clone()
+            match val {
+                .Some(v) => if config_set_on_overrides_with_sys(mut next_ov, idx, v, st.platform, if st.platform.is_windows() { win_system_drive_letter(st.rt.win_env) } else { 0 }) is .Err(e) {
+                    return ctl_err_json(e)
+                }
+                .None => {
+                    config_reset_on_overrides(mut next_ov, id, st.platform)
+                    if id is ConfigKey.DefaultCurrency {
+                        locale_apply_default_currency(mut next_ov, st.rt.locale_currency)
+                    }
+                }
+            }
+            let next_tsv = OverrideStore.encode_tsv(next_ov)
+            let after_snap = ConfigSnapshot { ov: next_ov.clone(), ..before }
+            let next_json = config_value_json(id, after_snap)
+            let changed = next_json != prev_json || (id is ConfigKey.SummonHotkey && next_ov.summon_hotkey != st.overrides.summon_hotkey)
+            let prev_pref = st.overrides.summon_hotkey
+            let prev_ov = st.overrides.summon_hotkey_override
+            let prev_active = st.panel.active_summon_hotkey
+            let prev_reg = st.panel.active_hotkey_registered
+            let prev_sp = st.panel.spotlight_owns_cmd_space
+            let summon_applied = id is ConfigKey.SummonHotkey && changed
+            if summon_applied {
+                if ctl_config_apply_summon_live(mut st, host, next_ov.summon_hotkey) is .Err(e) {
+                    return ctl_err_json(e)
+                }
+            }
+            if st.is_live() && next_tsv != prev_tsv {
+                if !try_save_override_store(st.home, next_ov) {
+                    if summon_applied {
+                        st.overrides.summon_hotkey_override = prev_ov
+                        app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
+                    }
+                    return ctl_err_json("failed to persist overrides")
+                }
+            }
+            st.overrides = next_ov
+            if changed { ctl_config_apply_live_effect(mut st, host, id, now_ns) }
+            ctl_config_change_reply(key, next_json, prev_json, changed)
+        }
+    }
+}
+
+priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let prev_ov_tsv = OverrideStore.encode_tsv(st.overrides)
+    let next_ov = st.overrides.clone()
+    let changed_ix = config_reset_all_overrides_for_locale(mut next_ov, st.platform, st.rt.locale_currency)
+    let next_ov_tsv = OverrideStore.encode_tsv(next_ov)
+
+    let next_theme = AppearanceMode.System.theme(st.panel.system_dark)
+    let prev_preset = cfg_glass_preset_slug(st.panel.glass.preset)
+    let prev_backdrop = glass_backdrop_slug(st.panel.glass.backdrop)
+    let next_g = GlassConfig.for_preset_in(GlassPreset.Dusk, next_theme)
+    let glass_preset_changed = prev_preset != "dusk"
+    let glass_bd_changed = prev_backdrop != "auto"
+    let glass_changed = glass_preset_changed || glass_bd_changed
+
+    let (gif_raw, cur_gif) = if st.is_live() {
+        match ctl_config_read_gif(st.home) {
+            .Ok(pair) => pair
+            .Err(e) => return ctl_err_json(e)
+        }
+    } else {
+        (Option<str>.None, st.live.gif.config.clone())
+    }
+    let next_gif = cur_gif.clone()
+    config_reset_on_gif(mut next_gif, ConfigKey.GifProvider)
+    let gif_changed = next_gif != cur_gif
+
+    let summon_changed = st.overrides.summon_hotkey != SummonHotkey.Auto
+    let prev_pref = st.overrides.summon_hotkey
+    let prev_summon_ov = st.overrides.summon_hotkey_override
+    let prev_active = st.panel.active_summon_hotkey
+    let prev_reg = st.panel.active_hotkey_registered
+    let prev_sp = st.panel.spotlight_owns_cmd_space
+    if summon_changed {
+        if ctl_config_apply_summon_live(mut st, host, SummonHotkey.Auto) is .Err(e) {
+            return ctl_err_json(e)
+        }
+    }
+    let wrote_ov = st.is_live() && next_ov_tsv != prev_ov_tsv
+    if wrote_ov && !try_save_override_store(st.home, next_ov) {
+        if summon_changed {
+            st.overrides.summon_hotkey_override = prev_summon_ov
+            app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
+        }
+        return ctl_err_json("failed to persist overrides")
+    }
+    let wrote_glass = st.is_live() && glass_changed
+    let prev_glass_raw: Option<str> = if wrote_glass && gif_changed {
+        match host_read_config(st.home, "glass.tsv") {
+            ConfigRead.Text { text } => .Some(text)
+            ConfigRead.Missing | ConfigRead.Failed => .None
+        }
+    } else {
+        .None
+    }
+    if wrote_glass {
+        if !save_glass_config(st.home, st.panel.glass_slots, next_g) {
+            if wrote_ov {
+                let _ = host_write_config_text(st.home, "overrides.tsv", prev_ov_tsv)
+            }
+            if summon_changed {
+                st.overrides.summon_hotkey_override = prev_summon_ov
+                app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
+            }
+            return ctl_err_json("failed to persist glass config")
+        }
+    }
+    if st.is_live() && gif_changed {
+        if !host_write_private_config(st.home, GIF_CONFIG_FILE, gif_config_encode_over(gif_raw, cur_gif, next_gif)) {
+            if wrote_glass {
+                match prev_glass_raw {
+                    .Some(raw) => { let _ = host_write_config_text(st.home, "glass.tsv", raw) }
+                    .None => Store.unlink(host_config_path(st.home, "glass.tsv"))
+                }
+            }
+            if wrote_ov {
+                let _ = host_write_config_text(st.home, "overrides.tsv", prev_ov_tsv)
+            }
+            if summon_changed {
+                st.overrides.summon_hotkey_override = prev_summon_ov
+                app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
+            }
+            return ctl_err_json("failed to persist gif config")
+        }
+    }
+    st.overrides = next_ov
+    if glass_changed { st.panel.glass = next_g }
+    if gif_changed { st.live.gif.config = next_gif }
+
+    let names: Vec<str> = []
+    for ix in changed_ix {
+        names.push(CONFIG_SPECS[ix].key.clone())
+        ctl_config_apply_live_effect(mut st, host, CONFIG_SPECS[ix].id, now_ns)
+    }
+    if glass_preset_changed { names.push("glass.preset") }
+    if glass_bd_changed { names.push("glass.backdrop") }
+    if glass_changed { ctl_config_apply_live_effect(mut st, host, ConfigKey.GlassPreset, now_ns) }
+    if gif_changed {
+        names.push("gif.provider")
+        ctl_config_apply_live_effect(mut st, host, ConfigKey.GifProvider, now_ns)
+    }
+    let any_changed = names.len() > 0 || next_ov_tsv != prev_ov_tsv
+    ctl_config_reset_all_reply(names, any_changed)
+}
+
+/// Dispatch `config.list|get|set|reset` against the live running `LauncherState`.
+priv fn ctl_config_dispatch_live(mut st: LauncherState, host: HostHandle, op: ControlOp, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    match op {
+        ControlOp.ConfigList => ctl_ok_json(config_list_json(ctl_config_live_snapshot(st)))
+        ControlOp.ConfigGet => match config_lookup_idx(json_str(req, "key")) {
+            .Ok(idx) => ctl_ok_json(config_entry_json(idx, ctl_config_live_snapshot(st)))
+            .Err(msg) => ctl_err_json(msg)
+        }
+        ControlOp.ConfigSet => {
+            let idx = match config_lookup_idx(json_str(req, "key")) {
+                .Ok(i) => i
+                .Err(msg) => return ctl_err_json(msg)
+            }
+            let val = match json_get(req, "value") {
+                .Some(v) => if v is std.json.Value.Null { return ctl_err_json("value is required") } else { v }
+                .None => return ctl_err_json("value is required")
+            }
+            ctl_config_mutate_one_live(mut st, host, idx, .Some(val), now_ns)
+        }
+        ControlOp.ConfigReset => match ctl_config_parse_reset_req(req) {
+            .Ok(.Some(idx)) => ctl_config_mutate_one_live(mut st, host, idx, .None, now_ns)
+            .Ok(.None) => ctl_config_reset_all_live(mut st, host, now_ns)
+            .Err(msg) => ctl_err_json(msg)
+        }
+        _ => ctl_err_json("unsupported config op")
+    }
+}
+
+priv fn ctl_config_read_overrides(home: str) -> Result<(Option<str>, OverrideStore), str> needs { std.sys.Fs } {
+    match host_read_config(home, "overrides.tsv") {
+        ConfigRead.Text { text } => {
+            let ov = if text.len() == 0 { OverrideStore.new() } else { OverrideStore.decode_tsv(text) }
+            .Ok((.Some(text), ov))
+        }
+        ConfigRead.Missing => .Ok((.None, OverrideStore.new()))
+        ConfigRead.Failed => .Err("Could not read overrides")
+    }
+}
+
+priv fn ctl_config_read_glass(home: str, theme: Theme) -> Result<(Option<str>, GlassConfig), str> needs { std.sys.Fs } {
+    match host_read_config(home, "glass.tsv") {
+        ConfigRead.Text { text } => {
+            let g = if text.len() == 0 {
+                GlassConfig.for_preset_in(GlassPreset.Dusk, theme)
+            } else {
+                glass_refresh_builtin(GlassConfig.decode_tsv(text), theme)
+            }
+            .Ok((.Some(text), g))
+        }
+        ConfigRead.Missing => .Ok((.None, GlassConfig.for_preset_in(GlassPreset.Dusk, theme)))
+        ConfigRead.Failed => .Err("Could not read glass config")
+    }
+}
+
+priv fn ctl_config_offline_snapshot(home: str, platform: Platform) -> Result<ConfigSnapshot, str> needs { System, std.sys.Fs } {
+    let (_, ov) = ctl_config_read_overrides(home)?
+    let (_, loc_ccy) = locale_from_host(host_weather_locale())
+    locale_apply_default_currency(mut ov, loc_ccy)
+    let theme = ov.appearance.theme(true)
+    let (_, glass) = ctl_config_read_glass(home, theme)?
+    let login_item = host_system_login_item_status() is LoginItemStatus.On
+    let (_, gcfg) = ctl_config_read_gif(home)?
+    .Ok(ConfigSnapshot {
+        ov, glass, platform, login_item,
+        locale_currency: loc_ccy,
+        gif_provider: gcfg.provider,
+        gif_klipy_key_set: gcfg.klipy_key.len() > 0,
+        gif_giphy_key_set: gcfg.giphy_key.len() > 0,
+    })
+}
+
+priv fn ctl_config_mutate_overrides_offline(home: str, idx: u64, val: Option<std.json.Value>, platform: Platform) -> str needs { Store, KeyStore, crypto.Crypto, System, Input, std.sys.Fs } {
+    if home.len() == 0 { return ctl_err_json("no config home directory configured") }
+    let fd = try { ctl_lock_offline_config(home, "overrides.tsv")? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock overrides")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (expected, ov) = match ctl_config_read_overrides(home) {
+        .Ok(pair) => pair
+        .Err(msg) => return ctl_err_json(msg)
+    }
+    let (_, loc_ccy) = locale_from_host(host_weather_locale())
+    locale_apply_default_currency(mut ov, loc_ccy)
+    let spec = CONFIG_SPECS[idx]
+    let id = spec.id
+    if id is ConfigKey.ClipEncrypt {
+        let prev = ov.clip_encrypt
+        let want = match val {
+            .Some(v) => match cfg_parse_bool(spec.key, v) { .Ok(b) => b, .Err(e) => return ctl_err_json(e) }
+            .None => false
+        }
+        return match clip_set_encrypt_offline(home, expected, ov, want) {
+            .Ok(changed) => ctl_config_change_reply(spec.key, jbool(want), jbool(prev), changed)
+            .Err(msg) => ctl_err_json(msg)
+        }
+    }
+    let before = ConfigSnapshot { ov: ov.clone(), glass: GlassConfig {}, platform, login_item: false }
+    let prev_json = config_value_json(id, before)
+    let prev_tsv = OverrideStore.encode_tsv(ov)
+    match val {
+        .Some(v) => if config_set_on_overrides(mut ov, idx, v, platform) is .Err(e) {
+            return ctl_err_json(e)
+        }
+        .None => {
+            config_reset_on_overrides(mut ov, id, platform)
+            if id is ConfigKey.DefaultCurrency {
+                locale_apply_default_currency(mut ov, loc_ccy)
+            }
+        }
+    }
+    let next_tsv = OverrideStore.encode_tsv(ov)
+    let after = ConfigSnapshot { ov: ov.clone(), ..before }
+    let next_json = config_value_json(id, after)
+    let changed = next_json != prev_json || (id is ConfigKey.SummonHotkey && ov.summon_hotkey != before.ov.summon_hotkey)
+    if id is ConfigKey.SummonHotkey && changed {
+        let sp = platform.is_macos() && host_spotlight_cmd_space_active()
+        if ctl_config_summon_conflict(ov, platform, ov.summon_hotkey, sp) is .Some(e) { return ctl_err_json(e) }
+    }
+    let need_write = changed || ((expected is .Some || val is .Some) && next_tsv != prev_tsv)
+    if need_write && !save_config_if_unchanged(home, "overrides.tsv", expected, next_tsv) {
+        return ctl_err_json("failed to persist overrides (file changed or unreadable)")
+    }
+    ctl_config_change_reply(spec.key, next_json, prev_json, changed)
+}
+
+priv fn ctl_config_mutate_glass_offline(home: str, idx: u64, val: Option<std.json.Value>, platform: Platform) -> str needs { Store, std.sys.Fs } {
+    if home.len() == 0 { return ctl_err_json("no config home directory configured") }
+    let (_, ov) = match ctl_config_read_overrides(home) {
+        .Ok(pair) => pair
+        .Err(msg) => return ctl_err_json(msg)
+    }
+    let theme = ov.appearance.theme(true)
+    let fd = try { ctl_lock_offline_config(home, "glass.tsv")? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock glass config")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (expected, g) = match ctl_config_read_glass(home, theme) {
+        .Ok(pair) => pair
+        .Err(msg) => return ctl_err_json(msg)
+    }
+    let spec = CONFIG_SPECS[idx]
+    let id = spec.id
+    let before = ConfigSnapshot { ov, glass: g, platform, login_item: false }
+    let prev_json = config_value_json(id, before)
+    match val {
+        .Some(v) => if config_set_on_glass(mut g, id, v, theme, platform) is .Err(e) {
+            return ctl_err_json(e)
+        }
+        .None => config_reset_on_glass(mut g, id, theme)
+    }
+    let after = ConfigSnapshot { glass: g, ..before }
+    let next_json = config_value_json(id, after)
+    let changed = next_json != prev_json
+    if changed && !save_config_if_unchanged(home, "glass.tsv", expected, GlassConfig.encode_tsv(g)) {
+        return ctl_err_json("failed to persist glass config (file changed or unreadable)")
+    }
+    ctl_config_change_reply(spec.key, next_json, prev_json, changed)
+}
+
+priv fn ctl_config_mutate_gif_offline(home: str, idx: u64, val: Option<std.json.Value>, platform: Platform) -> str needs { Store, std.sys.Fs } {
+    if home.len() == 0 { return ctl_err_json("no config home directory configured") }
+    let fd = try { ctl_lock_offline_config(home, GIF_CONFIG_FILE)? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock gif config")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (expected, cur) = match ctl_config_read_gif(home) {
+        .Ok(pair) => pair
+        .Err(msg) => return ctl_err_json(msg)
+    }
+    let spec = CONFIG_SPECS[idx]
+    let id = spec.id
+    let before = ConfigSnapshot {
+        ov: OverrideStore.new(), glass: GlassConfig {}, platform, login_item: false, 
+        gif_provider: cur.provider, gif_klipy_key_set: cur.klipy_key.len() > 0, gif_giphy_key_set: cur.giphy_key.len() > 0,
+    }
+    let prev_json = config_value_json(id, before)
+    let next = cur.clone()
+    match val {
+        .Some(v) => if config_set_on_gif(mut next, id, spec.key, v, platform) is .Err(e) {
+            return ctl_err_json(e)
+        }
+        .None => config_reset_on_gif(mut next, id)
+    }
+    let changed = next != cur
+    let after = ConfigSnapshot {
+        gif_provider: next.provider, gif_klipy_key_set: next.klipy_key.len() > 0, gif_giphy_key_set: next.giphy_key.len() > 0,
+        ..before
+    }
+    let next_json = config_value_json(id, after)
+    if changed && !save_config_if_unchanged(home, GIF_CONFIG_FILE, expected, gif_config_encode_over(expected, cur, next)) {
+        return ctl_err_json("failed to persist gif config (file changed or unreadable)")
+    }
+    ctl_config_change_reply(spec.key, next_json, prev_json, changed)
+}
+
+priv fn ctl_config_mutate_one_offline(home: str, idx: u64, val: Option<std.json.Value>, platform: Platform) -> str needs { Store, KeyStore, crypto.Crypto, System, Input, std.sys.Fs } {
+    let spec = CONFIG_SPECS[idx]
+    match spec.store {
+        ConfigStoreKind.ReadOnly => ctl_config_readonly_err(spec.key)
+        ConfigStoreKind.LoginItem => {
+            let want = match val {
+                .Some(v) => match cfg_parse_bool(spec.key, v) { .Ok(b) => b, .Err(e) => return ctl_err_json(e) }
+                .None => false
+            }
+            let prev = host_system_login_item_status() is LoginItemStatus.On
+            match ctl_config_login_item_result(prev, host_system_login_item_set(want)) {
+                .Ok((_, reply)) => reply
+                .Err(msg) => ctl_err_json(msg)
+            }
+        }
+        ConfigStoreKind.Glass => ctl_config_mutate_glass_offline(home, idx, val, platform)
+        ConfigStoreKind.Gif => ctl_config_mutate_gif_offline(home, idx, val, platform)
+        ConfigStoreKind.Overrides => ctl_config_mutate_overrides_offline(home, idx, val, platform)
+    }
+}
+
+priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs { Store, System, Input, std.sys.Fs } {
+    if home.len() == 0 { return ctl_err_json("no config home directory configured") }
+    let ov_fd = try { ctl_lock_offline_config(home, "overrides.tsv")? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock overrides")
+    }
+    defer std.sys.Fs.close_quiet(move ov_fd)
+    let g_fd = try { ctl_lock_offline_config(home, "glass.tsv")? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock glass config")
+    }
+    defer std.sys.Fs.close_quiet(move g_fd)
+    let gif_fd = try { ctl_lock_offline_config(home, GIF_CONFIG_FILE)? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock gif config")
+    }
+    defer std.sys.Fs.close_quiet(move gif_fd)
+
+    let (ov_expected, ov) = match ctl_config_read_overrides(home) {
+        .Ok(pair) => pair
+        .Err(msg) => return ctl_err_json(msg)
+    }
+    let (g_expected, g) = match ctl_config_read_glass(home, Theme.Dark) {
+        .Ok(pair) => pair
+        .Err(msg) => return ctl_err_json(msg)
+    }
+    let (gif_expected, cur_gif) = match ctl_config_read_gif(home) {
+        .Ok(pair) => pair
+        .Err(msg) => return ctl_err_json(msg)
+    }
+    if ov.summon_hotkey != SummonHotkey.Auto {
+        let sp = platform.is_macos() && host_spotlight_cmd_space_active()
+        if ctl_config_summon_conflict(ov, platform, SummonHotkey.Auto, sp) is .Some(e) { return ctl_err_json(e) }
+    }
+    let (_, loc_ccy) = locale_from_host(host_weather_locale())
+    let prev_ov_tsv = OverrideStore.encode_tsv(ov)
+    let changed_ix = config_reset_all_overrides_for_locale(mut ov, platform, loc_ccy)
+    let next_ov_tsv = OverrideStore.encode_tsv(ov)
+    let ov_need_write = ov_expected is .Some && next_ov_tsv != prev_ov_tsv
+
+    let glass_preset_changed = cfg_glass_preset_slug(g.preset) != "dusk"
+    let glass_bd_changed = glass_backdrop_slug(g.backdrop) != "auto"
+    let glass_changed = glass_preset_changed || glass_bd_changed
+    let next_g = GlassConfig.for_preset_in(GlassPreset.Dusk, Theme.Dark)
+    let next_g_tsv = GlassConfig.encode_tsv(next_g)
+
+    let next_gif = cur_gif.clone()
+    config_reset_on_gif(mut next_gif, ConfigKey.GifProvider)
+    let gif_changed = next_gif != cur_gif
+
+    if ov_need_write && !save_config_if_unchanged(home, "overrides.tsv", ov_expected, next_ov_tsv) {
+        return ctl_err_json("failed to persist overrides (file changed or unreadable)")
+    }
+    if glass_changed && !save_config_if_unchanged(home, "glass.tsv", g_expected, next_g_tsv) {
+        if ov_need_write && ov_expected is .Some(prev_raw) {
+            let _ = save_config_if_unchanged(home, "overrides.tsv", .Some(next_ov_tsv), prev_raw)
+        }
+        return ctl_err_json("failed to persist glass config (file changed or unreadable)")
+    }
+    if gif_changed && !save_config_if_unchanged(home, GIF_CONFIG_FILE, gif_expected, gif_config_encode_over(gif_expected, cur_gif, next_gif)) {
+        if glass_changed && g_expected is .Some(prev_g_raw) {
+            let _ = save_config_if_unchanged(home, "glass.tsv", .Some(next_g_tsv), prev_g_raw)
+        }
+        if ov_need_write && ov_expected is .Some(prev_raw) {
+            let _ = save_config_if_unchanged(home, "overrides.tsv", .Some(next_ov_tsv), prev_raw)
+        }
+        return ctl_err_json("failed to persist gif config (file changed or unreadable)")
+    }
+    let names: Vec<str> = []
+    for ix in changed_ix { names.push(CONFIG_SPECS[ix].key.clone()) }
+    if glass_preset_changed { names.push("glass.preset") }
+    if glass_bd_changed { names.push("glass.backdrop") }
+    if gif_changed { names.push("gif.provider") }
+    ctl_config_reset_all_reply(names, names.len() > 0 || ov_need_write)
+}
+
+/// Offline `config.list|get|set|reset` handler using advisory locks and `save_config_if_unchanged`.
+/// Fails closed if `overrides.tsv`, `glass.tsv`, or `gif.tsv` exists and cannot be read.
+priv fn ctl_config_dispatch_offline(home: str, op: ControlOp, req: std.json.Value) -> str needs { Store, KeyStore, crypto.Crypto, System, Input, std.sys.Fs } {
+    let platform = Platform.detect()
+    match op {
+        ControlOp.ConfigList => match ctl_config_offline_snapshot(home, platform) {
+            .Ok(snap) => ctl_ok_json(config_list_json(snap))
+            .Err(msg) => ctl_err_json(msg)
+        }
+        ControlOp.ConfigGet => {
+            let idx = match config_lookup_idx(json_str(req, "key")) {
+                .Ok(i) => i
+                .Err(msg) => return ctl_err_json(msg)
+            }
+            match ctl_config_offline_snapshot(home, platform) {
+                .Ok(snap) => ctl_ok_json(config_entry_json(idx, snap))
+                .Err(msg) => ctl_err_json(msg)
+            }
+        }
+        ControlOp.ConfigSet => {
+            let idx = match config_lookup_idx(json_str(req, "key")) {
+                .Ok(i) => i
+                .Err(msg) => return ctl_err_json(msg)
+            }
+            let val = match json_get(req, "value") {
+                .Some(v) => if v is std.json.Value.Null { return ctl_err_json("value is required") } else { v }
+                .None => return ctl_err_json("value is required")
+            }
+            ctl_config_mutate_one_offline(home, idx, .Some(val), platform)
+        }
+        ControlOp.ConfigReset => match ctl_config_parse_reset_req(req) {
+            .Ok(.Some(idx)) => ctl_config_mutate_one_offline(home, idx, .None, platform)
+            .Ok(.None) => ctl_config_reset_all_offline(home, platform)
+            .Err(msg) => ctl_err_json(msg)
+        }
+        _ => ctl_err_json("unsupported config op")
+    }
+}

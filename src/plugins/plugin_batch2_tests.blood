@@ -1,0 +1,361 @@
+/// Regression tests for plugin batch 2D (#1835, #1836, #1837, #1838, #1839).
+namespace switchblade
+
+priv layer Store.Batch2FailWrite: Store {
+    fn write_config(_home: str, _name: str, _text: str) -> bool { false }
+    fn read_private(_path: str) -> str { "" }
+    fn read_private_checked(_path: str) -> ConfigRead { ConfigRead.Missing }
+    fn read_private_bytes(_path: str) -> BytesRead { BytesRead.Missing }
+    fn write_private(_path: str, _text: str) -> bool { false }
+    fn write_private_bytes(_path: str, _data: [u8]) -> bool { false }
+    fn unlink(_path: str) {}
+}
+
+priv fn pb2_view_loop_wasm(iters: i32, infinite: bool) -> Vec<u8> {
+    let encoded = plugin.encode_view(plugin.list(items: [plugin.item("k", "Kept")]))
+    let body: Vec<u8> = []
+    if infinite {
+        // loop { br 0 }
+        body.push(0x03)
+        body.push(0x40)
+        body.push(0x0c)
+        body.push(0x00)
+        body.push(0x0b)
+    } else {
+        // local 1 (slot_id: i32) = iters; loop { local 1 -= 1; br_if 0 }
+        body.push(0x41)
+        pt_push_sleb_i32(mut body, iters)
+        body.push(0x21)
+        body.push(0x01)
+        body.push(0x03)
+        body.push(0x40)
+        body.push(0x20)
+        body.push(0x01)
+        body.push(0x41)
+        body.push(0x01)
+        body.push(0x6b)
+        body.push(0x22)
+        body.push(0x01)
+        body.push(0x0d)
+        body.push(0x00)
+        body.push(0x0b)
+    }
+    body.push(0x41)
+    body.push(0x00)
+    body.push(0x41)
+    pt_push_sleb_i32(mut body, encoded.len().to_i32())
+    body.push(0x10)
+    body.push(0x00)
+    body.push(0x41)
+    body.push(0x00)
+    pt_build_wasm([0x42, 0x01], body, encoded)
+}
+
+priv fn pb2_find_footer_rect(vs: LauncherViewState, label: str, key: str) -> Option<ui.Rect> {
+    for h in vs.footer_hits {
+        if h.label == label && h.key == key {
+            return .Some(h.rect)
+        }
+    }
+    .None
+}
+
+test "no-view plugin preserves active and suspended view plugin (#1835)" {
+    provide { std.sys.Host, HttpSimStore, ClipboardSimStore, AppTest } {
+        provide { Http.Sim, Clipboard.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.MacOS
+            st.visible = true
+
+            // Open a view plugin and hide the panel so it enters the 60s grace period.
+            let view_meta = PluginLaunchMeta { slug: "notes", title: "Notes", version: "0.1.0", command: "open" }
+            let view_wasm = pur_seq_wasm([plugin.list(items: [plugin.item("n1", "Draft Entry")])])
+            let t0 = std.sys.Clock.now()
+            app_plugin_spawn_bytes(mut st, mut vs, host, view_meta, view_wasm.view_of(), t0)
+            let view_id = st.live.plugin.instance_id
+            assert st.mode is ViewMode.Plugin && view_id > 0
+            assert pur_screen(st).contains("Draft Entry")
+            app_hide(mut st, host)
+            assert !st.visible && st.live.plugin.suspended
+
+            // A synchronous no-view command runs its effect and closes without touching the view slot.
+            let bg_meta = PluginLaunchMeta {
+                slug: "clip-helper",
+                title: "Clip Helper",
+                version: "0.1.0",
+                command: "copy",
+                grants: plugin.Grants { clipboard: .Write, notify: true, http: ["api.example.com"] },
+                no_view: true,
+            }
+            let sync_wasm = pst_init_calls_wasm([.ClipWrite { clip: plugin.Clip { text: "bg-value" }, ttl_ms: 0 }])
+            app_plugin_spawn_bytes(mut st, mut vs, host, bg_meta, sync_wasm.view_of(), t0 + 1_000_000)
+            assert ClipboardSimControl.read_text() == "bg-value"
+            assert st.live.plugin_root.bg_plugins.is_empty()
+            assert st.live.plugin.instance_id == view_id && st.live.plugin.title == "Notes"
+
+            // A failed no-view launch also leaves the view slot untouched.
+            app_plugin_fail_launch(mut st, mut vs, host, bg_meta, "missing module", t0 + 2_000_000)
+            assert st.live.plugin.instance_id == view_id && st.live.plugin.inst is .Some
+
+            // An async no-view command with a timer stays in bg_plugins, wakes, and closes once idle.
+            let timer_wasm = pst_init_calls_wasm([.TimerAfter { ms: 100 }])
+            let t_timer: u64 = 10_000_000
+            app_plugin_spawn_bytes(mut st, mut vs, host, bg_meta, timer_wasm.view_of(), t_timer)
+            assert st.live.plugin_root.bg_plugins.len() == 1
+            assert app_plugin_next_wait_ms(st, t_timer) == .Some(100)
+            app_plugin_tick(mut st, host, t_timer + 100_000_000)
+            assert st.live.plugin_root.bg_plugins.is_empty()
+
+            // An async no-view command with HTTP receives its response and closes cleanly.
+            let req = plugin.HttpRequest { method: "GET", url: "https://api.example.com/ping", headers: [], body: [], timeout_ms: 1000 }
+            let http_wasm = pst_init_calls_wasm([.HttpSend(req)])
+            app_plugin_spawn_bytes(mut st, mut vs, host, bg_meta, http_wasm.view_of(), t_timer + 200_000_000)
+            assert st.live.plugin_root.bg_plugins.len() == 1
+            let bg_id = st.live.plugin_root.bg_plugins[0].instance_id
+            let bg_req = st.live.plugin_root.bg_plugins[0].req_map[0].1
+            app_plugin_on_http(mut st, host, bg_id, bg_req, HttpEvent { kind: HttpEventKind.Response, status: 200 }, t_timer + 210_000_000)
+            assert st.live.plugin_root.bg_plugins.is_empty()
+
+            // Disabling a background plugin prunes its live detached instance.
+            app_plugin_spawn_bytes(mut st, mut vs, host, bg_meta, timer_wasm.view_of(), t_timer + 300_000_000)
+            assert st.live.plugin_root.bg_plugins.len() == 1
+            st.overrides.ext_off.push("ext:clip-helper")
+            app_plugin_bg_prune(mut st, host)
+            assert st.live.plugin_root.bg_plugins.is_empty()
+
+            // Reopening within the grace period restores the original view plugin intact.
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.mode is ViewMode.Plugin
+            assert st.live.plugin.instance_id == view_id
+            assert st.live.plugin.title == "Notes"
+            assert !st.live.plugin.suspended
+            assert pur_screen(st).contains("Draft Entry")
+            app_plugin_close(mut st, host)
+        }
+    }
+}
+
+test "plugin footer click matches Return keycap even for reserved labels (#1836)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+
+        // ViewMode.Plugin: label-only and rendered pointer clicks on the Return hint both run the action.
+        for title in ["Open", "Cancel", "Back", "Actions"] {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            st.visible = true
+            let wasm = pur_seq_wasm([plugin.list(items: [plugin.item("r1", "Item", actions: [plugin.action("run", title)])], can_go_back: true)])
+            app_plugin_spawn_bytes(mut st, mut vs, host, pur_meta(), wasm.view_of(), 1_000_000)
+            let before = ptt_log_count(st.live.plugin.inst)
+            assert app_handle_footer_hint_click(mut st, mut vs, host, title, 2_000_000)
+            assert st.mode is ViewMode.Plugin && !st.overlay.actions.open
+            assert ptt_log_count(st.live.plugin.inst) == before + 1
+
+            // Render a frame and click the exact `↵` hit rect.
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Plugin, headless: true }, 1000, 2_500_000)
+            let .Some(ret_r) = pb2_find_footer_rect(vs, title, "↵") else { assert false; return () }
+            app_handle_mouse_down(mut st, mut vs, host, ret_r.x + ret_r.w * 0.5, ret_r.y + ret_r.h * 0.5, 0, 3_000_000)
+            assert st.mode is ViewMode.Plugin && !st.overlay.actions.open
+            assert ptt_log_count(st.live.plugin.inst) == before + 2
+
+            // Clicking the real `Actions` (`⌘K`) button still opens the Actions menu.
+            if title == "Actions" {
+                let .Some(act_r) = pb2_find_footer_rect(vs, "Actions", "⌘") else { assert false; return () }
+                app_handle_mouse_down(mut st, mut vs, host, act_r.x + act_r.w * 0.5, act_r.y + act_r.h * 0.5, 0, 4_000_000)
+                assert st.overlay.actions.open
+                assert ptt_log_count(st.live.plugin.inst) == before + 2
+            }
+            app_plugin_close(mut st, host)
+        }
+
+        // Clicking `Cancel` on a pending plugin confirmation still cancels instead of confirming.
+        let vs_c = LauncherViewState.new()
+        let st_c = test_launcher(ViewMode.Root, true)
+        st_c.platform = Platform.MacOS
+        st_c.visible = true
+        let c_wasm = pur_seq_wasm([plugin.list(items: [plugin.item("r1", "Item", actions: [plugin.action("del", "Cancel", destructive: true)])])])
+        app_plugin_spawn_bytes(mut st_c, mut vs_c, host, pur_meta(), c_wasm.view_of(), 1_000_000)
+        app_plugin_trigger_action(mut st_c, host, "del", "r1", "Cancel", 2_000_000)
+        assert st_c.live.plugin.pending_confirm is .Some
+        let before_c = ptt_log_count(st_c.live.plugin.inst)
+        assert app_handle_footer_hint_click(mut st_c, mut vs_c, host, "Cancel", 3_000_000)
+        assert st_c.live.plugin.pending_confirm is .None
+        assert ptt_log_count(st_c.live.plugin.inst) == before_c
+        app_plugin_close(mut st_c, host)
+
+        // Clicking `Back` with the `⎋` keycap sends Escape even when a row's primary action is `Back`.
+        let vs_b = LauncherViewState.new()
+        let st_b = test_launcher(ViewMode.Root, true)
+        st_b.platform = Platform.MacOS
+        st_b.visible = true
+        let b_wasm = pur_seq_wasm([plugin.list(items: [plugin.item("r1", "Item", actions: [plugin.action("run", "Back")])])])
+        app_plugin_spawn_bytes(mut st_b, mut vs_b, host, pur_meta(), b_wasm.view_of(), 1_000_000)
+        assert app_handle_footer_hint_click_key(mut st_b, mut vs_b, host, "Back", "⎋", 2_000_000)
+        assert !(st_b.mode is ViewMode.Plugin)
+        app_plugin_close(mut st_b, host)
+
+        // ViewMode.Root: inline plugin primary actions with reserved names run the action on click.
+        for title in ["Open", "Cancel", "Back", "Complete", "Inspect", "Copy All", "Actions"] {
+            let vs_r = LauncherViewState.new()
+            let st_r = test_launcher(ViewMode.Root, true)
+            st_r.platform = Platform.MacOS
+            assert prr_setup_inline_row(mut st_r, host, [plugin.action("run", title)])
+            let before_r = ptt_log_count(st_r.live.plugin_root.inline_providers[0].inst)
+            assert app_handle_footer_hint_click(mut st_r, mut vs_r, host, title, 2_000_000_000)
+            assert !st_r.overlay.actions.open
+            assert st_r.query == "zzz"
+            assert ptt_log_count(st_r.live.plugin_root.inline_providers[0].inst) == before_r + 1
+        }
+    }
+}
+
+test "default view_fuel fits heavy views while still trapping infinite loops (#1837)" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let def = plugin.host.Config {}
+        assert def.view_fuel == 10_000_000
+        let ctx = plugin.InitContext {
+            trigger: .Command { name: "open", arg: "" },
+            plugin: plugin.Info { slug: "fuel", version: "0.1.0" },
+            selection: .None,
+            env: plugin.Env { platform: .Linux, theme: .Dark, reduced_motion: false },
+            now_ms: 1000,
+            mono_ms: 1,
+            last_trap: .None,
+        }
+        let turn = plugin.host.TurnInput { now_ms: 1000, mono_ms: 1 }
+
+        // A view exceeding the old 2M budget (~4M+ fuel) fails at 2M and succeeds at the new default.
+        let heavy = pb2_view_loop_wasm(800_000, false)
+        let .Ok((old_inst, _)) = plugin.host.PluginInstance.spawn(heavy.view_of(), plugin.Grants {}, plugin.host.Config { view_fuel: 2_000_000 }, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, turn) else { assert false; return () }
+        let old_res = old_inst.render_view(plugin.SLOT_MAIN, 1000)
+        assert old_res is .Err(t) && t.reason.contains("out of fuel")
+        old_inst.close()
+
+        let .Ok((new_inst, _)) = plugin.host.PluginInstance.spawn(heavy.view_of(), plugin.Grants {}, def, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, turn) else { assert false; return () }
+        assert new_inst.render_view(plugin.SLOT_MAIN, 1000) is .Ok(_)
+        new_inst.close()
+
+        // An unbounded loop in plugin_view still traps with out of fuel.
+        let spin = pb2_view_loop_wasm(0, true)
+        let .Ok((spin_inst, _)) = plugin.host.PluginInstance.spawn(spin.view_of(), plugin.Grants {}, def, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, turn) else { assert false; return () }
+        let spin_res = spin_inst.render_view(plugin.SLOT_MAIN, 1000)
+        assert spin_res is .Err(t) && t.reason.contains("out of fuel")
+        spin_inst.close()
+    }
+}
+
+test "plugin store and secret write failures surface an error instead of Saved (#1838)" {
+    let kv_calls: Vec<plugin.HostCall> = [
+        pst_store_set_call("note", "hello"),
+        .NotifyToast { message: "Saved note" },
+        .ShellClosePanel,
+    ]
+    let sec_calls: Vec<plugin.HostCall> = [
+        .SecretSet { key: "token", value: "s3cr3t" },
+        .NotifyToast { message: "Saved token" },
+        .ShellClosePanel,
+    ]
+    let grants = plugin.Grants { store: true, secrets: true, notify: true }
+
+    provide { std.sys.Host, AppTest } {
+        provide { Store.Batch2FailWrite } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+
+            // Live KV write failure suppresses "Saved", sets failure toast, and keeps panel open.
+            let st_kv = test_launcher(ViewMode.Root, false)
+            st_kv.visible = true
+            st_kv.home = resolve_store_home("/fixture", "/tmp/sb-b2-nowrite")
+            let meta = PluginLaunchMeta { slug: "vault", title: "Vault", version: "0.1.0", command: "save", grants: grants.clone(), no_view: true }
+            app_plugin_spawn_bytes(mut st_kv, mut vs, host, meta, pst_init_calls_wasm(kv_calls).view_of(), 1_000_000)
+            assert st_kv.visible
+            assert st_kv.overlay.feedback.phase is ToastPhase.Failure
+            assert st_kv.overlay.toast.contains("Couldn't save plugin data")
+            assert !st_kv.overlay.toast.contains("Saved")
+
+            // Live secret write failure does the same.
+            let st_sec = test_launcher(ViewMode.Root, false)
+            st_sec.visible = true
+            st_sec.home = resolve_store_home("/fixture", "/tmp/sb-b2-nowrite")
+            app_plugin_spawn_bytes(mut st_sec, mut vs, host, meta, pst_init_calls_wasm(sec_calls).view_of(), 1_000_000)
+            assert st_sec.visible
+            assert st_sec.overlay.feedback.phase is ToastPhase.Failure
+            assert st_sec.overlay.toast.contains("Couldn't save plugin secret")
+            assert !st_sec.overlay.toast.contains("Saved")
+
+            // Detached background no-view path (while a view plugin is open) also reports failure and skips sibling sync.
+            let st_bg = test_launcher(ViewMode.Root, false)
+            st_bg.visible = true
+            st_bg.home = resolve_store_home("/fixture", "/tmp/sb-b2-nowrite")
+            let view_meta = PluginLaunchMeta { slug: "vault", title: "Vault", version: "0.1.0", command: "open", grants: grants.clone() }
+            app_plugin_spawn_bytes(mut st_bg, mut vs, host, view_meta, pur_seq_wasm([plugin.list(items: [])]).view_of(), 1_000_000)
+            app_plugin_spawn_bytes(mut st_bg, mut vs, host, meta, pst_init_calls_wasm(kv_calls).view_of(), 2_000_000)
+            assert st_bg.visible
+            assert st_bg.overlay.toast.contains("Couldn't save plugin data")
+            if st_bg.live.plugin.inst is .Some(vinst) {
+                assert vinst.kv_snapshot().get("note") is .None
+            } else {
+                assert false
+            }
+            app_plugin_close(mut st_bg, host)
+
+            // Empty home skips disk writes and still shows the plugin's toast.
+            let st_nohome = test_launcher(ViewMode.Root, true)
+            st_nohome.visible = true
+            app_plugin_spawn_bytes(mut st_nohome, mut vs, host, meta, pst_init_calls_wasm([pst_store_set_call("note", "ok"), .NotifyToast { message: "Saved note" }]).view_of(), 1_000_000)
+            assert st_nohome.overlay.toast.contains("Saved note")
+        }
+
+        // Working store (Store.None in AppTest) still allows the plugin's Saved toast.
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st_ok = test_launcher(ViewMode.Root, false)
+        st_ok.visible = true
+        st_ok.home = resolve_store_home("/fixture", "/tmp/sb-b2-ok")
+        let meta_ok = PluginLaunchMeta { slug: "vault", title: "Vault", version: "0.1.0", command: "save", grants, no_view: true }
+        app_plugin_spawn_bytes(mut st_ok, mut vs, host, meta_ok, pst_init_calls_wasm([pst_store_set_call("note", "ok"), .NotifyToast { message: "Saved note" }]).view_of(), 1_000_000)
+        assert st_ok.overlay.toast.contains("Saved note")
+    }
+}
+
+priv fn pb2_form_backspace(platform: Platform, mods: u32, is_secret: bool) -> str needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let host = HostHandle { raw: 0 }
+    let vs = LauncherViewState.new()
+    let st = test_launcher(ViewMode.Root, true)
+    st.platform = platform
+    st.visible = true
+    let field: plugin.FormField = if is_secret {
+        .Secret { id: "f", label: "Token", placeholder: "", error: "" }
+    } else {
+        .Text { id: "f", label: "Title", placeholder: "", value: "", error: "" }
+    }
+    let form = plugin.form([field], title: "Edit")
+    app_plugin_spawn_bytes(mut st, mut vs, host, pur_meta(), pur_seq_wasm([form]).view_of(), 1_000_000)
+    app_plugin_form_insert(mut st, host, "alpha beta gamma", 2_000_000)
+    app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, mods, 3_000_000)
+    let out = if is_secret {
+        plugin_form_get_secret(st.live.plugin, "f")
+    } else {
+        match plugin_form_get_value(st.live.plugin, "f") {
+            .Some(.Text(s)) => s
+            _ => ""
+        }
+    }
+    app_plugin_close(mut st, host)
+    out
+}
+
+test "plugin form Ctrl+Backspace deletes one word on Windows and Linux and clears on macOS (#1839)" {
+    provide { std.sys.Host, AppTest } {
+        for is_secret in [false, true] {
+            assert pb2_form_backspace(Platform.Windows, 0, is_secret) == "alpha beta gamm"
+            assert pb2_form_backspace(Platform.Windows, MOD_CMD, is_secret) == "alpha beta "
+            assert pb2_form_backspace(Platform.Linux, MOD_CMD, is_secret) == "alpha beta "
+            assert pb2_form_backspace(Platform.MacOS, MOD_CMD, is_secret) == ""
+            assert pb2_form_backspace(Platform.MacOS, MOD_ALT, is_secret) == "alpha beta "
+        }
+    }
+}

@@ -1,0 +1,485 @@
+/// Regression tests for opt-in `schema = 2` launcher panel lifecycle hooks (`[hooks]`).
+namespace switchblade
+
+/// Build a WASM plugin that increments an `i32` counter at `mem[0]` on every `plugin_update`
+/// and writes `"1"`, `"2"`, or `"3+"` to KV key `"step"` (proving instance reuse across show/hide).
+priv fn eht_counter_wasm(trap_on_second: bool) -> Vec<u8> {
+    let data: Vec<u8> = [0x00, 0x00, 0x00, 0x00]
+    let init_body: Vec<u8> = [0x42, 0x01]
+
+    // mem[0] = mem[0] + 1
+    let update_body: Vec<u8> = [
+        0x41, 0x00,
+        0x41, 0x00, 0x28, 0x02, 0x00,
+        0x41, 0x01, 0x6a,
+        0x36, 0x02, 0x00,
+        // if mem[0] == 1
+        0x41, 0x00, 0x28, 0x02, 0x00,
+        0x41, 0x01, 0x46,
+        0x04, 0x40,
+    ]
+    ptt_push_call(mut update_body, mut data, .StoreCommit {
+        ops: [plugin.StoreOp { key: "step", value: .Some(std.bytes.of_str("1")) }],
+        expect_rev: .None,
+    })
+    ptt_push_call(mut update_body, mut data, .LogWrite { level: .Info, message: "ev1" })
+    update_body.push(0x05) // else
+    let cmp2: Vec<u8> = [0x41, 0x00, 0x28, 0x02, 0x00, 0x41, 0x02, 0x46, 0x04, 0x40]
+    for b in cmp2 { update_body.push(b) }
+    if trap_on_second {
+        update_body.push(0x00) // unreachable
+    } else {
+        ptt_push_call(mut update_body, mut data, .StoreCommit {
+            ops: [plugin.StoreOp { key: "step", value: .Some(std.bytes.of_str("2")) }],
+            expect_rev: .None,
+        })
+        ptt_push_call(mut update_body, mut data, .LogWrite { level: .Info, message: "ev2" })
+    }
+    update_body.push(0x05) // else
+    ptt_push_call(mut update_body, mut data, .StoreCommit {
+        ops: [plugin.StoreOp { key: "step", value: .Some(std.bytes.of_str("3+")) }],
+        expect_rev: .None,
+    })
+    update_body.push(0x0b) // end if == 2
+    update_body.push(0x0b) // end if == 1
+    ptt_push_i32(mut update_body, 0)
+
+    let view_body: Vec<u8> = [0x41, 0x00]
+    ptt_build_wasm(init_body, update_body, view_body, data)
+}
+
+/// Build a WASM plugin that traps unconditionally in `plugin_update`.
+priv fn eht_trap_wasm() -> Vec<u8> {
+    ptt_build_wasm([0x42, 0x01], [0x00], [0x41, 0x00], [])
+}
+
+/// Build a WASM plugin that loops forever in `plugin_update` to exhaust `PLUGIN_HOOK_EVENT_FUEL`.
+priv fn eht_spin_wasm() -> Vec<u8> {
+    ptt_build_wasm([0x42, 0x01], [0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00], [0x41, 0x00], [])
+}
+
+/// Build a WASM plugin that tries to close the panel, read/write the clipboard, open a URL,
+/// send an HTTP request, read/write/delete secrets, and show a toast, then records `"yes"`
+/// under KV key `"ran"`.
+priv fn eht_restricted_wasm() -> Vec<u8> {
+    let data: Vec<u8> = []
+    let update_body: Vec<u8> = []
+    ptt_push_call(mut update_body, mut data, .ShellClosePanel)
+    ptt_push_call(mut update_body, mut data, .ClipRead { max_bytes: 64 })
+    ptt_push_call(mut update_body, mut data, .ClipWrite {
+        clip: plugin.Clip { text: "hijack", html: "", concealed: false },
+        ttl_ms: 0,
+    })
+    ptt_push_call(mut update_body, mut data, .ShellOpenUrl { url: "https://example.com" })
+    ptt_push_call(mut update_body, mut data, .HttpSend(plugin.HttpRequest { url: "https://example.com/ping" }))
+    ptt_push_call(mut update_body, mut data, .SecretGet { key: "tok" })
+    ptt_push_call(mut update_body, mut data, .SecretSet { key: "tok", value: "leaked" })
+    ptt_push_call(mut update_body, mut data, .SecretDelete { key: "tok" })
+    ptt_push_call(mut update_body, mut data, .NotifyToast { message: "spam" })
+    ptt_push_call(mut update_body, mut data, .StoreCommit {
+        ops: [plugin.StoreOp { key: "ran", value: .Some(std.bytes.of_str("yes")) }],
+        expect_rev: .None,
+    })
+    ptt_push_i32(mut update_body, 0)
+    ptt_build_wasm([0x42, 0x01], update_body, [0x41, 0x00], data)
+}
+
+priv layer ExtHookNoHttp: Http {
+    fn send(host: HostHandle, req_id: u64, spec: HttpSpec, body: [u8]) -> bool {
+        let _ = host; let _ = req_id; let _ = spec; let _ = body; assert false; false
+    }
+    fn cancel(host: HostHandle, req_id: u64) -> bool {
+        let _ = host; let _ = req_id; false
+    }
+    fn drain(host: HostHandle) -> Vec<HttpEvent> {
+        let _ = host; []
+    }
+}
+
+priv layer ExtHookWasm: Extensions {
+    fn read_manifest(path: str) -> str { let _ = path; "" }
+    fn read_wasm(path: str) -> Vec<u8> {
+        if path == "/wasm/counter.wasm" { eht_counter_wasm(false) }
+        else if path == "/wasm/trap-hide.wasm" { eht_counter_wasm(true) }
+        else if path == "/wasm/trap.wasm" { eht_trap_wasm() }
+        else if path == "/wasm/spin.wasm" { eht_spin_wasm() }
+        else if path == "/wasm/restricted.wasm" { eht_restricted_wasm() }
+        else { [] }
+    }
+    fn verify_app_bundle(app_path: str) -> bool { let _ = app_path; false }
+    fn resolve_exec(bin: str, app_path: str) -> str { let _ = bin; let _ = app_path; "" }
+    fn run_argv(host: HostHandle, tag: str, argv: Vec<str>, mode_code: u64, ctx: ExtRunContext) -> bool {
+        let _ = host; let _ = tag; let _ = argv; let _ = mode_code; let _ = ctx; false
+    }
+    fn open_url(url: str) -> bool { let _ = url; assert false; false }
+    fn scan_scripts_raw(dir: str, cap: u64) -> str { let _ = dir; let _ = cap; "" }
+    fn run_script(host: HostHandle, path: str, mode_code: u64, ctx: ScriptRunContext) -> bool {
+        let _ = host; let _ = path; let _ = mode_code; let _ = ctx; false
+    }
+    fn script_read(host: HostHandle) -> str { let _ = host; "" }
+}
+
+priv fn eht_pack(slug: str, wasm_path: str, hooks: ExtHooks, grants: plugin.Grants) -> ExtPackSummary {
+    ExtPackSummary {
+        slug: slug.clone(),
+        title: slug.clone(),
+        title_lower: slug.clone(),
+        source: ExtSourceKind.UserExt,
+        manifest_path: "/cfg/extensions/$slug/switchblade.toml",
+        app_bundle_id: "",
+        app_path: "",
+        cmd_count: 0,
+        version: "0.1.0",
+        wasm_path: wasm_path.clone(),
+        wasm_grants: grants.clone(),
+        hooks,
+    }
+}
+
+priv fn eht_read_kv(home: str, slug: str, key: str) -> Option<str> needs { Store } {
+    let kv = plugin_load_kv(plugin_kv_path(home, slug))
+    let .Some(raw) = kv.get(key) else { return .None }
+    match try std.text.from_utf8(raw) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+test "schema = 2 [hooks] manifest parsing, validation, registration, and permission summary" {
+    // Default is strictly opt-in (both false).
+    let plain = parse_ext_manifest("schema = 2\nslug = \"plain\"\nwasm = \"p.wasm\"\n[[commands]]\nname = \"go\"\ntitle = \"Go\"\nmode = \"view\"\n", true)
+    assert plain.ok
+    assert !plain.manifest.hooks.any()
+    assert !ext_format_permissions(plain.manifest).contains("hooks:")
+
+    // Hook-only schema = 2 manifest is valid, registers, appears in Settings toggles, and prints in permissions.
+    let hook_only = parse_ext_manifest("schema = 2\nslug = \"watcher\"\ntitle = \"Watcher\"\nwasm = \"plugin.wasm\"\n[hooks]\non_show = true\non_hide = true\n", true)
+    assert hook_only.ok
+    assert hook_only.manifest.hooks == ExtHooks { on_show: true, on_hide: true }
+    let summary = ext_format_permissions(hook_only.manifest)
+    assert summary.contains("hooks: on_show, on_hide")
+    assert !summary.contains("none (fully isolated)")
+
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut reg, mut seen, hook_only.manifest, ExtSourceKind.UserExt, "/cfg/extensions/watcher/switchblade.toml", "", "")
+    assert reg.packs.len() == 1
+    assert reg.packs[0].hooks == ExtHooks { on_show: true, on_hide: true }
+    assert ext_toggle_rows(reg, OverrideStore.new()).len() == 1
+
+    // [hooks] with both false does not satisfy a command-less manifest.
+    let both_off = parse_ext_manifest("schema = 2\nslug = \"off\"\nwasm = \"p.wasm\"\n[hooks]\non_show = false\non_hide = false\n", true)
+    assert !both_off.ok
+    assert both_off.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.no_commands" })
+
+    // [hooks] requires a top-level wasm module.
+    let no_wasm = parse_ext_manifest("schema = 2\nslug = \"nw\"\n[hooks]\non_show = true\n", true)
+    assert !no_wasm.ok
+    assert no_wasm.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.hooks_requires_wasm" })
+
+    // Unknown keys and non-bool values are rejected in strict mode.
+    let bad_key = parse_ext_manifest("schema = 2\nslug = \"bk\"\nwasm = \"p.wasm\"\n[hooks]\non_show = true\non_key = true\n", true)
+    assert !bad_key.ok
+    let bad_type = parse_ext_manifest("schema = 2\nslug = \"bt\"\nwasm = \"p.wasm\"\n[hooks]\non_show = \"yes\"\n", true)
+    assert !bad_type.ok
+
+    // schema = 1 rejects [hooks] in strict mode and clears it in non-strict mode.
+    let v1_src = "schema = 1\nslug = \"leg\"\n[hooks]\non_show = true\n[[commands]]\nname = \"open\"\ntitle = \"Open\"\nurl = \"https://example.com\"\n"
+    let v1_strict = parse_ext_manifest(v1_src, true)
+    assert !v1_strict.ok
+    assert !v1_strict.manifest.hooks.any()
+    let v1_loose = parse_ext_manifest(v1_src, false)
+    assert v1_loose.ok
+    assert !v1_loose.manifest.hooks.any()
+}
+
+test "plugin lifecycle hooks are opt-in, pair show and hide on one instance, and ignore disabled packs" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, ExtHookWasm, std.sys.Clock.Fixed } {
+            let tmp = "${std.sys.temp_dir()}/sb-eht-pair-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.visible = false
+            st.catalog.exts = ExtRegistry.new()
+
+            // No-op when no plugin opts in.
+            let store_grant = plugin.Grants { store: true }
+            st.catalog.exts.packs = [eht_pack("noop", "/wasm/counter.wasm", ExtHooks {}, store_grant)]
+            assert !plugin_has_any_hook_pack(st.catalog.exts)
+            app_summon(mut st, mut vs, host, 1_000_000)
+            assert st.visible && st.live.plugin_root.hook_plugins.is_empty()
+            app_hide(mut st, host)
+            assert !st.visible && eht_read_kv(home, "noop", "step") is .None
+
+            // Register paired, show-only, hide-only, and disabled packs.
+            st.catalog.exts.packs = [
+                eht_pack("noop", "/wasm/counter.wasm", ExtHooks {}, store_grant),
+                eht_pack("pair", "/wasm/counter.wasm", ExtHooks { on_show: true, on_hide: true }, store_grant),
+                eht_pack("showonly", "/wasm/counter.wasm", ExtHooks { on_show: true, on_hide: false }, store_grant),
+                eht_pack("hideonly", "/wasm/counter.wasm", ExtHooks { on_show: false, on_hide: true }, store_grant),
+                eht_pack("disabled", "/wasm/counter.wasm", ExtHooks { on_show: true, on_hide: true }, store_grant),
+                eht_pack("mid-off", "/wasm/counter.wasm", ExtHooks { on_show: true, on_hide: true }, store_grant),
+            ]
+            let _ = OverrideStore.set_ext_on(mut st.overrides, "ext:disabled", false)
+
+            // Summon dispatches on_show once; show-only closes immediately; hide-only waits for hide.
+            app_summon(mut st, mut vs, host, 2_000_000)
+            assert st.visible
+            assert eht_read_kv(home, "noop", "step") is .None
+            assert eht_read_kv(home, "disabled", "step") is .None
+            assert eht_read_kv(home, "hideonly", "step") is .None
+            assert eht_read_kv(home, "pair", "step") == .Some("1")
+            assert eht_read_kv(home, "showonly", "step") == .Some("1")
+            assert eht_read_kv(home, "mid-off", "step") == .Some("1")
+            assert st.live.plugin_root.hook_plugins.len() == 2
+
+            // Navigating inside the panel and re-summoning while visible do not start another pair.
+            app_enter_mode(mut st, mut vs, host, ViewMode.Emoji)
+            app_summon(mut st, mut vs, host, 3_000_000)
+            app_show_panel(mut st, host)
+            assert eht_read_kv(home, "pair", "step") == .Some("1")
+
+            // Disabling a pack while visible prunes its live instance and skips on_hide.
+            let _ = OverrideStore.set_ext_on(mut st.overrides, "ext:mid-off", false)
+            app_plugin_hooks_prune(mut st, host)
+            assert st.live.plugin_root.hook_plugins.len() == 1
+
+            // Hide reuses the same instance for "pair" (step 1 -> 2), runs "hideonly" (step 1), and closes all.
+            app_hide(mut st, host)
+            assert !st.visible
+            assert st.live.plugin_root.hook_plugins.is_empty()
+            assert eht_read_kv(home, "pair", "step") == .Some("2")
+            assert eht_read_kv(home, "showonly", "step") == .Some("1")
+            assert eht_read_kv(home, "hideonly", "step") == .Some("1")
+            assert eht_read_kv(home, "mid-off", "step") == .Some("1")
+            assert eht_read_kv(home, "disabled", "step") is .None
+            assert eht_read_kv(home, "noop", "step") is .None
+
+            // Duplicate hide while already hidden is a no-op.
+            app_hide(mut st, host)
+            assert eht_read_kv(home, "pair", "step") == .Some("2")
+        }
+    }
+}
+
+test "plugin lifecycle hooks strip passive grants and ignore ClosePanel" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, ExtHookWasm, ExtHookNoHttp, std.sys.Clock.Fixed } {
+            let tmp = "${std.sys.temp_dir()}/sb-eht-priv-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            let full = plugin.Grants {
+                http: ["example.com"],
+                clipboard: .ReadWrite,
+                store: true,
+                secrets: true,
+                notify: true,
+                open_schemes: ["https://"],
+                selection: true,
+                sensitive: true,
+                memory_mb: 32,
+            }
+            let stripped = plugin_hook_grants(full)
+            assert stripped.http.is_empty()
+            assert stripped.clipboard is .None
+            assert !stripped.secrets
+            assert !stripped.notify
+            assert !stripped.selection
+            assert stripped.open_schemes.is_empty()
+            assert stripped.store && stripped.sensitive && stripped.memory_mb == 32
+
+            let turn = plugin_hook_make_turn(5_000_000)
+            assert turn.clipboard_text.is_empty() && turn.clipboard_html.is_empty()
+
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.visible = false
+            st.query = "secret-query-text"
+            st.catalog.exts = ExtRegistry.new()
+            st.catalog.exts.packs = [
+                eht_pack("restricted", "/wasm/restricted.wasm", ExtHooks { on_show: true, on_hide: true }, full),
+                eht_pack("restricted-hide", "/wasm/restricted.wasm", ExtHooks { on_show: false, on_hide: true }, full),
+            ]
+
+            app_summon(mut st, mut vs, host, 5_000_000)
+            assert st.visible && st.panel.pending_show
+            assert st.overlay.toast.is_empty()
+            assert eht_read_kv(home, "restricted", "ran") == .Some("yes")
+            assert Store.read_private_checked(plugin_secrets_path(home, "restricted")) is ConfigRead.Missing
+            assert st.live.plugin_root.hook_plugins.len() == 1
+            let live_g = st.live.plugin_root.hook_plugins[0].grants
+            assert live_g.http.is_empty() && !live_g.secrets && !live_g.notify
+            assert live_g.clipboard is .None && !live_g.selection && live_g.open_schemes.is_empty()
+
+            // Sibling secret updates must not be synced into a live hook instance.
+            let leaked = plugin.host.PluginKv.new()
+            assert leaked.commit([plugin.StoreOp { key: "tok", value: .Some(std.bytes.of_str("secret")) }], .None) is .Ok
+            plugin_sync_live_kv(mut st, "restricted", 999, leaked, true)
+            if st.live.plugin_root.hook_plugins[0].inst is .Some(inst) {
+                assert inst.secrets_snapshot().get("tok") is .None
+            } else {
+                assert false
+            }
+
+            app_hide(mut st, host)
+            assert !st.visible && st.live.plugin_root.hook_plugins.is_empty()
+            assert st.overlay.toast.is_empty()
+            assert eht_read_kv(home, "restricted-hide", "ran") == .Some("yes")
+            assert Store.read_private_checked(plugin_secrets_path(home, "restricted")) is ConfigRead.Missing
+            assert Store.read_private_checked(plugin_secrets_path(home, "restricted-hide")) is ConfigRead.Missing
+        }
+    }
+}
+
+test "plugin lifecycle hooks isolate traps and fuel exhaustion without blocking summon or hide" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, ExtHookWasm, std.sys.Clock.Fixed } {
+            let tmp = "${std.sys.temp_dir()}/sb-eht-iso-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.visible = false
+            let store_grant = plugin.Grants { store: true }
+            let both = ExtHooks { on_show: true, on_hide: true }
+            st.catalog.exts = ExtRegistry.new()
+            st.catalog.exts.packs = [
+                eht_pack("trap-show", "/wasm/trap.wasm", both, store_grant),
+                eht_pack("trap-hide", "/wasm/trap-hide.wasm", both, store_grant),
+                eht_pack("healthy", "/wasm/counter.wasm", both, store_grant),
+            ]
+
+            app_summon(mut st, mut vs, host, 1_000_000)
+            assert st.visible && st.panel.pending_show
+            assert eht_read_kv(home, "trap-hide", "step") == .Some("1")
+            assert eht_read_kv(home, "healthy", "step") == .Some("1")
+            assert st.live.plugin_root.hook_plugins.len() == 2
+
+            app_hide(mut st, host)
+            assert !st.visible && st.live.plugin_root.hook_plugins.is_empty()
+            assert eht_read_kv(home, "trap-hide", "step") == .Some("1")
+            assert eht_read_kv(home, "healthy", "step") == .Some("2")
+
+            // Infinite-loop plugin hits PLUGIN_HOOK_EVENT_FUEL on show and on hide-only without hanging.
+            st.catalog.exts.packs = [
+                eht_pack("spin-show", "/wasm/spin.wasm", ExtHooks { on_show: true, on_hide: true }, store_grant),
+                eht_pack("spin-hide", "/wasm/spin.wasm", ExtHooks { on_show: false, on_hide: true }, store_grant),
+            ]
+            app_summon(mut st, mut vs, host, 2_000_000)
+            assert st.visible && st.live.plugin_root.hook_plugins.is_empty()
+            app_hide(mut st, host)
+            assert !st.visible && st.live.plugin_root.hook_plugins.is_empty()
+        }
+    }
+}
+
+test "widget-only and hook-only plugins load on every platform while AppleScript-only stays macOS-only" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Extensions.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-ewo-${std.sys.Process.pid()}"
+            defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+            let home = resolve_store_home("", tmp)
+            let root = host_extensions_dir(home)
+            let head = "schema = 2\nabi = 1\nversion = \"0.1.0\"\nwasm = \"plugin.wasm\"\n"
+            for (slug, tail) in [
+                ("with-command", "[[commands]]\nname = \"c\"\ntitle = \"C\"\n"),
+                ("widget-only", "[[widgets]]\nname = \"w\"\ntitle = \"W\"\n"),
+                ("hook-only", "[hooks]\non_show = true\n"),
+            ] {
+                std.sys.Fs.make_dir_all("$root/$slug")?
+                std.sys.Fs.write("$root/$slug/switchblade.toml", std.bytes.of_str("${head}slug = \"$slug\"\ntitle = \"$slug\"\n$tail"))?
+                std.sys.Fs.write("$root/$slug/plugin.wasm", std.bytes.of_str("x"))?
+            }
+            std.sys.Fs.make_dir_all("$root/osa-only")?
+            std.sys.Fs.write("$root/osa-only/switchblade.toml", std.bytes.of_str("schema = 1\nslug = \"osa-only\"\ntitle = \"OSA\"\n[[commands]]\nname = \"run\"\ntitle = \"Run\"\napplescript = \"return 1\"\n"))?
+
+            for p in [Platform.MacOS, Platform.Linux, Platform.Windows] {
+                let reg = ExtRegistry.load_for(home, CatalogIndex.new(), p)
+                let seen_cmd = false
+                let seen_widget = false
+                let seen_hook = false
+                let seen_osa = false
+                for k in reg.packs {
+                    if !(k.source is ExtSourceKind.UserExt) { continue }
+                    if k.slug == "with-command" { seen_cmd = true }
+                    if k.slug == "widget-only" { seen_widget = true }
+                    if k.slug == "hook-only" { seen_hook = true }
+                    if k.slug == "osa-only" { seen_osa = true }
+                }
+                assert seen_cmd && seen_widget && seen_hook
+                assert seen_osa == p.is_macos()
+            }
+        }
+    }
+}
+
+test "config set extensions.disabled prunes live hook sessions and exits a disabled plugin view (#1737)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, ExtHookWasm, std.sys.Clock.Fixed } {
+            let tmp = "${std.sys.temp_dir()}/sb-eht-cfg-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.visible = false
+            let store_grant = plugin.Grants { store: true }
+            let hooks = ExtHooks { on_show: true, on_hide: true }
+            st.catalog.exts = ExtRegistry.new()
+            st.catalog.exts.packs = [
+                eht_pack("alpha", "/wasm/counter.wasm", hooks, store_grant),
+                eht_pack("beta", "/wasm/counter.wasm", hooks, store_grant),
+            ]
+
+            app_summon(mut st, mut vs, host, 1_000_000)
+            assert st.visible && st.live.plugin_root.hook_plugins.len() == 2
+
+            // Disabling alpha closes alpha's hook session and leaves beta running.
+            let r1 = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:alpha\"]"), 2_000_000)
+            assert ctl_response_is_ok(r1)
+            assert st.live.plugin_root.hook_plugins.len() == 1
+            assert st.live.plugin_root.hook_plugins[0].slug == "beta"
+
+            // An active plugin view stays open when another pack is disabled, and closes when its command is disabled.
+            let wasm = ptt_repeating_wasm()
+            let meta = PluginLaunchMeta { slug: "beta", title: "Beta", version: "0.1.0", command: "run", wasm_path: "/wasm/counter.wasm", grants: store_grant }
+            app_plugin_spawn_bytes(mut st, mut vs, host, meta, wasm.view_of(), 3_000_000)
+            assert st.mode is ViewMode.Plugin && st.live.plugin.inst is .Some && st.live.plugin.next_timer_ms is .Some
+
+            let r2 = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:alpha\",\"ext:gamma\"]"), 4_000_000)
+            assert ctl_response_is_ok(r2)
+            assert st.mode is ViewMode.Plugin && st.live.plugin.inst is .Some
+
+            let r3 = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:alpha\",\"ext:beta/run\"]"), 5_000_000)
+            assert ctl_response_is_ok(r3)
+            assert st.mode is ViewMode.Root && st.live.plugin.inst is .None && st.live.plugin.next_timer_ms is .None && st.live.plugin.slug == ""
+            // beta's pack is still enabled so its pack-level hook remains alive until the pack itself is disabled.
+            assert st.live.plugin_root.hook_plugins.len() == 1
+
+            let r4 = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:alpha\",\"ext:beta\"]"), 6_000_000)
+            assert ctl_response_is_ok(r4)
+            assert st.live.plugin_root.hook_plugins.is_empty()
+        }
+    }
+}

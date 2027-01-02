@@ -1,0 +1,613 @@
+/// App-layer Tier 0 extension controller: Root `⇥` argument staging, direct `argv` / `url` /
+/// `applescript` execution, `legacy_ids` store migration, `AppsReady` live refresh, and
+/// `switchblade ext validate|list|icons` CLI subcommands.
+namespace switchblade
+
+/// Extension commands never read the selection as a prompt input now that AI commands are gone.
+priv fn ext_cmd_reads_selection(cmd: ExtCmd) -> bool {
+    let _ = cmd
+    false
+}
+
+/// Apply `(legacy_key, canonical_uri_key)` migrations across `OverrideStore` and `UsageStore`.
+priv fn app_apply_ext_migrations(mut st: LauncherState) needs { Store } {
+    let pairs = ExtRegistry.legacy_migrations(st.catalog.exts)
+    if pairs.len() == 0 { return () }
+    let ov_changed = OverrideStore.migrate_legacy_keys(mut st.overrides, pairs)
+    let us_changed = UsageStore.migrate_legacy_keys(mut st.catalog.usage, pairs)
+    if ov_changed { save_override_store(st.home, st.overrides) }
+    if us_changed { save_usage_store(st.home, st.catalog.usage) }
+}
+
+/// A removed manifest releases its chord. Reinstalling it reclaims the saved slot.
+priv fn active_ext_hotkeys(st: LauncherState) -> Vec<str> {
+    let out: Vec<str> = []
+    for hk in st.overrides.hotkeys {
+        if hk.key.starts_with("ext:") && app_hotkey_enabled(st, hk.key) { out.push(hk.key.clone()) }
+    }
+    out
+}
+
+/// Don't disrupt a recorder or re-register on every summon.
+priv fn app_replace_extensions(mut st: LauncherState, host: HostHandle, move fresh: ExtRegistry) needs { AppServices } {
+    let before = active_ext_hotkeys(st)
+    st.catalog.exts = fresh
+    app_plugin_hooks_prune(mut st, host)
+    app_apply_ext_migrations(mut st)
+    if !st.overlay.actions.recording() && before != active_ext_hotkeys(st) {
+        let _ = app_sync_custom_hotkeys(st, host)
+    }
+}
+
+/// Refresh on summon and application scans.
+priv fn app_reload_extensions(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Fs } {
+    if st.is_live() && !st.rt.synthetic_catalog {
+        let fresh = ExtRegistry.load(st.home, st.catalog.cat)
+        app_replace_extensions(mut st, host, fresh)
+    }
+}
+
+/// Mutually exclusive inline argument chip staged in Root's query box.
+pub enum StagedRootArg {
+    Quicklink { ql: Quicklink },
+    Script { sc: ScriptCmd },
+    Ext { cmd: ExtCmd },
+    CreateEvent { origin: Option<SchedulePosition>, preview: CalendarPreview },
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_has_staged_ql(st: LauncherState) -> bool {
+    match st.input.active_arg {
+        .Some(StagedRootArg.Quicklink { .. }) => true
+        _ => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_has_staged_script(st: LauncherState) -> bool {
+    match st.input.active_arg {
+        .Some(StagedRootArg.Script { .. }) => true
+        _ => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_has_staged_ext(st: LauncherState) -> bool {
+    match st.input.active_arg {
+        .Some(StagedRootArg.Ext { .. }) => true
+        _ => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_has_staged_create_event(st: LauncherState) -> bool {
+    match st.input.active_arg {
+        .Some(StagedRootArg.CreateEvent { .. }) => true
+        _ => false
+    }
+}
+
+/// Clear any staged Root argument chip.
+priv fn app_clear_staged_root_args(mut st: LauncherState) {
+    st.input.active_arg = Option<StagedRootArg>.None
+}
+
+/// Stage inline argument input in Root (triggered by `⇥` or `Enter Argument`).
+priv fn app_stage_root_arg(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, move arg: StagedRootArg) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Root) {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        if !(st.mode is ViewMode.Root) { return () }
+    } else {
+        app_template_form_reset(mut st)
+        app_script_output_reset(mut st)
+        app_whats_new_reset(mut st)
+    }
+    st.input.active_arg = Option<StagedRootArg>.Some(arg)
+    app_set_query_plain(mut st, "")
+    app_refresh_results(mut st, mut vs, host)
+}
+
+priv fn app_launch_ext_argv(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, cmd: ExtCmd, argv: Vec<str>, cwd: str, sel: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        app_set_toast(mut st, "Ran ${cmd.title}", now_ns)
+    } else {
+        let plan = app_bg_prepare_launch(mut st, host, cmd.mode, cmd.mode is ScriptMode.Paste)
+        let mode_code = plan.mode_code | (if cmd.mode is ScriptMode.FullOutput { SCRIPT_COPY_BACK_BIT } else { 0 })
+        let started = host_ext_run_argv(host, cmd.uri_key, argv, mode_code, ExtRunContext { stdin_text: "", cwd: cwd.clone(), selection: sel.clone(), app_path: cmd.app_path.clone() })
+        app_bg_exec_finish(mut st, mut vs, host, cmd.title, plan, started, now_ns)
+    }
+}
+
+/// Consume an async `lp:gh-token` lookup result before any toast, log, or UI sees it.
+priv fn app_lp_gh_token_result(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, res: ScriptRunResult, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if res.path != LP_GH_TOKEN_TAG { return false }
+    let now_s = now_epoch_s()
+    let errs = lp_net_on_gh_token(mut st.live.http, host, res.exit_code == 0, std.text.trim(res.output), now_s, now_ns)
+    if errs.len() > 0 {
+        app_apply_link_preview_records(mut st, mut vs, errs, now_s)
+    }
+    true
+}
+
+/// Execute a resolved `ExtCmd` with `arg` across `Url`, `Argv`, `AppleScript`, or `Wasm` targets.
+priv fn app_launch_ext_cmd(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    cmd: ExtCmd,
+    arg: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let q = st.query.clone()
+    app_launch_ext_cmd_sel(mut st, mut vs, host, cmd, arg, .None, q, now_ns)
+}
+
+priv fn app_launch_ext_cmd_sel(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    cmd: ExtCmd,
+    arg: str,
+    selection_override: Option<str>,
+    learn_query: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if !OverrideStore.ext_allows(st.overrides, cmd.uri_key) { return () }
+    if speedtest_is_bundled(st.catalog.exts, cmd) {
+        app_run_speedtest_with_query(mut st, mut vs, host, learn_query, now_ns)
+        return ()
+    }
+    // WASM commands resolve only their declared inputs. Argv/AppleScript keep selection
+    // for SWITCHBLADE_SELECTION; clipboard is only read when an unshadowed {clipboard} is present.
+    let needs_sel = match cmd.exec {
+        ExtExec.Argv { .. } | ExtExec.AppleScript { .. } => true
+        ExtExec.Url { .. } => ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Selection)
+        ExtExec.Wasm { .. } => false
+    }
+    let sel = if needs_sel { app_script_selection(st) } else { "" }
+    let clip = if ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Clipboard) {
+        app_read_clipboard_context(st, host)
+    } else {
+        ""
+    }
+    let subst = ExtSubstContext {
+        arg: arg.clone(),
+        arg_name: cmd.arg_name.clone(),
+        selection: sel.clone(),
+        clipboard: clip,
+    }
+    let was_staged = root_has_staged_ext(st)
+    if !cmd.sensitive {
+        let learn_q = if was_staged { "" } else { learn_query.clone() }
+        UsageStore.record_launch(mut st.catalog.usage, cmd.uri_key, learn_q, now_epoch_s())
+    }
+    if was_staged {
+        app_clear_staged_root_args(mut st)
+        app_set_query_plain(mut st, "")
+        app_refresh_results(mut st, mut vs, host)
+    }
+    if !cmd.sensitive {
+        save_usage_store(st.home, st.catalog.usage)
+    }
+    match cmd.exec {
+        ExtExec.Url { template } => {
+            let url = ext_expand_url(template, subst)
+            if !ext_url_allowed(url) {
+                app_set_toast(mut st, "Blocked unsafe URL in ${cmd.title}", now_ns)
+            } else if !st.is_live() {
+                app_set_toast(mut st, "Opened ${cmd.title}", now_ns)
+            } else if host_open_ext_url(url) {
+                st.panel.reset_to_root_on_show = true
+                app_hide(mut st, host)
+            } else {
+                app_set_toast(mut st, "Couldn't open ${cmd.title}", now_ns)
+            }
+        }
+        ExtExec.Argv { argv } => {
+            let expanded = ext_expand_argv(argv, subst, cmd.arg_optional)
+            if expanded.len() == 0 || expanded[0].len() == 0 {
+                app_set_toast(mut st, "Empty argv in ${cmd.title}", now_ns)
+                return ()
+            }
+            let cwd = script_expand_cwd(cmd.cwd, st_user_home(st))
+            app_launch_ext_argv(mut st, mut vs, host, cmd, expanded, cwd, sel, now_ns)
+        }
+        ExtExec.AppleScript { script } => {
+            let osa_argv: Vec<str> = ["/usr/bin/osascript", "-e", ext_expand_applescript(script, subst)]
+            app_launch_ext_argv(mut st, mut vs, host, cmd, osa_argv, "", sel, now_ns)
+        }
+        ExtExec.Wasm { command, no_view, inline } => if !inline { app_launch_wasm_plugin(mut st, mut vs, host, cmd, command, no_view, arg, selection_override, now_ns) }
+    }
+}
+
+/// Run extension command `id` (or stage its argument chip when required or `force_stage_arg` is true).
+priv fn app_run_ext_cmd(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    id: ExtCmdId,
+    force_stage_arg: bool,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let q = st.query.clone()
+    app_run_ext_cmd_with_query(mut st, mut vs, host, id, force_stage_arg, q, now_ns)
+}
+
+priv fn app_run_ext_cmd_with_query(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    id: ExtCmdId,
+    force_stage_arg: bool,
+    learn_query: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if !force_stage_arg && st.input.active_arg is .Some(StagedRootArg.Ext { cmd: staged }) && staged.id.raw == id.raw {
+        let cmd_owned = staged.clone()
+        if !OverrideStore.ext_allows(st.overrides, cmd_owned.uri_key) { return () }
+        let arg = std.text.trim(st.query)
+        if arg.len() == 0 && !cmd_owned.arg_optional {
+            let ph = if cmd_owned.arg_placeholder.len() > 0 { cmd_owned.arg_placeholder.clone() } else { "an argument" }
+            app_set_toast(mut st, "Enter $ph first", now_ns)
+        } else {
+            app_launch_ext_cmd_sel(mut st, mut vs, host, cmd_owned, arg, .None, "", now_ns)
+        }
+    } else if id.raw.to_u64() < st.catalog.exts.items.len() {
+        let cmd = ext_at(st.catalog.exts, id)
+        if !OverrideStore.ext_allows(st.overrides, cmd.uri_key) { return () }
+        if cmd.has_arg && (force_stage_arg || !cmd.arg_optional) {
+            app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Ext { cmd })
+        } else {
+            app_launch_ext_cmd_sel(mut st, mut vs, host, cmd, "", .None, learn_query, now_ns)
+        }
+    }
+}
+
+/// True when `cmd` is a non-inline WASM command whose pack holds the `selection` capability.
+priv fn ext_wasm_wants_selection(reg: ExtRegistry, cmd: ExtCmd) -> bool {
+    let runnable = match cmd.exec {
+        ExtExec.Wasm { inline, .. } => !inline
+        _ => false
+    }
+    if !runnable || cmd.pack_id.to_u64() >= reg.packs.len() { return false }
+    ext_pack_at(reg, cmd.pack_id).wasm_grants.selection
+}
+
+/// Launch a WASM plugin command from a hidden hotkey with an already-settled selection snapshot.
+/// Passing `.Some(sel)` prevents `app_plugin_spawn_bytes` from falling back to a stale selection.
+/// selection when `sel` is empty, while still checking `grants.selection` at spawn time.
+priv fn app_finish_wasm_hotkey_launch(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    cmd: ExtCmd,
+    sel: str,
+    direct: bool,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let no_view = match cmd.exec {
+        ExtExec.Wasm { no_view, inline, .. } => if inline { return () } else { no_view }
+        _ => return ()
+    }
+    if !no_view {
+        if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+        st.input.context_sel = sel.clone()
+    } else {
+        st.input.context_sel = ""
+    }
+    app_launch_ext_cmd_sel(mut st, mut vs, host, cmd, "", .Some(sel.clone()), "", now_ns)
+    if no_view {
+        st.input.context_sel = ""
+    } else {
+        if direct && st.visible && !(st.mode is ViewMode.Root | ViewMode.Onboarding | ViewMode.Speedtest) {
+            st.panel.opened_via_hotkey = true
+        }
+        app_clear_root_back(mut st)
+    }
+}
+
+/// Finish a deferred WASM plugin hotkey launch once its pre-show selection capture settles.
+/// Empty, denied, secure, timed-out, or app-changed captures still launch with `selection: .None`
+/// and never fall back to clipboard contents.
+priv fn app_plugin_on_pending_launch(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    ctx: ContextAttachment,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let pending = match st.live.plugin.pending_launch {
+        .Some(p) => p.clone()
+        .None => return ()
+    }
+    if ctx.capture_seq < pending.capture_seq && ctx.capture_seq != 0 { return () }
+    if ctx.capture_seq == pending.capture_seq && ctx.status is AxStatus.Pending { return () }
+    st.live.plugin.pending_launch = .None
+    if ctx.capture_seq > pending.capture_seq { return () }
+    if !OverrideStore.ext_allows(st.overrides, pending.uri) {
+        if !st.visible { st.input.context_sel = "" }
+        return ()
+    }
+    let .Some(cmd) = ExtRegistry.find_uri(st.catalog.exts, pending.uri) else {
+        if !st.visible { st.input.context_sel = "" }
+        return ()
+    }
+    let sel = if ctx.capture_seq == pending.capture_seq && (ctx.status is AxStatus.Ready) && !ctx.from_clipboard {
+        ctx.selected_text.clone()
+    } else {
+        ""
+    }
+    if cmd.has_arg && !cmd.arg_optional {
+        if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+        st.input.context_sel = sel
+        app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Ext { cmd })
+        return ()
+    }
+    let is_no_view = match cmd.exec {
+        ExtExec.Wasm { no_view, inline, .. } => !inline && no_view
+        _ => false
+    }
+    app_finish_wasm_hotkey_launch(mut st, mut vs, host, cmd, sel, pending.direct, now_ns)
+}
+
+/// Run a global user shortcut bound to `ext:<pack>/<cmd>`, unless Settings › Extensions switched it off.
+priv fn app_run_ext_hotkey(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.live.plugin.pending_launch = .None
+    if !OverrideStore.ext_allows(st.overrides, key) { return () }
+    if ExtRegistry.find_uri(st.catalog.exts, key) is .Some(cmd) {
+        // A speed-test shortcut must not submit another extension's staged argument.
+        if speedtest_is_bundled(st.catalog.exts, cmd) {
+            app_run_speedtest_with_query(mut st, mut vs, host, "", now_ns)
+            return ()
+        }
+        let needs_arg = cmd.has_arg && !cmd.arg_optional
+        if !st.visible && st.is_live() && !needs_arg && ext_wasm_wants_selection(st.catalog.exts, cmd) {
+            st.input.context_sel = ""
+            let seq = host_capture_selection(host)
+            if seq > 0 {
+                st.live.translator.pending_open_seq = 0
+                st.live.translator.pending_open_direct = false
+                let capture_seq = if st.platform.is_macos() || st.platform.is_linux() { seq } else { 0 }
+                st.live.plugin.pending_launch = .Some(PendingPluginLaunch { capture_seq, uri: key.clone(), direct: true })
+                return ()
+            }
+            app_finish_wasm_hotkey_launch(mut st, mut vs, host, cmd, "", true, now_ns)
+            return ()
+        }
+        let opens_plugin_view = match cmd.exec {
+            ExtExec.Wasm { no_view, inline, .. } => !no_view && !inline
+            _ => false
+        }
+        if !st.visible && (needs_arg || opens_plugin_view) {
+            app_summon(mut st, mut vs, host, now_ns)
+        }
+        app_run_ext_cmd_with_query(mut st, mut vs, host, cmd.id, false, "", now_ns)
+    }
+}
+
+/// Open the extension command's backing `switchblade.toml` in the user's editor when file-backed.
+priv fn app_open_ext_manifest_in_editor(mut st: LauncherState, host: HostHandle, id: ExtCmdId, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if id.raw.to_u64() < st.catalog.exts.items.len() {
+        let mpath = ext_pack_at(st.catalog.exts, ext_at(st.catalog.exts, id).pack_id).manifest_path
+        if !st.is_live() {
+            app_set_toast(mut st, "Editing disabled in demo", now_ns)
+        } else if mpath.starts_with("bundled:") || mpath.len() == 0 {
+            app_set_toast(mut st, "Bundled extension has no local manifest file", now_ns)
+        } else {
+            st.panel.reset_to_root_on_show = true
+            app_hide(mut st, host)
+            open_in_editor(mpath)
+        }
+    }
+}
+
+priv fn ext_cli_resolve_manifest_path(input_path: str) -> str needs { std.sys.Fs } {
+    let trimmed = trim_trailing_slash(input_path)
+    if trimmed.len() == 0 { return "" }
+    let st_opt: Option<std.sys.Stat> = (try std.sys.Fs.stat(trimmed)).ok()
+    if st_opt is .Some(st) {
+        if st.kind is std.sys.FileKind.Dir {
+            let sb = "$trimmed/switchblade.toml"
+            let sb_opt: Option<std.sys.Stat> = (try std.sys.Fs.stat(sb)).ok()
+            if sb_opt is .Some { return sb }
+            return "$trimmed/manifest.toml"
+        }
+    }
+    trimmed
+}
+
+priv fn ext_exec_kind_name(ex: ExtExec) -> str {
+    match ex {
+        ExtExec.Url { .. } => "url"
+        ExtExec.Argv { .. } => "argv"
+        ExtExec.AppleScript { .. } => "applescript"
+        ExtExec.Wasm { .. } => "wasm"
+    }
+}
+
+priv fn ext_pack_only_kind(p: ExtPackSummary) -> str {
+    let has_w = p.widgets.len() > 0
+    let has_h = p.hooks.any()
+    if has_w && has_h { "widget,hook" }
+    else if has_w { "widget" }
+    else if has_h { "hook" }
+    else if p.wasm_path.len() > 0 { "wasm" }
+    else { "pack" }
+}
+
+/// Format `switchblade ext list` plain-text output, including packs with no commands.
+priv fn ext_list_text(reg: ExtRegistry) -> str {
+    if reg.items.len() == 0 && reg.packs.len() == 0 {
+        return "0 extensions discovered\n"
+    }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for c in reg.items {
+        let p = reg.packs[c.pack_id.to_u64()]
+        buf.push_str("${c.uri_key}\t${c.title}\t${ext_source_label(p.source)}\t${ext_exec_kind_name(c.exec)}\n")
+    }
+    for p in reg.packs {
+        if p.cmd_count == 0 {
+            buf.push_str("ext:${p.slug}\t${p.title}\t${ext_source_label(p.source)}\t${ext_pack_only_kind(p)}\n")
+        }
+    }
+    bytes_into_str(buf)
+}
+
+priv fn ext_severity_name(sev: ExtDiagSeverity) -> str {
+    match sev {
+        ExtDiagSeverity.Error => "error"
+        ExtDiagSeverity.Warning => "warning"
+    }
+}
+
+priv fn ext_diagnostics_json(diags: Vec<ExtDiagnostic>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("[")
+    let wrote = false
+    for d in diags {
+        if wrote { buf.push_str(",") }
+        buf.push_str("{\"line\":${d.line},\"code\":${jstr(d.code)},\"severity\":${jstr(ext_severity_name(d.severity))},\"message\":${jstr(d.message)}}")
+        wrote = true
+    }
+    buf.push_str("]")
+    bytes_into_str(buf)
+}
+
+/// Format `switchblade ext validate` output: warnings never fail validation, errors do.
+priv fn ext_validate_format(parsed: ExtParseResult, path: str, want_json: bool) -> str {
+    if parsed.ok {
+        let slug = parsed.manifest.slug
+        let cnt = parsed.manifest.commands.len()
+        if want_json {
+            "{\"ok\":true,\"slug\":${jstr(slug)},\"commands\":$cnt,\"path\":${jstr(path)},\"warnings\":${ext_diagnostics_json(parsed.diagnostics)}}\n"
+        } else {
+            let buf = std.bytes.Bytes.with_capacity(256)
+            for d in parsed.diagnostics {
+                buf.push_str("warning: ")
+                buf.push_str(ext_format_diagnostic(d))
+                buf.push_byte('\n')
+            }
+            let cmd_word = if cnt == 1 { "command" } else { "commands" }
+            buf.push_str("OK: $slug ($cnt $cmd_word)\n")
+            bytes_into_str(buf)
+        }
+    } else if want_json {
+        "{\"ok\":false,\"path\":${jstr(path)},\"diagnostics\":${ext_diagnostics_json(parsed.diagnostics)}}\n"
+    } else {
+        let buf = std.bytes.Bytes.with_capacity(256)
+        for d in parsed.diagnostics {
+            if d.severity is ExtDiagSeverity.Warning { buf.push_str("warning: ") }
+            buf.push_str(ext_format_diagnostic(d))
+            buf.push_byte('\n')
+        }
+        bytes_into_str(buf)
+    }
+}
+
+/// Dispatch `switchblade ext <new|install|remove|validate|list|icons|logs> ...` CLI subcommands.
+priv fn cli_run_ext_subcommand(sub_args: Vec<str>, home: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let verb = if sub_args.len() >= 2 { sub_args[1].clone() } else { "list" }
+    if verb == "--help" || verb == "-h" || verb == "help" {
+        let _ = std.os.print(EXT_CLI_USAGE) ?? ()
+        return 0
+    }
+    if verb == "new" { return ext_cli_new(sub_args) }
+    if verb == "install" { return ext_cli_install(sub_args, home) }
+    if verb == "remove" { return ext_cli_remove(sub_args, home) }
+    let want_json = for i: u64 in 2..sub_args.len() { if sub_args[i] == "--json" { break true } } else { false }
+    if verb == "validate" {
+        let target: str = for i: u64 in 2..sub_args.len() {
+            if !sub_args[i].starts_with("--") { break sub_args[i].clone() }
+        } else {
+            ""
+        }
+        if target.len() == 0 {
+            let _ = std.os.eprint("usage: switchblade ext validate <path> [--json]\n") ?? ()
+            return 2
+        }
+        let path = ext_cli_resolve_manifest_path(target)
+        let text = host_ext_read_manifest(path)
+        if text.len() == 0 {
+            let msg = "1:ext.trust.unreadable: cannot read manifest '$path' (missing, symlink, world-writable, or invalid UTF-8)"
+            if want_json {
+                let _ = std.os.print("{\"ok\":false,\"path\":${jstr(path)},\"diagnostics\":[{\"line\":1,\"code\":\"ext.trust.unreadable\",\"severity\":\"error\",\"message\":\"unreadable or unsafe manifest file\"}]}\n") ?? ()
+            } else {
+                let _ = std.os.print("$msg\n") ?? ()
+            }
+            return 1
+        }
+        let parsed = parse_ext_manifest(text, true)
+        let ok = parsed.ok
+        let _ = std.os.print(ext_validate_format(parsed, path, want_json)) ?? ()
+        if ok { 0 } else { 1 }
+    } else if verb == "logs" {
+        let slug = if sub_args.len() >= 3 { std.text.trim(sub_args[2]) } else { "" }
+        if !ext_slug_valid(slug) {
+            let _ = std.os.eprint("usage: switchblade ext logs <slug>\n") ?? ()
+            return 2
+        }
+        let log_path = plugin_log_path(home, slug)
+        match Store.read_private_checked(log_path) {
+            ConfigRead.Missing => {
+                let _ = std.os.print("No logs for $slug\n") ?? ()
+                0
+            }
+            ConfigRead.Text { text } => {
+                if text.len() == 0 {
+                    let _ = std.os.print("No logs for $slug\n") ?? ()
+                } else {
+                    let _ = std.os.print(text) ?? ()
+                    if !text.ends_with("\n") { let _ = std.os.print("\n") ?? () }
+                }
+                0
+            }
+            ConfigRead.Failed => {
+                let _ = std.os.eprint("error: could not read logs for '$slug' at '$log_path' (unreadable, non-regular file, invalid UTF-8, or > 16 MiB)\n") ?? ()
+                1
+            }
+        }
+    } else if verb == "icons" {
+        if want_json {
+            let _ = std.os.print("${ext_icon_names_json()}\n") ?? ()
+        } else {
+            let _ = std.os.print(ext_icon_names_text()) ?? ()
+        }
+        0
+    } else if verb == "list" {
+        let use_demo = for i: u64 in 2..sub_args.len() { if sub_args[i] == "--demo" { break true } } else { false }
+        let reg = if use_demo {
+            ExtRegistry.demo_for(Platform.detect())
+        } else {
+            let uhome = get_home_dir()
+            let cat = host_scan_apps_catalog_for(home, uhome)
+            ExtRegistry.load(home, cat)
+        }
+        if want_json {
+            let pbuf = std.bytes.Bytes.with_capacity(512)
+            pbuf.push_str("[")
+            for i: u64 in 0..reg.packs.len() {
+                if i > 0 { pbuf.push_str(",") }
+                let p = reg.packs[i]
+                pbuf.push_str("{\"slug\":${jstr(p.slug)},\"title\":${jstr(p.title)},\"source\":${jstr(ext_source_label(p.source))},\"commands\":${p.cmd_count},\"manifest\":${jstr(p.manifest_path)}}")
+            }
+            pbuf.push_str("]")
+            let cbuf = std.bytes.Bytes.with_capacity(1024)
+            cbuf.push_str("[")
+            for i: u64 in 0..reg.items.len() {
+                if i > 0 { cbuf.push_str(",") }
+                let c = reg.items[i]
+                let p = reg.packs[c.pack_id.to_u64()]
+                cbuf.push_str("{\"key\":${jstr(c.uri_key)},\"pack\":${jstr(p.slug)},\"title\":${jstr(c.title)},\"source\":${jstr(ext_source_label(p.source))},\"target\":${jstr(ext_exec_kind_name(c.exec))},\"tint\":${jstr(ext_tint_name(c.tint))}}")
+            }
+            cbuf.push_str("]")
+            let _ = std.os.print(ctl_ok_json("{\"packs\":${bytes_into_str(pbuf)},\"commands\":${bytes_into_str(cbuf)}}")) ?? ()
+            let _ = std.os.print("\n") ?? ()
+        } else {
+            let _ = std.os.print(ext_list_text(reg)) ?? ()
+        }
+        0
+    } else {
+        let _ = std.os.eprint(EXT_CLI_USAGE) ?? ()
+        2
+    }
+}

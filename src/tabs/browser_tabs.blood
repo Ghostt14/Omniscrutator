@@ -1,0 +1,347 @@
+/// Open Browser Tabs domain model: the TABS_V1 wire parser, host extraction, multi-term filtering
+/// and ranking, the Root `tab <query>` trigger, optimistic close bookkeeping, and demo fixtures.
+/// Pure Blood with no host: the view and app layers read these rows.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum TabsStatus {
+    Idle,
+    Loading,
+    Ready,
+    Unsupported,
+}
+
+pub struct BrowserTab {
+    pub bundle: str = ""
+    pub browser: str = ""
+    pub win_idx: u64 = 0
+    pub tab_idx: u64 = 0
+    pub active: bool = false
+    /// Some providers expose stable tab IDs and an optional close button instead of positional tabs.
+    pub stable_id: bool = false
+    pub can_close: bool = true
+    pub title: str = ""
+    pub title_lower: str = ""
+    pub url: str = ""
+    pub url_lower: str = ""
+    pub host: str = ""
+}
+
+pub struct TabsState {
+    pub status: TabsStatus = TabsStatus.Idle
+    pub items: Vec<BrowserTab> = []
+    pub filtered: Vec<u64> = []
+    pub selected: u64 = 0
+    pub last_fetched_s: i64 = 0
+}
+
+/// The most rows one TABS_V1 payload may contribute; a runaway browser cannot flood the list.
+priv const TABS_MAX_ITEMS: u64 = 256
+
+/// One ranked match while `tabs_filter` sorts: its index in `items` and its score.
+@derive(Copy)
+pub struct TabHit {
+    pub idx: u64
+    pub score: i64
+}
+
+/// The clean lowercase host of `url` (`github.com`), or "" for anything that is not an http(s) URL.
+/// Credentials, a port and a leading `www.` are dropped.
+priv fn tabs_host_from_url(url: str) -> str {
+    if url.len() == 0 { return "" }
+    let low = std.text.lower(url)
+    let start: u64 = if std.text.starts_with(low, "https://") {
+        8
+    } else if std.text.starts_with(low, "http://") {
+        7
+    } else {
+        return ""
+    }
+    let end: u64 = low.len()
+    for i: u64 in start..low.len() {
+        let b = low.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break ()
+        }
+    }
+    if end <= start { return "" }
+    let authority = low[start..end].clone()
+    let host = if lp_find_byte_from(authority, '@', 0) is .Some(at) {
+        authority[(at + 1)..authority.len()].clone()
+    } else {
+        authority.clone()
+    }
+    let bare = url_strip_port(host)
+    if std.text.starts_with(bare, "www.") { bare[4..bare.len()].clone() } else { bare }
+}
+
+/// Parse a TABS_V1 payload from `tabs_mac.m`:
+/// `TABS_V1\n` then `TAB\t<bundle>\t<browser>\t<win>\t<tab>\t<active>\t<title>\t<url>\n` rows.
+/// Rows that are short, carry an empty bundle, or are entirely blank are dropped.
+priv fn tabs_parse_tsv(raw: str) -> Vec<BrowserTab> {
+    let out: Vec<BrowserTab> = []
+    if raw.len() == 0 { return out }
+    for raw_ln in std.text.split(raw, "\n") {
+        let ln = strip_cr(raw_ln)
+        if ln.len() == 0 || ln == "TABS_V1" { continue }
+        if !std.text.starts_with(ln, "TAB\t") { continue }
+        let f = std.text.split(ln, "\t")
+        if f.len() < 8 { continue }
+        let bundle = f[1]
+        let title = f[6]
+        let url = f[7]
+        if bundle.len() == 0 || bundle.len() > 128 { continue }
+        if title.len() == 0 && url.len() == 0 { continue }
+        let win_idx = std.num.parse_u64(f[3]) ?? 0
+        let tab_idx = std.num.parse_u64(f[4]) ?? 0
+        if win_idx == 0 || tab_idx == 0 { continue }
+        if out.len() >= TABS_MAX_ITEMS { break () }
+        out.push(BrowserTab {
+            bundle: bundle.clone(),
+            browser: f[2].clone(),
+            win_idx,
+            tab_idx,
+            active: f[5] == "1",
+            stable_id: f.len() > 8 && (f[8] == "focus" || f[8] == "close"),
+            can_close: f.len() <= 8 || f[8] != "focus",
+            title: title.clone(),
+            title_lower: idx_lower(title),
+            url: url.clone(),
+            url_lower: idx_lower(url),
+            host: tabs_host_from_url(url),
+        })
+    }
+    out
+}
+
+/// Every term must appear somewhere in the row, case-insensitively.
+priv fn tabs_matches(it: BrowserTab, terms: Vec<str>) -> bool {
+    let browser_low = idx_lower(it.browser)
+    for term in terms {
+        if !std.text.contains(it.title_lower, term)
+            && !std.text.contains(it.url_lower, term)
+            && !std.text.contains(it.host, term)
+            && !std.text.contains(browser_low, term) {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+/// A relevance score: a title hit far outranks a URL hit, every term in the title earns a bonus, and
+/// the active tab of each window leads its peers.
+priv fn tabs_match_score(it: BrowserTab, terms: Vec<str>) -> i64 {
+    let browser_low = idx_lower(it.browser)
+    let score: i64 = 0
+    let title_hits: u64 = 0
+    for term in terms {
+        if std.text.contains(it.title_lower, term) {
+            score = score + 40
+            title_hits = title_hits + 1
+        } else if std.text.contains(it.host, term) {
+            score = score + 12
+        } else if std.text.contains(it.url_lower, term) {
+            score = score + 4
+        }
+        if std.text.contains(browser_low, term) { score = score + 6 }
+    }
+    if terms.len() > 0 && title_hits == terms.len() { score = score + 30 }
+    if it.active { score = score + 10 }
+    score
+}
+
+priv fn tabs_hit_before(a: TabHit, b: TabHit) -> bool {
+    if a.score != b.score { a.score > b.score } else { a.idx < b.idx }
+}
+
+/// In-place insertion sort, stable on equal scores so enumeration order survives a tie.
+priv fn tabs_sort_hits(mut hits: Vec<TabHit>) {
+    let i: u64 = 1
+    while i < hits.len() {
+        let cur: TabHit = hits[i]
+        let j: u64 = i
+        while j > 0 && tabs_hit_before(cur, hits[j - 1]) {
+            hits[j] = hits[j - 1]
+            j = j - 1
+        }
+        hits[j] = cur
+        i = i + 1
+    }
+}
+
+/// Indices into `items` that match every term, best match first. An empty query keeps the
+/// enumeration order untouched, so clearing the search does not reshuffle the list.
+priv fn tabs_filter(items: Vec<BrowserTab>, query: str) -> Vec<u64> {
+    let terms = split_query_terms(query)
+    let out: Vec<u64> = []
+    if terms.len() == 0 {
+        for i: u64 in 0..items.len() { out.push(i) }
+        return out
+    }
+    let hits: Vec<TabHit> = []
+    for i: u64 in 0..items.len() {
+        let it = items[i]
+        if !tabs_matches(it, terms) { continue }
+        hits.push(TabHit { idx: i, score: tabs_match_score(it, terms) })
+    }
+    tabs_sort_hits(mut hits)
+    for h in hits { out.push(h.idx) }
+    out
+}
+
+/// Detect the Root prefixes `tab <q>`, `tabs <q>` (and `browser <q>`); the tail is the query.
+priv fn tabs_parse_root_trigger(query: str) -> Option<str> {
+    let trimmed = std.text.trim(query)
+    if trimmed.len() < 5 || trimmed.len() > 128 { return Option<str>.None }
+    if lp_find_byte_from(trimmed, ' ', 0) is .Some(si) {
+        let head = std.text.lower(trimmed[0..si])
+        let rest = std.text.trim(trimmed[(si + 1)..trimmed.len()].clone())
+        if rest.len() == 0 || rest.len() > 96 { return Option<str>.None }
+        if head == "browser" {
+            let rest_low = std.text.lower(rest)
+            if rest_low == "tab" || rest_low == "tabs" { return Option<str>.None }
+            Option<str>.Some(rest.clone())
+        } else if head == "tab" || head == "tabs" {
+            Option<str>.Some(rest.clone())
+        } else {
+            Option<str>.None
+        }
+    } else {
+        Option<str>.None
+    }
+}
+
+priv fn tabs_demo_tab(
+    bundle: str,
+    browser: str,
+    win_idx: u64,
+    tab_idx: u64,
+    active: bool,
+    title: str,
+    url: str,
+) -> BrowserTab {
+    BrowserTab {
+        bundle: bundle.clone(),
+        browser: browser.clone(),
+        win_idx,
+        tab_idx,
+        active,
+        title: title.clone(),
+        title_lower: idx_lower(title),
+        url: url.clone(),
+        url_lower: idx_lower(url),
+        host: tabs_host_from_url(url),
+    }
+}
+
+/// Six realistic developer tabs across Brave and Safari for `--demo` and headless proofs. Every URL
+/// is public or local and none carries private content.
+priv fn tabs_demo_items() -> Vec<BrowserTab> {
+    let items: Vec<BrowserTab> = []
+    items.push(tabs_demo_tab(
+        "com.brave.Browser",
+        "Brave Browser",
+        1,
+        1,
+        false,
+        "Pull request #482 — Open Browser Tabs — anomalyco/switchblade",
+        "https://github.com/anomalyco/switchblade/pull/482",
+    ))
+    items.push(tabs_demo_tab(
+        "com.brave.Browser",
+        "Brave Browser",
+        1,
+        2,
+        true,
+        "Blood Language Guide — Ownership, Effects & Zero-Copy ABI",
+        "https://blood-lang.dev/guide/ownership",
+    ))
+    items.push(tabs_demo_tab(
+        "com.brave.Browser",
+        "Brave Browser",
+        1,
+        3,
+        false,
+        "Metal Best Practices — Resource Storage Modes",
+        "https://developer.apple.com/documentation/metal/resource-storage-modes",
+    ))
+    items.push(tabs_demo_tab(
+        "com.apple.Safari",
+        "Safari",
+        1,
+        1,
+        false,
+        "ENG-1042 — Ship live browser tab search",
+        "https://linear.app/acme/issue/ENG-1042",
+    ))
+    items.push(tabs_demo_tab(
+        "com.apple.Safari",
+        "Safari",
+        1,
+        2,
+        true,
+        "Switchblade — Tabs Preview",
+        "http://localhost:5173/tabs",
+    ))
+    items.push(tabs_demo_tab(
+        "com.apple.Safari",
+        "Safari",
+        1,
+        3,
+        false,
+        "Rust Ownership Explained — A Deep Dive",
+        "https://www.youtube.com/watch?v=ownership-talk",
+    ))
+    items
+}
+
+/// `tabs_demo_items` as a ready state in enumeration order.
+pub fn TabsState.demo() -> TabsState {
+    let st = TabsState { status: TabsStatus.Ready, items: tabs_demo_items(), filtered: [], selected: 0, last_fetched_s: 0 }
+    st.filtered = tabs_filter(st.items, "")
+    st
+}
+
+/// Remove the closed tab and shift every later sibling in the same window down one index, so the
+/// list keeps working before the next enumeration confirms it. When the closed tab was the only
+/// tab in its window, later positional windows of the same browser also shift down one index.
+/// Selection stays on the next row.
+pub fn TabsState.remove_tab(mut st: TabsState, bundle: str, win_idx: u64, tab_idx: u64) {
+    let removed_at: u64 = 0
+    let removed = false
+    let removed_stable = false
+    let i: u64 = 0
+    while i < st.items.len() {
+        if st.items[i].bundle == bundle && st.items[i].win_idx == win_idx && st.items[i].tab_idx == tab_idx {
+            removed_at = i
+            removed_stable = st.items[i].stable_id
+            let _ = (try st.items.remove(i)).ok()
+            removed = true
+            break ()
+        }
+        i = i + 1
+    }
+    if !removed { return () }
+    let win_has_tabs = for k: u64 in 0..st.items.len() {
+        if st.items[k].bundle == bundle && st.items[k].win_idx == win_idx { break true }
+    } else { false }
+    for k: u64 in 0..st.items.len() {
+        if st.items[k].stable_id || st.items[k].bundle != bundle { continue }
+        if st.items[k].win_idx == win_idx && st.items[k].tab_idx > tab_idx {
+            st.items[k].tab_idx = st.items[k].tab_idx - 1
+        } else if !removed_stable && !win_has_tabs && st.items[k].win_idx > win_idx {
+            st.items[k].win_idx = st.items[k].win_idx - 1
+        }
+    }
+    let kept: Vec<u64> = []
+    for f in st.filtered {
+        if f == removed_at { continue }
+        kept.push(if f > removed_at { f - 1 } else { f })
+    }
+    st.filtered = kept
+    if st.selected >= st.filtered.len() {
+        st.selected = if st.filtered.len() > 0 { st.filtered.len() - 1 } else { 0 }
+    }
+}

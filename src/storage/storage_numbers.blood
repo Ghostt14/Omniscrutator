@@ -1,0 +1,529 @@
+/// A decimal reel belongs to a place, not a particular scan batch. Use the
+/// same unwrapped positions and speed-based vertical blur as Rolling Number.
+/// Keep the actual reading separate from the faces currently in the window.
+namespace switchblade
+
+@derive(Copy)
+pub enum StorageReadout { Total, Row, Count, Navigation, Reading }
+
+@budget(max_heap_allocs: 0)
+priv fn storage_digit_face(d: u64) -> str {
+    match d { 0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9" }
+}
+
+@derive(Copy)
+pub struct StorageReel {
+    pub origin: f32 = 0.0
+    pub velocity: f32 = 0.0
+    pub target: f32 = 0.0
+    pub start: f64 = 0.0
+    pub duration: f32 = 0.0
+    pub response: f32 = 0.0
+    pub coast: f32 = 0.0
+}
+
+// Drive a critically damped spring with a moving target. In the middle of
+// a long roll its velocity approaches a constant instead of spiking. At
+// the end the target stops and the same spring settles on the last face.
+@budget(max_heap_allocs: 0)
+priv fn StorageReel.glide(w: StorageReel, elapsed: f32) -> ui.motion.Pose {
+    if elapsed <= 0.0 { return ui.motion.Pose { x: w.origin, v: w.velocity } }
+    let spring = ui.motion.Spring { duration: w.response, bounce: 0.0 }
+    let rate = ui.motion.omega(spring)
+    let x = w.origin
+    let v = w.velocity
+    if w.coast > 0.0 {
+        // The guide starts two time constants ahead of the inherited
+        // velocity. Retargeting at cruising speed then continues exactly
+        // at that speed, without a dip on each new scanner batch.
+        let speed = (w.target - x - 2.0 * v / rate) / w.coast
+        let t = std.num.min(elapsed, w.coast)
+        let decay = (-(rate * t)).exp()
+        x += speed * t + (v - speed) * (2.0 / rate - (t + 2.0 / rate) * decay)
+        v = speed + (v - speed) * (1.0 + rate * t) * decay
+        if elapsed <= w.coast { return ui.motion.Pose { x, v } }
+    }
+    ui.motion.pose(ui.motion.segment(spring, x, v, w.target), elapsed - w.coast)
+}
+
+/// One continuous glide, never a bounce. A new sample takes over at exactly
+/// the old position AND velocity; a late display tick just samples farther along.
+@budget(max_heap_allocs: 0)
+pub fn StorageReel.pose(w: StorageReel, now: f64) -> ui.motion.Pose {
+    let elapsed = (now - w.start).to_f32()
+    if w.duration <= 0.0 || elapsed >= w.duration { return ui.motion.Pose { x: w.target, v: 0.0 } }
+    if w.response > 0.0 { return w.glide(elapsed) }
+    let t = clamp_unit(elapsed / w.duration)
+    let u = 1.0 - t
+    let d = w.target - w.origin
+    ui.motion.Pose {
+        x: w.origin + t * t * (3.0 - 2.0 * t) * d + t * u * u * w.duration * w.velocity,
+        v: 6.0 * t * u * d / w.duration + u * (1.0 - 3.0 * t) * w.velocity,
+    }
+}
+
+/// Short moves need time to read; longer turns get more time so individual
+/// faces don't strobe. Folder changes take the shortest route.
+@budget(max_heap_allocs: 0)
+priv fn storage_travel(kind: StorageReadout, distance: f32) -> f32 {
+    match kind {
+        StorageReadout.Total | StorageReadout.Reading => 0.235 + distance * 0.039,
+        StorageReadout.Row => 0.215 + distance * 0.038,
+        StorageReadout.Count => 0.210 + distance * 0.041,
+        StorageReadout.Navigation => 0.145 + distance * 0.030,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StorageReel.turn(mut w: StorageReel, old: u8, next: u8, up: bool, kind: StorageReadout, now: f64) {
+    let p = if w.duration == 0.0 { ui.motion.Pose { x: (old - '0').to_f32(), v: 0.0 } } else { w.pose(now) }
+    let face = (next - '0').to_f32()
+    // Choose a copy relative to the painted strip. Bursts can't build up a
+    // queue of full rotations. Only a new page can take a shortcut.
+    let target = (p.x / 10.0).floor() * 10.0 + face
+    if kind is StorageReadout.Navigation {
+        target += ((p.x - target) / 10.0).round() * 10.0
+    } else if up && target < p.x - 0.0001 {
+        target += 10.0
+    } else if !up && target > p.x + 0.0001 {
+        target -= 10.0
+    }
+    let d = target - p.x
+    let duration = storage_travel(kind, d.abs())
+    // Hermite's monotonicity bound prevents crossing the destination and
+    // springing back when the next reading arrives just ahead of the wheel.
+    if p.v * d > 0.0 { duration = std.num.min(duration, 3.0 * d / p.v) }
+    w = StorageReel { origin: p.x, velocity: p.v, target, duration, start: now }
+}
+
+/// The motion belongs to the displayed value, not the bytes behind it.
+/// Commas and the decimal point are ink, never gears. Dividing by ten
+/// after each wheel gives the exact count of steps across every carry.
+@budget(max_heap_allocs: 0)
+priv fn storage_ticks(s: str, end: u64) -> u64 {
+    let ticks: u64 = 0
+    for i: u64 in 0..end {
+        let c = s.byte(i)
+        if std.text.is_ascii_digit(c) { ticks = ticks * 10 + (c - '0').to_u64() }
+    }
+    ticks
+}
+
+@derive(Copy)
+pub struct StorageDrive {
+    pub linked: bool = true
+    pub seconds: f32 = 0.58
+    pub laps: u32 = 2
+    pub shutter_ms: f32 = 9.0
+    pub response: f32 = 0.16
+    pub speed: f32 = 22.0
+    pub travel: f32 = 12.0
+    pub lead_response: f32 = 0.52
+    pub lead_coast: f32 = 0.14
+}
+
+/// Let the leading digit ease home on its own clock. A carry like
+/// 199.9 → 200.0 otherwise gives it only as much time as a single tick.
+/// This also drives the width and lift of a newly appearing place.
+@budget(max_heap_allocs: 0)
+priv fn StorageReel.cushion(mut w: StorageReel, response: f32, coast: f32) {
+    let d = w.target - w.origin
+    w.response = response
+    if w.velocity * d > 0.0 { w.response = std.num.min(response, ui.motion.TAU * d / w.velocity) }
+    let rate = ui.motion.omega(ui.motion.Spring { duration: w.response, bounce: 0.0 })
+    let lead = 2.0 * w.velocity / rate
+    w.coast = std.num.max(coast, (d.abs() - 1.0) / 16.0)
+    if d * lead > 0.0 && d.abs() <= lead.abs() { w.coast = 0.0 }
+    w.duration = w.coast + 10.0 / rate
+}
+
+@budget(max_heap_allocs: 0)
+priv fn StorageReel.link(mut w: StorageReel, a: u64, b: u64, drive: StorageDrive, now: f64) {
+    let pose = w.pose(now)
+    // Rebase by an integer number of revolutions. A rapid retarget still
+    // starts at the exact painted fraction and speed, with no queue of spins.
+    let rest = (a % 10).to_f32()
+    let origin = pose.x - (w.target - rest)
+    let delta = if b > a { b - a } else { a - b }
+    // Reduce huge scan counts before conversion to float so the low digits
+    // cannot round away. Zero is the lab's unbounded setting.
+    let laps = drive.laps.to_u64()
+    let steps = if laps > 0 && delta / 10 > laps * 2 + 2 {
+        (laps * 2 + 2) * 10 + delta % 10
+    } else { delta }
+    let target = rest + (if b > a { steps.to_f32() } else { -steps.to_f32() })
+    let extra = ((target - origin).abs() / 10.0).floor() - drive.laps.to_f32()
+    if laps > 0 && extra > 0.0 {
+        target += (if target > origin { -10.0 } else { 10.0 }) * extra
+    }
+    if drive.response > 0.0 {
+        // Trade only full revolutions for legibility. Preserve the final
+        // partial turn, including a full lap when both faces match.
+        let span = target - origin
+        if span.abs() > drive.travel {
+            let skip = ((span.abs() - drive.travel) / 10.0).ceil()
+            target -= (if span > 0.0 { 10.0 } else { -10.0 }) * skip
+        }
+        let distance = target - origin
+        let response = drive.response
+        if pose.v * distance > 0.0 {
+            // A short stop with a fast inherited velocity must still
+            // approach the final face monotonically (v₀ ≤ ω·distance).
+            response = std.num.min(response, ui.motion.TAU * distance / pose.v)
+        }
+        w = StorageReel { origin, velocity: pose.v, target, start: now, response }
+        return
+    }
+    let duration = drive.seconds
+    let distance = target - origin
+    if distance * pose.v > 0.0 { duration = std.num.min(duration, 3.0 * distance / pose.v) }
+    w = StorageReel { origin, velocity: pose.v, target, start: now, duration }
+}
+
+/// Separate clocks for the width of a reading and the values on its wheels.
+/// The lab changes these on a demonstration roll only.
+@derive(Copy)
+pub struct StorageCarry {
+    pub enter: f32 = 0.28
+    pub exit: f32 = 0.24
+    pub travel: f32 = 0.88
+    pub stagger: f32 = 0.032
+}
+
+@derive(Copy)
+pub struct StorageColumn {
+    pub last: u8 = 0
+    pub visibility: StorageReel = StorageReel {}
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StorageColumn.amount(col: StorageColumn, now: f64) -> ui.motion.Pose {
+    if col.visibility.duration == 0.0 { return ui.motion.Pose { x: 1.0, v: 0.0 } }
+    let p = col.visibility.pose(now)
+    if p.x < 0.0 || p.x > 1.0 { ui.motion.Pose { x: clamp_unit(p.x), v: 0.0 } } else { p }
+}
+
+/// Address the columns from the right, including punctuation. A new
+/// leading group opens from the inside out; it closes in reverse order.
+priv fn StorageRoll.resize(mut r: StorageRoll, a: str, b: str, now: f64, cushion: bool) {
+    let top = std.num.max(a.len(), b.len())
+    let base = std.num.min(a.len(), b.len())
+    let add = b.len() > a.len()
+    r.reach = std.num.max(r.reach, top)
+    let delay: f32 = 0.0
+    for k: u64 in 0..(top - base) {
+        let i = if add { base + k } else { top - k - 1 }
+        let symbol = if add { b.byte(b.len() - 1 - i) } else { a.byte(a.len() - 1 - i) }
+        let fresh = r.columns[i].visibility.duration == 0.0
+        let before = if fresh && add { ui.motion.Pose { x: 0.0, v: 0.0 } } else { r.columns[i].amount(now) }
+        let target: f32 = if add { 1.0 } else { 0.0 }
+        let duration = if add { r.carry.enter } else { r.carry.exit }
+        // A rapid reversal keeps the partial width on screen. Don't replay
+        // the stagger, or spend a full turn hiding a barely visible digit.
+        let distance = (target - before.x).abs()
+        let time = duration * std.num.max(0.1, distance.sqrt())
+        r.columns[i] = StorageColumn {
+            last: symbol,
+            visibility: StorageReel {
+                origin: before.x, velocity: before.v, target,
+                start: now + (if distance >= 0.999 { delay.to_f64() } else { 0.0 }),
+                duration: time,
+            },
+        }
+        if cushion { r.columns[i].visibility.cushion(r.drive.lead_response, r.drive.lead_coast) }
+        // A separator travels with the digit immediately to its left.
+        let followed_by_comma = !add && i > base && a.byte(a.len() - i) == ','
+        if (add && std.text.is_ascii_digit(symbol)) || (!add && !followed_by_comma) {
+            delay = std.num.min(0.14, delay + r.carry.stagger)
+        }
+    }
+}
+
+pub struct StorageRoll {
+    pub drive: StorageDrive = StorageDrive {}
+    pub carry: StorageCarry = StorageCarry {}
+    // At most 20 digits and 6 grouping separators in a u64.
+    pub columns: [StorageColumn; 26] = [StorageColumn {}; 26]
+    pub reach: u64 = 0
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub start: f64 = -1.0
+    pub reels: [StorageReel; 20] = [StorageReel {}; 20]
+}
+
+/// The fastest place sets one shared travel time. A single small tick
+/// can settle on the spring alone. Only reels retargeted in this batch
+/// join the new clock, so a stationary place doesn't restart its tail.
+@budget(max_heap_allocs: 0)
+priv fn StorageRoll.link_clock(mut r: StorageRoll, places: u64, now: f64) {
+    let coast: f32 = 0.0
+    let needs_coast = false
+    for i: u64 in 0..places {
+        let w = r.reels[i]
+        if w.start != now || w.response <= 0.0 { continue }
+        let rate = ui.motion.omega(ui.motion.Spring { duration: w.response, bounce: 0.0 })
+        let distance = w.target - w.origin
+        let lead = 2.0 * w.velocity / rate
+        if distance.abs() * rate > 2.0 * r.drive.speed { needs_coast = true }
+        if r.drive.speed > 0.0 { coast = std.num.max(coast, (distance - lead).abs() / r.drive.speed) }
+    }
+    if !needs_coast { coast = 0.0 }
+    for i: u64 in 0..places {
+        let w = r.reels[i]
+        if w.start != now || w.response <= 0.0 { continue }
+        let rate = ui.motion.omega(ui.motion.Spring { duration: w.response, bounce: 0.0 })
+        let distance = w.target - w.origin
+        let lead = 2.0 * w.velocity / rate
+        // Don't put the guide behind a wheel that's already braking.
+        let t = if distance * lead > 0.0 && distance.abs() <= lead.abs() { 0.0 } else { coast }
+        r.reels[i].coast = t
+        r.reels[i].duration = t + 10.0 / rate
+    }
+}
+
+pub fn StorageRoll.fixed(n: u64) -> StorageRoll { StorageRoll { from: n, to: n, start: 0.0 } }
+
+priv fn storage_digits(n: u64, kind: StorageReadout) -> str {
+    if kind is StorageReadout.Reading { return "$n" }
+    if kind is StorageReadout.Count { "${format_u64_commas(n)} items" } else { storage_size(n) }
+}
+
+pub fn StorageRoll.update(mut r: StorageRoll, n: u64, now: f64, snap: bool, kind: StorageReadout) {
+    if snap || r.start < 0.0 {
+        r = StorageRoll { from: n, to: n, start: 0.0, carry: r.carry, drive: r.drive }
+        return
+    }
+    if now - r.start >= 0.22 { r.from = r.to }
+    if n == r.to { return }
+    let a = storage_digits(r.to, kind)
+    let b = storage_digits(n, kind)
+    let up = n > r.to
+    if a == b { r.to = n; return }
+    r.from = r.to
+    r.to = n
+    r.start = now
+    let ac = storage_prefix(a)
+    let bc = storage_prefix(b)
+    if a[ac..a.len()] != b[bc..b.len()] || a.contains(".") != b.contains(".") {
+        r.reels = [StorageReel {}; 20]
+        r.columns = [StorageColumn {}; 26]
+        r.reach = 0
+        return
+    }
+    let linked = r.drive.linked && !(kind is StorageReadout.Navigation)
+    let before = if linked { storage_ticks(a, ac) } else { 0 }
+    let after = if linked { storage_ticks(b, bc) } else { 0 }
+    let place: u64 = 0
+    for i: u64 in 0..bc {
+        let next = b.byte(bc - 1 - i)
+        if !std.text.is_ascii_digit(next) { continue }
+        let col = r.columns[i]
+        // A place can return before its exit ends. Its last numeral is
+        // still on screen, possibly mid-turn. Only reset a vanished reel.
+        if i >= ac && (i >= r.reach || col.amount(now).x <= 0.0) {
+            r.reels[place] = StorageReel {}
+        } else if linked && i < ac {
+            if before != after { r.reels[place].link(before, after, r.drive, now) }
+        } else {
+            let old = if i < ac { a.byte(ac - 1 - i) } else { col.last }
+            if old != next { r.reels[place].turn(old, next, up, kind, now) }
+        }
+        place += 1
+        before /= 10
+        after /= 10
+    }
+    if linked && r.drive.response > 0.0 { r.link_clock(place, now) }
+    let cushion = linked && r.drive.response > 0.0 && r.drive.lead_response > 0.0
+    if ac != bc {
+        r.resize(a[0..ac], b[0..bc], now, cushion)
+    } else if cushion && place > 0 && a.byte(0) != b.byte(0) {
+        // Set the lower wheels' shared clock first. Changing only those
+        // wheels on the next batch must leave the leading tail alone.
+        r.reels[place - 1].cushion(r.drive.lead_response, r.drive.lead_coast)
+    }
+}
+
+priv fn storage_ease(t: f32) -> f32 {
+    let f = clamp_unit(t)
+    f * f * (3.0 - 2.0 * f)
+}
+
+/// Keep a single fixed advance per numeral in every frame. Reserve the
+/// suffix as a separate run so units, commas and decimal points never spin.
+priv fn storage_prefix(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) != ' ' { i += 1 }
+    i
+}
+
+priv fn storage_digit_width(c: u8, digit: f32, point: f32, comma: f32) -> f32 {
+    if c == '.' { point } else if c == ',' { comma } else { digit }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn storage_drum(slot: ui.Rect, clip: ui.Rect, size: f32) -> ui.Rect {
+    let cy = slot.y + slot.h * 0.5
+    ui.slab.clip_to(clip, ui.Rect.new(slot.x - 2.0, cy - size * 0.79, slot.w + 2.0, size * 1.58))
+}
+
+/// Convert travel during the exposure to the equivalent Gaussian sigma
+/// (a uniform shutter has variance length²/12). Ease out the last few
+/// pixels of motion, and ease into a ceiling rather than hitting a wall.
+@budget(max_heap_allocs: 0)
+priv fn storage_smear(velocity: f32, shutter_ms: f32) -> f32 {
+    let speed = velocity.abs()
+    if shutter_ms == 0.0 { return clamp_unit((speed - 4.0) / 20.0) * 0.058 }
+    let exposure = speed * 1.11 * shutter_ms / 3464.1016
+    let ratio = exposure / 0.132
+    storage_ease((speed - 1.0) / 4.0) * exposure / (1.0 + ratio * ratio).sqrt()
+}
+
+/// A fixed aperture, moving ink. Only the two adjacent numerals and (at
+/// speed) the fringe of a neighbor can enter. Never move the mask itself.
+priv fn storage_reel(mut vs: LauncherViewState, slot: ui.Rect, clip: ui.Rect, reel: StorageReel, opts: TextOptions, entry: f32, shutter_ms: f32, now: f64) {
+    let p = reel.pose(now)
+    let bottom = p.x.floor()
+    let fraction = p.x - bottom
+    let pitch = opts.size * 1.11
+    let drum = storage_drum(slot, clip, opts.size)
+    let sigma = storage_smear(p.v, shutter_ms) * opts.size
+    for k in 0u64..4 {
+        let dy = (k.to_f32() - 1.0 - fraction) * pitch + entry
+        if dy.abs() > pitch + sigma * 3.0 { continue }
+        let index = bottom.to_i32() + k.to_i32() - 1
+        // A partially raised reel has blank space above its first face.
+        // Don't let the preceding digit appear from nowhere on a retarget.
+        if entry > 0.0 && index < std.num.min(reel.origin, reel.target).floor().to_i32() { continue }
+        let glyph = storage_digit_face((((index % 10) + 10) % 10).to_u64())
+        storage_digit(mut vs, slot, drum, glyph, opts, dy, sigma)
+    }
+    vs.any_active = true
+}
+
+/// Pre-measured fixed glyph advances shared across rows rendered at the same `(size, face)`.
+@derive(Copy)
+pub struct StorageDigitMetrics {
+    pub digit: f32
+    pub point: f32
+    pub comma: f32
+}
+
+priv fn storage_digit_metrics(size: f32, face: u64) -> StorageDigitMetrics needs { TextMeasure } {
+    StorageDigitMetrics {
+        digit: view_text_w("0", size, face),
+        point: view_text_w(".", size, face),
+        comma: view_text_w(",", size, face),
+    }
+}
+
+priv fn storage_number(mut vs: LauncherViewState, box: ui.Rect, clip: ui.Rect, roll: StorageRoll, kind: StorageReadout, options: TextOptions) needs { TextMeasure } {
+    let now = vs.storage.time
+    rolling_number(mut vs, box, clip, roll, kind, now, "", "", options)
+}
+
+priv fn storage_number_measured(mut vs: LauncherViewState, box: ui.Rect, clip: ui.Rect, roll: StorageRoll, kind: StorageReadout, metrics: StorageDigitMetrics, options: TextOptions) needs { TextMeasure } {
+    let now = vs.storage.time
+    rolling_number_measured(mut vs, box, clip, roll, kind, now, "", "", metrics, options)
+}
+
+priv fn rolling_number(mut vs: LauncherViewState, box: ui.Rect, clip: ui.Rect, roll: StorageRoll, kind: StorageReadout, now: f64, sign: str, suffix: str, options: TextOptions) needs { TextMeasure } {
+    let metrics = storage_digit_metrics(options.size, options.weight.to_u64())
+    rolling_number_measured(mut vs, box, clip, roll, kind, now, sign, suffix, metrics, options)
+}
+
+priv fn rolling_number_measured(mut vs: LauncherViewState, box: ui.Rect, clip: ui.Rect, roll: StorageRoll, kind: StorageReadout, now: f64, sign: str, suffix: str, metrics: StorageDigitMetrics, opts: TextOptions) needs { TextMeasure } {
+    let end = storage_digits(roll.to, kind)
+    let dt = (now - roll.start).to_f32()
+    let cut = storage_prefix(end)
+    let b = end[0..cut]
+    let unit = if kind is StorageReadout.Reading { suffix } else { end[cut..end.len()] }
+    let fade = vs.fade
+    if roll.from != roll.to && dt < 0.22 {
+        let begin = storage_digits(roll.from, kind)
+        if begin != end {
+            let f = storage_ease(dt / 0.22)
+            if f < 1.0 { vs.any_active = true }
+            let old_cut = storage_prefix(begin)
+            let a = begin[0..old_cut]
+            let prev_unit = begin[old_cut..begin.len()]
+            // Unit or precision changes replace the scale, not one decimal place.
+            if f < 1.0 && !(kind is StorageReadout.Reading) && (prev_unit != unit || a.contains(".") != b.contains(".")) {
+                // Never superimpose two different units or precisions.
+                vs.fade = fade * (1.0 - 2.0 * f).abs()
+                if f < 0.5 { view_text(mut vs, box, clip, begin, opts) }
+                else { view_text(mut vs, box, clip, end, opts) }
+                vs.fade = fade
+                return
+            }
+        }
+    }
+    let size = opts.size
+    let face = opts.weight.to_u64()
+    let digit = metrics.digit
+    let point = metrics.point
+    let comma = metrics.comma
+    let unit_w = if unit.len() == 0 { 0.0 } else { view_text_w(unit, size, face) }
+    let length = std.num.max(cut, roll.reach)
+    let sign_w = if sign.len() == 0 { 0.0 } else { view_text_w(sign, size, face) }
+    let width = unit_w + sign_w
+    for i: u64 in 0..length {
+        let col = roll.columns[i]
+        let symbol = if i < cut { b.byte(cut - 1 - i) } else { col.last }
+        let amount = col.amount(now)
+        if (now - col.visibility.start).to_f32() < col.visibility.duration { vs.any_active = true }
+        width += storage_digit_width(symbol, digit, point, comma) * amount.x
+    }
+    let right = if opts.align == 2 { box.right() } else if opts.align == 0 { box.x + width } else { box.x + (box.w + width) * 0.5 }
+    if sign_w > 0.0 {
+        view_ink_text(mut vs, ui.Rect.new(right - width, box.y, sign_w + 2.0, box.h), clip, sign, size, opts.weight, 0, opts.ink, opts.state)
+    }
+    let x = right - unit_w
+    view_ink_text(mut vs, ui.Rect.new(x, box.y, unit_w + 2.0, box.h), clip, unit, size, opts.weight, 0, opts.ink, opts.state)
+    let place: u64 = 0
+    for i: u64 in 0..length {
+        let col = roll.columns[i]
+        let amount = col.amount(now)
+        let c = if i < cut { b.byte(cut - i - 1) } else { col.last }
+        let cw = storage_digit_width(c, digit, point, comma)
+        // Keep a full cell of clearance from the digit beside it. Only
+        // the group's center moves with the incoming/outgoing advance.
+        x -= cw
+        let slot = ui.Rect.new(x, box.y, cw + 2.0, box.h)
+        if amount.x <= 0.0 {
+            if std.text.is_ascii_digit(c) { place += 1 }
+            continue
+        }
+        vs.fade = fade * amount.x
+        if std.text.is_ascii_digit(c) {
+            let reel = roll.reels[place]
+            place += 1
+            if (now - reel.start).to_f32() < reel.duration {
+                storage_reel(mut vs, slot, clip, reel, opts, (1.0 - amount.x) * roll.carry.travel * size, roll.drive.shutter_ms, now)
+            } else if amount.x < 1.0 && roll.carry.travel > 0.0 {
+                let shift = (1.0 - amount.x) * roll.carry.travel * size
+                let sigma = clamp_unit(amount.v.abs() * roll.carry.travel / 9.0) * size * 0.055
+                storage_digit(mut vs, slot, storage_drum(slot, clip, size), storage_digit_face((c - '0').to_u64()), opts, shift, sigma)
+            } else {
+                view_ink_text(mut vs, slot, clip, storage_digit_face((c - '0').to_u64()), size, opts.weight, 0, opts.ink, opts.state)
+            }
+        } else {
+            view_ink_text(mut vs, slot, clip, if c == '.' { "." } else { "," }, size, opts.weight, 0, opts.ink, opts.state)
+        }
+        vs.fade = fade
+    }
+}
+
+/// Switchblade's Metal host reserves bit 2 for a drum. The inline clip stays
+/// stationary; fade_y is the moving face's vertical softness, in points.
+/// Neither the indexed-clip flag nor the text-polarity flags are repurposed.
+priv const RUN_STORAGE_DRUM: u8 = 4
+
+priv fn storage_digit(mut vs: LauncherViewState, slot: ui.Rect, drum: ui.Rect, glyph: str, opts: TextOptions, dy: f32, sigma: f32) {
+    if drum.h <= 0.0 || drum.w <= 0.0 { return }
+    let ink = vs.th.ink_row(opts.ink, opts.state)
+    let (off, len) = view_push_text(mut vs.text, glyph)
+    let run = ui.text_run(slot, drum, off, len, opts.size, opts.weight, RUN_STORAGE_DRUM,
+        ink.r8(), ink.g8(), ink.b8(), view_fade_a8(ink.a8(), vs.fade))
+    run.fade_y = sigma
+    vs.buffers.runs.push(run.shifted(0.0, dy, 0.0))
+}

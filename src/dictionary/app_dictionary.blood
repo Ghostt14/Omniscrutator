@@ -1,0 +1,369 @@
+/// Application controller for Dictionary, Thesaurus & Etymology:
+/// mode entry, live/demo lookup, Root instant preview resolution, keyboard & pointer interaction, and ⌘K actions.
+namespace switchblade
+
+priv fn build_dict_root_actions(has_answer: bool) -> Vec<RowAction> {
+    let out: Vec<RowAction> = [act_make(RowActionKind.Open, "Open Dictionary", "book.closed.fill", "↵")]
+    if has_answer {
+        out.push(act_make(RowActionKind.CopyResult, "Copy Answer", "doc.on.doc", "⌘C"))
+    }
+    out
+}
+
+priv fn dict_can_open(st: DictState) -> bool {
+    st.entry.headword.len() > 0 || st.query.len() > 0
+}
+
+priv fn build_dict_actions_inner(st: DictState, open_lbl: str) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if st.entry.status is DictStatus.Ready {
+        if st.tab is DictTab.Thesaurus && dict_selected_pill_word(st).len() > 0 {
+            out.push(act_make(RowActionKind.DictLookupSynonym, "Look Up Selected Word", "magnifyingglass", "↵"))
+            out.push(act_make(RowActionKind.DictCopySynonym, "Copy Selected Synonym", "doc.on.doc", "⌘C"))
+        }
+        let def_sc = if st.tab is DictTab.Definitions { "⌘C" } else { "" }
+        out.push(act_make(RowActionKind.DictCopyDefinition, "Copy Definition", "doc.text", def_sc))
+        if st.entry.etym_text.len() > 0 {
+            let etym_sc = if st.tab is DictTab.Etymology { "⌘C" } else { "⌘⇧Y" }
+            out.push(act_make(RowActionKind.DictCopyEtymology, "Copy Etymology", "clock", etym_sc))
+        }
+        out.push(act_make(RowActionKind.DictCopyWord, "Copy Headword", "textformat", ""))
+    }
+    if dict_can_open(st) {
+        out.push(act_make(RowActionKind.DictOpenInApp, open_lbl, "arrow.up.right", "⌘O"))
+    }
+    out
+}
+
+priv fn build_dict_actions(st: DictState) -> Vec<RowAction> {
+    build_dict_actions_inner(st, dict_open_action_label(Platform.MacOS))
+}
+
+/// Linux and Windows use the same Wiktionary page in the browser; macOS opens Dictionary.app.
+priv fn build_dict_actions_for(st: DictState, platform: Platform) -> Vec<RowAction> {
+    if platform.is_macos() { build_dict_actions(st) } else { build_dict_actions_inner(st, dict_open_action_label(platform)) }
+}
+
+@derive(Copy)
+pub struct DictLookupOptions {
+    /// Network only for an explicit search (Enter, command, synonym or suggestion pick).
+    pub search: bool = false
+}
+
+/// On Windows, resolve a query from the host cache by default. Typing never reaches the network:
+/// only an explicit search opts into an async lookup, and a cache miss while typing shows the
+/// quiet Idle prompt plus prefix suggestions from this session's hits.
+priv fn app_dict_lookup(mut st: LauncherState, host: HostHandle, raw_word: str, options: DictLookupOptions) needs { Lookup } {
+    let w = std.text.trim(raw_word)
+    let cached: Vec<str> = if options.search { [] } else { dict_recent_suggestions(st.dict, w, 5) }
+    st.dict.query = w.clone()
+    st.dict.syn_selected = 0
+    st.scroll_y = 0.0
+    if w.len() == 0 {
+        st.dict.entry = DictEntry {}
+        st.dirty = true
+        return ()
+    }
+    if !st.is_live() {
+        st.dict.entry = dict_demo_lookup(w)
+        if st.dict.entry.status is DictStatus.Ready {
+            let hw = st.dict.entry.headword.clone()
+            DictState.remember(mut st.dict, hw)
+        }
+        st.dirty = true
+        return ()
+    }
+    let same_root = st.dict.root_loading && w == st.dict.root_query
+    let sync_tsv = host_dict_lookup(w)
+    if sync_tsv.len() > 0 {
+        st.dict.entry = dict_parse_tsv(sync_tsv)
+        if same_root {
+            st.dict.root_entry = st.dict.entry.clone()
+            st.dict.root_loading = false
+        }
+        if st.dict.entry.status is DictStatus.Ready {
+            let hw = st.dict.entry.headword.clone()
+            DictState.remember(mut st.dict, hw)
+        }
+        st.dirty = true
+        return ()
+    }
+    if st.platform.is_windows() && !options.search {
+        st.dict.entry = DictEntry { status: DictStatus.Idle, headword: w.clone(), suggestions: cached }
+        st.dirty = true
+        return ()
+    }
+    st.dict.entry = DictEntry { status: DictStatus.Loading, headword: w.clone(), source: "Looking up…" }
+    if !host_dict_request(host, w) {
+        // A word the host cannot sanitize (for example an over-long query) must not leave the
+        // view spinning forever: show the same quiet miss as a real lookup with no entry.
+        st.dict.entry = DictEntry { status: DictStatus.Miss, headword: w.clone(), source: "Dictionary" }
+        if st.dict.root_loading {
+            // The host invalidates any in-flight request even when it refuses a new one.
+            if same_root {
+                st.dict.root_entry = st.dict.entry.clone()
+            } else {
+                st.dict.root_entry.status = DictStatus.Idle
+            }
+            st.dict.root_loading = false
+        }
+    } else if st.dict.root_loading && !same_root {
+        // The host keeps only the newest request, so a different word supersedes Root's preview.
+        st.dict.root_entry.status = DictStatus.Idle
+        st.dict.root_loading = false
+    }
+    st.dirty = true
+}
+
+/// Resolve the Root instant preview for define/syn/etym queries before build_root_rows runs.
+/// On Windows this is a cache-only preview: typing never starts a network lookup; Enter on the row opens
+/// Dictionary mode with an explicit search.
+priv fn app_dict_prepare_root(mut st: LauncherState, host: HostHandle) needs { Lookup } {
+    if !(st.mode is ViewMode.Root) || !(st.scope is SearchScope.Root) { return () }
+    if dict_parse_root_trigger(st.query) is .Some(trig) {
+        if st.dict.root_query == trig.word && (st.dict.root_entry.status is DictStatus.Ready || st.dict.root_entry.status is DictStatus.Miss || st.dict.root_entry.status is DictStatus.Error || st.dict.root_loading) {
+            return ()
+        }
+        st.dict.root_query = trig.word.clone()
+        if !st.is_live() {
+            st.dict.root_entry = dict_demo_lookup(trig.word)
+            st.dict.root_loading = false
+            return ()
+        }
+        let sync_tsv = host_dict_lookup(trig.word)
+        if sync_tsv.len() > 0 {
+            st.dict.root_entry = dict_parse_tsv(sync_tsv)
+            st.dict.root_loading = false
+        } else if st.platform.is_windows() {
+            st.dict.root_entry = DictEntry { status: DictStatus.Idle, headword: trig.word.clone() }
+            st.dict.root_loading = false
+        } else if host_dict_request(host, trig.word) {
+            st.dict.root_entry = DictEntry { status: DictStatus.Loading, headword: trig.word.clone() }
+            st.dict.root_loading = true
+        } else {
+            // A word the host refuses to look up must not spin forever or accept an older reply.
+            st.dict.root_entry = DictEntry { status: DictStatus.Miss, headword: trig.word.clone(), source: "Dictionary" }
+            st.dict.root_loading = false
+        }
+    } else if st.dict.root_query.len() > 0 {
+        st.dict.root_query = ""
+        st.dict.root_loading = false
+    }
+}
+
+priv fn app_dict_on_ready(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    let raw = host_dict_read(host)
+    if raw.len() == 0 { return () }
+    let parsed = dict_parse_tsv(raw)
+    if st.mode is ViewMode.Dictionary && st.dict.entry.status is DictStatus.Loading {
+        // A cache hit, miss, or refused query for a newer word must not be overwritten by an older request.
+        st.dict.entry = parsed.clone()
+        if st.dict.entry.status is DictStatus.Ready {
+            let hw = st.dict.entry.headword.clone()
+            DictState.remember(mut st.dict, hw)
+        }
+        st.dict.syn_selected = 0
+        st.scroll_y = 0.0
+        st.dirty = true
+    }
+    let _ = vs
+    if st.dict.root_loading {
+        // app_dict_lookup clears root_loading whenever a different word supersedes it, so a reply
+        // arriving while root_loading stays set fulfills root_query even from another view.
+        st.dict.root_entry = parsed
+        st.dict.root_loading = false
+        if st.mode is ViewMode.Root {
+            app_rebuild_root_keeping_selection(mut st, host)
+            st.dirty = true
+        }
+    }
+}
+
+/// Dictionary tab implied by a mode alias (`thesaurus`, `etymology`, `etym`, or default `Definitions`).
+priv fn dict_tab_for_mode_alias(raw: str) -> Option<DictTab> {
+    match std.text.lower(std.text.trim(raw)) {
+        "thesaurus" => .Some(DictTab.Thesaurus)
+        "etymology" | "etym" => .Some(DictTab.Etymology)
+        "dictionary" | "dict" | "define" => .Some(DictTab.Definitions)
+        _ => .None
+    }
+}
+
+priv fn app_dict_select_tab(mut st: LauncherState, tab: DictTab) {
+    st.dict.tab = tab
+    st.dict.syn_selected = 0
+    st.scroll_y = 0.0
+    st.dirty = true
+}
+
+priv fn app_enter_dictionary(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, word: str, tab: DictTab) needs { AppServices, std.sys.Clock } {
+    st.dict.tab = tab
+    st.dict.history = []
+    app_enter_mode(mut st, mut vs, host, ViewMode.Dictionary)
+    st.scroll_y = 0.0
+    let w = std.text.trim(word)
+    if w.len() > 0 {
+        app_set_query_plain(mut st, w)
+        app_sync_query_metrics(mut st, host)
+        app_dict_lookup(mut st, host, w, search: true)
+    } else if !st.is_live() {
+        app_set_query_plain(mut st, "ephemeral")
+        st.input.query_sel_all = true
+        app_sync_query_metrics(mut st, host)
+        st.dict = DictState.demo()
+        st.dict.tab = tab
+        st.dirty = true
+    }
+}
+
+priv fn app_dict_drill(mut st: LauncherState, host: HostHandle, next_word: str) needs { Lookup, Panel } {
+    if st.dict.entry.headword.len() > 0 {
+        DictState.push_history(mut st.dict, st.dict.entry.headword)
+    }
+    app_set_query_plain(mut st, next_word)
+    app_sync_query_metrics(mut st, host)
+    app_dict_lookup(mut st, host, next_word, search: true)
+}
+
+priv fn app_dict_go_back(mut st: LauncherState, host: HostHandle) -> bool needs { Lookup, Panel } {
+    if DictState.pop_history(mut st.dict) is .Some(prev) {
+        app_set_query_plain(mut st, prev)
+        app_sync_query_metrics(mut st, host)
+        app_dict_lookup(mut st, host, prev, search: true)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn app_exec_dict_action(mut st: LauncherState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match action {
+        RowActionKind.DictLookupSynonym => {
+            let w = dict_selected_pill_word(st.dict)
+            if w.len() > 0 { app_dict_drill(mut st, host, w) }
+        }
+        RowActionKind.DictCopySynonym => {
+            let w = dict_selected_pill_word(st.dict)
+            if w.len() > 0 {
+                app_copy_to_clipboard(mut st, host, w, "Copied '$w'", now_ns)
+            }
+        }
+        RowActionKind.DictCopyDefinition => {
+            let d = dict_primary_def(st.dict.entry)
+            if d.len() > 0 {
+                let txt = "${st.dict.entry.headword}: $d"
+                app_copy_to_clipboard(mut st, host, txt, "Copied definition", now_ns)
+            }
+        }
+        RowActionKind.DictCopyEtymology => {
+            if st.dict.entry.etym_text.len() > 0 {
+                let txt = "${st.dict.entry.headword} — ${st.dict.entry.etym_text}"
+                app_copy_to_clipboard(mut st, host, txt, "Copied etymology", now_ns)
+            }
+        }
+        RowActionKind.DictCopyWord => {
+            if st.dict.entry.headword.len() > 0 {
+                let hw = st.dict.entry.headword.clone()
+                app_copy_to_clipboard(mut st, host, hw, "Copied '$hw'", now_ns)
+            }
+        }
+        RowActionKind.DictOpenInApp => {
+            let w = if st.dict.entry.headword.len() > 0 { st.dict.entry.headword.clone() } else { st.dict.query.clone() }
+            if w.len() > 0 {
+                let u = dict_open_url_for(w, st.platform)
+                app_hide(mut st, host)
+                open_url(u)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn app_dict_handle_key(mut st: LauncherState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if key == KEY_TAB {
+        st.dict.tab = if mods.shift { dict_tab_prev(st.dict.tab) } else { dict_tab_next(st.dict.tab) }
+        st.scroll_y = 0.0
+        st.dirty = true
+    } else if mods.cmd && key == '1' {
+        st.dict.tab = DictTab.Definitions; st.scroll_y = 0.0; st.dirty = true
+    } else if mods.cmd && key == '2' {
+        st.dict.tab = DictTab.Thesaurus; st.scroll_y = 0.0; st.dirty = true
+    } else if mods.cmd && key == '3' {
+        st.dict.tab = DictTab.Etymology; st.scroll_y = 0.0; st.dirty = true
+    } else if mods.cmd && key == '[' {
+        let _ = app_dict_go_back(mut st, host)
+    } else if mods.cmd && mods.shift && key == 'y' {
+        app_exec_dict_action(mut st, host, RowActionKind.DictCopyEtymology, now_ns)
+    } else if mods.cmd && key == 'o' {
+        app_exec_dict_action(mut st, host, RowActionKind.DictOpenInApp, now_ns)
+    } else if key == KEY_RETURN {
+        if st.dict.tab is DictTab.Thesaurus && dict_selected_pill_word(st.dict).len() > 0 {
+            app_exec_dict_action(mut st, host, RowActionKind.DictLookupSynonym, now_ns)
+        } else if st.dict.entry.status is DictStatus.Miss && st.dict.entry.suggestions.len() > 0 {
+            let suggest = st.dict.entry.suggestions[0].clone()
+            app_dict_drill(mut st, host, suggest)
+        } else if st.query.len() > 0 {
+            app_dict_lookup(mut st, host, st.query, search: true)
+        }
+    } else if key == KEY_PAGEDOWN {
+        let max_scroll = dict_max_scroll(st.dict)
+        st.scroll_y = std.num.min(st.scroll_y + std.num.max(DICT_BODY_H - 36.0, 36.0), max_scroll)
+        st.dirty = true
+    } else if key == KEY_PAGEUP {
+        st.scroll_y = std.num.max(st.scroll_y - std.num.max(DICT_BODY_H - 36.0, 36.0), 0.0)
+        st.dirty = true
+    } else {
+        let thes_n: u64 = if st.dict.tab is DictTab.Thesaurus { dict_flat_pills(st.dict.entry).len() } else { 0 }
+        if thes_n > 0 {
+            if key == KEY_RIGHT || key == KEY_DOWN {
+                st.dict.syn_selected = if st.dict.syn_selected + 1 < thes_n { st.dict.syn_selected + 1 } else { 0 }
+                st.scroll_y = dict_scroll_to_thes_pill(st.dict, st.dict.syn_selected, st.scroll_y)
+                st.dirty = true
+            } else if key == KEY_LEFT || key == KEY_UP {
+                st.dict.syn_selected = if st.dict.syn_selected > 0 { st.dict.syn_selected - 1 } else { thes_n - 1 }
+                st.scroll_y = dict_scroll_to_thes_pill(st.dict, st.dict.syn_selected, st.scroll_y)
+                st.dirty = true
+            }
+        } else if key == KEY_DOWN {
+            let max_scroll = dict_max_scroll(st.dict)
+            st.scroll_y = std.num.min(st.scroll_y + 36.0, max_scroll)
+            st.dirty = true
+        } else if key == KEY_UP {
+            st.scroll_y = if st.scroll_y > 36.0 { st.scroll_y - 36.0 } else { 0.0 }
+            st.dirty = true
+        }
+    }
+}
+
+priv fn app_dict_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32) needs { AppServices } {
+    if hit_test_dict_back_pill(px, py, st.dict.history.len() > 0) {
+        let _ = app_dict_go_back(mut st, host)
+        return ()
+    }
+    let syn_n = dict_syn_total(st.dict.entry)
+    let tab_opt = hit_test_dict_tab(px, py, syn_n)
+    if tab_opt is .Some(tab) {
+        st.dict.tab = tab
+        st.scroll_y = 0.0
+        st.dirty = true
+        return ()
+    }
+    if st.dict.entry.suggestions.len() > 0 {
+        let sug_opt = {
+            hit_test_dict_suggestion(st.dict.entry, px, py)
+        }
+        if sug_opt is .Some(sug) {
+            app_dict_drill(mut st, host, sug.word)
+            return ()
+        }
+    }
+    if st.dict.tab is DictTab.Thesaurus {
+        let hit_opt = {
+            hit_test_dict_thes_pill(st.dict.entry, st.scroll_y, px, py)
+        }
+        if hit_opt is .Some(hit) {
+            st.dict.syn_selected = hit.idx
+            app_dict_drill(mut st, host, hit.word)
+        }
+    }
+}

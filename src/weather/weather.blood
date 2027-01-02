@@ -1,0 +1,772 @@
+/// Native Open-Meteo Weather domain model, WMO condition codes, TSV parser, and demo fixtures.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum WeatherUnits {
+    Imperial,
+    Metric,
+}
+
+@derive(Eq, Copy)
+pub enum WeatherStatus {
+    Loading,
+    Ready,
+    Error,
+}
+
+pub struct WeatherHour {
+    pub wall_hour: f32 = -1.0
+    pub sunrise: f32 = 6.0
+    pub sunset: f32 = 18.0
+    pub offset_s: i64 = 0
+    pub epoch_s: i64 = 0
+    pub feels_x10: Option<i64> = .None
+    pub humidity: Option<u8> = .None
+    pub wind_x10: Option<i64> = .None
+    pub wind_dir: Option<u16> = .None
+    pub label: str
+    pub temp_x10: i64
+    pub code: u16
+    pub precip_pct: u8
+    pub is_day: bool = true
+}
+
+pub struct WeatherDay {
+    pub iso_date: str
+    pub day_label: str
+    pub hi_x10: i64
+    pub lo_x10: i64
+    pub code: u16
+    pub precip_pct: u8
+}
+
+pub struct WeatherState {
+    pub status: WeatherStatus = WeatherStatus.Loading
+    pub location_label: str = ""
+    pub query_city: str = ""
+    pub error_msg: str = ""
+    pub units: WeatherUnits = WeatherUnits.Metric
+    /// The user picked `units` with ⌘U; kept in `weather.tsv` and preferred over the region default.
+    pub units_picked: bool = false
+    pub temp_x10: i64 = 0
+    pub feels_x10: i64 = 0
+    pub code: u16 = 0
+    pub is_day: bool = true
+    pub humidity: u8 = 0
+    pub wind_x10: i64 = 0
+    pub wind_dir: u16 = 0
+    pub fetched_s: i64 = 0
+    /// True after a live automatic-location forecast completes in this session.
+    pub auto_resolved: bool = false
+    /// Last resolved automatic-location coordinates, kept only in private `weather-cache.tsv`
+    /// (never in `weather.tsv`) so background refreshes after a restart skip IP geolocation.
+    pub auto_lat: f64 = 0.0
+    pub auto_lon: f64 = 0.0
+    pub auto_label: str = ""
+    pub auto_tz: str = ""
+    pub pending: bool = false
+    pub attempt_s: i64 = 0
+    pub hourly: Vec<WeatherHour> = []
+    pub daily: Vec<WeatherDay> = []
+    /// A forecast has arrived; its numbers are always in `units`.
+    pub has_forecast: bool = false
+    /// The `query_city` that produced the current forecast ("" is the default location).
+    pub forecast_city: str = ""
+    /// Last resolved coordinates for a non-empty `query_city` (never stored for current location).
+    pub saved_lat: f64 = 0.0
+    pub saved_lon: f64 = 0.0
+    /// Resolved display label for `(saved_lat, saved_lon)` when it differs from `query_city`.
+    pub saved_label: str = ""
+    /// Resolved IANA time zone for `(saved_lat, saved_lon)` (used by the MET Norway fallback).
+    pub saved_tz: str = ""
+    /// Unrounded forecast readings captured when converting away from the forecast's source units,
+    /// so toggling °F/°C and back restores the exact observation without rounding drift.
+    pub source_reading: Option<WeatherSourceReading> = .None
+    /// True when an existing `weather.tsv` could not be read (blocks saves until reloaded).
+    pub prefs_read_failed: bool = false
+}
+
+@derive(Copy)
+pub struct WeatherHourReading {
+    pub temp_x10: i64
+    pub feels_x10: Option<i64>
+    pub wind_x10: Option<i64>
+}
+
+@derive(Copy)
+pub struct WeatherDayReading {
+    pub hi_x10: i64
+    pub lo_x10: i64
+}
+
+pub struct WeatherSourceReading {
+    pub units: WeatherUnits
+    pub temp_x10: i64
+    pub feels_x10: i64
+    pub wind_x10: i64
+    pub hourly: Vec<WeatherHourReading>
+    pub daily: Vec<WeatherDayReading>
+}
+
+pub fn WeatherState.new() -> WeatherState {
+    WeatherState {}
+}
+
+priv const WX_SUGGEST_DEBOUNCE_NS: u64 = 110_000_000
+priv const WX_SUGGEST_MIN_CHARS: u64 = 2
+
+@derive(Eq, Copy)
+pub enum WeatherSuggestStatus {
+    Idle,
+    Pending,
+    Loading,
+    Ready,
+    Error,
+}
+
+/// Debounced city autocomplete state for the Weather search bar.
+pub struct WeatherSuggestState {
+    /// Trimmed query this state tracks (retained on dismiss so the same text does not re-open).
+    pub query: str = ""
+    pub status: WeatherSuggestStatus = WeatherSuggestStatus.Idle
+    pub items: Vec<WxPlace> = []
+    pub selected: u64 = 0
+    /// Monotonic deadline for the next live geocode request (0 when unarmed).
+    pub due_ns: u64 = 0
+    /// Bounded session cache of completed live Open-Meteo replies (kept across `reset`).
+    pub cache: Vec<WeatherSuggestCacheEntry> = []
+}
+
+pub fn WeatherSuggestState.reset(mut sg: WeatherSuggestState) {
+    sg.query = ""
+    sg.status = WeatherSuggestStatus.Idle
+    sg.items.clear()
+    sg.selected = 0
+    sg.due_ns = 0
+}
+
+/// True when a trimmed query has at least `WX_SUGGEST_MIN_CHARS` Unicode scalar values.
+priv fn weather_suggest_eligible(trimmed: str) -> bool {
+    std.text.char_count(trimmed) >= WX_SUGGEST_MIN_CHARS
+}
+
+/// True when `sg` holds visible suggestions matching the current trimmed `query`
+/// (including instant local matches while a live request is `Pending`, `Loading`, or failed).
+priv fn weather_suggest_open(sg: WeatherSuggestState, query: str) -> bool {
+    !(sg.status is WeatherSuggestStatus.Idle)
+        && sg.items.len() > 0
+        && weather_suggest_eligible(sg.query)
+        && std.text.trim(query) == sg.query
+}
+
+/// Next highlighted suggestion index, wrapping around `sg.items.len()`.
+@budget(max_heap_allocs: 0)
+priv fn weather_suggest_step(sg: WeatherSuggestState, up: bool) -> u64 {
+    let n = sg.items.len()
+    if n == 0 { return 0 }
+    let cur = if sg.selected < n { sg.selected } else { 0 }
+    if up {
+        if cur == 0 { n - 1 } else { cur - 1 }
+    } else {
+        (cur + 1) % n
+    }
+}
+
+priv fn weather_round_x10(v10: i64) -> i64 {
+    if v10 >= 0 { (v10 + 5) / 10 } else { (v10 - 5) / 10 }
+}
+
+priv fn weather_fmt_temp(v10: i64, units: WeatherUnits) -> str {
+    let r = weather_round_x10(v10)
+    let sym = if units is WeatherUnits.Imperial { "°F" } else { "°C" }
+    "$r$sym"
+}
+
+/// `n / d` rounded half away from zero; `d` is positive.
+priv fn weather_div_round(n: i64, d: i64) -> i64 {
+    if n >= 0 { (n + d / 2) / d } else { (n - d / 2) / d }
+}
+
+/// A tenths-of-a-degree temperature converted between °F and °C.
+priv fn weather_convert_temp_x10(v10: i64, to: WeatherUnits) -> i64 {
+    match to {
+        WeatherUnits.Metric => weather_div_round((v10 - 320) * 5, 9),
+        WeatherUnits.Imperial => weather_div_round(v10 * 9, 5) + 320,
+    }
+}
+
+/// A tenths wind speed converted between mph and km/h (1 mi = 1.609344 km).
+priv fn weather_convert_wind_x10(v10: i64, to: WeatherUnits) -> i64 {
+    match to {
+        WeatherUnits.Metric => weather_div_round(v10 * 1609344, 1000000),
+        WeatherUnits.Imperial => weather_div_round(v10 * 1000000, 1609344),
+    }
+}
+
+/// Flip °F/°C locally: a held forecast converts in place (temperatures, highs, lows, hourly, daily
+/// and wind), so the toggle never waits on a network geocode and forecast.
+pub fn WeatherState.convert_units(mut w: WeatherState) {
+    let to: WeatherUnits = if w.units is WeatherUnits.Imperial { WeatherUnits.Metric } else { WeatherUnits.Imperial }
+    WeatherState.set_units(mut w, to)
+}
+
+priv fn weather_capture_source(w: WeatherState) -> WeatherSourceReading {
+    let hourly: Vec<WeatherHourReading> = Vec.with_capacity(w.hourly.len())
+    for h in w.hourly {
+        hourly.push(WeatherHourReading { temp_x10: h.temp_x10, feels_x10: h.feels_x10, wind_x10: h.wind_x10 })
+    }
+    let daily: Vec<WeatherDayReading> = Vec.with_capacity(w.daily.len())
+    for d in w.daily {
+        daily.push(WeatherDayReading { hi_x10: d.hi_x10, lo_x10: d.lo_x10 })
+    }
+    WeatherSourceReading { units: w.units, temp_x10: w.temp_x10, feels_x10: w.feels_x10, wind_x10: w.wind_x10, hourly, daily }
+}
+
+/// Show the forecast in `to`, restoring the saved source reading when returning to the forecast's
+/// original units so repeated °F/°C toggles never drift by a tenth of a degree.
+pub fn WeatherState.set_units(mut w: WeatherState, to: WeatherUnits) {
+    if w.units == to { return () }
+    if w.has_forecast {
+        let restored = if w.source_reading is .Some(src)
+            && src.units == to
+            && src.hourly.len() == w.hourly.len()
+            && src.daily.len() == w.daily.len() {
+            w.temp_x10 = src.temp_x10
+            w.feels_x10 = src.feels_x10
+            w.wind_x10 = src.wind_x10
+            for i: u64 in 0..src.hourly.len() {
+                w.hourly[i].temp_x10 = src.hourly[i].temp_x10
+                w.hourly[i].feels_x10 = src.hourly[i].feels_x10
+                w.hourly[i].wind_x10 = src.hourly[i].wind_x10
+            }
+            for i: u64 in 0..src.daily.len() {
+                w.daily[i].hi_x10 = src.daily[i].hi_x10
+                w.daily[i].lo_x10 = src.daily[i].lo_x10
+            }
+            true
+        } else {
+            false
+        }
+        if restored {
+            w.source_reading = .None
+        } else {
+            if w.source_reading is .None {
+                w.source_reading = .Some(weather_capture_source(w))
+            }
+            w.temp_x10 = weather_convert_temp_x10(w.temp_x10, to)
+            w.feels_x10 = weather_convert_temp_x10(w.feels_x10, to)
+            w.wind_x10 = weather_convert_wind_x10(w.wind_x10, to)
+            for h in mut w.hourly {
+                h.temp_x10 = weather_convert_temp_x10(h.temp_x10, to)
+                if h.feels_x10 is .Some(n) { h.feels_x10 = .Some(weather_convert_temp_x10(n, to)) }
+                if h.wind_x10 is .Some(n) { h.wind_x10 = .Some(weather_convert_wind_x10(n, to)) }
+            }
+            for d in mut w.daily {
+                d.hi_x10 = weather_convert_temp_x10(d.hi_x10, to)
+                d.lo_x10 = weather_convert_temp_x10(d.lo_x10, to)
+            }
+        }
+    }
+    w.units = to
+}
+
+priv fn weather_wind_cardinal(deg: u16) -> str {
+    let norm = (deg.to_u64() % 360)
+    let idx = ((norm * 10 + 225) / 450) % 8
+    match idx {
+        0 => "N",
+        1 => "NE",
+        2 => "E",
+        3 => "SE",
+        4 => "S",
+        5 => "SW",
+        6 => "W",
+        _ => "NW",
+    }
+}
+
+priv fn weather_fmt_wind(wind_x10: i64, deg: u16, units: WeatherUnits) -> str {
+    let r = weather_round_x10(wind_x10)
+    let u = if units is WeatherUnits.Imperial { "mph" } else { "km/h" }
+    let card = weather_wind_cardinal(deg)
+    "$r $u $card"
+}
+
+/// Regions whose weather reads in Fahrenheit: CLDR's Fahrenheit regions plus the US territories.
+priv const WEATHER_FAHRENHEIT_REGIONS: [str; 11] = ["US", "PR", "GU", "VI", "AS", "MP", "UM", "BS", "BZ", "KY", "PW"]
+
+/// The two-letter region inside a locale: `US` from `US`, `en_US` or `en_US.UTF-8`; "" for `C` or `POSIX`.
+priv fn weather_locale_region(locale: str) -> str {
+    let s = std.text.trim(locale)
+    let start: u64 = 0
+    let end: u64 = s.len()
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b == '.' || b == '@' {
+            end = i
+            break ()
+        }
+        if b == '_' || b == '-' { start = i + 1 }
+    }
+    if end - start != 2 { "" } else { std.text.upper(s[start..end]) }
+}
+
+/// Default units from the host's `pref<TAB>region` locale line: the temperature unit set in
+/// Language & Region (`F` or `C`, `-` when unset) wins, otherwise Fahrenheit only in Fahrenheit
+/// regions and metric everywhere else.
+priv fn weather_locale_units(raw: str) -> WeatherUnits {
+    let cols: Vec<str> = std.text.split(raw, "\t")
+    let pref = if cols.len() > 0 { std.text.lower(std.text.trim(cols[0])) } else { "" }
+    if pref.starts_with("f") { return WeatherUnits.Imperial }
+    if pref.starts_with("c") { return WeatherUnits.Metric }
+    let code = if cols.len() > 1 { weather_locale_region(cols[1]) } else { "" }
+    let fahrenheit = for r in WEATHER_FAHRENHEIT_REGIONS { if r == code { break true } } else { false }
+    if fahrenheit { WeatherUnits.Imperial } else { WeatherUnits.Metric }
+}
+
+/// Load `weather.tsv` (the city on the first line, then optional `units<TAB>F|C`,
+/// `coords<TAB>lat<TAB>lon[<TAB>label]`, and `tz<TAB>iana` lines): a picked unit is kept,
+/// otherwise units follow `locale_raw` (see `weather_locale_units`).
+pub fn WeatherState.apply_prefs(mut w: WeatherState, raw: str, locale_raw: str) {
+    let lines: Vec<str> = std.text.split(raw, "\n")
+    w.query_city = if lines.len() > 0 { std.text.trim(lines[0]) } else { "" }
+    w.units_picked = false
+    w.units = weather_locale_units(locale_raw)
+    w.saved_lat = 0.0
+    w.saved_lon = 0.0
+    w.saved_label = ""
+    w.saved_tz = ""
+    weather_clear_auto(mut w)
+    for line in lines {
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols.len() >= 2 && cols[0] == "units" {
+            let u = std.text.trim(cols[1])
+            if u == "F" || u == "C" {
+                w.units = if u == "F" { WeatherUnits.Imperial } else { WeatherUnits.Metric }
+                w.units_picked = true
+            }
+        } else if cols.len() >= 3 && cols[0] == "coords" && w.query_city.len() > 0 {
+            let lat = (try std.num.parse_f64(std.text.trim(cols[1]))).ok() ?? 0.0
+            let lon = (try std.num.parse_f64(std.text.trim(cols[2]))).ok() ?? 0.0
+            if wx_valid_location(lat, lon) {
+                w.saved_lat = lat
+                w.saved_lon = lon
+                w.saved_label = if cols.len() >= 4 { std.text.trim(cols[3]) } else { "" }
+            }
+        } else if cols.len() >= 2 && cols[0] == "tz" && w.query_city.len() > 0 {
+            w.saved_tz = std.text.trim(cols[1])
+        }
+    }
+    if !wx_valid_location(w.saved_lat, w.saved_lon) { w.saved_tz = "" }
+}
+
+/// `weather.tsv` text for `WeatherState.apply_prefs`.
+pub fn WeatherState.prefs_tsv(w: WeatherState) -> str {
+    let out = "${w.query_city}\n"
+    if w.units_picked {
+        let u = if w.units is WeatherUnits.Imperial { "F" } else { "C" }
+        out.push("units\t$u\n")
+    }
+    if w.query_city.len() > 0 && wx_valid_location(w.saved_lat, w.saved_lon) {
+        let lat_s = wx_fmt_coord4(w.saved_lat)
+        let lon_s = wx_fmt_coord4(w.saved_lon)
+        if w.saved_label.len() > 0 && w.saved_label != w.query_city {
+            let lbl = wx_tsv_field(w.saved_label, 80)
+            out.push("coords\t$lat_s\t$lon_s\t$lbl\n")
+        } else {
+            out.push("coords\t$lat_s\t$lon_s\n")
+        }
+        if w.saved_tz.len() > 0 {
+            let tz = wx_tsv_field(w.saved_tz, 64)
+            out.push("tz\t$tz\n")
+        }
+    }
+    out
+}
+
+/// Map WMO weather code + day/night to (description, SF Symbol name, RGB accent).
+priv fn weather_cond_info(code: u16, is_day: bool) -> (str, str, Ink) {
+    if code == 0 {
+        if is_day { ("Sunny", "sun.max.fill", Ink.Warn) } else { ("Clear", "moon.stars.fill", Ink.Link) }
+    } else if code == 1 {
+        if is_day { ("Mostly Sunny", "sun.max.fill", Ink.Warn) } else { ("Mostly Clear", "moon.fill", Ink.Link) }
+    } else if code == 2 {
+        if is_day { ("Partly Cloudy", "cloud.sun.fill", Ink.Warn) } else { ("Partly Cloudy", "cloud.moon.fill", Ink.Link) }
+    } else if code == 3 {
+        ("Overcast", "cloud.fill", Ink.Quiet)
+    } else if code == 45 || code == 48 {
+        ("Fog", "cloud.fog.fill", Ink.Quiet)
+    } else if code == 51 || code == 53 || code == 55 {
+        ("Drizzle", "cloud.drizzle.fill", Ink.AccentSoft)
+    } else if code == 56 || code == 57 || code == 66 || code == 67 {
+        ("Freezing Rain", "cloud.sleet.fill", Ink.AccentSoft)
+    } else if code == 61 || code == 63 || code == 65 {
+        ("Rain", "cloud.rain.fill", Ink.Accent)
+    } else if code == 71 || code == 73 || code == 75 || code == 77 || code == 85 || code == 86 {
+        ("Snow", "cloud.snow.fill", Ink.Title)
+    } else if code == 80 || code == 81 || code == 82 {
+        ("Showers", "cloud.heavyrain.fill", Ink.Accent)
+    } else if code == 95 || code == 96 || code == 99 {
+        ("Thunderstorm", "cloud.bolt.rain.fill", Ink.Warn)
+    } else {
+        ("Conditions", "thermometer.medium", Ink.Quiet)
+    }
+}
+
+priv fn w_ascii_digits(s: str, from: u64, to: u64) -> Option<u64> {
+    if to > s.len() { return .None }
+    let acc: u64 = 0
+    for i in from..to {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn weather_clock(iso: str, fallback: f32) -> f32 {
+    if iso.len() < 16 || iso.byte(10) != 'T' || iso.byte(13) != ':' { return fallback }
+    let h = w_ascii_digits(iso, 11, 13) ?? return fallback
+    let m = w_ascii_digits(iso, 14, 16) ?? return fallback
+    if h > 23 || m > 59 { fallback } else { h.to_f32() + m.to_f32() / 60.0 }
+}
+
+priv fn w_fmt_compact_hour(hh: u64) -> str {
+    if hh == 0 { "12a" } else if hh < 12 { "${hh}a" } else if hh == 12 { "12p" } else { "${hh - 12}p" }
+}
+
+priv fn w_parse_hour_label(iso: str, idx: u64) -> str {
+    if idx == 0 {
+        "Now"
+    } else if iso.len() >= 13 {
+        w_fmt_compact_hour(w_ascii_digits(iso, 11, 13) ?? 0)
+    } else {
+        "--"
+    }
+}
+
+/// Parse a compact 12-hour label (`"12a"`, `"9a"`, `"12p"`, `"11p"`) into `0..=23`.
+priv fn w_parse_compact_hour(label: str) -> Option<u64> {
+    let n = label.len()
+    if n < 2 || n > 3 { return .None }
+    let suffix = label.byte(n - 1)
+    if suffix != 'a' && suffix != 'p' { return .None }
+    let h12 = w_ascii_digits(label, 0, n - 1) ?? return .None
+    if h12 < 1 || h12 > 12 { return .None }
+    let base = if h12 == 12 { 0 } else { h12 }
+    .Some(if suffix == 'p' { base + 12 } else { base })
+}
+
+/// Format an hourly strip label for `fmt`, keeping `"Now"` for the current hour and
+/// preserving compact 12-hour labels (`"12a"`, `"1p"`) when `fmt.hour24` is false.
+priv fn weather_hour_label(h: WeatherHour, fmt: LocaleFormat) -> str {
+    if h.label == "Now" { return "Now" }
+    if !fmt.hour24 { return h.label.clone() }
+    let hh = if h.wall_hour >= 0.0 && h.wall_hour < 24.0 {
+        h.wall_hour.floor().to_u64()
+    } else {
+        w_parse_compact_hour(h.label) ?? return h.label.clone()
+    }
+    "${fmt_pad2(hh)}:00"
+}
+
+priv fn w_parse_hour_is_day(iso: str, idx: u64, now_is_day: bool) -> bool {
+    if idx == 0 {
+        now_is_day
+    } else if iso.len() >= 13 {
+        let hh = w_ascii_digits(iso, 11, 13) ?? 12
+        hh >= 6 && hh < 20
+    } else {
+        now_is_day
+    }
+}
+
+/// Semantic temperature-band ink for iOS Weather range bars (cool blue -> mild teal -> warm gold -> coral).
+priv fn weather_temp_ink(temp_x10: i64, units: WeatherUnits) -> Ink {
+    let f10 = match units {
+        WeatherUnits.Imperial => temp_x10,
+        WeatherUnits.Metric => weather_convert_temp_x10(temp_x10, WeatherUnits.Imperial),
+    }
+    if f10 < 520 { Ink.AccentSoft }
+    else if f10 < 620 { Ink.Link }
+    else if f10 < 780 { Ink.Warn }
+    else { Ink.Danger }
+}
+
+priv fn w_parse_day_label(iso: str, idx: u64) -> str {
+    if idx == 0 {
+        "Today"
+    } else if iso.len() >= 10 && iso.byte(4) == '-' && iso.byte(7) == '-' {
+        let y = (w_ascii_digits(iso, 0, 4) ?? 2026).to_i64()
+        let m = w_ascii_digits(iso, 5, 7) ?? 1
+        let d = w_ascii_digits(iso, 8, 10) ?? 1
+        let z = days_from_civil(y, m, d)
+        weekday_name(z)
+    } else {
+        iso.clone()
+    }
+}
+
+/// Parse TSV emitted by blood_mac_weather_read into WeatherState.
+pub fn WeatherState.parse_tsv(mut w: WeatherState, raw: str) {
+    let hrs: Vec<WeatherHour> = []
+    let days: Vec<WeatherDay> = []
+    let saw_now: bool = false
+    let err_s: str = ""
+    for line in std.text.split(raw, "\n") {
+        if line.len() == 0 { continue }
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols.len() >= 2 && cols[0] == "ERR" {
+            err_s = cols[1].clone()
+        } else if cols.len() >= 11 && cols[0] == "NOW" {
+            let temp = std.num.parse_i64(cols[2]) ?? continue
+            let fetched = std.num.parse_i64(cols[10]) ?? continue
+            if fetched <= 0 || temp < -2000 || temp > 2000 { continue }
+            saw_now = true
+            w.location_label = cols[1].clone()
+            w.temp_x10 = temp
+            w.feels_x10 = std.num.parse_i64(cols[3]) ?? 0
+            w.code = (std.num.parse_u64(cols[4]) ?? 0).to_u16()
+            w.is_day = cols[5] == "1"
+            w.humidity = (std.num.parse_u64(cols[6]) ?? 0).to_u8()
+            w.wind_x10 = std.num.parse_i64(cols[7]) ?? 0
+            w.wind_dir = (std.num.parse_u64(cols[8]) ?? 0).to_u16()
+            w.units = if cols[9] == "1" { WeatherUnits.Imperial } else { WeatherUnits.Metric }
+            w.fetched_s = fetched
+        } else if cols.len() >= 5 && cols[0] == "HR" {
+            let hi = hrs.len()
+            let off_opt: Option<i64> = if cols.len() > 12 { (try std.num.parse_i64(cols[12])).ok() } else { .None }
+            let off_s = if off_opt is .Some(v) { std.num.clamp(v, -43200, 50400) } else { 0 }
+            hrs.push(WeatherHour {
+                label: w_parse_hour_label(cols[1], hi),
+                wall_hour: weather_clock(cols[1], -1.0),
+                sunrise: if cols.len() > 10 { weather_clock(cols[10], 6.0) } else { 6.0 },
+                sunset: if cols.len() > 11 { weather_clock(cols[11], 18.0) } else { 18.0 },
+                offset_s: off_s,
+                epoch_s: if off_opt is .Some { weather_hour_epoch(cols[1], off_s) } else { 0 },
+                feels_x10: if cols.len() > 6 { (try std.num.parse_i64(cols[6])).ok() } else { .None },
+                humidity: if cols.len() > 7 && (try std.num.parse_u64(cols[7])).ok() is .Some(n) && n <= 100 { .Some(n.to_u8()) } else { .None },
+                wind_x10: if cols.len() > 8 { (try std.num.parse_i64(cols[8])).ok() } else { .None },
+                wind_dir: if cols.len() > 9 && (try std.num.parse_u64(cols[9])).ok() is .Some(n) && n <= 360 { .Some(n.to_u16()) } else { .None },
+                temp_x10: std.num.parse_i64(cols[2]) ?? 0,
+                code: (std.num.parse_u64(cols[3]) ?? 0).to_u16(),
+                precip_pct: (std.num.parse_u64(cols[4]) ?? 0).to_u8(),
+                is_day: if cols.len() >= 6 && (cols[5] == "1" || cols[5] == "0") { cols[5] == "1" }
+                    else { w_parse_hour_is_day(cols[1], hi, w.is_day) },
+            })
+        } else if cols.len() >= 6 && cols[0] == "DAY" {
+            let di = days.len()
+            days.push(WeatherDay {
+                iso_date: cols[1].clone(),
+                day_label: w_parse_day_label(cols[1], di),
+                hi_x10: std.num.parse_i64(cols[2]) ?? 0,
+                lo_x10: std.num.parse_i64(cols[3]) ?? 0,
+                code: (std.num.parse_u64(cols[4]) ?? 0).to_u16(),
+                precip_pct: (std.num.parse_u64(cols[5]) ?? 0).to_u8(),
+            })
+        }
+    }
+    if saw_now {
+        w.status = WeatherStatus.Ready
+        w.error_msg = ""
+        // "Now" is the current observation. The forecast for the top of this
+        // hour can differ; keep its precipitation probability, not its reading.
+        if hrs.len() > 0 {
+            hrs[0].temp_x10 = w.temp_x10
+            hrs[0].code = w.code
+            hrs[0].is_day = w.is_day
+        }
+        w.hourly = hrs
+        w.daily = days
+        w.source_reading = .None
+        w.has_forecast = true
+        w.forecast_city = w.query_city.clone()
+    } else {
+        if err_s.len() == 0 { err_s = "Weather unavailable" }
+        let keeps_forecast = w.has_forecast && w.forecast_city == w.query_city
+        w.status = if keeps_forecast { WeatherStatus.Ready } else { WeatherStatus.Error }
+        w.error_msg = err_s
+    }
+}
+
+/// Parse a forecast (fresh or cached) and keep showing it in the units already chosen.
+pub fn WeatherState.apply_tsv(mut w: WeatherState, raw: str) {
+    let want = w.units
+    WeatherState.parse_tsv(mut w, raw)
+    WeatherState.set_units(mut w, want)
+}
+
+/// Refresh relative `"Today"` and `"Now"` labels against `now_s` when a cached forecast ages past
+/// its fetch hour or across local midnight, leaving fresh same-day forecasts (up to 1 h) untouched.
+pub fn WeatherState.relabel_for_now(mut w: WeatherState, now_s: i64) {
+    if !w.has_forecast || w.fetched_s <= 0 || now_s <= w.fetched_s { return () }
+    let off_s = if w.hourly.len() > 0 { w.hourly[0].offset_s } else { 0 }
+    let fetched_day = dt_floor_div(w.fetched_s + off_s, DT_DAY_S)
+    let now_day = dt_floor_div(now_s + off_s, DT_DAY_S)
+    if now_day != fetched_day {
+        let today_iso = dt_ymd(now_day)
+        for d in mut w.daily {
+            d.day_label = if d.iso_date == today_iso { "Today" } else { w_parse_day_label(d.iso_date, 1) }
+        }
+    }
+    if (now_day != fetched_day || now_s - w.fetched_s > 3600) && w.hourly.len() > 0 && w.hourly[0].label == "Now" {
+        let wh = w.hourly[0].wall_hour
+        w.hourly[0].label = if wh >= 0.0 && wh < 24.0 { w_fmt_compact_hour(wh.floor().to_u64()) } else { "--" }
+    }
+}
+
+/// Compact live subtitle for the Weather row in Root (empty until a forecast has arrived).
+pub fn WeatherState.root_preview(w: WeatherState) -> str {
+    if !w.has_forecast { return "" }
+    let city = if find_sub_from(w.location_label, ",", 0) is .Some(ci) {
+        w.location_label[0..ci].clone()
+    } else {
+        w.location_label.clone()
+    }
+    let city_s = if city.len() > 0 { " · $city" } else { "" }
+    if w.daily.len() > 0 && w.daily[0].day_label != "Today" {
+        for d in w.daily {
+            if d.day_label == "Today" {
+                let (tcond, _, _) = weather_cond_info(d.code, true)
+                let hi = weather_fmt_temp(d.hi_x10, w.units)
+                let lo = weather_fmt_temp(d.lo_x10, w.units)
+                return "$tcond · H:$hi L:$lo$city_s"
+            }
+        }
+        let (cond, _, _) = weather_cond_info(w.code, w.is_day)
+        let t = weather_fmt_temp(w.temp_x10, w.units)
+        return "$t $cond$city_s · ${w.daily[0].day_label}"
+    }
+    let (cond, _, _) = weather_cond_info(w.code, w.is_day)
+    let t = weather_fmt_temp(w.temp_x10, w.units)
+    let hilo = if w.daily.len() > 0 {
+        let hi = weather_fmt_temp(w.daily[0].hi_x10, w.units)
+        let lo = weather_fmt_temp(w.daily[0].lo_x10, w.units)
+        " · H:$hi L:$lo"
+    } else {
+        ""
+    }
+    "$t $cond$hilo$city_s"
+}
+
+/// Compact single-line summary copied by Cmd+C / Copy Summary.
+pub fn WeatherState.summary_text(w: WeatherState) -> str {
+    if !(w.status is WeatherStatus.Ready) {
+        ""
+    } else {
+        let (desc, _, _) = weather_cond_info(w.code, w.is_day)
+        let t = weather_fmt_temp(w.temp_x10, w.units)
+        let fl = weather_fmt_temp(w.feels_x10, w.units)
+        let wind = weather_fmt_wind(w.wind_x10, w.wind_dir, w.units)
+        "${w.location_label}: $t $desc (Feels like $fl, Humidity ${w.humidity}%, Wind $wind)"
+    }
+}
+
+/// The demo forecast shown in `units` (it is recorded in °F).
+pub fn WeatherState.demo_in(units: WeatherUnits) -> WeatherState {
+    let w = WeatherState.demo()
+    WeatherState.set_units(mut w, units)
+    w
+}
+
+/// Synthetic San Francisco forecast for --demo and --headless-render proofs.
+pub fn WeatherState.demo() -> WeatherState {
+    let demo = WeatherState {
+        status: WeatherStatus.Ready,
+        location_label: "San Francisco, California",
+        query_city: "",
+        error_msg: "",
+        units: WeatherUnits.Imperial,
+        temp_x10: 642,
+        feels_x10: 628,
+        code: 2,
+        is_day: true,
+        humidity: 62,
+        wind_x10: 114,
+        wind_dir: 295,
+        fetched_s: 1795608000,
+        hourly: [
+            WeatherHour { label: "Now", temp_x10: 642, code: 2, precip_pct: 5 },
+            WeatherHour { label: "1p", temp_x10: 660, code: 1, precip_pct: 5 },
+            WeatherHour { label: "2p", temp_x10: 675, code: 0, precip_pct: 0 },
+            WeatherHour { label: "3p", temp_x10: 670, code: 0, precip_pct: 0 },
+            WeatherHour { label: "4p", temp_x10: 652, code: 2, precip_pct: 10 },
+            WeatherHour { label: "5p", temp_x10: 624, code: 2, precip_pct: 10 },
+            WeatherHour { label: "6p", temp_x10: 598, code: 3, precip_pct: 15, is_day: true },
+            WeatherHour { label: "7p", temp_x10: 576, code: 2, precip_pct: 15, is_day: false },
+            WeatherHour { label: "8p", temp_x10: 558, code: 1, precip_pct: 10, is_day: false },
+            WeatherHour { label: "9p", temp_x10: 542, code: 0, precip_pct: 5, is_day: false },
+        ],
+        daily: [
+            WeatherDay { iso_date: "2026-11-26", day_label: "Today", hi_x10: 680, lo_x10: 520, code: 2, precip_pct: 10 },
+            WeatherDay { iso_date: "2026-11-27", day_label: "Fri", hi_x10: 660, lo_x10: 500, code: 0, precip_pct: 0 },
+            WeatherDay { iso_date: "2026-11-28", day_label: "Sat", hi_x10: 630, lo_x10: 490, code: 61, precip_pct: 65 },
+            WeatherDay { iso_date: "2026-11-29", day_label: "Sun", hi_x10: 610, lo_x10: 480, code: 80, precip_pct: 40 },
+            WeatherDay { iso_date: "2026-11-30", day_label: "Mon", hi_x10: 650, lo_x10: 510, code: 1, precip_pct: 5 },
+            WeatherDay { iso_date: "2026-12-01", day_label: "Tue", hi_x10: 690, lo_x10: 530, code: 0, precip_pct: 0 },
+            WeatherDay { iso_date: "2026-12-02", day_label: "Wed", hi_x10: 670, lo_x10: 520, code: 2, precip_pct: 15 },
+        ],
+        has_forecast: true,
+        forecast_city: "",
+    }
+    for i in 0..demo.hourly.len() {
+        demo.hourly[i].feels_x10 = .Some(demo.hourly[i].temp_x10 - 14)
+        demo.hourly[i].humidity = .Some((62 + i * 2).to_u8())
+        demo.hourly[i].wind_x10 = .Some(114 - i.to_i64() * 6)
+        demo.hourly[i].sunset = 18.5
+    }
+    demo
+}
+
+/// Curated synthetic cities for `--demo` and `--headless` autocomplete (zero network).
+priv fn weather_demo_places() -> Vec<WxPlace> {
+    [
+        WxPlace { name: "San Francisco", admin1: "California", country: "United States", country_code: "US", lat: 37.7749, lon: -122.4194 },
+        WxPlace { name: "Portland", admin1: "Oregon", country: "United States", country_code: "US", lat: 45.5152, lon: -122.6784 },
+        WxPlace { name: "Seattle", admin1: "Washington", country: "United States", country_code: "US", lat: 47.6062, lon: -122.3321 },
+        WxPlace { name: "New York", admin1: "New York", country: "United States", country_code: "US", lat: 40.7128, lon: -74.0060 },
+        WxPlace { name: "Austin", admin1: "Texas", country: "United States", country_code: "US", lat: 30.2672, lon: -97.7431 },
+        WxPlace { name: "Chicago", admin1: "Illinois", country: "United States", country_code: "US", lat: 41.8781, lon: -87.6298 },
+        WxPlace { name: "London", admin1: "England", country: "United Kingdom", country_code: "GB", lat: 51.5072, lon: -0.1276 },
+        WxPlace { name: "Paris", admin1: "Île-de-France", country: "France", country_code: "FR", lat: 48.8566, lon: 2.3522 },
+        WxPlace { name: "Berlin", admin1: "Berlin", country: "Germany", country_code: "DE", lat: 52.5200, lon: 13.4050 },
+        WxPlace { name: "Tokyo", admin1: "Tokyo", country: "Japan", country_code: "JP", lat: 35.6762, lon: 139.6503 },
+        WxPlace { name: "Kyoto", admin1: "Kyoto", country: "Japan", country_code: "JP", lat: 35.0116, lon: 135.7681 },
+        WxPlace { name: "Reykjavik", admin1: "Capital Region", country: "Iceland", country_code: "IS", lat: 64.1466, lon: -21.9426 },
+        WxPlace { name: "Sydney", admin1: "New South Wales", country: "Australia", country_code: "AU", lat: -33.8688, lon: 151.2093 },
+        WxPlace { name: "Zurich", admin1: "Zurich", country: "Switzerland", country_code: "CH", lat: 47.3769, lon: 8.5417 },
+        WxPlace { name: "Toronto", admin1: "Ontario", country: "Canada", country_code: "CA", lat: 43.6532, lon: -79.3832 },
+        WxPlace { name: "Mexico City", admin1: "Mexico City", country: "Mexico", country_code: "MX", lat: 19.4326, lon: -99.1332 },
+    ]
+}
+
+/// Filter `weather_demo_places()` case-insensitively (name prefix first, then substring), capped at 6.
+priv fn weather_demo_suggestions(query: str) -> Vec<WxPlace> {
+    let q = std.text.lower(std.text.trim(query))
+    if !weather_suggest_eligible(q) { return [] }
+    let all = weather_demo_places()
+    let out: Vec<WxPlace> = []
+    let mid: Vec<WxPlace> = []
+    let rest: Vec<WxPlace> = []
+    for p in all {
+        let nm = std.text.lower(p.name)
+        if nm.starts_with(q) || std.text.lower(p.label()).starts_with(q) {
+            if out.len() < WX_SUGGEST_COUNT { out.push(p.clone()) }
+        } else if std.text.contains(nm, q) {
+            mid.push(p.clone())
+        } else if std.text.lower(p.admin1).starts_with(q)
+            || std.text.lower(p.country).starts_with(q)
+            || std.text.lower(p.country_code) == q {
+            rest.push(p.clone())
+        }
+    }
+    for p in mid {
+        if out.len() >= WX_SUGGEST_COUNT { break () }
+        out.push(p.clone())
+    }
+    for p in rest {
+        if out.len() >= WX_SUGGEST_COUNT { break () }
+        out.push(p.clone())
+    }
+    out
+}

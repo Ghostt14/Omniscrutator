@@ -1,0 +1,444 @@
+/// Online GIF search (bring-your-own KLIPY or GIPHY API key) over the shared `HttpRouter`.
+///
+/// Privacy invariants:
+/// - Zero network calls when unconfigured, in `--demo`/headless mode, on `Library`, or on an empty
+///   `All` view that already has local GIFs.
+/// - API keys live only in `0600` `gif.tsv`, are sent strictly over HTTPS with `HTTP_NO_REDIRECT |
+///   HTTP_PUBLIC_ONLY` to their own provider origin, and are never included in errors, toasts, logs,
+///   UI snapshots, or `ctl config` reads (which report `set` / `unset`).
+/// - KLIPY ads are never requested and any item with `type == "ad"` is skipped.
+namespace switchblade
+
+priv const GIF_ONLINE_DEBOUNCE_NS: u64 = 220_000_000
+priv const GIF_ONLINE_PAGE_SIZE: u64 = 24
+priv const GIF_ONLINE_API_TIMEOUT_MS: u64 = 8_000
+priv const GIF_ONLINE_API_MAX_BYTES: u64 = 1_048_576
+priv const GIF_ONLINE_PREVIEW_TIMEOUT_MS: u64 = 10_000
+priv const GIF_ONLINE_PREVIEW_MAX_BYTES: u64 = 4 * 1024 * 1024
+priv const GIF_ONLINE_FULL_TIMEOUT_MS: u64 = 15_000
+priv const GIF_ONLINE_FULL_MAX_BYTES: u64 = 10 * 1024 * 1024
+/// Target paste/copy/save size (2 MiB) so Slack, Discord and iMessage embed GIFs inline.
+priv const GIF_ONLINE_SEND_TARGET_BYTES: u64 = 2 * 1024 * 1024
+priv const GIF_ONLINE_MAX_DIM: u32 = 4096
+priv const GIF_ONLINE_MAX_PREVIEWS_IN_FLIGHT: u64 = 4
+priv const GIF_ONLINE_MAX_URL_LEN: u64 = 2048
+priv const GIF_ONLINE_MAX_KEY_LEN: u64 = 256
+priv const GIF_ONLINE_GIPHY_MAX_Q_CHARS: u64 = 50
+priv const GIF_ONLINE_MAX_TITLE_BYTES: u64 = 160
+
+/// Online GIF search provider. Kept as a small closed enum so a hosted `Proxy` variant fits cleanly later.
+@derive(Eq, Copy)
+pub enum GifProvider {
+    Off,
+    Klipy,
+    Giphy,
+}
+
+pub fn GifProvider.slug(p: GifProvider) -> str {
+    match p {
+        GifProvider.Off => "off"
+        GifProvider.Klipy => "klipy"
+        GifProvider.Giphy => "giphy"
+    }
+}
+
+pub fn GifProvider.parse(raw: str) -> Option<GifProvider> {
+    match std.text.lower(std.text.trim(raw)) {
+        "off" | "none" => .Some(GifProvider.Off)
+        "klipy" => .Some(GifProvider.Klipy)
+        "giphy" => .Some(GifProvider.Giphy)
+        _ => .None
+    }
+}
+
+pub fn GifProvider.label(p: GifProvider) -> str {
+    match p {
+        GifProvider.Off => "Off"
+        GifProvider.Klipy => "KLIPY"
+        GifProvider.Giphy => "GIPHY"
+    }
+}
+
+/// Subtle provider attribution shown in the footer when online results are visible.
+pub fn GifProvider.attribution(p: GifProvider) -> str {
+    match p {
+        GifProvider.Off => ""
+        GifProvider.Klipy => "via KLIPY"
+        GifProvider.Giphy => "Powered by GIPHY"
+    }
+}
+
+pub fn GifProvider.api_host(p: GifProvider) -> str {
+    match p {
+        GifProvider.Off => ""
+        GifProvider.Klipy => "api.klipy.com"
+        GifProvider.Giphy => "api.giphy.com"
+    }
+}
+
+/// Header scope filter for GIF mode.
+@derive(Eq, Copy)
+pub enum GifFilter {
+    All,
+    Library,
+    Online,
+}
+
+pub fn GifFilter.label(f: GifFilter) -> str {
+    match f {
+        GifFilter.All => "All"
+        GifFilter.Library => "Library"
+        GifFilter.Online => "Online"
+    }
+}
+
+pub fn GifFilter.slug(f: GifFilter) -> str {
+    match f {
+        GifFilter.All => "all"
+        GifFilter.Library => "library"
+        GifFilter.Online => "online"
+    }
+}
+
+pub fn GifFilter.step(f: GifFilter, forward: bool) -> GifFilter {
+    match f {
+        GifFilter.All => if forward { GifFilter.Library } else { GifFilter.Online }
+        GifFilter.Library => if forward { GifFilter.Online } else { GifFilter.All }
+        GifFilter.Online => if forward { GifFilter.All } else { GifFilter.Library }
+    }
+}
+
+/// Action deferred while an online GIF's full rendition downloads into the disk cache.
+@derive(Eq, Copy)
+pub enum GifPendingActionKind {
+    Paste,
+    Copy,
+    Save,
+}
+
+pub struct GifPendingAction {
+    pub kind: GifPendingActionKind
+    pub req_id: u64
+    pub seq: u64
+    pub item: GifItem
+    pub query: str
+    /// True when a `Copy` action was started by a `⌘C` shortcut rather than `⌘K`+Return or `⌘↵`.
+    pub close_on_copy: bool = false
+    /// `st.panel.session_seq` when `close_on_copy` was armed, so a late response never closes a newer panel.
+    pub panel_seq: u64 = 0
+}
+
+pub struct GifPreviewFetch {
+    pub req_id: u64
+    pub seq: u64
+    pub url: str
+}
+
+/// In-memory online GIF search and download state owned by `GifState`.
+pub struct GifOnlineState {
+    pub items: Vec<GifItem> = []
+    pub fetched_query: str = ""
+    pub fetched_provider: GifProvider = GifProvider.Off
+    pub has_fetched: bool = false
+    pub loading: bool = false
+    pub error: str = ""
+    pub search_seq: u64 = 0
+    pub search_req_id: u64 = 0
+    pub search_query: str = ""
+    pub search_provider: GifProvider = GifProvider.Off
+    pub due_ns: u64 = 0
+    pub pending_query: str = ""
+    pub media_seq: u64 = 0
+    pub previews: Vec<GifPreviewFetch> = []
+    pub pending_action: Option<GifPendingAction> = Option<GifPendingAction>.None
+    pub last_query: str = ""
+}
+
+@derive(Eq)
+priv struct GifRendition {
+    url: str
+    width: u32
+    height: u32
+    size: u64
+}
+
+/// True when `raw` is a valid non-empty printable ASCII API key with no whitespace or control bytes.
+priv fn gif_api_key_valid(raw: str) -> bool {
+    if raw.len() == 0 || raw.len() > GIF_ONLINE_MAX_KEY_LEN { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= ' ' || b >= 0x7f { return false }
+    }
+    true
+}
+
+/// Replace any configured API key (raw or percent-encoded) in `msg` with `[redacted]`.
+priv fn gif_redact_secrets(msg: str, cfg: GifConfig) -> str {
+    let out = msg.clone()
+    for k in [cfg.klipy_key.clone(), cfg.giphy_key.clone()] {
+        if k.len() == 0 { continue }
+        out = std.text.replace(out, k, "[redacted]")
+        let enc = http_url_encode(k)
+        if enc != k { out = std.text.replace(out, enc, "[redacted]") }
+    }
+    out
+}
+
+/// Strictly accept `https://` URLs with no whitespace/control bytes, no userinfo, and a dotted host.
+priv fn gif_is_safe_https_url(url: str) -> bool {
+    if url.len() <= 8 || url.len() > GIF_ONLINE_MAX_URL_LEN { return false }
+    if url.byte(7) != '/' || !std.text.eq_ignore_ascii_case(url[0..8], "https://") { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b == 0x7f || b == '\\' { return false }
+    }
+    let host_end: u64 = for i in 8..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' { break i }
+    } else {
+        url.len()
+    }
+    if host_end <= 8 { return false }
+    let auth = url[8..host_end]
+    if auth.contains("@") || !auth.contains(".") { return false }
+    let host = match (try std.text.find(auth, ":")).ok() {
+        .Some(p) => auth[0..p]
+        .None => auth
+    }
+    host.len() >= 3 && !host.starts_with(".") && !host.ends_with(".")
+}
+
+priv fn gif_url_host_is(url: str, want: str) -> bool {
+    if want.len() == 0 || !gif_is_safe_https_url(url) { return false }
+    let host_end: u64 = for i in 8..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' { break i }
+    } else {
+        url.len()
+    }
+    std.text.eq_ignore_ascii_case(url[8..host_end], want)
+}
+
+priv fn gif_is_safe_slug(s: str) -> bool {
+    if s.len() == 0 || s.len() > 160 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn gif_truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() && count < max_chars {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0 { break () }
+        pos = pos + dec.len
+        count = count + 1
+    }
+    s[0..pos].clone()
+}
+
+priv fn gif_clean_title(raw: str, fallback: str) -> str {
+    let t = gif_index_field(raw)
+    if t.len() == 0 { return fallback.clone() }
+    if t.len() <= GIF_ONLINE_MAX_TITLE_BYTES { t } else { t[0..utf8_floor(t, GIF_ONLINE_MAX_TITLE_BYTES)].clone() }
+}
+
+/// Build the pinned HTTPS `HttpSpec` for a provider search (non-empty `query`) or trending fetch.
+/// Never sends redirects or private-IP traffic so the API key cannot leave its provider origin.
+priv fn gif_online_api_spec(provider: GifProvider, key: str, query: str) -> Option<HttpSpec> {
+    if provider is GifProvider.Off || !gif_api_key_valid(key) { return .None }
+    let ek = http_url_encode(key)
+    let q = std.text.trim(query)
+    let url = match provider {
+        GifProvider.Off => return .None
+        GifProvider.Klipy => if q.len() > 0 {
+            "https://api.klipy.com/api/v1/$ek/gifs/search?q=${http_url_encode(q)}&page=1&per_page=$GIF_ONLINE_PAGE_SIZE&content_filter=medium&format_filter=gif"
+        } else {
+            "https://api.klipy.com/api/v1/$ek/gifs/trending?page=1&per_page=$GIF_ONLINE_PAGE_SIZE&content_filter=medium&format_filter=gif"
+        }
+        GifProvider.Giphy => if q.len() > 0 {
+            let gq = gif_truncate_chars(q, GIF_ONLINE_GIPHY_MAX_Q_CHARS)
+            "https://api.giphy.com/v1/gifs/search?api_key=$ek&q=${http_url_encode(gq)}&limit=$GIF_ONLINE_PAGE_SIZE&offset=0&rating=pg-13"
+        } else {
+            "https://api.giphy.com/v1/gifs/trending?api_key=$ek&limit=$GIF_ONLINE_PAGE_SIZE&offset=0&rating=pg-13"
+        }
+    }
+    if !gif_url_host_is(url, provider.api_host()) { return .None }
+    .Some(HttpSpec {
+        method: "GET",
+        url,
+        flags: HTTP_NO_REDIRECT | HTTP_PUBLIC_ONLY,
+        timeout_ms: GIF_ONLINE_API_TIMEOUT_MS,
+        max_bytes: GIF_ONLINE_API_MAX_BYTES,
+        headers: [HttpHeader { name: "Accept", value: "application/json" }],
+    })
+}
+
+/// Build an HTTPS-only `HttpSpec` for downloading a preview or full `.gif` rendition.
+priv fn gif_online_media_spec(url: str, is_full: bool) -> Option<HttpSpec> {
+    if !gif_is_safe_https_url(url) { return .None }
+    .Some(HttpSpec {
+        method: "GET",
+        url: url.clone(),
+        flags: HTTP_NO_REDIRECT | HTTP_PUBLIC_ONLY,
+        timeout_ms: if is_full { GIF_ONLINE_FULL_TIMEOUT_MS } else { GIF_ONLINE_PREVIEW_TIMEOUT_MS },
+        max_bytes: if is_full { GIF_ONLINE_FULL_MAX_BYTES } else { GIF_ONLINE_PREVIEW_MAX_BYTES },
+        headers: [HttpHeader { name: "Accept", value: "image/gif" }],
+    })
+}
+
+/// Parse an unsigned integer from either a JSON number (KLIPY) or a numeric JSON string (GIPHY).
+priv fn gif_json_u64_flex(v: std.json.Value, key: str) -> u64 {
+    let sub = json_get(v, key) ?? return 0
+    match sub {
+        std.json.Value.Number { value } => parse_u64(value.text) ?? 0
+        std.json.Value.Str { value } => parse_u64(std.text.trim(value)) ?? 0
+        _ => 0
+    }
+}
+
+priv fn gif_json_id_str(v: std.json.Value, key: str) -> str {
+    let sub = json_get(v, key) ?? return ""
+    match sub {
+        std.json.Value.Str { value } => std.text.trim(value)
+        std.json.Value.Number { value } => value.text.clone()
+        _ => ""
+    }
+}
+
+priv fn gif_parse_rendition(obj: std.json.Value, max_bytes: u64) -> Option<GifRendition> {
+    let url = json_trimmed(obj, "url")
+    if !gif_is_safe_https_url(url) { return .None }
+    let w = gif_json_u64_flex(obj, "width")
+    let h = gif_json_u64_flex(obj, "height")
+    if w > GIF_ONLINE_MAX_DIM.to_u64() || h > GIF_ONLINE_MAX_DIM.to_u64() { return .None }
+    let size = gif_json_u64_flex(obj, "size")
+    if size > max_bytes { return .None }
+    .Some(GifRendition { url, width: w.to_u32(), height: h.to_u32(), size })
+}
+
+priv fn gif_pick_klipy_tier(file: std.json.Value, tiers: Vec<str>, max_bytes: u64, require_known_size: bool) -> Option<GifRendition> {
+    for tier in tiers {
+        let t = json_get(file, tier) ?? continue
+        let g = json_get(t, "gif") ?? continue
+        let r = gif_parse_rendition(g, max_bytes) ?? continue
+        if require_known_size && r.size == 0 { continue }
+        return .Some(r)
+    }
+    .None
+}
+
+priv fn gif_pick_giphy_key(images: std.json.Value, keys: Vec<str>, max_bytes: u64, require_known_size: bool) -> Option<GifRendition> {
+    for k in keys {
+        let g = json_get(images, k) ?? continue
+        let r = gif_parse_rendition(g, max_bytes) ?? continue
+        if require_known_size && r.size == 0 { continue }
+        return .Some(r)
+    }
+    .None
+}
+
+priv struct GifOnlineMeta {
+    id: str
+    title: str
+    tags: str
+    page_url: str
+}
+
+priv fn gif_make_online_item(provider: GifProvider, meta: GifOnlineMeta, preview: GifRendition, full: GifRendition) -> GifItem {
+    let w = if preview.width > 0 { preview.width } else { full.width }
+    let h = if preview.height > 0 { preview.height } else { full.height }
+    let link = if gif_is_safe_https_url(meta.page_url) { meta.page_url.clone() } else { full.url.clone() }
+    GifItem {
+        path: "",
+        name: meta.title.clone(),
+        tags: meta.tags.clone(),
+        source: link.clone(),
+        hay: std.text.lower("${meta.title} ${meta.tags}"),
+        width: w,
+        height: h,
+        provider,
+        remote_id: meta.id.clone(),
+        preview_url: preview.url.clone(),
+        full_url: full.url.clone(),
+        page_url: link,
+    }
+}
+
+/// Parse a KLIPY v1 `gifs/search` or `gifs/trending` JSON response (`{ result, data: { data: [...] } }`).
+priv fn gif_parse_klipy_response(raw: str) -> Result<Vec<GifItem>, str> {
+    let root = json_parse(raw) ?? return .Err("KLIPY returned an unreadable response")
+    if !json_bool(root, "result", true) { return .Err("KLIPY couldn’t complete the search") }
+    let data = json_get(root, "data") ?? return .Err("KLIPY returned an unexpected response")
+    let list = json_get(data, "data") ?? return .Err("KLIPY returned an unexpected response")
+    let out: Vec<GifItem> = []
+    if !(list is std.json.Value.List) { return .Err("KLIPY returned an unexpected response") }
+    if list is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let it = items.get(i)
+            if std.text.lower(json_trimmed(it, "type")) == "ad" { continue }
+            let file = json_get(it, "file") ?? continue
+            let preview = gif_pick_klipy_tier(file, ["sm", "xs", "md", "hd"], GIF_ONLINE_PREVIEW_MAX_BYTES, false) ?? continue
+            let full = gif_pick_klipy_tier(file, ["md", "sm", "hd", "xs"], GIF_ONLINE_SEND_TARGET_BYTES, true)
+                ?? gif_pick_klipy_tier(file, ["md", "sm", "xs", "hd"], GIF_ONLINE_FULL_MAX_BYTES, false)
+                ?? preview.clone()
+            let id = gif_json_id_str(it, "id")
+            let slug = json_trimmed(it, "slug")
+            let fallback = if slug.len() > 0 { std.text.replace(slug, "-", " ") } else { "GIF" }
+            let title = gif_clean_title(json_str(it, "title"), fallback)
+            let tag_words: Vec<str> = []
+            if json_get(it, "tags") is .Some(std.json.Value.List { items: tlist }) {
+                let lim = std.num.min(tlist.len(), 6)
+                for ti in 0..lim {
+                    let tw = gif_index_field(json_as_str(tlist.get(ti)) ?? "")
+                    if tw.len() > 0 { tag_words.push(tw) }
+                }
+            }
+            let page = if gif_is_safe_slug(slug) { "https://klipy.com/gifs/$slug" } else { full.url.clone() }
+            out.push(gif_make_online_item(GifProvider.Klipy, GifOnlineMeta { id, title, tags: std.text.join(tag_words, " "), page_url: page }, preview, full))
+        }
+    }
+    .Ok(out)
+}
+
+/// Parse a GIPHY v1 `gifs/search` or `gifs/trending` JSON response (`{ data: [...], meta: { status } }`).
+priv fn gif_parse_giphy_response(raw: str) -> Result<Vec<GifItem>, str> {
+    let root = json_parse(raw) ?? return .Err("GIPHY returned an unreadable response")
+    if json_get(root, "meta") is .Some(meta) {
+        let code = json_u64(meta, "status", 200)
+        if code != 200 { return .Err(gif_online_http_error(GifProvider.Giphy, code.to_u16())) }
+    }
+    let list = json_get(root, "data") ?? return .Err("GIPHY returned an unexpected response")
+    if !(list is std.json.Value.List) { return .Err("GIPHY returned an unexpected response") }
+    let out: Vec<GifItem> = []
+    if list is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let it = items.get(i)
+            if std.text.lower(json_trimmed(it, "type")) == "ad" { continue }
+            let images = json_get(it, "images") ?? continue
+            let preview = gif_pick_giphy_key(images, ["fixed_width", "fixed_width_small", "fixed_width_downsampled", "downsized", "original"], GIF_ONLINE_PREVIEW_MAX_BYTES, false) ?? continue
+            let full = gif_pick_giphy_key(images, ["downsized", "downsized_medium", "fixed_width", "downsized_large", "original"], GIF_ONLINE_SEND_TARGET_BYTES, true)
+                ?? gif_pick_giphy_key(images, ["downsized", "downsized_medium", "downsized_large", "fixed_width", "original"], GIF_ONLINE_FULL_MAX_BYTES, false)
+                ?? preview.clone()
+            let id = gif_json_id_str(it, "id")
+            let title = gif_clean_title(json_str(it, "title"), "GIF")
+            let page = json_trimmed(it, "url")
+            out.push(gif_make_online_item(GifProvider.Giphy, GifOnlineMeta { id, title, tags: "", page_url: page }, preview, full))
+        }
+    }
+    .Ok(out)
+}
+
+/// User-facing error string that never contains the request URL, API key, or raw response body.
+priv fn gif_online_http_error(provider: GifProvider, status: u16) -> str {
+    let name = provider.label()
+    match status {
+        401 | 403 => "$name rejected the API key"
+        429 => "$name rate limit reached — try again shortly"
+        0 => "Couldn’t reach $name"
+        _ => "$name returned HTTP $status"
+    }
+}

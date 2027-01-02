@@ -1,0 +1,267 @@
+namespace ui_handoff
+
+/// BUI1 magic, the 12-byte header and the 9-byte field prefix of a handoff record.
+const MAGIC: [u8; 4] = b"BUI1"
+const HEADER_LEN: u64 = 12
+const FIELD_PREFIX_LEN: u64 = 9
+const MAX_FIELD_LEN: u64 = 0xffff_ffff
+
+/// One decoded field prefix: its wire kind and the payload window it spans.
+@derive(Copy)
+struct FieldSpan {
+    kind: u8
+    at: u64
+    len: u64
+}
+
+/// Opens a record with the fixed header and a zero payload length that `finish` backpatches.
+pub fn begin_record(schema_ver: u32) -> HandoffBuf {
+    let bytes = std.bytes.Bytes.with_capacity(HEADER_LEN)
+    bytes.push_str("BUI1")
+    bytes.push_u32_le(schema_ver)
+    bytes.push_u32_le(0)
+    HandoffBuf { bytes }
+}
+
+/// Appends one field in insertion order, refusing duplicate and zero tags and oversized
+/// payloads before the first byte is written.
+pub fn append_field(mut bytes: std.bytes.Bytes, tag: u32, value: Value) -> bool {
+    if tag == 0 { return false }
+    let total = bytes.len()
+    if total < HEADER_LEN { return false }
+    let found: Option<FieldSpan> = match scan_field(bytes.view_of(), tag) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    match found {
+        .Some(_) => return false,
+        .None => (),
+    }
+    let kind: u8 = field_kind(value)
+    let len: u64 = field_len(value)
+    if len > MAX_FIELD_LEN { return false }
+    if total - HEADER_LEN + FIELD_PREFIX_LEN + len > MAX_FIELD_LEN { return false }
+    bytes.push_u32_le(tag)
+    bytes.push_byte(kind)
+    bytes.push_u32_le(len.to_u32())
+    match value {
+        .U64(v) => bytes.push_u64_le(v),
+        .F32(v) => bytes.push_u32_le(v.to_bits()),
+        .Bool(v) => bytes.push_byte(if v { 1 } else { 0 }),
+        .Text(v) => bytes.push_str(v),
+        .Bytes(v) => bytes.push_bytes(v.view_of()),
+    }
+    true
+}
+
+/// Backpatches the payload length so the record can be validated as a whole.
+pub fn seal_record(move buf: HandoffBuf) -> HandoffBuf {
+    let HandoffBuf { bytes } = move buf
+    let total = bytes.len()
+    if total >= HEADER_LEN {
+        bytes.put_u32_le(8, (total - HEADER_LEN).to_u32())
+    }
+    HandoffBuf { bytes }
+}
+
+/// Validates magic, the inclusive schema range, the declared payload length and every entry
+/// before any field is exposed; unknown kinds are skipped by their declared length.
+pub fn validate_record(bytes: [u8], min_ver: u32, max_ver: u32) -> u32 fails { DecodeError } {
+    let total = bytes.len
+    if total < 4 { fail DecodeError.Truncated }
+    if !std.bytes.eq(bytes[0..4], MAGIC) { fail DecodeError.Header }
+    if total < HEADER_LEN { fail DecodeError.Truncated }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version == 0 { fail DecodeError.Version }
+    if version < min_ver || version > max_ver { fail DecodeError.Version }
+    let declared = std.bytes.load_u32_le(bytes, 8).to_u64()
+    if total - HEADER_LEN < declared { fail DecodeError.Truncated }
+    if total - HEADER_LEN > declared { fail DecodeError.Length }
+    let at: u64 = HEADER_LEN
+    while at < total {
+        let field: FieldSpan = match field_at(bytes, at) {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        let tag = std.bytes.load_u32_le(bytes, at)
+        if tag == 0 { fail DecodeError.InvalidTag }
+        if tag_before(bytes, at, tag) { fail DecodeError.DuplicateTag }
+        let kind = field.kind
+        if kind == 1 && field.len != 8 { fail DecodeError.Length }
+        if kind == 2 && field.len != 4 { fail DecodeError.Length }
+        if kind == 3 {
+            if field.len != 1 { fail DecodeError.Length }
+            if bytes[field.at] > 1 { fail DecodeError.InvalidBool }
+        }
+        if kind == 4 {
+            if !std.bytes.is_valid_utf8(bytes[field.at..field.at + field.len]) { fail DecodeError.InvalidUtf8 }
+        }
+        at = field.at + field.len
+    }
+    version
+}
+
+/// Returns the stored field for `tag` re-typed as the fallback's kind, or the fallback itself
+/// when the tag is absent. A present tag of another kind or any corrupt frame fails.
+pub fn decode_field(bytes: [u8], tag: u32, move fallback: Value) -> Value fails { DecodeError } {
+    let kind: u8 = field_kind(fallback)
+    let found: Option<FieldSpan> = match scan_field(bytes, tag) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    let .Some(span) = found else { return fallback }
+    decode_span(bytes, span, kind)?
+}
+
+/// Reads one field prefix at `at`, bounding every width by subtraction before it indexes.
+fn field_at(bytes: [u8], at: u64) -> Result<FieldSpan, DecodeError> {
+    let total = bytes.len
+    if at > total { return .Err(.Truncated) }
+    if total - at < FIELD_PREFIX_LEN { return .Err(.Truncated) }
+    let kind = bytes[at + 4]
+    let len = std.bytes.load_u32_le(bytes, at + 5).to_u64()
+    let payload = at + FIELD_PREFIX_LEN
+    if total - payload < len { return .Err(.Truncated) }
+    .Ok(FieldSpan { kind, at: payload, len })
+}
+
+/// Walks the entries to `total` (an unsealed writer keeps its payload length at zero) and
+/// reports the span whose tag matches, failing on duplicate tags and broken framing.
+fn scan_field(bytes: [u8], tag: u32) -> Result<Option<FieldSpan>, DecodeError> {
+    let total = bytes.len
+    if total < 4 { return .Err(.Truncated) }
+    if !std.bytes.eq(bytes[0..4], MAGIC) { return .Err(.Header) }
+    if total < HEADER_LEN { return .Err(.Truncated) }
+    let at: u64 = HEADER_LEN
+    let seen = false
+    let span = FieldSpan { kind: 0, at: 0, len: 0 }
+    while at < total {
+        let field: FieldSpan = match field_at(bytes, at) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if std.bytes.load_u32_le(bytes, at) == tag {
+            if seen { return .Err(.DuplicateTag) }
+            seen = true
+            span = field
+        }
+        at = field.at + field.len
+    }
+    let found: Option<FieldSpan> = if seen { .Some(span) } else { .None }
+    .Ok(found)
+}
+
+/// Whether `tag` already appears in the already-validated entries before `limit`.
+fn tag_before(bytes: [u8], limit: u64, tag: u32) -> bool {
+    let total = bytes.len
+    if limit > total { return false }
+    let at: u64 = HEADER_LEN
+    while at < limit {
+        if total - at < FIELD_PREFIX_LEN { return false }
+        if std.bytes.load_u32_le(bytes, at) == tag { return true }
+        let len = std.bytes.load_u32_le(bytes, at + 5).to_u64()
+        at = at + FIELD_PREFIX_LEN + len
+    }
+    false
+}
+
+/// The wire kind of a value: 1 U64, 2 F32, 3 Bool, 4 Text, 5 Bytes.
+fn field_kind(value: Value) -> u8 {
+    match value {
+        .U64(_) => 1,
+        .F32(_) => 2,
+        .Bool(_) => 3,
+        .Text(_) => 4,
+        .Bytes(_) => 5,
+    }
+}
+
+/// The exact payload byte count of a value on the wire.
+fn field_len(value: Value) -> u64 {
+    match value {
+        .U64(_) => 8,
+        .F32(_) => 4,
+        .Bool(_) => 1,
+        .Text(v) => v.len(),
+        .Bytes(v) => v.len(),
+    }
+}
+
+/// Decodes a validated span as the kind the fallback asked for, re-checking its width.
+fn decode_span(bytes: [u8], span: FieldSpan, kind: u8) -> Value fails { DecodeError } {
+    if span.kind != kind { fail DecodeError.TypeMismatch }
+    if kind == 1 {
+        if span.len != 8 { fail DecodeError.Length }
+        return .U64(std.bytes.load_u64_le(bytes, span.at))
+    }
+    if kind == 2 {
+        if span.len != 4 { fail DecodeError.Length }
+        return .F32(std.f32.from_bits(std.bytes.load_u32_le(bytes, span.at)))
+    }
+    if kind == 3 {
+        if span.len != 1 { fail DecodeError.Length }
+        let flag = bytes[span.at]
+        if flag > 1 { fail DecodeError.InvalidBool }
+        return .Bool(flag == 1)
+    }
+    if kind == 4 {
+        let text: Value = decode_text(bytes, span)?
+        return text
+    }
+    decode_bytes(bytes, span)
+}
+
+/// Copies a text payload into an owned UTF-8 string, refusing invalid bytes.
+fn decode_text(bytes: [u8], span: FieldSpan) -> Value fails { DecodeError } {
+    let text: str = try { std.text.from_utf8_slice(bytes[span.at..span.at + span.len])? } catch {
+        std.Malformed { .. } => fail DecodeError.InvalidUtf8
+    }
+    .Text(text)
+}
+
+/// Copies a binary payload into a fresh owned buffer.
+fn decode_bytes(bytes: [u8], span: FieldSpan) -> Value {
+    let out = std.bytes.Bytes.with_capacity(span.len)
+    out.push_bytes(bytes[span.at..span.at + span.len])
+    .Bytes(out)
+}
+
+/// The unique finite resident sample for this exact incarnation, or none.
+@budget(max_heap_allocs: 0)
+pub fn find_sample(samples: [MorphSnapshot], key: StyleKey) -> Option<MorphSnapshot> {
+    let found: Option<MorphSnapshot> = .None
+    let count: u64 = 0
+    let at: u64 = 0
+    let total = samples.len
+    while at < total {
+        let sample = samples[at]
+        if sample.key == key {
+            count += 1
+            if count > 1 { return .None }
+            found = .Some(sample)
+        }
+        at += 1
+    }
+    let .Some(sample) = found else { return .None }
+    if sample_finite(sample) { .Some(sample) } else { .None }
+}
+
+/// Every scalar feeding a retarget must be finite; signed zeros stay legal.
+@budget(max_heap_allocs: 0)
+fn sample_finite(sample: MorphSnapshot) -> bool {
+    let at: u64 = 0
+    while at < 4 {
+        if !std.f32.is_finite(sample.bounds[at]) { return false }
+        if !std.f32.is_finite(sample.bounds_velocity[at]) { return false }
+        if !std.f32.is_finite(sample.style.fill_rgba[at]) { return false }
+        if !std.f32.is_finite(sample.style_velocity.fill_rgba[at]) { return false }
+        at += 1
+    }
+    let radius = std.f32.is_finite(sample.style.radius)
+    let border = std.f32.is_finite(sample.style.border_w)
+    let alpha = std.f32.is_finite(sample.style.alpha)
+    let v_radius = std.f32.is_finite(sample.style_velocity.radius)
+    let v_border = std.f32.is_finite(sample.style_velocity.border_w)
+    let v_alpha = std.f32.is_finite(sample.style_velocity.alpha)
+    radius && border && alpha && v_radius && v_border && v_alpha
+}

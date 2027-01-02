@@ -1,0 +1,135 @@
+// Kernel: clip_probe_find scans 64 starts at a time with SIMD for a term's two rarest bytes, ignoring ASCII case.
+// Reference: src/clipboard/clip_storage_tests.blood#clip_storage_ref_find
+// Test: src/clipboard/clip_storage_tests.blood#SIMD clip probe matches the scalar reference across lengths, offsets and near misses
+/// Case-insensitive substring search over a clip's own text, so clips need no lowercase copy.
+namespace switchblade
+
+/// Bit that separates an ASCII letter's two cases.
+priv const CLIP_CASE_BIT: u8 = 0x20
+/// Rejected candidates a long term may cost before `std.text.find_fold_from`'s linear-time search takes over.
+priv const CLIP_PROBE_MAX_REJECTS: u64 = 64
+/// Rejected candidates closer together than this move the probe onto a byte that differed.
+priv const CLIP_PROBE_SWAP_GAP: u64 = 512
+priv const CLIP_PROBE_MAX_SWAPS: u64 = 4
+
+/// Two bytes of a folded search term and their offsets, prepared once per query.
+@derive(Copy)
+pub struct ClipProbe {
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub a_byte: u8 = 0
+    pub b_byte: u8 = 0
+    pub a_fold: u8 = 0
+    pub b_fold: u8 = 0
+}
+
+priv fn clip_fold_bit(b: u8) -> u8 {
+    if std.text.is_ascii_lower(b) { CLIP_CASE_BIT } else { 0 }
+}
+
+priv fn clip_probe_at(term: str, a: u64, b: u64) -> ClipProbe {
+    let a_byte = term.byte(a)
+    let b_byte = term.byte(b)
+    ClipProbe { a, b, a_byte, b_byte, a_fold: clip_fold_bit(a_byte), b_fold: clip_fold_bit(b_byte) }
+}
+
+/// Probe on the two rarest bytes of `term`, which must already be folded.
+priv fn clip_probe(term: str) -> ClipProbe {
+    if term.len() == 0 { return ClipProbe {} }
+    if term.len() == 1 { return clip_probe_at(term, 0, 0) }
+    let (a, b) = std.bytes.find_pair_offsets(term)
+    clip_probe_at(term, a, b)
+}
+
+/// `p` moved onto the first byte of `term` that differs from `hay` at `pos`.
+priv fn clip_probe_rotated(p: ClipProbe, hay: [u8], pos: u64, term: str) -> ClipProbe {
+    let t: [u8] = term
+    for i in 0..t.len() {
+        let c = t[i]
+        if (hay[pos + i] | clip_fold_bit(c)) != c {
+            return if c == p.a_byte { clip_probe_at(term, i, p.b) } else { clip_probe_at(term, i, p.a) }
+        }
+    }
+    p
+}
+
+/// Whether the candidate at `pos` matches all of `term`, at a word start when `word_start` asks.
+@inline
+@overflow(wrap)
+priv fn clip_probe_hits(hay: [u8], pos: u64, term: str, word_start: bool) -> bool {
+    (!word_start || pos == 0 || !ti_is_word_byte(hay[pos - 1]))
+        && (term.len() <= 2 || std.bytes.eq_ignore_ascii_case(hay, pos, pos + term.len(), term))
+}
+
+/// Advance in 64-byte blocks to the first with a candidate; `(block, mask)`, mask 0 when none is left.
+@inline(always)
+@overflow(wrap)
+priv fn clip_probe_scan(a: [u8], b: [u8], from: u64, starts: u64, p: ClipProbe) -> (u64, u64) {
+    let at = from
+    if a.len() == starts && b.len() == starts && starts >= 64 {
+        let va = std.simd.u8x32.splat(p.a_byte)
+        let vb = std.simd.u8x32.splat(p.b_byte)
+        let fa = std.simd.u8x32.splat(p.a_fold)
+        let fb = std.simd.u8x32.splat(p.b_fold)
+        let limit = starts - 64
+        while at <= limit {
+            let lo = ((std.simd.u8x32.load(a, at) | fa) == va) & ((std.simd.u8x32.load(b, at) | fb) == vb)
+            let hi = ((std.simd.u8x32.load(a, at + 32) | fa) == va) & ((std.simd.u8x32.load(b, at + 32) | fb) == vb)
+            if (lo | hi).bitmask() != 0 {
+                return (at, lo.bitmask().to_u64() | (hi.bitmask().to_u64() << 32))
+            }
+            at += 64
+        }
+    }
+    (at, 0)
+}
+
+/// First offset where folded `term` occurs in `hay` ignoring ASCII case, or `hay.len()` when absent.
+/// `word_start` skips matches inside a word and is only meant for terms of at most 16 bytes.
+@overflow(wrap)
+priv fn clip_probe_find(hay: str, term: str, probe: ClipProbe, word_start: bool) -> u64 {
+    let d: [u8] = hay
+    let n = d.len()
+    let m = term.len()
+    if m == 0 { return 0 }
+    if m > n { return n }
+    let starts = n - m + 1
+    let p = probe
+    let at: u64 = 0
+    let rejects: u64 = 0
+    let swaps: u64 = 0
+    let prev_reject: u64 = 0
+    while starts >= 64 {
+        let (block, found) = clip_probe_scan(d[p.a..(p.a + starts)], d[p.b..(p.b + starts)], at, starts, p)
+        at = block
+        if found == 0 { break }
+        at = block + 64
+        let mask = found
+        while mask != 0 {
+            let pos = block + mask.trailing_zeros()
+            if clip_probe_hits(d, pos, term, word_start) { return pos }
+            if m > 2 && !word_start {
+                rejects += 1
+                if m > 16 && rejects > CLIP_PROBE_MAX_REJECTS {
+                    return (try std.text.find_fold_from(hay, term, pos + 1)).ok() ?? n
+                }
+                let near = pos - prev_reject < CLIP_PROBE_SWAP_GAP
+                prev_reject = pos
+                if near && swaps < CLIP_PROBE_MAX_SWAPS {
+                    swaps += 1
+                    p = clip_probe_rotated(p, d, pos, term)
+                    at = pos + 1
+                    break
+                }
+            }
+            mask = mask & (mask - 1)
+        }
+    }
+    while at < starts {
+        if (d[at + p.a] | p.a_fold) == p.a_byte && (d[at + p.b] | p.b_fold) == p.b_byte && clip_probe_hits(d, at, term, word_start) {
+            return at
+        }
+        at += 1
+    }
+    n
+}

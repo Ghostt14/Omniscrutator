@@ -1,0 +1,792 @@
+/// Pure-Blood tests for the streaming GIF87a/GIF89a decoder, 4-column masonry layout,
+/// reserved-slot playback lifecycle (`241..=256`), and paste-first GIF actions.
+namespace switchblade
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic GIF87a/GIF89a byte-fixture builders (zero external files)
+// ---------------------------------------------------------------------------------------------
+
+priv struct GifBitWriter {
+    buf: Vec<u8> = []
+    acc: u32 = 0
+    bits: u32 = 0
+}
+
+priv fn gif_bw_put(mut bw: GifBitWriter, code: u32, width: u32) {
+    bw.acc = bw.acc | (code << bw.bits)
+    bw.bits += width
+    while bw.bits >= 8 {
+        bw.buf.push((bw.acc & 0xff).to_u8())
+        bw.acc = bw.acc >> 8
+        bw.bits -= 8
+    }
+}
+
+priv fn gif_bw_finish(mut bw: GifBitWriter) -> Vec<u8> {
+    if bw.bits > 0 {
+        bw.buf.push((bw.acc & 0xff).to_u8())
+        bw.acc = 0
+        bw.bits = 0
+    }
+    bw.buf.clone()
+}
+
+priv fn gif_push_u16(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+}
+
+priv fn gif_push_subblocks(mut out: Vec<u8>, payload: [u8], max_chunk: u64) {
+    let pos: u64 = 0
+    let n = payload.len()
+    let cap = std.num.clamp(max_chunk, 1, 255)
+    while pos < n {
+        let take = std.num.min(cap, n - pos)
+        out.push(take.to_u8())
+        for i in 0..take { out.push(payload[pos + i]) }
+        pos += take
+    }
+    out.push(0)
+}
+
+/// Encode raw palette indices with `min_cs` (2..=8) using literal codes + periodic clear codes
+/// so `code_size` stays fixed at `min_cs + 1`.
+priv fn gif_encode_literals(pixels: [u8], min_cs: u32) -> Vec<u8> {
+    let clear: u32 = 1 << min_cs
+    let eoi: u32 = clear + 1
+    let width: u32 = min_cs + 1
+    let limit: u32 = (1 << width) - 1
+    let bw = GifBitWriter {}
+    gif_bw_put(mut bw, clear, width)
+    let next: u32 = eoi + 1
+    let have_prev = false
+    for i in 0..pixels.len() {
+        if have_prev && next >= limit {
+            gif_bw_put(mut bw, clear, width)
+            next = eoi + 1
+            have_prev = false
+        }
+        gif_bw_put(mut bw, pixels[i].to_u32(), width)
+        if have_prev { next += 1 } else { have_prev = true }
+    }
+    gif_bw_put(mut bw, eoi, width)
+    gif_bw_finish(mut bw)
+}
+
+/// 4-color default palette: 0=red, 1=green, 2=blue, 3=white.
+priv fn gif_test_palette4() -> Vec<u8> {
+    [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+}
+
+priv fn gif_push_header(mut out: Vec<u8>, ver9: bool, w: u32, h: u32, gct: [u8], gct_exp: u8) {
+    out.push('G'); out.push('I'); out.push('F'); out.push('8')
+    out.push(if ver9 { '9' } else { '7' })
+    out.push('a')
+    gif_push_u16(mut out, w)
+    gif_push_u16(mut out, h)
+    let packed: u8 = if gct.len() > 0 { 0x80 | (gct_exp & 0x07) } else { 0 }
+    out.push(packed)
+    out.push(0) // bg index
+    out.push(0) // pixel aspect
+    for i in 0..gct.len() { out.push(gct[i]) }
+}
+
+priv fn gif_push_loop_ext(mut out: Vec<u8>, app_id: str, repeats: u32) {
+    out.push(0x21); out.push(0xff); out.push(11)
+    let b = std.bytes.of_str(app_id)
+    for i in 0..11 { out.push(b[i]) }
+    out.push(3); out.push(1)
+    gif_push_u16(mut out, repeats)
+    out.push(0)
+}
+
+priv fn gif_push_gce(mut out: Vec<u8>, disposal: u8, delay_cs: u32, has_trans: bool, trans_idx: u8) {
+    out.push(0x21); out.push(0xf9); out.push(4)
+    let packed: u8 = ((disposal & 0x07) << 2) | (if has_trans { 1 } else { 0 })
+    out.push(packed)
+    gif_push_u16(mut out, delay_cs)
+    out.push(trans_idx)
+    out.push(0)
+}
+
+priv fn gif_push_image(
+    mut out: Vec<u8>,
+    left: u32, top: u32, w: u32, h: u32,
+    interlaced: bool,
+    lct: [u8], lct_exp: u8,
+    min_cs: u32,
+    lzw_bytes: [u8],
+    chunk: u64,
+) {
+    out.push(0x2c)
+    gif_push_u16(mut out, left)
+    gif_push_u16(mut out, top)
+    gif_push_u16(mut out, w)
+    gif_push_u16(mut out, h)
+    let packed: u8 = (if lct.len() > 0 { 0x80 | (lct_exp & 0x07) } else { 0 }) | (if interlaced { 0x40 } else { 0 })
+    out.push(packed)
+    for i in 0..lct.len() { out.push(lct[i]) }
+    out.push(min_cs.to_u8())
+    gif_push_subblocks(mut out, lzw_bytes, chunk)
+}
+
+priv fn gif_px(d: GifDecoder, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let o = (y * d.width.to_u64() + x) * 4
+    (d.canvas[o], d.canvas[o + 1], d.canvas[o + 2], d.canvas[o + 3])
+}
+
+/// Build a tiny 2x2 looping 2-frame GIF89a (frame 0 red, frame 1 green).
+priv fn gif_make_two_frame(delay_cs: u32, loop_ext: bool, repeats: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pal = gif_test_palette4()
+    let empty: Vec<u8> = []
+    gif_push_header(mut out, true, 2, 2, pal.view_of(), 1)
+    if loop_ext { gif_push_loop_ext(mut out, "NETSCAPE2.0", repeats) }
+    let f0: Vec<u8> = [0, 0, 0, 0]
+    let f1: Vec<u8> = [1, 1, 1, 1]
+    gif_push_gce(mut out, 1, delay_cs, false, 0)
+    gif_push_image(mut out, 0, 0, 2, 2, false, empty.view_of(), 0, 2, gif_encode_literals(f0.view_of(), 2).view_of(), 255)
+    gif_push_gce(mut out, 1, delay_cs, false, 0)
+    gif_push_image(mut out, 0, 0, 2, 2, false, empty.view_of(), 0, 2, gif_encode_literals(f1.view_of(), 2).view_of(), 255)
+    out.push(0x3b)
+    out
+}
+
+/// Build a tiny 2x2 single-frame GIF89a.
+priv fn gif_make_single_frame(with_loop: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pal = gif_test_palette4()
+    let empty: Vec<u8> = []
+    gif_push_header(mut out, true, 2, 2, pal.view_of(), 1)
+    if with_loop { gif_push_loop_ext(mut out, "NETSCAPE2.0", 0) }
+    let f0: Vec<u8> = [0, 1, 2, 3]
+    gif_push_gce(mut out, 0, 5, false, 0)
+    gif_push_image(mut out, 0, 0, 2, 2, false, empty.view_of(), 0, 2, gif_encode_literals(f0.view_of(), 2).view_of(), 255)
+    out.push(0x3b)
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decoder tests
+// ---------------------------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn gif_test_emit_pixel_no_alloc(ct: [u8], mut canvas: Vec<u8>, t: GifFrameTarget, mut cur: GifPixelCursor) {
+    for i in 0..cur.total {
+        gif_emit_pixel(ct, mut canvas, t, mut cur, (i % 4).to_u8())
+    }
+    let _ = gif_interlace_step(0) + gif_interlace_start(1)
+}
+
+test "gif_emit_pixel and interlace helpers stay zero-alloc when inlined" {
+    let pal = gif_test_palette4()
+    let canvas: Vec<u8> = Vec.filled(1 * 10 * 4, 0)
+    let t = GifFrameTarget { cw: 1, ch: 10, left: 0, top: 0, iw: 1, ih: 10, interlaced: true, ct_len: 4, has_trans: false, trans_idx: 0 }
+    let cur = GifPixelCursor { total: 10 }
+    gif_test_emit_pixel_no_alloc(pal.view_of(), mut canvas, t, mut cur)
+    assert cur.written == 10 && canvas[0] == 255 && canvas[8 * 4 + 1] == 255
+}
+
+test "gif_probe_dims reads GIF87a/GIF89a 10-byte headers and rejects invalid or zero dims" {
+    let g87: Vec<u8> = ['G', 'I', 'F', '8', '7', 'a', 0x40, 0x01, 0xf0, 0x00]
+    let g89: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a', 0xe0, 0x01, 0x0e, 0x01]
+    let zw: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a', 0x00, 0x00, 0x10, 0x00]
+    let zh: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a', 0x10, 0x00, 0x00, 0x00]
+    let bad: Vec<u8> = ['G', 'I', 'F', '8', '8', 'a', 0x10, 0x00, 0x10, 0x00]
+    let short: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a', 0x10, 0x00, 0x10]
+    assert gif_probe_dims(g87.view_of()) == .Some((320, 240))
+    assert gif_probe_dims(g89.view_of()) == .Some((480, 270))
+    assert gif_probe_dims(zw.view_of()) is .None
+    assert gif_probe_dims(zh.view_of()) is .None
+    assert gif_probe_dims(bad.view_of()) is .None
+    assert gif_probe_dims(short.view_of()) is .None
+}
+
+test "single-frame GIF87a and GIF89a decode straight-alpha RGBA8 and finish immediately" {
+    let out: Vec<u8> = []
+    let pal = gif_test_palette4()
+    let empty: Vec<u8> = []
+    gif_push_header(mut out, false, 2, 2, pal.view_of(), 1)
+    let px: Vec<u8> = [0, 1, 2, 3]
+    // Split LZW across 1-byte sub-blocks to verify sub-block streaming.
+    gif_push_image(mut out, 0, 0, 2, 2, false, empty.view_of(), 0, 2, gif_encode_literals(px.view_of(), 2).view_of(), 1)
+    out.push(0x3b)
+
+    let scratch = GifLzwScratch {}
+    let .Ok(d) = GifDecoder.open(move out) else { assert false; return () }
+    assert d.width == 2 && d.height == 2 && d.prev.len() == 0
+    assert GifDecoder.next_frame(mut d, mut scratch) == .Ok(GifStepOutcome.Frame { index: 0, delay_ms: 100 })
+    assert d.done && d.prev.len() == 0
+    assert gif_px(d, 0, 0) == (255, 0, 0, 255)
+    assert gif_px(d, 1, 0) == (0, 255, 0, 255)
+    assert gif_px(d, 0, 1) == (0, 0, 255, 255)
+    assert gif_px(d, 1, 1) == (255, 255, 255, 255)
+    assert GifDecoder.next_frame(mut d, mut scratch) == .Ok(GifStepOutcome.Done)
+
+    // Even with NETSCAPE2.0 infinite loop, a 1-frame GIF is still (zero extra wakeups).
+    let .Ok(d2) = GifDecoder.open(gif_make_single_frame(true)) else { assert false; return () }
+    assert GifDecoder.next_frame(mut d2, mut scratch) == .Ok(GifStepOutcome.Frame { index: 0, delay_ms: 50 })
+    assert d2.done
+}
+
+test "multi-frame GCT/LCT, transparency, sub-rect clipping, and disposal 0/1/2/3" {
+    let out: Vec<u8> = []
+    let gct = gif_test_palette4()
+    let lct: Vec<u8> = [10, 20, 30, 40, 50, 60] // 2 colors (exp 0)
+    let empty: Vec<u8> = []
+    gif_push_header(mut out, true, 2, 2, gct.view_of(), 1)
+
+    // Frame 0: disposal 1 (keep), red everywhere except (1,1) transparent -> stays (0,0,0,0).
+    let f0: Vec<u8> = [0, 0, 0, 3]
+    gif_push_gce(mut out, 1, 4, true, 3)
+    gif_push_image(mut out, 0, 0, 2, 2, false, empty.view_of(), 0, 2, gif_encode_literals(f0.view_of(), 2).view_of(), 255)
+
+    // Frame 1: disposal 2 (restore to transparent), LCT at (1,0) 2x1 (clipped to 1x1 on 2x2 canvas!).
+    let f1: Vec<u8> = [1, 0]
+    gif_push_gce(mut out, 2, 6, false, 0)
+    gif_push_image(mut out, 1, 0, 2, 1, false, lct.view_of(), 0, 2, gif_encode_literals(f1.view_of(), 2).view_of(), 255)
+
+    // Frame 2: disposal 3 (restore to previous), paints blue at (0,0). Should lazily allocate `prev`.
+    let f2: Vec<u8> = [2]
+    gif_push_gce(mut out, 3, 8, false, 0)
+    gif_push_image(mut out, 0, 0, 1, 1, false, empty.view_of(), 0, 2, gif_encode_literals(f2.view_of(), 2).view_of(), 255)
+
+    // Frame 3: disposal 0 (keep), completely off-canvas sub-rect (5,5) 1x1; triggers frame 2's disposal 3.
+    let f3: Vec<u8> = [1]
+    gif_push_gce(mut out, 0, 10, false, 0)
+    gif_push_image(mut out, 5, 5, 1, 1, false, empty.view_of(), 0, 2, gif_encode_literals(f3.view_of(), 2).view_of(), 255)
+    out.push(0x3b)
+
+    let scratch = GifLzwScratch {}
+    let .Ok(d) = GifDecoder.open(move out) else { assert false; return () }
+
+    assert GifDecoder.next_frame(mut d, mut scratch) == .Ok(GifStepOutcome.Frame { index: 0, delay_ms: 40 })
+    assert gif_px(d, 0, 0) == (255, 0, 0, 255) && gif_px(d, 1, 1) == (0, 0, 0, 0)
+    assert d.prev.len() == 0
+
+    assert GifDecoder.next_frame(mut d, mut scratch) == .Ok(GifStepOutcome.Frame { index: 1, delay_ms: 60 })
+    assert gif_px(d, 0, 0) == (255, 0, 0, 255) && gif_px(d, 1, 0) == (40, 50, 60, 255)
+    assert d.prev.len() == 0 // disposal 2 never allocates prev
+
+    assert GifDecoder.next_frame(mut d, mut scratch) == .Ok(GifStepOutcome.Frame { index: 2, delay_ms: 80 })
+    assert gif_px(d, 1, 0) == (0, 0, 0, 0) // frame 1 cleared by disposal 2
+    assert gif_px(d, 0, 0) == (0, 0, 255, 255)
+    assert d.prev.len() == 4 // allocated lazily to clipped 1x1x4 for disposal 3
+
+    assert GifDecoder.next_frame(mut d, mut scratch) == .Ok(GifStepOutcome.Frame { index: 3, delay_ms: 100 })
+    assert gif_px(d, 0, 0) == (255, 0, 0, 255) // restored to red by disposal 3!
+    assert gif_px(d, 1, 0) == (0, 0, 0, 0)
+    assert d.done
+}
+
+test "4-pass interlaced GIF rows land in 0,8 / 4 / 2,6 / 1,3,5,7,9 order" {
+    let out: Vec<u8> = []
+    // 16-color GCT where entry k has R = k * 10.
+    let gct: Vec<u8> = []
+    for k in 0..16 {
+        gct.push((k * 10).to_u8()); gct.push(0); gct.push(0)
+    }
+    let empty: Vec<u8> = []
+    gif_push_header(mut out, true, 1, 10, gct.view_of(), 3)
+    // Emit rows in GIF interlace order: each row carries its own final y index as color.
+    let order: Vec<u8> = [0, 8, 4, 2, 6, 1, 3, 5, 7, 9]
+    gif_push_image(mut out, 0, 0, 1, 10, true, empty.view_of(), 0, 4, gif_encode_literals(order.view_of(), 4).view_of(), 255)
+    out.push(0x3b)
+
+    let scratch = GifLzwScratch {}
+    let .Ok(d) = GifDecoder.open(move out) else { assert false; return () }
+    assert GifDecoder.next_frame(mut d, mut scratch) is .Ok
+    for y in 0..10 {
+        assert gif_px(d, 0, y) == ((y * 10).to_u8(), 0, 0, 255)
+    }
+}
+
+test "delay clamping and NETSCAPE2.0 / ANIMEXTS1.0 loop semantics" {
+    assert gif_clamp_delay_cs(0) == 100
+    assert gif_clamp_delay_cs(1) == 100
+    assert gif_clamp_delay_cs(2) == 20
+    assert gif_clamp_delay_cs(5) == 50
+    assert gif_clamp_delay_cs(65535) == 60_000
+
+    let scratch = GifLzwScratch {}
+
+    // No loop extension -> plays once (frames 0, 1), then done.
+    let .Ok(once) = GifDecoder.open(gif_make_two_frame(0, false, 0)) else { assert false; return () }
+    assert GifDecoder.next_frame(mut once, mut scratch) == .Ok(GifStepOutcome.Frame { index: 0, delay_ms: 100 })
+    assert !once.done
+    assert GifDecoder.next_frame(mut once, mut scratch) == .Ok(GifStepOutcome.Frame { index: 1, delay_ms: 100 })
+    assert once.done
+
+    // NETSCAPE2.0 repeats=1 -> initial pass (0, 1) + 1 repeat (0, 1), then done.
+    let .Ok(rep1) = GifDecoder.open(gif_make_two_frame(1, true, 1)) else { assert false; return () }
+    assert GifDecoder.next_frame(mut rep1, mut scratch) == .Ok(GifStepOutcome.Frame { index: 0, delay_ms: 100 })
+    assert rep1.loop_mode == GifLoop.Count { repeats: 1 }
+    assert GifDecoder.next_frame(mut rep1, mut scratch) == .Ok(GifStepOutcome.Frame { index: 1, delay_ms: 100 })
+    assert !rep1.done
+    assert GifDecoder.next_frame(mut rep1, mut scratch) == .Ok(GifStepOutcome.Frame { index: 0, delay_ms: 100 })
+    assert gif_px(rep1, 0, 0) == (255, 0, 0, 255)
+    assert GifDecoder.next_frame(mut rep1, mut scratch) == .Ok(GifStepOutcome.Frame { index: 1, delay_ms: 100 })
+    assert rep1.done
+    assert GifDecoder.next_frame(mut rep1, mut scratch) == .Ok(GifStepOutcome.Done)
+
+    // NETSCAPE2.0 repeats=0 -> infinite.
+    let .Ok(inf) = GifDecoder.open(gif_make_two_frame(5, true, 0)) else { assert false; return () }
+    for step in 0..6 {
+        assert GifDecoder.next_frame(mut inf, mut scratch) == .Ok(GifStepOutcome.Frame { index: step % 2, delay_ms: 50 })
+        assert !inf.done
+    }
+
+    // ANIMEXTS1.0 repeats=0 + Comment, Plain Text, and unknown Application extensions skipped.
+    let ext: Vec<u8> = []
+    let pal = gif_test_palette4()
+    let empty: Vec<u8> = []
+    gif_push_header(mut ext, true, 1, 1, pal.view_of(), 1)
+    gif_push_loop_ext(mut ext, "ANIMEXTS1.0", 0)
+    // Comment extension (0xFE)
+    ext.push(0x21); ext.push(0xfe); ext.push(2); ext.push('h'); ext.push('i'); ext.push(0)
+    // Plain text extension (0x01)
+    ext.push(0x21); ext.push(0x01); ext.push(1); ext.push(0x42); ext.push(0)
+    // Unknown application extension (0xFF)
+    ext.push(0x21); ext.push(0xff); ext.push(3); ext.push('X'); ext.push('M'); ext.push('P'); ext.push(1); ext.push(9); ext.push(0)
+    let p0: Vec<u8> = [2]
+    let p1: Vec<u8> = [1]
+    gif_push_image(mut ext, 0, 0, 1, 1, false, empty.view_of(), 0, 2, gif_encode_literals(p0.view_of(), 2).view_of(), 255)
+    gif_push_image(mut ext, 0, 0, 1, 1, false, empty.view_of(), 0, 2, gif_encode_literals(p1.view_of(), 2).view_of(), 255)
+    ext.push(0x3b)
+    let .Ok(de) = GifDecoder.open(move ext) else { assert false; return () }
+    assert GifDecoder.next_frame(mut de, mut scratch) is .Ok
+    assert de.loop_mode == GifLoop.Infinite && gif_px(de, 0, 0) == (0, 0, 255, 255)
+}
+
+test "LZW handles KwKwK, code-width growth, clear code, and deferred clear at 4096" {
+    // min_cs = 2 -> clear=4, eoi=5, initial width=3, next=6.
+    // Emit: clear(4), 0, 6 (KwKwK -> "00", adds 6="00", next=7), 1 (adds 7="001", next=8 -> width becomes 4),
+    //       6 ("00", 4-bit), clear(4, 4-bit -> width resets to 3), 2 (3-bit), eoi(5, 3-bit).
+    // Expected pixels: [0, 0, 0, 1, 0, 0, 2] (7 pixels).
+    let bw = GifBitWriter {}
+    gif_bw_put(mut bw, 4, 3)
+    gif_bw_put(mut bw, 0, 3)
+    gif_bw_put(mut bw, 6, 3)
+    gif_bw_put(mut bw, 1, 3)
+    gif_bw_put(mut bw, 6, 4)
+    gif_bw_put(mut bw, 4, 4)
+    gif_bw_put(mut bw, 2, 3)
+    gif_bw_put(mut bw, 5, 3)
+    let lzw = gif_bw_finish(mut bw)
+
+    let out: Vec<u8> = []
+    let pal = gif_test_palette4()
+    let empty: Vec<u8> = []
+    gif_push_header(mut out, true, 7, 1, pal.view_of(), 1)
+    gif_push_image(mut out, 0, 0, 7, 1, false, empty.view_of(), 0, 2, lzw.view_of(), 255)
+    out.push(0x3b)
+
+    let scratch = GifLzwScratch {}
+    let .Ok(d) = GifDecoder.open(move out) else { assert false; return () }
+    assert GifDecoder.next_frame(mut d, mut scratch) is .Ok
+    assert gif_px(d, 0, 0) == (255, 0, 0, 255)
+    assert gif_px(d, 1, 0) == (255, 0, 0, 255)
+    assert gif_px(d, 2, 0) == (255, 0, 0, 255)
+    assert gif_px(d, 3, 0) == (0, 255, 0, 255)
+    assert gif_px(d, 4, 0) == (255, 0, 0, 255)
+    assert gif_px(d, 5, 0) == (255, 0, 0, 255)
+    assert gif_px(d, 6, 0) == (0, 0, 255, 255)
+
+    // Deferred clear: min_cs = 8 (clear=256, eoi=257, next=258). Emit 3845 literal codes (0/1/2/3)
+    // WITHOUT a clear code so the table fills past 4096 and stays at 12 bits, then emit clear + 2 + eoi.
+    let bw2 = GifBitWriter {}
+    let cs: u32 = 9
+    let next: u32 = 258
+    gif_bw_put(mut bw2, 256, cs)
+    gif_bw_put(mut bw2, 0, cs) // first literal (no table insert)
+    let total: u64 = 3845
+    for i in 1..total {
+        let lit = (i % 4).to_u32()
+        gif_bw_put(mut bw2, lit, cs)
+        if next < 4096 {
+            next += 1
+            if next == (1 << cs) && cs < 12 { cs += 1 }
+        }
+    }
+    assert next == 4096 && cs == 12
+    gif_bw_put(mut bw2, 256, 12) // clear resets width to 9
+    gif_bw_put(mut bw2, 2, 9)    // pixel 3845 = blue
+    gif_bw_put(mut bw2, 257, 9)
+    let lzw2 = gif_bw_finish(mut bw2)
+
+    let out2: Vec<u8> = []
+    gif_push_header(mut out2, true, 64, 61, pal.view_of(), 1) // 64*61 = 3904 >= 3846
+    gif_push_image(mut out2, 0, 0, 64, 61, false, empty.view_of(), 0, 8, lzw2.view_of(), 255)
+    out2.push(0x3b)
+    let .Ok(d2) = GifDecoder.open(move out2) else { assert false; return () }
+    assert GifDecoder.next_frame(mut d2, mut scratch) is .Ok
+    assert gif_px(d2, 3844 % 64, 3844 / 64) == (255, 0, 0, 255) // 3844 % 4 == 0 (red)
+    assert gif_px(d2, 3845 % 64, 3845 / 64) == (0, 0, 255, 255) // blue after clear
+}
+
+test "malformed, truncated, zero-dim, oversized and corrupt GIFs return Err without panicking" {
+    let scratch = GifLzwScratch {}
+    let pal = gif_test_palette4()
+    let empty: Vec<u8> = []
+
+    assert GifDecoder.open([]) is .Err(GifDecodeError.Truncated)
+    assert GifDecoder.open(std.bytes.of_str("NOTGIF1234567")) is .Err(GifDecodeError.BadHeader)
+    assert GifDecoder.open(std.bytes.of_str("GIF89a12")) is .Err(GifDecodeError.Truncated)
+
+    let z: Vec<u8> = []
+    gif_push_header(mut z, true, 0, 10, empty.view_of(), 0)
+    assert GifDecoder.open(move z) is .Err(GifDecodeError.ZeroDim)
+
+    let big: Vec<u8> = []
+    gif_push_header(mut big, true, 1025, 10, empty.view_of(), 0)
+    assert GifDecoder.open(move big) is .Err(GifDecodeError.Oversized)
+
+    // Truncated GCT.
+    let tgct: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a', 2, 0, 2, 0, 0x87, 0, 0, 1, 2, 3]
+    assert GifDecoder.open(move tgct) is .Err(GifDecodeError.Truncated)
+
+    // Trailer with zero frames.
+    let nf: Vec<u8> = []
+    gif_push_header(mut nf, true, 2, 2, pal.view_of(), 1)
+    nf.push(0x3b)
+    let .Ok(dnf) = GifDecoder.open(move nf) else { assert false; return () }
+    assert GifDecoder.next_frame(mut dnf, mut scratch) is .Err(GifDecodeError.NoFrames)
+
+    // Bad min_code_size (1 and 9).
+    let bad_sizes: Vec<u32> = [1, 9]
+    for bad_cs in bad_sizes {
+        let b: Vec<u8> = []
+        gif_push_header(mut b, true, 1, 1, pal.view_of(), 1)
+        gif_push_image(mut b, 0, 0, 1, 1, false, empty.view_of(), 0, bad_cs, empty.view_of(), 255)
+        b.push(0x3b)
+        let .Ok(db) = GifDecoder.open(move b) else { assert false; return () }
+        assert GifDecoder.next_frame(mut db, mut scratch) is .Err(GifDecodeError.BadLzw)
+    }
+
+    // Oversized sub-frame on a tiny 2x2 canvas (decompression bomb guard).
+    let bomb: Vec<u8> = []
+    gif_push_header(mut bomb, true, 2, 2, pal.view_of(), 1)
+    gif_push_image(mut bomb, 0, 0, 2000, 2000, false, empty.view_of(), 0, 2, empty.view_of(), 255)
+    let .Ok(dbomb) = GifDecoder.open(move bomb) else { assert false; return () }
+    assert GifDecoder.next_frame(mut dbomb, mut scratch) is .Err(GifDecodeError.Oversized)
+
+    // Bad LZW code > next_code (clear=4, 0, then 7 when next=6).
+    let bw = GifBitWriter {}
+    gif_bw_put(mut bw, 4, 3); gif_bw_put(mut bw, 0, 3); gif_bw_put(mut bw, 7, 3)
+    let bad_lzw: Vec<u8> = []
+    gif_push_header(mut bad_lzw, true, 4, 1, pal.view_of(), 1)
+    gif_push_image(mut bad_lzw, 0, 0, 4, 1, false, empty.view_of(), 0, 2, gif_bw_finish(mut bw).view_of(), 255)
+    let .Ok(dbl) = GifDecoder.open(move bad_lzw) else { assert false; return () }
+    assert GifDecoder.next_frame(mut dbl, mut scratch) is .Err(GifDecodeError.BadLzw)
+
+    // Unknown block introducer & truncated sub-block.
+    let unk: Vec<u8> = []
+    gif_push_header(mut unk, true, 1, 1, pal.view_of(), 1)
+    unk.push(0x77)
+    let .Ok(du) = GifDecoder.open(move unk) else { assert false; return () }
+    assert GifDecoder.next_frame(mut du, mut scratch) is .Err(GifDecodeError.BadBlock)
+
+    let trunc: Vec<u8> = []
+    gif_push_header(mut trunc, true, 1, 1, pal.view_of(), 1)
+    trunc.push(0x21); trunc.push(0xfe); trunc.push(50); trunc.push('a')
+    let .Ok(dt) = GifDecoder.open(move trunc) else { assert false; return () }
+    assert GifDecoder.next_frame(mut dt, mut scratch) is .Err(GifDecodeError.Truncated)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Masonry layout, 2D nav, hit-testing, scroll-into-view & ctl inspect tests
+// ---------------------------------------------------------------------------------------------
+
+priv fn gif_test_item(name: str, w: u32, h: u32) -> GifItem {
+    GifItem { path: "/g/$name.gif", name: name.clone(), tags: "tag", source: "", hay: name.clone(), width: w, height: h }
+}
+
+test "4-column masonry layout clamps aspect ratios, never overlaps, and supports 2D nav & hit-testing" {
+    // Aspect clamping: 100x1000 -> 0.6, 1000x100 -> 2.0, 0x0 -> 4:3.
+    assert gif_tile_height(100, 1000) == (GIF_TILE_W / 0.6 + 0.5).floor()
+    assert gif_tile_height(1000, 100) == (GIF_TILE_W / 2.0 + 0.5).floor()
+    assert gif_tile_height(0, 0) == (GIF_TILE_W / (4.0 / 3.0) + 0.5).floor()
+
+    let items: Vec<GifItem> = [
+        gif_test_item("tall", 100, 1000),   // col 0, h=293
+        gif_test_item("wide", 1000, 100),   // col 1, h=88 (shortest!)
+        gif_test_item("sq", 300, 300),      // col 2, h=176
+        gif_test_item("def", 0, 0),         // col 3, h=132
+        gif_test_item("under-wide", 400, 200), // should go to col 1 (y=96, h=88)
+        gif_test_item("under-def", 400, 300),  // should go to col 3 (y=140, h=132)
+        gif_test_item("under-sq", 400, 300),   // col 2 (y=184)
+        gif_test_item("col1-3", 400, 300),     // col 1 (y=192)
+    ]
+    let hits: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+    let lay = gif_build_layout(items, [], hits)
+    assert lay.tiles.len() == 8
+    assert lay.tiles[0].col == 0 && lay.tiles[1].col == 1 && lay.tiles[2].col == 2 && lay.tiles[3].col == 3
+    assert lay.tiles[4].col == 1 && lay.tiles[4].y == lay.tiles[1].h + GIF_GAP
+    assert lay.tiles[5].col == 3
+    // Outer width = 4 * 175.5 + 3 * 8 = 726.
+    assert (lay.tiles[3].x + lay.tiles[3].w - lay.tiles[0].x - 726.0).abs() < 0.01
+
+    // Pairwise non-overlap check.
+    for i in 0..lay.tiles.len() {
+        for j in (i + 1)..lay.tiles.len() {
+            let a = lay.tiles[i]
+            let b = lay.tiles[j]
+            let sep = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+            assert sep
+        }
+    }
+
+    // 2D nav: from col 0 "tall" (center_y ~146.5), Right picks col 1 tile 4 (center_y ~140), not tile 1 (44)!
+    let nomods = KeyMods {}
+    let lv = gif_grid_viewport(lay.content_h)
+    assert gif_nav_step(lay, 0, lv.h, KEY_RIGHT, nomods, Platform.MacOS) == 4
+    assert gif_nav_step(lay, 4, lv.h, KEY_UP, nomods, Platform.MacOS) == 1
+    assert gif_nav_step(lay, 1, lv.h, KEY_DOWN, nomods, Platform.MacOS) == 4
+    assert gif_nav_step(lay, 4, lv.h, KEY_LEFT, nomods, Platform.MacOS) == 0
+    assert gif_nav_step(lay, 0, lv.h, KEY_LEFT, nomods, Platform.MacOS) == 0
+    assert gif_nav_step(lay, 0, lv.h, KEY_END, nomods, Platform.MacOS) == 7
+    assert gif_nav_step(lay, 7, lv.h, KEY_HOME, nomods, Platform.MacOS) == 0
+
+    // Hit-testing: tile interior hits, horizontal/vertical gutter misses.
+    let t4 = lay.tiles[4]
+    assert hit_test_gif_tile(t4.x + 10.0, LIST_TOP + t4.y + 10.0, 0.0, lay) == .Some(4)
+    assert hit_test_gif_tile(t4.x + 10.0, LIST_TOP + t4.y - 2.0, 0.0, lay) is .None
+    assert hit_test_gif_tile(t4.x - 2.0, LIST_TOP + t4.y + 10.0, 0.0, lay) is .None
+
+    // Scroll-into-view and ui_emit_gif_tiles on a long demo library.
+    let st = test_launcher(ViewMode.Gif, true)
+    app_gif_proof(mut st, "gif-long")
+    let llv = gif_grid_viewport(st.live.gif.layout.content_h)
+    assert llv.overflows()
+    let last_i = st.live.gif.layout.tiles.len() - 1
+    let sy = gif_reveal_tile(llv, 0.0, st.live.gif.layout.tiles[last_i])
+    assert sy > 0.0 && sy <= llv.max_scroll()
+    assert gif_reveal_tile(llv, sy, st.live.gif.layout.tiles[0]) == 0.0
+    st.scroll_y = sy
+    st.selected = last_i
+    let els: Vec<UiElement> = []
+    ui_emit_gif_tiles(st, ui.Rect.new(0.0, llv.top, PANEL_W, llv.h), .None, mut els)
+    assert els.len() > 0 && els.len() < 40
+    let has_sel = for e in els { if e.ref_id == "gif:$last_i" && e.selected { break true } } else { false }
+    assert has_sel
+
+    // Footer label includes name, tags and dimensions when known.
+    let empty_g = GifState {}
+    assert gif_footer_label(gif_test_item("ship it", 480, 270), empty_g) == "ship it  ·  tag  ·  480×270"
+    assert gif_footer_label(GifItem { path: "/a.gif", name: "solo", tags: "", source: "", hay: "solo" }, empty_g) == "solo"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Playback lifecycle & reserved GPU slot tests (241..=256)
+// ---------------------------------------------------------------------------------------------
+
+priv struct GifSpyState {
+    uploads: Vec<(u64, u64, u64)> = []
+    releases: Vec<u64> = []
+}
+
+pub shareable service GifSpyControl {
+    fn record_upload(id: u64, w: u64, h: u64)
+    fn record_release(id: u64)
+    fn snapshot() -> (Vec<(u64, u64, u64)>, Vec<u64>)
+}
+
+pub layer GifSpyStore(): GifSpyControl {
+    let state: std.sync.Shared<std.sync.Mutex<GifSpyState>> = std.sync.Shared.new_mutex<GifSpyState>(GifSpyState {})
+    fn record_upload(id: u64, w: u64, h: u64) {
+        std.sync.Shared.with_mutex<GifSpyState, ()>(state, { mut s: GifSpyState => s.uploads.push((id, w, h)) })
+    }
+    fn record_release(id: u64) {
+        std.sync.Shared.with_mutex<GifSpyState, ()>(state, { mut s: GifSpyState => s.releases.push(id) })
+    }
+    fn snapshot() -> (Vec<(u64, u64, u64)>, Vec<u64>) {
+        let u: Vec<(u64, u64, u64)> = []
+        let r: Vec<u64> = []
+        std.sync.Shared.with_mutex<GifSpyState, ()>(state, { mut s: GifSpyState => u = s.uploads.clone(); r = s.releases.clone() })
+        (u, r)
+    }
+}
+
+pub layer GifPanelSpy: Panel needs { GifSpyControl } {
+    fn set_visible(host: HostHandle, visible: bool) { let _ = host; let _ = visible }
+    fn set_window_level(host: HostHandle, level: ui.WindowLevel) -> bool { let _ = host; let _ = level; false }
+    fn set_height(host: HostHandle, h_pt: u64, sync_tx: bool) { let _ = host; let _ = h_pt; let _ = sync_tx }
+    fn set_resizable(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
+    fn poll(host: HostHandle, wait_ms: u64, mut ev_buf: [ui.HostEvent]) -> u64 { let _ = host; let _ = wait_ms; let _ = ev_buf.len(); 0 }
+    fn should_suppress_blur(host: HostHandle) -> bool { let _ = host; false }
+    fn has_key_focus(host: HostHandle) -> bool { let _ = host; true }
+    fn reassert_key(host: HostHandle) -> bool { let _ = host; true }
+    fn start_drag(host: HostHandle) -> bool { let _ = host; false }
+    fn start_file_drag(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn reset_position(host: HostHandle) -> bool { let _ = host; false }
+    fn present_icons(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, flags: u64) {
+        let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = flags
+    }
+    fn present_diag(host: HostHandle) -> str { let _ = host; "" }
+    fn render_screenshot(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, path: str) -> bool {
+        let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = path; false
+    }
+    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool { let _ = host; let _ = g; let _ = slots.presets.len(); true }
+    fn read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig { let _ = host; fallback }
+    fn read_glass_preset_name(host: HostHandle) -> str { let _ = host; "" }
+    fn toggle_knobs(host: HostHandle, mode: u64) -> bool { let _ = host; let _ = mode; false }
+    fn origin(host: HostHandle) -> Option<(f32, f32)> { let _ = host; .None }
+    fn set_origin(host: HostHandle, x: f32, y: f32) -> bool { let _ = host; let _ = x; let _ = y; false }
+    fn set_ui_scale(host: HostHandle, scale_milli: u64) -> bool { let _ = host; let _ = scale_milli; false }
+    fn reload_ui_shaders(host: HostHandle, msl_src: str) -> bool { let _ = host; let _ = msl_src; false }
+    fn ui_shader_reload_status(host: HostHandle) -> ShaderReloadStatus { let _ = host; ShaderReloadStatus {} }
+    fn measure_pt(host: HostHandle, text: str, size_milli: u64, weight: u64) -> f32 { let _ = host; let _ = text; let _ = size_milli; let _ = weight; 0.0 }
+    fn a11y_update(host: HostHandle, nodes: [ui.slab.A11yNode], removed: [u64], text_bytes: [u8]) -> bool { let _ = host; let _ = nodes.len(); let _ = removed.len(); let _ = text_bytes.len(); false }
+    fn ime_cursor(host: HostHandle, cursor: ui.ImeCursor) { let _ = host; let _ = cursor }
+    fn ime_text(host: HostHandle, commit: bool, marked_len: u32) -> str { let _ = host; let _ = commit; let _ = marked_len; "" }
+    fn confetti_viewport(host: HostHandle) -> (f32, f32) { let _ = host; (PANEL_W, PANEL_H) }
+    fn confetti_fire(host: HostHandle, particles: [switchblade_host.ConfettiParticle], uniforms: [switchblade_host.ConfettiUniforms]) -> bool {
+        let _ = host; let _ = particles.len(); let _ = uniforms.len(); false
+    }
+    fn upload_image(host: HostHandle, id: u64, rgba: [u8], w: u64, h: u64) -> u64 {
+        let _ = host
+        if rgba.len() < w * h * 4 { return 0 }
+        GifSpyControl.record_upload(id, w, h)
+        id
+    }
+    fn release_image(host: HostHandle, id: u64) { let _ = host; GifSpyControl.record_release(id) }
+    fn peek_thumb(_host: HostHandle, _req: ThumbReq, _spec: str) -> bool { false }
+    fn app_icon_path(slug: str) -> str { let _ = slug; "" }
+}
+
+test "host thumbnail caches stop at 240 so slots 241..=256 belong to animated GIFs" {
+    provide { std.sys.Host } {
+        assert GIF_SLOT_FIRST == 241 && GIF_SLOT_LAST == 256 && GIF_SLOT_COUNT == 16
+        assert std.sys.Fs.read_text("libs/switchblade_host/mac/thumb_cache.h")?.contains("#define THUMB_SLOT_CAP     240u")
+        assert std.sys.Fs.read_text("libs/gui2/linux/image_linux.h")?.contains("#define SB_THUMB_SLOT_CAP       240u")
+        assert std.sys.Fs.read_text("libs/switchblade_host/win/icons_win.c")?.contains("#define SBW_SLOT_CAP           240u")
+        assert gif_downsample_dims(220, 160) == (220, 160)
+        assert gif_downsample_dims(960, 540) == (480, 270)
+        assert gif_downsample_dims(300, 600) == (240, 480)
+    }
+}
+
+test "GIF playback lifecycle: slots 241..=256, Reduce Motion, zero idle wakeups, and release on leave/hide" {
+    provide { std.sys.Host, AppTest } {
+        provide { GifSpyStore() } {
+            provide { GifPanelSpy } {
+                let tmp = "${std.sys.temp_dir()}/sb-gif-anim-${std.sys.Process.pid()}"
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let home = resolve_store_home(tmp, "$tmp/sb")
+                let lib = host_config_path(home, "gifs")
+                std.sys.Fs.make_dir_all(lib)?
+                std.sys.Fs.write("$lib/anim.gif", gif_make_two_frame(5, true, 0))?
+                std.sys.Fs.write("$lib/still.gif", gif_make_single_frame(true))?
+
+                let host = HostHandle { raw: 1 }
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Gif, false)
+                st.home = home.clone()
+                st.rt.user_home = tmp.clone()
+                st.visible = true
+                app_gif_tick(mut st)
+                assert st.live.gif.items.len() == 2
+                // Header probe populated dimensions on load.
+                assert st.live.gif.items[0].width == 2 && st.live.gif.items[0].height == 2
+
+                // Reduce Motion: decodes frame 0, stays on frame 0, schedules 0 extra wakeups.
+                st.panel.reduced_motion = true
+                let t0: u64 = 1_000_000_000
+                app_gif_anim_tick(mut st, host, t0)
+                assert st.live.gif.anim.entries.len() == 2
+                for i in 0..st.live.gif.anim.entries.len() {
+                    let s = st.live.gif.anim.entries[i].slot
+                    assert s >= GIF_SLOT_FIRST && s <= GIF_SLOT_LAST
+                    assert st.live.gif.anim.entries[i].decoder.frame_index == 0
+                }
+                assert gif_anim_wait_ms(st, 60_000, t0) == 60_000
+                app_gif_anim_tick(mut st, host, t0 + 500_000_000)
+                assert st.live.gif.anim.entries[0].decoder.frame_index == 0
+
+                // Turn Reduce Motion off: re-arms and advances anim.gif while still.gif stays done.
+                st.panel.reduced_motion = false
+                app_gif_anim_tick(mut st, host, t0 + 500_000_000)
+                let w_ms = gif_anim_wait_ms(st, 60_000, t0 + 500_000_000)
+                assert w_ms == 50
+                app_gif_anim_tick(mut st, host, t0 + 560_000_000)
+                let ai = gif_anim_find(st.live.gif.anim, "$lib/anim.gif") ?? 99
+                let si = gif_anim_find(st.live.gif.anim, "$lib/still.gif") ?? 99
+                assert st.live.gif.anim.entries[ai].decoder.frame_index == 1
+                assert st.live.gif.anim.entries[si].decoder.done && st.live.gif.anim.entries[si].next_due_ns == 0
+                assert st.live.gif.anim.entries[si].decoder.data.len() == 0 && st.live.gif.anim.entries[si].decoder.canvas.len() == 0
+
+                // Hidden panel schedules 0 wakeups; app_hide releases every slot and clears all buffers.
+                st.visible = false
+                assert gif_anim_wait_ms(st, 60_000, t0 + 560_000_000) == 60_000
+                st.visible = true
+                app_hide(mut st, host)
+                assert st.live.gif.anim.entries.len() == 0
+                assert st.live.gif.anim.scratch.prefix.len() == 0
+                assert st.live.gif.anim.upload_buf.len() == 0
+                let (ups, rels) = GifSpyControl.snapshot()
+                assert ups.len() == 3 && rels.len() == 2
+
+                // Re-show, reload, then leave ViewMode.Gif -> also releases all slots.
+                st.visible = true
+                app_gif_anim_tick(mut st, host, t0 + 900_000_000)
+                assert st.live.gif.anim.entries.len() == 2
+                app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+                assert st.live.gif.anim.entries.len() == 0
+                let (_, rels2) = GifSpyControl.snapshot()
+                assert rels2.len() == 4
+
+                // Demo mode never loads GIF files or schedules wakeups.
+                let demo = test_launcher(ViewMode.Gif, true)
+                demo.visible = true
+                app_gif_on_enter(mut demo)
+                app_gif_rebuild(mut demo)
+                app_gif_anim_tick(mut demo, host, t0)
+                assert demo.live.gif.anim.entries.len() == 0
+                assert gif_anim_wait_ms(demo, 60_000, t0) == 60_000
+            }
+        }
+    }
+}
+
+test "GIF grid keeps real-time speed above 25 fps while capping uploads and stall catch-up (#1763)" {
+    provide { std.sys.Host, AppTest } {
+        for cs: u32 in [5u32, 3, 2] {
+            provide { GifSpyStore() } {
+                provide { GifPanelSpy } {
+                    let tmp = "${std.sys.temp_dir()}/sb-gif-rt-$cs-${std.sys.Process.pid()}"
+                    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                    let home = resolve_store_home(tmp, "$tmp/sb")
+                    let lib = host_config_path(home, "gifs")
+                    std.sys.Fs.make_dir_all(lib)?
+                    std.sys.Fs.write("$lib/fast.gif", gif_make_two_frame(cs, true, 0))?
+                    let host = HostHandle { raw: 1 }
+                    let st = test_launcher(ViewMode.Gif, false)
+                    st.home = home
+                    st.rt.user_home = tmp.clone()
+                    st.visible = true
+                    app_gif_tick(mut st)
+                    let t0: u64 = 1_000_000_000
+                    for i: u64 in 0..201 {
+                        app_gif_anim_tick(mut st, host, t0 + i * 10_000_000)
+                    }
+                    let d = st.live.gif.anim.entries[0].decoder
+                    let frames = d.loops_done.to_u64() * 2 + d.frame_index
+                    let played_ms = frames * cs.to_u64() * 10
+                    assert played_ms + 40 >= 2000 && played_ms <= 2040
+                    let (ups, _) = GifSpyControl.snapshot()
+                    // 2 s at the 25 fps grid cap is at most 50 advances plus initial frame 0.
+                    assert ups.len() <= 51
+
+                    // A huge stall caps catch-up decodes and drops excess backlog.
+                    let before = frames
+                    let jump = t0 + 12_000_000_000
+                    app_gif_anim_tick(mut st, host, jump)
+                    let d2 = st.live.gif.anim.entries[0].decoder
+                    let after = d2.loops_done.to_u64() * 2 + d2.frame_index
+                    assert after - before <= GIF_MAX_CATCHUP_PER_ENTRY
+                    assert st.live.gif.anim.entries[0].frame_due_ns > jump
+                }
+            }
+        }
+    }
+}

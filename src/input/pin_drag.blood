@@ -1,0 +1,471 @@
+/// Dragging a Root favorite: a press on a pinned row, or on one ⌘P could pin, holds its click until
+/// the pointer lifts. Past `PIN_DRAG_START_PT` of vertical travel it becomes a drag: the row rides
+/// the pointer on a raised card, the other rows part around the slot it would land in, and letting
+/// go commits that slot to `overrides.tsv`. A pinned row reorders inside Pinned and never leaves it;
+/// an unpinned one joins Pinned where it is dropped, or springs home.
+///
+/// `PinDrag` holds only geometry and springs, so its rules are testable without a host. The drag owns
+/// the scroll offset while it runs, because its edge scrolling advances on render frames.
+namespace switchblade
+
+/// Vertical travel that turns a press into a drag. Shorter ones stay clicks.
+priv const PIN_DRAG_START_PT: f32 = 4.5
+/// How far past a slot's midpoint, in rows, the card must go before the slot changes, so a pointer
+/// resting on the line can't flutter the rows.
+priv const PIN_DRAG_HYSTERESIS: f32 = 0.08
+/// An unpinned row joins Pinned once its top is this close under the first free slot, or this far
+/// above its own resting place when it already sits there (the first suggestion with no pins).
+priv const PIN_DRAG_ARM_PT: f32 = 12.0
+priv const PIN_DRAG_ARM_UP_PT: f32 = 10.0
+/// It leaves Pinned again only this far under that slot.
+priv const PIN_DRAG_DISARM_PT: f32 = 28.0
+/// The furthest the card stretches past the slots it may take.
+priv const PIN_DRAG_BAND_PT: f32 = 24.0
+/// The band at the list's top and bottom that scrolls it, and the speeds across that band.
+priv const PIN_DRAG_EDGE_PT: f32 = 20.0
+priv const PIN_DRAG_EDGE_RAMP_PT: f32 = 60.0
+priv const PIN_DRAG_EDGE_MIN: f32 = 60.0
+priv const PIN_DRAG_EDGE_MAX: f32 = 700.0
+/// The longest step edge scrolling takes at once, so a stalled frame can't throw the list.
+priv const PIN_DRAG_MAX_DT_S: f32 = 0.034
+
+/// Quick enough that the card is up before the row has moved its own height.
+priv const PIN_DRAG_LIFT_SPRING: Spring = Spring { duration: 0.16, bounce: 0.0 }
+
+@derive(Eq, Copy)
+pub enum PinDragPhase {
+    Idle,
+    /// The button is down on a draggable row, and may still be a click.
+    Pressed,
+    Dragging,
+}
+
+/// One value on its way to a target since `t0_ns`.
+@derive(Copy)
+pub struct DragSpring {
+    pub seg: ui.motion.Segment
+    pub t0_ns: u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DragSpring.at(s: DragSpring, t_ns: u64) -> f32 {
+    spring_pose(s.seg, flip_dt_s(s.t0_ns, t_ns)).x
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DragSpring.settled(s: DragSpring, t_ns: u64, eps: f32) -> bool {
+    spring_settled(s.seg, flip_dt_s(s.t0_ns, t_ns), eps)
+}
+
+/// The same value heading for `target` with its speed kept, or already there without `motion`.
+@budget(max_heap_allocs: 0)
+pub fn DragSpring.toward(s: DragSpring, target: f32, motion: bool, t_ns: u64) -> DragSpring {
+    if !motion { return DragSpring { seg: segment_rest(target), t0_ns: t_ns } }
+    if s.seg.target == target { return s }
+    DragSpring { seg: spring_retarget(Spring.smooth(), s.seg, flip_dt_s(s.t0_ns, t_ns), target), t0_ns: t_ns }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drag_spring_rest(at: f32) -> DragSpring {
+    DragSpring { seg: segment_rest(at), t0_ns: 0 }
+}
+
+/// One press or drag of a Root row. Screen positions are in points; `scroll` is the list's offset.
+pub struct PinDrag {
+    pub phase: PinDragPhase = PinDragPhase.Idle
+    /// The row held, by `uri_key` and by its place in the list.
+    pub key: str = ""
+    pub from: u64 = 0
+    /// ⌘ was down at the press, so a click reveals the row instead of opening it.
+    pub cmd: bool = false
+    pub press_y: f32 = 0.0
+    pub ptr_y: f32 = 0.0
+    /// The pointer's distance below the row's top edge at the press.
+    pub grab_dy: f32 = 0.0
+    pub scroll: f32 = 0.0
+    pub scroll_max: f32 = 0.0
+    /// How many leading rows are pinned, and whether the held one is among them.
+    pub pins: u64 = 0
+    pub pinned: bool = false
+    /// Letting go now would put the row in Pinned at `slot`.
+    pub armed: bool = false
+    pub slot: u64 = 0
+    /// False under Reduce Motion: everything lands at once.
+    pub motion: bool = true
+    pub t_ns: u64 = 0
+    /// Every row's key when the drag began; a list that no longer matches ends it.
+    pub keys: Vec<str> = []
+    /// Each row's offset from where it rests, then Suggestions' header's. The held row's own is its slot's.
+    pub rows: Vec<DragSpring> = []
+    pub below: DragSpring = drag_spring_rest(0.0)
+    /// How visible the Pinned header is while the first favorite is held over an empty Pinned.
+    pub header: DragSpring = drag_spring_rest(0.0)
+    /// The card's rise, 0 to 1, and the travel it absorbs so the row doesn't jump to the pointer.
+    pub lift: DragSpring = drag_spring_rest(0.0)
+    pub slack: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.dragging(d: PinDrag) -> bool { d.phase is PinDragPhase.Dragging }
+
+/// How many leading rows are pinned. None when a pin also sits below an unpinned row, where the list
+/// has no Pinned section to reorder.
+@budget(max_heap_allocs: 0)
+priv fn root_pin_run(rows: Vec<DisplayRow>) -> Option<u64> {
+    let n: u64 = 0
+    while n < rows.len() && rows[n].is_pinned { n = n + 1 }
+    for i: u64 in n..rows.len() {
+        if rows[i].is_pinned { return .None }
+    }
+    .Some(n)
+}
+
+/// Whether Root shows its resting list with nothing over it, the only place favorites move by hand.
+@budget(max_heap_allocs: 0)
+priv fn root_pins_movable(st: LauncherState) -> bool {
+    root_is_empty(st) && !focused_compact(st) && !st.overlay.dev_inspect.open && st.overlay.card is PanelCard.None
+}
+
+/// Whether pressing row `i` may start a drag: a pinned row, or one ⌘P could pin while the whole
+/// list shows.
+@budget(max_heap_allocs: 0)
+priv fn root_row_drags(st: LauncherState, i: u64) -> bool {
+    if !root_pins_movable(st) || st.overlay.actions.open || i >= st.rows.len() || st.rows[i].uri_key.len() == 0 { return false }
+    if root_pin_run(st.rows) is .None { return false }
+    st.rows[i].is_pinned || row_can_pin(st.rows[i])
+}
+
+/// The card's top edge if nothing held it back.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.free_y(d: PinDrag) -> f32 { d.ptr_y - d.grab_dy }
+
+/// The screen span the card moves in freely: Pinned's slots for a pinned row, everything from the
+/// first slot down for one that may join them, and always inside the list.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.bounds(d: PinDrag, lv: ListViewport) -> (f32, f32) {
+    let lo = std.num.max(lv.top + lv.row_top(0) - d.scroll, lv.top)
+    let floor = lv.top + lv.h - lv.row_h
+    let hi = if d.pinned && d.pins > 0 { std.num.min(lv.top + lv.row_top(d.pins - 1) - d.scroll, floor) } else { floor }
+    (lo, std.num.max(lo, hi))
+}
+
+/// `over` points past a limit, stretched like a rubber band: it follows at first and stops short of
+/// `PIN_DRAG_BAND_PT`.
+@budget(max_heap_allocs: 0)
+priv fn drag_band(over: f32) -> f32 {
+    if !(over > 0.0) { return 0.0 }
+    PIN_DRAG_BAND_PT * (1.0 - 1.0 / (over * 0.55 / PIN_DRAG_BAND_PT + 1.0))
+}
+
+/// Where the card draws its top edge.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.card_y(d: PinDrag, lv: ListViewport, t_ns: u64) -> f32 {
+    let y = d.free_y() - d.slack * (1.0 - clamp_unit(d.lift.at(t_ns)))
+    let (lo, hi) = d.bounds(lv)
+    snap_half_pt(if y < lo { lo - drag_band(lo - y) } else if y > hi { hi + drag_band(y - hi) } else { y })
+}
+
+/// Row `i`'s place in the list if the row were dropped now.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.landing(d: PinDrag, i: u64) -> u64 {
+    if !d.armed { return i }
+    if i == d.from { return d.slot }
+    let rest = if i > d.from { i - 1 } else { i }
+    if rest >= d.slot { rest + 1 } else { rest }
+}
+
+/// How far Suggestions' header moves when the held row joins Pinned: one row, plus the first
+/// favorite's new header and the gap under it.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.below_shift(d: PinDrag, lv: ListViewport) -> f32 {
+    if !d.armed || d.pinned { 0.0 }
+    else if d.pins == 0 { lv.row_h + SECTION_HEADER_H + SECTION_GAP_H }
+    else { lv.row_h }
+}
+
+/// Row `i`'s top edge, in content coordinates, if the row were dropped now.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.landing_top(d: PinDrag, lv: ListViewport, i: u64) -> f32 {
+    let j = d.landing(i)
+    if !d.armed || d.pinned { return lv.row_top(j) }
+    // Pinned grows by one row, and what stays unpinned sits under Suggestions' header.
+    lv.row_top(0) + j.to_f32() * lv.row_h + if j > d.pins { SECTION_HEADER_H + SECTION_GAP_H } else { 0.0 }
+}
+
+/// Send every row, header and the slot toward the layout the current slot asks for.
+pub fn PinDrag.retarget(mut d: PinDrag, lv: ListViewport, t_ns: u64) {
+    for i: u64 in 0..d.rows.len() {
+        d.rows[i] = d.rows[i].toward(d.landing_top(lv, i) - lv.row_top(i), d.motion, t_ns)
+    }
+    d.below = d.below.toward(d.below_shift(lv), d.motion, t_ns)
+    d.header = d.header.toward(if d.armed && d.pins == 0 { 1.0 } else { 0.0 }, d.motion, t_ns)
+}
+
+/// Settle on the slot under the card. True when it changed.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.track_slot(mut d: PinDrag, lv: ListViewport) -> bool {
+    let was = (d.armed, d.slot)
+    let first = lv.row_top(0)
+    let on_screen = std.num.clamp(d.free_y(), lv.top, std.num.max(lv.top, lv.top + lv.h - lv.row_h))
+    let top = on_screen - lv.top + d.scroll
+    let last: u64 = if d.pinned { std.num.max(d.pins, 1) - 1 } else { d.pins }
+    let at = (top - first) / lv.row_h
+    let nearest = std.num.clamp(at.round(), 0.0, last.to_f32()).to_u64()
+    if !d.pinned {
+        let free = first + d.pins.to_f32() * lv.row_h
+        if !d.armed && top < std.num.min(free + PIN_DRAG_ARM_PT, lv.row_top(d.from) - PIN_DRAG_ARM_UP_PT) {
+            d.armed = true
+            d.slot = nearest
+        } else if d.armed && top > free + PIN_DRAG_DISARM_PT {
+            d.armed = false
+        }
+    }
+    if d.armed && (at - d.slot.to_f32()).abs() > 0.5 + PIN_DRAG_HYSTERESIS { d.slot = nearest }
+    was != (d.armed, d.slot)
+}
+
+/// How fast the list scrolls under the card, in points a second: up is negative. It starts once the
+/// pointer has moved toward that edge, so picking up a row that rests there holds still.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.edge_speed(d: PinDrag, lv: ListViewport) -> f32 {
+    let y = d.free_y()
+    let above = lv.top + PIN_DRAG_EDGE_PT - y
+    let below = y - (lv.top + lv.h - lv.row_h - PIN_DRAG_EDGE_PT)
+    if above > 0.0 && d.ptr_y < d.press_y && d.scroll > 0.0 {
+        -edge_scroll_speed(above)
+    } else if below > 0.0 && d.ptr_y > d.press_y && d.scroll < d.scroll_max {
+        edge_scroll_speed(below)
+    } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn edge_scroll_speed(depth: f32) -> f32 {
+    PIN_DRAG_EDGE_MIN + (PIN_DRAG_EDGE_MAX - PIN_DRAG_EDGE_MIN) * clamp_unit(depth / PIN_DRAG_EDGE_RAMP_PT)
+}
+
+/// Advance the drag to `t_ns`: scroll at an edge, settle on a slot and part the rows around it. True
+/// when the slot changed.
+pub fn PinDrag.step(mut d: PinDrag, lv: ListViewport, t_ns: u64) -> bool {
+    let dt = std.num.min(flip_dt_s(d.t_ns, t_ns), PIN_DRAG_MAX_DT_S)
+    d.t_ns = std.num.max(d.t_ns, t_ns)
+    d.scroll = std.num.clamp(d.scroll + d.edge_speed(lv) * dt, 0.0, std.num.max(d.scroll_max, d.scroll))
+    let changed = d.track_slot(lv)
+    if changed { d.retarget(lv, t_ns) }
+    changed
+}
+
+/// Whether anything still moves with the pointer held still.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.moving(d: PinDrag, lv: ListViewport, t_ns: u64) -> bool {
+    if d.edge_speed(lv) != 0.0 || !d.lift.settled(t_ns, 0.01) || !d.below.settled(t_ns, 0.25) || !d.header.settled(t_ns, 0.01) { return true }
+    for i: u64 in 0..d.rows.len() {
+        if !d.rows[i].settled(t_ns, 0.25) { return true }
+    }
+    false
+}
+
+/// Row `i`'s offset from its rest y, on the half-point grid every row draws on.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.row_offset(d: PinDrag, i: u64, t_ns: u64) -> f32 {
+    if i < d.rows.len() { snap_half_pt(d.rows[i].at(t_ns)) } else { 0.0 }
+}
+
+/// Start the drag a press armed, from wherever a running pin glide `fl` draws the rows.
+pub fn PinDrag.begin(mut d: PinDrag, lv: ListViewport, rows: Vec<DisplayRow>, scroll_y: f32, fl: RootRowFlip, motion: bool, t_ns: u64) {
+    d.phase = PinDragPhase.Dragging
+    d.motion = motion
+    d.t_ns = t_ns
+    d.scroll = scroll_y
+    d.pins = root_pin_run(rows) ?? 0
+    d.pinned = d.from < d.pins
+    d.armed = d.pinned
+    d.slot = if d.pinned { d.from } else { d.pins }
+    // A favorite can scroll to the last pin, and an unpinned row back to where it was picked up.
+    d.scroll_max = if d.pinned { std.num.max(scroll_y, lv.reveal(scroll_y, d.pins - 1)) } else { scroll_y }
+    d.keys = root_flip_keys(rows)
+    d.rows = []
+    let f = fl.factor(t_ns)
+    for i: u64 in 0..rows.len() {
+        let off = if motion { fl.row_offset(i, f) } else { 0.0 }
+        d.rows.push(DragSpring { seg: spring_segment(Spring.smooth(), off, 0.0, 0.0), t0_ns: t_ns })
+    }
+    d.lift = DragSpring { seg: if motion { spring_segment(PIN_DRAG_LIFT_SPRING, 0.0, 0.0, 1.0) } else { segment_rest(1.0) }, t0_ns: t_ns }
+    d.slack = if motion { d.ptr_y - d.press_y } else { 0.0 }
+}
+
+/// Whether `rows` is still the list the drag began on.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.matches(d: PinDrag, rows: Vec<DisplayRow>) -> bool {
+    if rows.len() != d.keys.len() || d.from >= rows.len() || root_pin_run(rows) != .Some(d.pins) { return false }
+    for i: u64 in 0..rows.len() {
+        if rows[i].uri_key != d.keys[i] { return false }
+    }
+    true
+}
+
+/// Where the drag draws every row and header right now, for the glide that lands it.
+pub fn PinDrag.snapshot(d: PinDrag, lv: ListViewport, t_ns: u64) -> FlipSnapshot {
+    let sy = snap_half_pt(d.scroll)
+    let snap = FlipSnapshot {}
+    for i: u64 in 0..d.keys.len() {
+        snap.rows.push((d.keys[i].clone(), if i == d.from { d.card_y(lv, t_ns) } else { lv.row_y(sy, i) + d.row_offset(i, t_ns) }))
+    }
+    if d.pins == 0 && d.header.at(t_ns) > 0.5 { snap.sections.push((ROOT_SECTION_PINNED, lv.row_y(sy, 0) - SECTION_HEADER_H)) }
+    for s: u64 in 0..lv.sections.len() {
+        snap.sections.push((lv.sections[s].title.clone(), lv.header_y(sy, s) + d.header_offset(lv, s, t_ns)))
+    }
+    snap
+}
+
+/// Section `s`'s header offset from its rest y: only the one under Pinned moves.
+@budget(max_heap_allocs: 0)
+pub fn PinDrag.header_offset(d: PinDrag, lv: ListViewport, s: u64, t_ns: u64) -> f32 {
+    if lv.sections[s].start_row == d.pins { snap_half_pt(d.below.at(t_ns)) } else { 0.0 }
+}
+
+/// The pin the held row lands right after, or "" for the front.
+priv fn pin_slot_prev(rows: Vec<DisplayRow>, from: u64, slot: u64) -> str {
+    if slot == 0 { return "" }
+    let j = slot - 1
+    rows[if rows[from].is_pinned && j >= from { j + 1 } else { j }].uri_key.clone()
+}
+
+/// Hold a press on Root row `i` at `py`, when it may turn into a drag. The click happens on release.
+priv fn app_pin_drag_press(mut st: LauncherState, mut vs: LauncherViewState, i: u64, py: f32, cmd: bool, now_ns: u64) -> bool {
+    if !root_row_drags(st, i) { return false }
+    let drawn = root_viewport(st).row_y(st.scroll_y, i) + vs.row_flip.row_offset(i, vs.row_flip.factor(now_ns))
+    vs.pin_drag = PinDrag { phase: PinDragPhase.Pressed, key: st.rows[i].uri_key.clone(), from: i, cmd, press_y: py, ptr_y: py, grab_dy: py - drawn }
+    true
+}
+
+/// Follow the pointer. True once the drag owns it, so nothing under the card lights up.
+priv fn app_pin_drag_move(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, py: f32, now_ns: u64) -> bool needs { Notify } {
+    if vs.pin_drag.phase is PinDragPhase.Idle { return false }
+    if !root_pins_movable(st) || !(vs.pin_drag.from < st.rows.len()) || st.rows[vs.pin_drag.from].uri_key != vs.pin_drag.key {
+        vs.pin_drag = PinDrag {}
+        return false
+    }
+    vs.pin_drag.ptr_y = py
+    let lv = root_viewport(st)
+    if vs.pin_drag.phase is PinDragPhase.Pressed {
+        if (py - vs.pin_drag.press_y).abs() < PIN_DRAG_START_PT { return false }
+        vs.pin_drag.begin(lv, st.rows, st.scroll_y, vs.row_flip, !st.panel.reduced_motion, now_ns)
+        vs.row_flip = RootRowFlip {}
+        st.live.strip_sel = .None
+        st.selected = vs.pin_drag.from
+    }
+    vs.hover_row = .None
+    vs.hover_widget = .None
+    if vs.pin_drag.step(lv, now_ns) { host_haptic(host, HapticKind.Alignment) }
+    st.scroll_y = vs.pin_drag.scroll
+    st.dirty = true
+    true
+}
+
+/// Scroll the list under a held card, by wheel or trackpad. True when a drag took it.
+priv fn app_pin_drag_scroll(mut st: LauncherState, mut vs: LauncherViewState, dy: f32, now_ns: u64) -> bool {
+    if !vs.pin_drag.dragging() { return false }
+    let lv = root_viewport(st)
+    vs.pin_drag.scroll = lv.clamp(vs.pin_drag.scroll - dy)
+    let _ = vs.pin_drag.step(lv, now_ns)
+    st.scroll_y = vs.pin_drag.scroll
+    st.dirty = true
+    true
+}
+
+/// The button lifted at (`px`, `py`): a press still on its row is the click it held back, and a drag
+/// lands in its slot or springs home.
+priv fn app_pin_drag_up(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if vs.pin_drag.phase is PinDragPhase.Idle { return () }
+    let _ = app_pin_drag_move(mut st, mut vs, host, py, now_ns)
+    if vs.pin_drag.phase is PinDragPhase.Pressed {
+        let (key, cmd) = (vs.pin_drag.key.clone(), vs.pin_drag.cmd)
+        vs.pin_drag = PinDrag {}
+        if hit_test_list_row(root_viewport(st), px, py, st.scroll_y) is .Some(i) && st.rows[i].uri_key == key {
+            app_activate_root_row(mut st, mut vs, host, i, cmd, now_ns)
+        }
+    } else if vs.pin_drag.dragging() {
+        let (from, slot) = (vs.pin_drag.from, vs.pin_drag.slot)
+        if !vs.pin_drag.armed || (vs.pin_drag.pinned && slot == from) || !vs.pin_drag.matches(st.rows) {
+            app_pin_drag_cancel(mut st, mut vs, now_ns)
+            return ()
+        }
+        let joined = !vs.pin_drag.pinned
+        let title = st.rows[from].title.clone()
+        let snap = vs.pin_drag.snapshot(root_viewport(st), now_ns)
+        vs.pin_drag = PinDrag {}
+        app_place_pin(mut st, mut vs, host, from, slot, snap, now_ns)
+        vs.row_flip.hold(st.panel.reduced_motion, now_ns)
+        if joined { app_set_toast(mut st, "Pinned $title", now_ns) }
+    }
+}
+
+/// Drop the press or drag without changing a thing: a held card springs home to its own row.
+priv fn app_pin_drag_cancel(mut st: LauncherState, mut vs: LauncherViewState, now_ns: u64) {
+    let lv = root_viewport(st)
+    let home = vs.pin_drag.dragging() && root_pins_movable(st) && vs.pin_drag.matches(st.rows)
+    let from = vs.pin_drag.from
+    let snap = if home { vs.pin_drag.snapshot(lv, now_ns) } else { FlipSnapshot {} }
+    vs.pin_drag = PinDrag {}
+    if home {
+        st.scroll_y = lv.reveal(st.scroll_y, from)
+        vs.row_flip = start_root_flip(snap, lv, st.rows, st.scroll_y, .Some(from), now_ns)
+        vs.row_flip.hold(st.panel.reduced_motion, now_ns)
+        st.dirty = true
+    }
+}
+
+/// A key or typed character ends a press or drag. True for the Escape that only puts a card back.
+priv fn app_pin_drag_key(mut st: LauncherState, mut vs: LauncherViewState, key: u32, now_ns: u64) -> bool {
+    if vs.pin_drag.phase is PinDragPhase.Idle { return false }
+    let held = vs.pin_drag.dragging()
+    app_pin_drag_cancel(mut st, mut vs, now_ns)
+    held && key == KEY_ESCAPE
+}
+
+/// Put row `from` at `slot` in Pinned, save it, and glide the list there from `snap`.
+priv fn app_place_pin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, from: u64, slot: u64, snap: FlipSnapshot, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let key = st.rows[from].uri_key.clone()
+    if !OverrideStore.place_pin(mut st.overrides, key, pin_slot_prev(st.rows, from, slot)) { return () }
+    save_override_store(st.home, st.overrides)
+    host_haptic(host, HapticKind.Alignment)
+    app_rebuild_rows(mut st, host)
+    root_pin_reflow(mut st, mut vs, key, snap, now_ns)
+    st.dirty = true
+}
+
+/// Whether a pinned row holds Root's selection, so Move Up and Move Down have something to move.
+@budget(max_heap_allocs: 0)
+priv fn root_pin_selected(st: LauncherState) -> bool {
+    root_pins_movable(st) && (st.live.strip_sel is .None) && st.selected < (root_pin_run(st.rows) ?? 0)
+}
+
+/// Move the pinned row `i` one place up or down in Pinned, selection and all. At either end it stays.
+priv fn app_step_pin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, i: u64, up: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let pins = root_pin_run(st.rows) ?? 0
+    if !root_pins_movable(st) || i >= pins || (up && i == 0) || (!up && i + 1 >= pins) { return () }
+    let snap = capture_root_flip(root_viewport(st), st.rows, st.scroll_y, vs.row_flip, now_ns)
+    app_place_pin(mut st, mut vs, host, i, if up { i - 1 } else { i + 1 }, snap, now_ns)
+}
+
+/// ⌘K's Move Up and Move Down for the selected favorite, listed right above Unpin and only where
+/// there is somewhere to go.
+priv fn push_pin_moves(mut out: Vec<RowAction>, st: LauncherState) {
+    if !root_pin_selected(st) { return () }
+    let at = for i: u64 in 0..out.len() { if out[i].kind is RowActionKind.ToggleFavorite { break i } } else { return () }
+    let leads = out[at].divider_before
+    let moves: Vec<RowAction> = []
+    if st.selected > 0 { moves.push(act_make(RowActionKind.MoveFavoriteUp, "Move Up in Favorites", "arrow.up", "⌘⇧↑")) }
+    if st.selected + 1 < (root_pin_run(st.rows) ?? 0) { moves.push(act_make(RowActionKind.MoveFavoriteDown, "Move Down in Favorites", "arrow.down", "⌘⇧↓")) }
+    if moves.len() == 0 { return () }
+    if leads {
+        out[at].divider_before = false
+        moves[0].divider_before = true
+    }
+    let next: Vec<RowAction> = []
+    for i: u64 in 0..out.len() {
+        if i == at { for m in moves { next.push(m.clone()) } }
+        next.push(out[i].clone())
+    }
+    out = next
+}

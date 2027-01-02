@@ -1,0 +1,735 @@
+/// Read-only `~/.ssh/config` discovery, safe alias parsing, bounded `Include` loading,
+/// mtime-cached refresh, Root `ssh` trigger injection, and terminal launch orchestration.
+/// Real SSH config files are read only in live mode; demo uses synthetic hosts and headless stays empty.
+namespace switchblade
+
+priv const SSH_MAX_FILE_BYTES: u64 = 262_144
+priv const SSH_MAX_TOTAL_BYTES: u64 = 1_048_576
+priv const SSH_MAX_FILES: u64 = 32
+priv const SSH_MAX_LOADS: u64 = 128
+priv const SSH_MAX_INCLUDE_DEPTH: u64 = 4
+priv const SSH_MAX_HOSTS: u64 = 500
+priv const SSH_MAX_ALIAS_BYTES: u64 = 128
+priv const SSH_MAX_META_BYTES: u64 = 256
+priv const SSH_MAX_PATH_BYTES: u64 = 1024
+priv const SSH_MAX_ROOT_HITS: u64 = 24
+priv const SSH_TRIGGER_PRIOR_CB: i64 = 24000
+priv const SSH_FILTER_PRIOR_CB: i64 = 20000
+
+/// One validated, deduplicated named host from `~/.ssh/config`.
+/// Only `alias` is ever passed to `ssh`; `hostname`, `user`, and `port` are display/search metadata.
+pub struct SshHostEntry {
+    pub alias: str
+    pub alias_lower: str
+    pub hostname: str
+    pub hostname_lower: str
+    pub user: str
+    pub user_lower: str
+    pub port: str
+    pub ws_mask: u64
+}
+
+/// In-memory SSH host cache; never persisted to disk.
+pub struct SshHostsState {
+    pub items: Vec<SshHostEntry> = []
+    pub watched_files: Vec<str> = []
+    pub watched_dirs: Vec<str> = []
+    pub sig: str = ""
+    pub checked: bool = false
+}
+
+priv struct SshHostInput {
+    alias: str
+    hostname: str = ""
+    user: str = ""
+    port: str = ""
+}
+
+priv fn ssh_make_entry(input: SshHostInput) -> SshHostEntry {
+    SshHostEntry {
+        alias_lower: std.text.ascii_lower_str(input.alias),
+        hostname_lower: if input.hostname.len() > 0 { std.text.ascii_lower_str(input.hostname) } else { "" },
+        user_lower: if input.user.len() > 0 { std.text.ascii_lower_str(input.user) } else { "" },
+        ws_mask: compute_word_starts(input.alias),
+        alias: input.alias.clone(),
+        hostname: input.hostname.clone(),
+        user: input.user.clone(),
+        port: input.port.clone(),
+    }
+}
+
+/// Synthetic SSH hosts for `--demo` screenshots so real `~/.ssh/config` is never shown.
+pub fn SshHostsState.demo() -> SshHostsState {
+    SshHostsState {
+        items: [
+            ssh_make_entry(SshHostInput { alias: "web-prod-01", hostname: "web-01.prod.example.com", user: "deploy" }),
+            ssh_make_entry(SshHostInput { alias: "api-staging", hostname: "api.staging.example.com", user: "deploy", port: "2222" }),
+            ssh_make_entry(SshHostInput { alias: "db-replica", hostname: "db-ro.internal.example.com", user: "ops" }),
+            ssh_make_entry(SshHostInput { alias: "bastion", hostname: "jump.example.com", user: "alex", port: "2200" }),
+        ],
+        sig: "demo",
+        checked: true,
+    }
+}
+
+/// Strict allowlist for SSH host aliases: `[A-Za-z0-9_][A-Za-z0-9._-]*`.
+/// Rejects empty strings, leading `-` (flag injection), wildcards (`*`, `?`, `!`),
+/// whitespace, `@`, `:`, slashes, quotes, control bytes, and all shell metacharacters.
+priv fn ssh_alias_is_safe(alias: str) -> bool {
+    if alias.len() == 0 || alias.len() > SSH_MAX_ALIAS_BYTES { return false }
+    let b0 = alias.byte(0)
+    if !(std.text.is_ascii_alpha(b0) || std.text.is_ascii_digit(b0) || b0 == '_') {
+        return false
+    }
+    for i: u64 in 1..alias.len() {
+        let b = alias.byte(i)
+        let ok = std.text.is_ascii_alpha(b)
+            || std.text.is_ascii_digit(b)
+            || b == '.'
+            || b == '-'
+            || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn ssh_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+/// Split an `ssh_config` directive line into `(lowercase_keyword, raw_rest)`.
+/// Accepts whitespace or `=` (with optional surrounding whitespace) between keyword and argument.
+priv fn ssh_split_directive(raw_line: str) -> Option<(str, str)> {
+    let line = std.text.trim(raw_line)
+    if line.len() == 0 || line.byte(0) == '#' { return .None }
+    let i: u64 = 0
+    while i < line.len() && !ssh_is_ws(line.byte(i)) && line.byte(i) != '=' {
+        i = i + 1
+    }
+    if i == 0 || i >= line.len() { return .None }
+    let key = std.text.ascii_lower_str(line[0..i].clone())
+    while i < line.len() && ssh_is_ws(line.byte(i)) { i = i + 1 }
+    if i < line.len() && line.byte(i) == '=' {
+        i = i + 1
+        while i < line.len() && ssh_is_ws(line.byte(i)) { i = i + 1 }
+    }
+    if i >= line.len() { return .None }
+    .Some((key, line[i..line.len()].clone()))
+}
+
+/// Split an `ssh_config` argument list into whitespace-separated tokens, supporting double quotes
+/// and stopping at an unquoted `#` token start.
+priv fn ssh_split_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        while i < n && ssh_is_ws(raw.byte(i)) { i = i + 1 }
+        if i >= n || raw.byte(i) == '#' { break () }
+        let buf = std.bytes.Bytes.new()
+        let in_quote = false
+        while i < n {
+            let b = raw.byte(i)
+            if b == '"' {
+                in_quote = !in_quote
+                i = i + 1
+            } else if !in_quote && ssh_is_ws(b) {
+                break ()
+            } else {
+                buf.push_byte(b)
+                i = i + 1
+            }
+        }
+        // Drop an unterminated quoted token rather than guessing where it ends.
+        if !in_quote && buf.len() > 0 {
+            out.push(bytes_into_str(buf))
+        }
+    }
+    out
+}
+
+priv fn ssh_clean_meta(raw: str) -> str {
+    let cleaned = bookmark_clean_text(raw, SSH_MAX_META_BYTES)
+    if cleaned.len() == 0 { return "" }
+    for i: u64 in 0..cleaned.len() {
+        let b = cleaned.byte(i)
+        if b <= ' ' || b == 0x7f { return "" }
+    }
+    cleaned
+}
+
+priv fn ssh_clean_port(raw: str) -> str {
+    let s = std.text.trim(raw)
+    if s.len() == 0 || s.len() > 5 { return "" }
+    let val: u64 = 0
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return "" }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    if val == 0 || val > 65535 { return "" }
+    "$val"
+}
+
+priv fn ssh_apply_host_line(
+    rest: str,
+    mut items: Vec<SshHostEntry>,
+    mut index_by_alias: Map<str, u64>,
+) -> Vec<u64> {
+    let active: Vec<u64> = []
+    for tok in ssh_split_tokens(rest) {
+        if !ssh_alias_is_safe(tok) { continue }
+        match index_by_alias.get_cloned(tok) {
+            .Some(ix) => active.push(ix)
+            .None => {
+                if items.len() >= SSH_MAX_HOSTS { continue }
+                let ix = items.len()
+                index_by_alias.insert(tok.clone(), ix)
+                items.push(ssh_make_entry(SshHostInput { alias: tok.clone() }))
+                active.push(ix)
+            }
+        }
+    }
+    active
+}
+
+/// Expand `ssh_config(5)` `HostName` tokens (`%h` -> alias, `%%` -> `%`), capped at `SSH_MAX_META_BYTES`.
+priv fn ssh_expand_hostname(raw: str, alias: str) -> str {
+    if !raw.contains("%") { return raw.clone() }
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '%' && i + 1 < raw.len() {
+            let nxt = raw.byte(i + 1)
+            if nxt == 'h' {
+                if buf.len() + alias.len() > SSH_MAX_META_BYTES { return "" }
+                buf.push_str(alias)
+                i = i + 2
+                continue
+            }
+            if nxt == '%' {
+                if buf.len() >= SSH_MAX_META_BYTES { return "" }
+                buf.push_byte('%')
+                i = i + 2
+                continue
+            }
+        }
+        if buf.len() >= SSH_MAX_META_BYTES { return "" }
+        buf.push_byte(b)
+        i = i + 1
+    }
+    bytes_into_str(buf)
+}
+
+/// Apply `HostName`, `User`, or `Port` to every active alias (OpenSSH first-value-wins semantics).
+priv fn ssh_apply_meta(key: str, rest: str, active: Vec<u64>, mut items: Vec<SshHostEntry>) {
+    if active.len() == 0 { return () }
+    let toks = ssh_split_tokens(rest)
+    if toks.len() == 0 { return () }
+    let first = toks[0]
+    if key == "hostname" {
+        let v = ssh_clean_meta(first)
+        if v.len() == 0 { return () }
+        for ix in active {
+            if ix < items.len() && items[ix].hostname.len() == 0 {
+                let expanded = ssh_expand_hostname(v, items[ix].alias)
+                if expanded.len() > 0 {
+                    items[ix].hostname_lower = std.text.ascii_lower_str(expanded)
+                    items[ix].hostname = expanded
+                }
+            }
+        }
+    } else if key == "user" {
+        let v = ssh_clean_meta(first)
+        if v.len() == 0 { return () }
+        let vl = std.text.ascii_lower_str(v)
+        for ix in active {
+            if ix < items.len() && items[ix].user.len() == 0 {
+                items[ix].user = v.clone()
+                items[ix].user_lower = vl.clone()
+            }
+        }
+    } else if key == "port" {
+        let v = ssh_clean_port(first)
+        if v.len() == 0 { return () }
+        for ix in active {
+            if ix < items.len() && items[ix].port.len() == 0 {
+                items[ix].port = v.clone()
+            }
+        }
+    }
+}
+
+/// Pure single-file `ssh_config` parser (does not follow `Include` directives).
+priv fn ssh_parse_config_text(text: str) -> Vec<SshHostEntry> {
+    let items: Vec<SshHostEntry> = []
+    let index_by_alias: Map<str, u64> = Map.new()
+    let active: Vec<u64> = []
+    for raw_line in std.text.split(text, "\n") {
+        let (key, rest) = ssh_split_directive(raw_line) ?? continue
+        if key == "host" {
+            active = ssh_apply_host_line(rest, mut items, mut index_by_alias)
+        } else if key == "match" {
+            active = []
+        } else if key == "hostname" || key == "user" || key == "port" {
+            ssh_apply_meta(key, rest, active, mut items)
+        }
+    }
+    items
+}
+
+/// True when `real_path` resides strictly inside `real_home` (prevents `/home/a2` matching `/home/a`).
+priv fn ssh_path_within(real_path: str, real_home: str, is_windows: bool) -> bool {
+    let home_n = bm_trim_slashes(if is_windows { std.text.ascii_lower_str(real_home.replace("/", "\\")) } else { real_home.clone() }, is_windows)
+    let path_n = if is_windows { std.text.ascii_lower_str(real_path.replace("/", "\\")) } else { real_path.clone() }
+    if home_n.len() <= 1 || path_n.len() <= home_n.len() { return false }
+    if !path_n.starts_with(home_n) { return false }
+    let last_h = home_n.byte(home_n.len() - 1)
+    if last_h == '/' || (is_windows && last_h == '\\') { return true }
+    let sep = path_n.byte(home_n.len())
+    sep == '/' || (is_windows && sep == '\\')
+}
+
+/// Resolve one `Include` pattern relative to `~/.ssh` (or `~/` to `user_home`).
+/// Rejects empty values, control bytes, and any `..` traversal segment.
+priv fn ssh_resolve_include_pattern(ssh_dir: str, user_home: str, raw: str, is_windows: bool) -> Option<str> {
+    let p = std.text.trim(raw)
+    if p.len() == 0 || p.len() > SSH_MAX_PATH_BYTES || bm_has_control_byte(p) || bm_has_dotdot_segment(p) {
+        return .None
+    }
+    if p.len() >= 2 && p.byte(0) == '~' && (p.byte(1) == '/' || (is_windows && p.byte(1) == '\\')) {
+        if user_home.len() == 0 { return .None }
+        let tail = p[2..p.len()].clone()
+        if tail.len() == 0 { return .None }
+        let norm = if is_windows { tail.replace("/", "\\") } else { tail.clone() }
+        return .Some(bm_join_path(user_home, norm, is_windows))
+    }
+    if p.byte(0) == '~' { return .None }
+    if is_windows {
+        if p.byte(0) == '\\' || p.byte(0) == '/' { return .None }
+        if bm_has_drive_prefix(p) {
+            if p.len() < 3 || (p.byte(2) != '\\' && p.byte(2) != '/') { return .None }
+            return .Some(p.replace("/", "\\"))
+        }
+        return .Some(bm_join_path(ssh_dir, p.replace("/", "\\"), true))
+    }
+    if p.contains("\\") { return .None }
+    if p.byte(0) == '/' {
+        .Some(p.clone())
+    } else {
+        .Some(bm_join_path(ssh_dir, p, false))
+    }
+}
+
+priv fn ssh_has_glob(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b == '*' || b == '?' { return true }
+    }
+    false
+}
+
+/// Iterative `*` and `?` byte-glob matcher (no recursion or exponential backtracking).
+priv fn ssh_glob_match(pattern: str, name: str) -> bool {
+    let pi: u64 = 0
+    let ni: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_n: u64 = 0
+    while ni < name.len() {
+        if pi < pattern.len() && (pattern.byte(pi) == '?' || pattern.byte(pi) == name.byte(ni)) {
+            pi = pi + 1
+            ni = ni + 1
+        } else if pi < pattern.len() && pattern.byte(pi) == '*' {
+            star_p = .Some(pi)
+            star_n = ni
+            pi = pi + 1
+        } else if star_p is .Some(sp) {
+            pi = sp + 1
+            star_n = star_n + 1
+            ni = star_n
+        } else {
+            return false
+        }
+    }
+    while pi < pattern.len() && pattern.byte(pi) == '*' { pi = pi + 1 }
+    pi == pattern.len()
+}
+
+/// Reject virtual/device filesystems even when `~/.ssh/config` itself is symlinked outside home.
+priv fn ssh_is_special_fs_path(path: str, is_windows: bool) -> bool {
+    if is_windows { return path.starts_with("\\\\.\\") }
+    path == "/proc" || path.starts_with("/proc/")
+        || path == "/dev" || path.starts_with("/dev/")
+        || path == "/sys" || path.starts_with("/sys/")
+}
+
+priv struct SshLoadContext {
+    ssh_dir: str
+    user_home: str
+    real_home: str
+    is_windows: bool
+    total_bytes: u64 = 0
+    loads: u64 = 0
+    active_files: Map<str, bool> = Map.new()
+    loaded_files: Map<str, bool> = Map.new()
+    seen_files: Map<str, bool> = Map.new()
+    watched_files: Vec<str> = []
+    watched_dirs: Vec<str> = []
+    seen_dirs: Map<str, bool> = Map.new()
+    items: Vec<SshHostEntry> = []
+    index_by_alias: Map<str, u64> = Map.new()
+}
+
+priv fn ssh_watch_file(mut ctx: SshLoadContext, path: str) {
+    if !ctx.seen_files.contains_str(path) && ctx.watched_files.len() < SSH_MAX_FILES {
+        ctx.seen_files.insert(path.clone(), true)
+        ctx.watched_files.push(path.clone())
+    }
+}
+
+priv fn ssh_watch_dir(mut ctx: SshLoadContext, path: str) {
+    if !ctx.seen_dirs.contains_str(path) && ctx.watched_dirs.len() < SSH_MAX_FILES {
+        ctx.seen_dirs.insert(path.clone(), true)
+        ctx.watched_dirs.push(path.clone())
+    }
+}
+
+priv fn ssh_expand_include(mut ctx: SshLoadContext, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    if !ssh_has_glob(pattern) { return [pattern.clone()] }
+    let sep_pos: Option<u64> = .None
+    for i: u64 in 0..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '/' || (ctx.is_windows && b == '\\') { sep_pos = .Some(i) }
+    }
+    let at = sep_pos ?? return []
+    let parent = if at == 0 { "/" } else { pattern[0..at].clone() }
+    let base_pat = pattern[(at + 1)..pattern.len()]
+    if base_pat.len() == 0 || ssh_has_glob(parent) { return [] }
+    let real_parent = (try std.sys.Fs.resolve(parent)).ok() ?? return []
+    if ssh_is_special_fs_path(real_parent, ctx.is_windows) { return [] }
+    if !ssh_path_within(real_parent, ctx.real_home, ctx.is_windows) { return [] }
+    ssh_watch_dir(mut ctx, real_parent)
+    let allow_dot = base_pat.byte(0) == '.'
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(real_parent) ?? []
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.len() == 0 { continue }
+        if !allow_dot && e.name.byte(0) == '.' { continue }
+        if e.kind is std.sys.FileKind.Dir { continue }
+        if ssh_glob_match(base_pat, e.name) {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort_by(|a: str, b: str| -> std.Ordering { std.Ord.cmp(a, b) })
+    let out: Vec<str> = []
+    for nm in names {
+        if out.len() >= SSH_MAX_FILES { break () }
+        out.push(bm_join_path(real_parent, nm, ctx.is_windows))
+    }
+    out
+}
+
+priv fn ssh_load_file(mut ctx: SshLoadContext, path: str, depth: u64, parent_active: Vec<u64>) needs { std.sys.Fs } {
+    if depth > SSH_MAX_INCLUDE_DEPTH || ctx.loads >= SSH_MAX_LOADS { return () }
+    let real_path = (try std.sys.Fs.resolve(path)).ok() ?? return ()
+    if ssh_is_special_fs_path(real_path, ctx.is_windows) { return () }
+    // Allow `~/.ssh/config` itself (depth 0) to symlink outside home (e.g. Nix/Home Manager);
+    // keep `Include` targets strictly inside the resolved home directory.
+    if depth > 0 && !ssh_path_within(real_path, ctx.real_home, ctx.is_windows) { return () }
+    if ctx.active_files.get_cloned(real_path) ?? false { return () }
+    let already_loaded = ctx.loaded_files.contains_str(real_path)
+    if !already_loaded && ctx.loaded_files.len() >= SSH_MAX_FILES { return () }
+    let meta = match (try std.sys.Fs.stat(real_path)).ok() {
+        .Some(m) => m
+        .None => {
+            // Fs.resolve keeps missing trailing components; watch in-home includes created later.
+            if depth > 0 { ssh_watch_file(mut ctx, real_path) }
+            return ()
+        }
+    }
+    if !(meta.kind is std.sys.FileKind.File) { return () }
+    if meta.len > SSH_MAX_FILE_BYTES || ctx.total_bytes + meta.len > SSH_MAX_TOTAL_BYTES { return () }
+    if !already_loaded { ctx.loaded_files.insert(real_path.clone(), true) }
+    ssh_watch_file(mut ctx, real_path)
+    ctx.loads = ctx.loads + 1
+    if meta.len == 0 { return () }
+    ctx.total_bytes = ctx.total_bytes + meta.len
+    let text = (try std.sys.Fs.read_text(real_path)).ok() ?? return ()
+    ctx.active_files.insert(real_path.clone(), true)
+    let active = parent_active.clone()
+    for raw_line in std.text.split(text, "\n") {
+        let (key, rest) = ssh_split_directive(raw_line) ?? continue
+        if key == "host" {
+            active = ssh_apply_host_line(rest, mut ctx.items, mut ctx.index_by_alias)
+        } else if key == "match" {
+            active = []
+        } else if key == "hostname" || key == "user" || key == "port" {
+            ssh_apply_meta(key, rest, active, mut ctx.items)
+        } else if key == "include" && depth < SSH_MAX_INCLUDE_DEPTH {
+            for tok in ssh_split_tokens(rest) {
+                if ctx.loads >= SSH_MAX_LOADS { break () }
+                let pat = ssh_resolve_include_pattern(ctx.ssh_dir, ctx.user_home, tok, ctx.is_windows) ?? continue
+                for inc_path in ssh_expand_include(mut ctx, pat) {
+                    if ctx.loads >= SSH_MAX_LOADS { break () }
+                    ssh_load_file(mut ctx, inc_path, depth + 1, active)
+                }
+            }
+        }
+    }
+    ctx.active_files.insert(real_path, false)
+}
+
+priv fn ssh_compute_sig(root_cfg: str, files: Vec<str>, dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    match (try std.sys.Fs.stat(root_cfg)).ok() {
+        .Some(m) => {
+            let root_real = (try std.sys.Fs.resolve(root_cfg)).ok() ?? ""
+            buf.push_str("R:${root_real}:${m.len}:${m.modified.ns}|")
+        }
+        .None => return ""
+    }
+    for f in files {
+        match (try std.sys.Fs.stat(f)).ok() {
+            .Some(m) if m.kind is std.sys.FileKind.File => buf.push_str("F:${f}:${m.len}:${m.modified.ns}|")
+            _ => buf.push_str("F:${f}:missing|")
+        }
+    }
+    for d in dirs {
+        match (try std.sys.Fs.stat(d)).ok() {
+            .Some(m) if m.kind is std.sys.FileKind.Dir => buf.push_str("D:${d}:${m.len}:${m.modified.ns}|")
+            _ => buf.push_str("D:${d}:missing|")
+        }
+    }
+    bytes_into_str(buf)
+}
+
+/// Reload `~/.ssh/config` (and bounded `Include` files) only when watched sizes/mtimes change.
+priv fn ssh_hosts_refresh_from_home(mut ss: SshHostsState, user_home: str, is_windows: bool) -> bool needs { std.sys.Fs } {
+    if user_home.len() == 0 { return false }
+    let ssh_dir = bm_join_path(user_home, ".ssh", is_windows)
+    let root_cfg = bm_join_path(ssh_dir, "config", is_windows)
+    let cur_sig = ssh_compute_sig(root_cfg, ss.watched_files, ss.watched_dirs)
+    if ss.checked && cur_sig == ss.sig { return false }
+    if cur_sig.len() == 0 {
+        let had = ss.items.len() > 0
+        ss.items = []
+        ss.watched_files = []
+        ss.watched_dirs = []
+        ss.sig = ""
+        ss.checked = true
+        return had
+    }
+    let real_home = (try std.sys.Fs.resolve(user_home)).ok() ?? user_home.clone()
+    let ctx = SshLoadContext {
+        ssh_dir,
+        user_home: user_home.clone(),
+        real_home,
+        is_windows,
+    }
+    ssh_load_file(mut ctx, root_cfg, 0, [])
+    let next_sig = ssh_compute_sig(root_cfg, ctx.watched_files, ctx.watched_dirs)
+    ss.items = ctx.items
+    ss.watched_files = ctx.watched_files
+    ss.watched_dirs = ctx.watched_dirs
+    ss.sig = next_sig
+    ss.checked = true
+    true
+}
+
+/// Refresh live SSH hosts when `~/.ssh/config` or an included file changes. No-op in demo/headless.
+priv fn app_ssh_hosts_refresh(mut st: LauncherState) -> bool needs { std.sys.Fs } {
+    if !st.is_live() { return false }
+    ssh_hosts_refresh_from_home(mut st.live.ssh_hosts, st.rt.user_home, st.platform.is_windows())
+}
+
+/// Parse the Root `ssh` trigger: `"ssh"` -> `Some("")`, `"ssh web"` -> `Some("web")`, else `None`.
+priv fn ssh_parse_root_trigger(query: str) -> Option<str> {
+    let trimmed = std.text.trim(query)
+    if trimmed.len() < 3 || !bm_starts_with_ascii_ci(trimmed, "ssh") { return .None }
+    if trimmed.len() == 3 { return .Some("") }
+    let sep = trimmed.byte(3)
+    if sep != ' ' && sep != '\t' { return .None }
+    .Some(std.text.trim(trimmed[4..trimmed.len()]).clone())
+}
+
+priv fn ssh_host_subtitle(h: SshHostEntry) -> str {
+    let show_port = h.port.len() > 0 && h.port != "22"
+    let host = if show_port && h.hostname.contains(":") && !(h.hostname.starts_with("[") && h.hostname.ends_with("]")) {
+        "[${h.hostname}]"
+    } else {
+        h.hostname.clone()
+    }
+    let base = if h.user.len() > 0 && host.len() > 0 {
+        "${h.user}@${host}"
+    } else if host.len() > 0 {
+        host
+    } else if h.user.len() > 0 {
+        "${h.user}@${h.alias}"
+    } else {
+        ""
+    }
+    if base.len() > 0 && show_port {
+        "${base}:${h.port}"
+    } else if base.len() > 0 {
+        base
+    } else if show_port {
+        "Port ${h.port}"
+    } else {
+        "SSH config"
+    }
+}
+
+priv fn ssh_host_score(h: SshHostEntry, terms: Vec<str>) -> MatchReceipt {
+    let tot: i64 = 0
+    let hl: u64 = 0
+    let best_cls = MatchClass.None
+    for t in terms {
+        let am = match_sw_full(h.alias, h.alias_lower, h.ws_mask, t, false)
+        let best_cb = am.lexical_cb
+        let best_hl = am.hl_mask64
+        let t_cls = am.class
+        if h.hostname_lower.len() > 0 {
+            let hm = match_contiguous(h.hostname_lower, h.hostname_lower, 0, t)
+            if hm.lexical_cb > 0 {
+                let scaled = (hm.lexical_cb * 75) / 100
+                if scaled > best_cb {
+                    best_cb = scaled
+                    best_hl = 0
+                    t_cls = hm.class
+                }
+            }
+        }
+        if h.user_lower.len() > 0 {
+            let um = match_contiguous(h.user_lower, h.user_lower, 0, t)
+            if um.lexical_cb > 0 {
+                let scaled = (um.lexical_cb * 60) / 100
+                if scaled > best_cb {
+                    best_cb = scaled
+                    best_hl = 0
+                    t_cls = um.class
+                }
+            }
+        }
+        if best_cb <= 0 { return MatchReceipt {} }
+        tot = tot + best_cb
+        hl = hl | best_hl
+        best_cls = t_cls
+    }
+    MatchReceipt { class: best_cls, lexical_cb: tot, hl_mask64: hl }
+}
+
+priv struct ScoredSshHost {
+    idx: u64
+    rc: RankReceipt
+}
+
+/// Insert ranked SSH host rows when `query` starts with the `ssh` trigger.
+priv fn inject_root_ssh_hits(
+    mut rows: Vec<DisplayRow>,
+    ss: SshHostsState,
+    usage: UsageStore,
+    query: str,
+    now_s: i64,
+    limit: u64,
+) {
+    if ss.items.len() == 0 || limit == 0 { return () }
+    let sub = ssh_parse_root_trigger(query) ?? return ()
+    let cap = std.num.min(SSH_MAX_ROOT_HITS, limit)
+    let has_usage = usage.stats.len() > 0
+    let top: Vec<ScoredSshHost> = []
+    if sub.len() == 0 {
+        for i: u64 in 0..ss.items.len() {
+            let h = ss.items[i]
+            let frec = if has_usage { UsageStore.frecency_cb(usage, "ssh:${h.alias}", now_s) } else { 0 }
+            let post = SSH_TRIGGER_PRIOR_CB + frec - std.num.min(i, 5000).to_i64()
+            let tie = 60000 - std.num.min(i, 60000)
+            let rk = pack_rank_key(6, post, 5000, 0, tie)
+            if top.len() >= cap && rk <= top[cap - 1].rc.rank_key { continue }
+            let rc = RankReceipt { rank_key: rk, stratum: 6, prior_cb: SSH_TRIGGER_PRIOR_CB, frecency_cb: frec, lexical_cb: 5000 }
+            top.insert_top_k(ScoredSshHost { idx: i, rc }, cap, |a: ScoredSshHost, b: ScoredSshHost| -> bool {
+                a.rc.rank_key > b.rc.rank_key
+            })
+        }
+    } else {
+        let terms = split_query_terms(sub)
+        if terms.len() == 0 { return () }
+        let q_low = std.text.lower(std.text.trim(query))
+        for i: u64 in 0..ss.items.len() {
+            let h = ss.items[i]
+            let mr = ssh_host_score(h, terms)
+            if mr.lexical_cb <= 0 { continue }
+            let (frec, aff): (i64, i64) = if has_usage {
+                let uk = "ssh:${h.alias}"
+                let f = UsageStore.frecency_cb(usage, uk, now_s)
+                let (a, _) = UsageStore.affinity_cb_and_latch(usage, uk, q_low, now_s)
+                (f, a)
+            } else {
+                (0, 0)
+            }
+            let post = SSH_FILTER_PRIOR_CB + frec + mr.lexical_cb + aff
+            let tie = 60000 - std.num.min(i, 60000)
+            let rk = pack_rank_key(6, post, mr.lexical_cb, 0, tie)
+            if top.len() >= cap && rk <= top[cap - 1].rc.rank_key { continue }
+            let rc = RankReceipt {
+                rank_key: rk,
+                stratum: 6,
+                prior_cb: SSH_FILTER_PRIOR_CB,
+                frecency_cb: frec,
+                lexical_cb: mr.lexical_cb,
+                affinity_cb: aff,
+                hl_mask64: mr.hl_mask64,
+                class: mr.class,
+            }
+            top.insert_top_k(ScoredSshHost { idx: i, rc }, cap, |a: ScoredSshHost, b: ScoredSshHost| -> bool {
+                a.rc.rank_key > b.rc.rank_key
+            })
+        }
+    }
+    for hit in top {
+        let h = ss.items[hit.idx]
+        let rc = hit.rc.clone()
+        res_insert_ranked(mut rows, DisplayRow {
+            kind: DisplayRowKind.SshHost,
+            title: h.alias.clone(),
+            subtitle: ssh_host_subtitle(h),
+            kind_label: "SSH",
+            copy_text: "ssh ${h.alias}",
+            uri_key: "ssh:${h.alias}",
+            hl_mask64: rc.hl_mask64,
+            rank_key: rc.rank_key,
+            receipt: rc,
+            sf_symbol: "terminal",
+        }, limit)
+    }
+}
+
+/// Actions shown in the Root ⌘K menu for an SSH host row.
+priv fn build_ssh_host_actions() -> Vec<RowAction> {
+    [
+        act_make(RowActionKind.Open, "Connect in Terminal", "terminal", "↵"),
+        act_with_divider(act_make(RowActionKind.CopyResult, "Copy SSH Command", "doc.on.doc", "⌘C")),
+        act_make(RowActionKind.CopyName, "Copy Host Alias", "textformat", "⌘⇧C"),
+    ]
+}
+
+/// Connect to a validated SSH host alias in the user's terminal (no-op toast in demo/headless).
+priv fn app_open_ssh_host(mut st: LauncherState, host: HostHandle, row_idx: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if row_idx >= st.rows.len() { return () }
+    let alias = st.rows[row_idx].title.clone()
+    let ruri = st.rows[row_idx].uri_key.clone()
+    if !ssh_alias_is_safe(alias) {
+        app_set_toast(mut st, "Refused unsafe SSH host alias", now_ns)
+        return ()
+    }
+    if !st.is_live() {
+        app_set_toast(mut st, "Connect to $alias (demo)", now_ns)
+        return ()
+    }
+    if ssh_open_in_terminal(alias, st.platform) {
+        app_record_and_hide(mut st, host, ruri, true)
+    } else {
+        host_log(mut st.logs, "switchblade: failed to open SSH session for $alias")
+        app_set_toast(mut st, "Couldn't open SSH session for $alias", now_ns)
+    }
+}

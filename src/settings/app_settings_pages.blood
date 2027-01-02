@@ -1,0 +1,507 @@
+/// Settings navigation: switching tabs, drilling into Widgets or App Icon and back, and the full-panel
+/// sub-views (ignored apps, ignored patterns, included folders, groups, pickers) with their typing,
+/// paste, keyboard and pointer handling.
+namespace switchblade
+
+/// Caret position inside a Settings page's input well for pointer `px`.
+priv fn settings_field_caret_at(draft: str, cursor: u64, r: ui.Rect, px: f32) -> u64 needs { TextMeasure } {
+    ti_field_caret_at(draft, cursor, r.x + SETTINGS_FIELD_PAD_X, r.w - SETTINGS_FIELD_PAD_X * 2.0, px, TYPE_LABEL)
+}
+/// Longest ignore-list draft, in bytes.
+priv const SETTINGS_IGNORED_DRAFT_MAX: u64 = 128
+/// Maximum removed ignore-list entries retained for undo while a page stays open.
+priv const SETTINGS_IGNORED_UNDO_MAX: u64 = 64
+
+/// Open glass tuning: Windows selects Settings › Appearance › Backdrop, macOS toggles the native Knobs HUD.
+priv fn app_open_glass_settings(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if st.platform.is_windows() {
+        app_return_to_settings(mut st, mut vs, host, SettingRow.GlassKnobs)
+    } else {
+        st.panel.knobs_open = host_toggle_knobs(host, 2)
+        st.dirty = true
+    }
+}
+
+/// Windows Settings › Appearance › Backdrop: cycle Auto, Mica, Acrylic, Tabbed, None and apply DWM live.
+priv fn app_settings_step_backdrop(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
+    if !st.platform.is_windows() { return () }
+    st.panel.glass.backdrop = st.panel.glass.backdrop.step(forward)
+    let _ = save_glass_config(st.home, st.panel.glass_slots, st.panel.glass)
+    app_sync_glass(mut st, host)
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, "Backdrop · ${glass_backdrop_name(st.panel.glass.backdrop)}", now_ns)
+    st.dirty = true
+}
+
+/// Show `next`'s rows from the top. A filter is dropped first: picking a tab leaves the search results.
+priv fn app_settings_set_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next: SettingsSection) needs { Panel } {
+    if st.query.len() > 0 {
+        app_set_query_plain(mut st, "")
+        app_sync_query_metrics(mut st, host)
+    }
+    app_reset_settings_page(mut st)
+    st.panel.settings.tab = settings_effective_tab(next, st.platform)
+    st.selected = 0
+    st.scroll_y = 0.0
+    vs.hover_row = .None
+    LauncherViewState.snap_selection(mut vs)
+    st.dirty = true
+}
+
+/// Tab, ⇧Tab, ⌘] and ⌘[: the next or previous tab, wrapping.
+priv fn app_settings_step_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, forward: bool) needs { Panel } {
+    app_settings_set_tab(mut st, mut vs, host, settings_step_tab_for(st.panel.settings.tab, forward, st.platform))
+}
+
+/// Drill from Settings row `row` into `mode`; Esc or the back chevron there returns to that row.
+priv fn app_enter_mode_from_settings(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, mode: ViewMode, row: SettingRow) needs { AppServices, std.sys.Clock } {
+    app_enter_mode(mut st, mut vs, host, mode)
+    st.panel.settings.return_row = .Some(row)
+}
+
+/// Back to Settings on `row`'s tab (and nested group or Server URL sub-page, if nested) with `row` selected.
+priv fn app_return_to_settings(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, row: SettingRow) needs { AppServices, std.sys.Clock } {
+    app_enter_mode(mut st, mut vs, host, ViewMode.Settings)
+    if row.parent_group_for(st.platform) is .Some(group) {
+        let grows = settings_group_rows(group, st.platform)
+        let gsel: u64 = for i: u64 in 0..grows.len() { if grows[i] == row { break i } } else { 0 }
+        app_open_settings_group_on_tab(mut st, group, gsel)
+        return ()
+    }
+    let target = row
+    st.panel.settings.tab = settings_effective_tab(target.section(), st.platform)
+    let rows = settings_state_rows(st)
+    for i: u64 in 0..rows.len() {
+        if rows[i] == target { st.selected = i }
+    }
+    st.scroll_y = settings_list_viewport(rows.len()).reveal(0.0, st.selected)
+    st.dirty = true
+}
+
+/// Close the open sub-view, returning to its parent nested group if opened from one, else keeping
+/// the tab and row under it. Ignore-list edits are saved as they happen, so nothing is lost here.
+priv fn app_close_settings_page(mut st: LauncherState) {
+    if st.panel.settings.page is SettingsPage.None { return () }
+    if st.panel.settings.page is SettingsPage.Hyperkey { picking_key: true, status, platform, needs_ax, .. } && !hyperkey_shows_ax_primer(platform, status, needs_ax) {
+        app_hyperkey_page_show(mut st, 1)
+        return ()
+    }
+    if !(st.panel.settings.page is SettingsPage.Group { .. }) {
+        if st.panel.settings.parent_group is .Some(group) {
+            let sel = st.panel.settings.parent_group_sel
+            app_open_settings_group(mut st, group, sel)
+            return ()
+        }
+    }
+    app_reset_settings_page(mut st)
+}
+
+/// Any mode change: flush deferred clipboard-limit pruning, close all sub-views, and forget where a
+/// drill-in would have returned to.
+priv fn app_settings_leave(mut st: LauncherState) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    app_settings_flush_clip_limits(mut st)
+    app_reset_settings_page(mut st)
+    st.panel.settings.return_row = .None
+}
+
+/// Open the ignored-apps editor with the current list.
+priv fn app_open_ignored_apps_page(mut st: LauncherState) {
+    app_settings_remember_group(mut st)
+    st.panel.settings.page = SettingsPage.IgnoredApps { draft: "", note: "", items: st.overrides.clip_ignore.clone() }
+    app_ignored_page_show_newest(mut st)
+}
+
+/// Open the ignored-patterns editor with the current list.
+priv fn app_open_ignored_patterns_page(mut st: LauncherState) {
+    app_settings_remember_group(mut st)
+    st.panel.settings.page = SettingsPage.IgnoredPatterns { draft: "", note: "", items: st.overrides.ignored_patterns.clone() }
+    app_ignored_page_show_newest(mut st)
+}
+
+/// Open the extra included-folders editor with the current list.
+priv fn app_open_file_include_folders_page(mut st: LauncherState) {
+    app_settings_remember_group(mut st)
+    st.panel.settings.page = SettingsPage.FileIncludeFolders { draft: "", note: "", items: st.overrides.file_include_folders.clone() }
+    app_ignored_page_show_newest(mut st)
+}
+
+/// Open the file-search ignore-patterns editor with the current list.
+priv fn app_open_file_ignore_patterns_page(mut st: LauncherState) {
+    app_settings_remember_group(mut st)
+    st.panel.settings.page = SettingsPage.FileIgnorePatterns { draft: "", note: "", items: st.overrides.file_ignore_patterns.clone() }
+    app_ignored_page_show_newest(mut st)
+}
+
+/// Maximum draft length in bytes for the open list editor (512 for folder paths, 128 otherwise).
+@budget(max_heap_allocs: 0)
+priv fn settings_ignored_draft_max(page: SettingsPage) -> u64 {
+    if page is SettingsPage.FileIncludeFolders { .. } { FILE_INCLUDE_FOLDER_MAX_BYTES } else { SETTINGS_IGNORED_DRAFT_MAX }
+}
+
+/// The open ignore-list editor's draft, or None when another page (or none) shows.
+priv fn settings_ignored_draft(st: LauncherState) -> Option<str> {
+    match st.panel.settings.page {
+        SettingsPage.IgnoredApps { draft, .. } | SettingsPage.IgnoredPatterns { draft, .. } | SettingsPage.FileIncludeFolders { draft, .. } | SettingsPage.FileIgnorePatterns { draft, .. } => .Some(draft.clone())
+        _ => .None
+    }
+}
+
+/// The open ignore-list editor's `(draft, caret, anchor)`, or None when another page shows.
+priv fn settings_ignored_edit(st: LauncherState) -> Option<(str, u64, u64)> {
+    match st.panel.settings.page {
+        SettingsPage.IgnoredApps { draft, caret, anchor, .. } | SettingsPage.IgnoredPatterns { draft, caret, anchor, .. } | SettingsPage.FileIncludeFolders { draft, caret, anchor, .. } | SettingsPage.FileIgnorePatterns { draft, caret, anchor, .. } => .Some((draft.clone(), caret, anchor))
+        _ => .None
+    }
+}
+
+/// The open sub-view input well's `(draft, caret, anchor)` for pointer selection and dragging,
+/// or None when the open page has no editable `settings_page_input_rect()` field.
+priv fn settings_page_input_edit(st: LauncherState) -> Option<(str, u64, u64)> {
+    settings_ignored_edit(st)
+}
+
+/// Scroll the open ignore list to its newest entry, the one ⌫ removes.
+priv fn app_ignored_page_show_newest(mut st: LauncherState) {
+    let (lv, _) = settings_page_list(st.panel.settings.page) ?? return ()
+    app_settings_page_scroll_to(mut st, lv.max_scroll())
+}
+
+/// The open ignore-list editor's undo stack, or empty when another page (or none) shows.
+priv fn settings_ignored_undo(st: LauncherState) -> Vec<str> {
+    match st.panel.settings.page {
+        SettingsPage.IgnoredApps { undo, .. } | SettingsPage.IgnoredPatterns { undo, .. } | SettingsPage.FileIncludeFolders { undo, .. } | SettingsPage.FileIgnorePatterns { undo, .. } => undo.clone()
+        _ => []
+    }
+}
+
+priv fn app_ignored_page_put_at(mut st: LauncherState, draft: str, caret: u64, anchor: u64, note: str, move undo: Vec<str>) {
+    let scroll: f32 = if settings_page_list(st.panel.settings.page) is .Some((_, y)) { y } else { 0.0 }
+    let c = ti_clamp(draft, caret)
+    let a = ti_clamp(draft, anchor)
+    if st.panel.settings.page is SettingsPage.IgnoredApps { .. } {
+        st.panel.settings.page = SettingsPage.IgnoredApps { draft: draft.clone(), note: note.clone(), items: st.overrides.clip_ignore.clone(), scroll, undo, caret: c, anchor: a }
+    } else if st.panel.settings.page is SettingsPage.IgnoredPatterns { .. } {
+        st.panel.settings.page = SettingsPage.IgnoredPatterns { draft: draft.clone(), note: note.clone(), items: st.overrides.ignored_patterns.clone(), scroll, undo, caret: c, anchor: a }
+    } else if st.panel.settings.page is SettingsPage.FileIncludeFolders { .. } {
+        st.panel.settings.page = SettingsPage.FileIncludeFolders { draft: draft.clone(), note: note.clone(), items: st.overrides.file_include_folders.clone(), scroll, undo, caret: c, anchor: a }
+    } else if st.panel.settings.page is SettingsPage.FileIgnorePatterns { .. } {
+        st.panel.settings.page = SettingsPage.FileIgnorePatterns { draft: draft.clone(), note: note.clone(), items: st.overrides.file_ignore_patterns.clone(), scroll, undo, caret: c, anchor: a }
+    }
+    st.dirty = true
+}
+
+priv fn app_ignored_page_put(mut st: LauncherState, draft: str, note: str, move undo: Vec<str>) {
+    let (_, c, a) = settings_ignored_edit(st) ?? ("", 0, 0)
+    app_ignored_page_put_at(mut st, draft, c, a, note, move undo)
+}
+
+/// Redraw the open ignore-list editor with `draft`, `note` and the list as the overrides now hold it,
+/// keeping the caret and selection clamped to `draft`.
+priv fn app_ignored_page_set(mut st: LauncherState, draft: str, note: str) {
+    let undo = settings_ignored_undo(st)
+    app_ignored_page_put(mut st, draft, note, move undo)
+}
+
+priv fn app_ignored_page_set_edit(mut st: LauncherState, draft: str, caret: u64, anchor: u64, note: str) {
+    let undo = settings_ignored_undo(st)
+    app_ignored_page_put_at(mut st, draft, caret, anchor, note, move undo)
+}
+
+priv fn app_ignored_page_set_caret(mut st: LauncherState, caret: u64, anchor: u64) {
+    let page = std.mem.replace(mut st.panel.settings.page, SettingsPage.None)
+    st.panel.settings.page = match move page {
+        SettingsPage.IgnoredApps { draft, note, items, scroll, undo, .. } => {
+            let c = ti_clamp(draft, caret)
+            let a = ti_clamp(draft, anchor)
+            SettingsPage.IgnoredApps { draft, note, items, scroll, undo, caret: c, anchor: a }
+        }
+        SettingsPage.IgnoredPatterns { draft, note, items, scroll, undo, .. } => {
+            let c = ti_clamp(draft, caret)
+            let a = ti_clamp(draft, anchor)
+            SettingsPage.IgnoredPatterns { draft, note, items, scroll, undo, caret: c, anchor: a }
+        }
+        SettingsPage.FileIncludeFolders { draft, note, items, scroll, undo, .. } => {
+            let c = ti_clamp(draft, caret)
+            let a = ti_clamp(draft, anchor)
+            SettingsPage.FileIncludeFolders { draft, note, items, scroll, undo, caret: c, anchor: a }
+        }
+        SettingsPage.FileIgnorePatterns { draft, note, items, scroll, undo, .. } => {
+            let c = ti_clamp(draft, caret)
+            let a = ti_clamp(draft, anchor)
+            SettingsPage.FileIgnorePatterns { draft, note, items, scroll, undo, caret: c, anchor: a }
+        }
+        other => other
+    }
+    st.dirty = true
+}
+
+priv fn app_settings_page_input_set_caret(mut st: LauncherState, caret: u64, anchor: u64) {
+    app_ignored_page_set_caret(mut st, caret, anchor)
+}
+
+/// Persist overrides after an ignore-list edit; demo and headless runs keep them in memory.
+priv fn app_save_ignored(st: LauncherState) -> bool needs { Store } {
+    !st.is_live() || try_save_override_store(st.home, st.overrides)
+}
+
+/// Return in a list editor: add the trimmed draft, or explain the refusal.
+priv fn app_ignored_page_commit(mut st: LauncherState, host: HostHandle) needs { Store, Apps } {
+    let d = settings_ignored_draft(st) ?? return ()
+    let apps = st.panel.settings.page is SettingsPage.IgnoredApps { .. }
+    let includes = st.panel.settings.page is SettingsPage.FileIncludeFolders { .. }
+    let files = st.panel.settings.page is SettingsPage.FileIgnorePatterns { .. }
+    if d.len() == 0 {
+        let msg = if apps { "Type a bundle ID or app name" } else if includes { "Type a folder path, like ~/Pictures" } else { "Type a pattern to ignore" }
+        app_ignored_page_set(mut st, "", msg)
+        return ()
+    }
+    let added = if apps {
+        OverrideStore.ignore_clip_source(mut st.overrides, d)
+    } else if includes {
+        let sys_drive = if st.platform.is_windows() { win_system_drive_letter(st.rt.win_env) } else { 0 }
+        OverrideStore.add_include_folder_with_sys(mut st.overrides, d, st.platform, sys_drive)
+    } else if files {
+        OverrideStore.ignore_file_pattern(mut st.overrides, d)
+    } else {
+        OverrideStore.ignore_clip_pattern(mut st.overrides, d)
+    }
+    if added {
+        if includes { app_on_include_folders_changed(mut st, host) }
+        if files { app_prune_excluded_file_rows(mut st) }
+        let saved = app_save_ignored(st)
+        app_ignored_page_set(mut st, "", if saved { "" } else { "Couldn't save settings" })
+        app_ignored_page_show_newest(mut st)
+    } else {
+        let msg = if apps {
+            clip_source_refusal_note(st.overrides, d)
+        } else if includes {
+            let sys_drive = if st.platform.is_windows() { win_system_drive_letter(st.rt.win_env) } else { 0 }
+            include_folder_refusal_note_with_sys(st.overrides, d, st.platform, sys_drive)
+        } else if files {
+            file_ignore_refusal_note(st.overrides, d)
+        } else {
+            clip_pattern_refusal_note(st.overrides, d)
+        }
+        app_ignored_page_set(mut st, d, msg)
+    }
+}
+
+/// Remove entry `idx` of the open list editor, keeping the draft and saving it for undo.
+priv fn app_ignored_page_remove(mut st: LauncherState, host: HostHandle, idx: u64, now_ns: u64) needs { Store, Apps } {
+    let d = settings_ignored_draft(st) ?? return ()
+    let includes = st.panel.settings.page is SettingsPage.FileIncludeFolders { .. }
+    let files = st.panel.settings.page is SettingsPage.FileIgnorePatterns { .. }
+    let removed: Option<str> = if st.panel.settings.page is SettingsPage.IgnoredApps { .. } {
+        if idx < st.overrides.clip_ignore.len() {
+            let raw = st.overrides.clip_ignore[idx].clone()
+            if OverrideStore.unignore_clip_source(mut st.overrides, raw) { .Some(raw) } else { .None }
+        } else { .None }
+    } else if includes {
+        if idx < st.overrides.file_include_folders.len() {
+            let raw = st.overrides.file_include_folders[idx].clone()
+            if OverrideStore.remove_include_folder_on(mut st.overrides, raw, st.platform) { .Some(raw) } else { .None }
+        } else { .None }
+    } else if files {
+        if idx < st.overrides.file_ignore_patterns.len() {
+            let raw = st.overrides.file_ignore_patterns[idx].clone()
+            if OverrideStore.unignore_file_pattern(mut st.overrides, raw) { .Some(raw) } else { .None }
+        } else { .None }
+    } else if idx < st.overrides.ignored_patterns.len() {
+        let raw = st.overrides.ignored_patterns[idx].clone()
+        if OverrideStore.unignore_clip_pattern(mut st.overrides, raw) { .Some(raw) } else { .None }
+    } else { .None }
+    let entry = removed ?? return ()
+    if includes { app_on_include_folders_changed(mut st, host) }
+    if files { st.rt.idx_stale = true }
+    let undo = settings_ignored_undo(st)
+    if undo.len() >= SETTINGS_IGNORED_UNDO_MAX { let _ = (try undo.remove(0)).ok() }
+    undo.push(entry.clone())
+    app_ignored_page_put(mut st, d, "", move undo)
+    app_save_overrides_toast(mut st, "Removed $entry · ${st.platform.mod_symbol()}Z to undo", now_ns)
+}
+
+/// Restore the most recently removed entry on the open list editor (⌘Z / Ctrl+Z).
+priv fn app_ignored_page_undo(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Store, Apps } {
+    let d = settings_ignored_draft(st) ?? return ()
+    let undo = settings_ignored_undo(st)
+    if undo.len() == 0 { return () }
+    let apps = st.panel.settings.page is SettingsPage.IgnoredApps { .. }
+    let includes = st.panel.settings.page is SettingsPage.FileIncludeFolders { .. }
+    let files = st.panel.settings.page is SettingsPage.FileIgnorePatterns { .. }
+    while undo.len() > 0 {
+        let entry = undo.pop() ?? break
+        let already = if apps {
+            st.overrides.clip_ignore_set.contains(entry)
+        } else if includes {
+            OverrideStore.has_include_folder_on(st.overrides, entry, st.platform)
+        } else if files {
+            st.overrides.file_ignore_patterns.contains(entry)
+        } else {
+            st.overrides.ignored_patterns.contains(entry)
+        }
+        if already { continue }
+        let added = if apps {
+            OverrideStore.ignore_clip_source(mut st.overrides, entry)
+        } else if includes {
+            let sys_drive = if st.platform.is_windows() { win_system_drive_letter(st.rt.win_env) } else { 0 }
+            OverrideStore.add_include_folder_with_sys(mut st.overrides, entry, st.platform, sys_drive)
+        } else if files {
+            OverrideStore.ignore_file_pattern(mut st.overrides, entry)
+        } else {
+            OverrideStore.ignore_clip_pattern(mut st.overrides, entry)
+        }
+        if added {
+            if includes { app_on_include_folders_changed(mut st, host) }
+            if files { app_prune_excluded_file_rows(mut st) }
+            app_ignored_page_put(mut st, d, "", move undo)
+            app_ignored_page_show_newest(mut st)
+            app_save_overrides_toast(mut st, "Restored $entry", now_ns)
+            return ()
+        }
+        undo.push(entry)
+        app_ignored_page_put(mut st, d, if includes { "Folder list is full (64 max)" } else { IGNORE_LIST_FULL_NOTE }, move undo)
+        return ()
+    }
+    app_ignored_page_put(mut st, d, "", move undo)
+}
+
+/// Drop the last entry of the open list editor on a fresh, unmodified Backspace when the draft is empty.
+priv fn app_ignored_page_remove_last(mut st: LauncherState, host: HostHandle, is_repeat: bool, now_ns: u64) needs { Store, Apps } {
+    if is_repeat { return () }
+    let total: u64 = match st.panel.settings.page {
+        SettingsPage.IgnoredApps { items, .. } | SettingsPage.IgnoredPatterns { items, .. } | SettingsPage.FileIncludeFolders { items, .. } | SettingsPage.FileIgnorePatterns { items, .. } => items.len()
+        _ => 0
+    }
+    if total > 0 {
+        app_ignored_page_remove(mut st, host, total - 1, now_ns)
+        app_ignored_page_show_newest(mut st)
+    }
+}
+
+priv fn app_ignored_page_key(mut st: LauncherState, host: HostHandle, key: u32, mods: u32, now_ns: u64) needs { AppServices } {
+    let (d, caret, anchor) = settings_ignored_edit(st) ?? return ()
+    let m = KeyMods.from_bits(mods)
+    if key == KEY_ESCAPE {
+        app_close_settings_page(mut st)
+    } else if key == KEY_RETURN {
+        app_ignored_page_commit(mut st, host)
+    } else if m.only_cmd() && key == 'z' {
+        app_ignored_page_undo(mut st, host, now_ns)
+    } else if key == KEY_BACKSPACE && d.len() == 0 {
+        if !m.cmd && !m.alt && !m.ctrl && !m.shift {
+            app_ignored_page_remove_last(mut st, host, (mods & MOD_REPEAT) != 0, now_ns)
+        }
+    } else {
+        let cap = settings_ignored_draft_max(st.panel.settings.page)
+        match ti_field_key(mut st, host, d, caret, anchor, cap, key, m, now_ns) {
+            TiKeyResult.Moved { caret: nc, anchor: na } => app_ignored_page_set_caret(mut st, nc, na)
+            TiKeyResult.Edited { text, caret: nc, anchor: na } => app_ignored_page_set_edit(mut st, text, nc, na, "")
+            TiKeyResult.Ignored | TiKeyResult.Handled => ()
+        }
+    }
+}
+
+/// A key while a Settings sub-view shows; false (untouched) when none does. The page takes every key
+/// that reaches it, so the list under it never moves.
+priv fn app_settings_page_key(mut st: LauncherState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs } {
+    if !settings_has_page(st) { return false }
+    if (mods & MOD_REPEAT) != 0 && key == KEY_RETURN { return true }
+    match st.panel.settings.page {
+        SettingsPage.None => ()
+        SettingsPage.IgnoredApps { .. } | SettingsPage.IgnoredPatterns { .. } | SettingsPage.FileIncludeFolders { .. } | SettingsPage.FileIgnorePatterns { .. } => app_ignored_page_key(mut st, host, key, mods, now_ns)
+        SettingsPage.Hyperkey { .. } => app_hyperkey_page_key(mut st, host, key, mods, now_ns)
+        SettingsPage.Aliases { .. } => app_aliases_page_key(mut st, key, mods, now_ns)
+        SettingsPage.Fallbacks { .. } => app_fallbacks_page_key(mut st, key, mods, now_ns)
+        SettingsPage.Applications { .. } => app_apps_page_key(mut st, host, key, KeyMods.from_bits(mods), now_ns)
+        SettingsPage.Commands { .. } => app_cmds_page_key(mut st, host, key, KeyMods.from_bits(mods), now_ns)
+        SettingsPage.Currency { query, sel, .. } => app_currency_page_key(mut st, host, query.clone(), sel, key, KeyMods.from_bits(mods), now_ns)
+        SettingsPage.Group { .. } => ()
+    }
+    true
+}
+
+/// Typed text while a Settings sub-view shows: any non-control Unicode scalar joins an ignore-list
+/// draft (Space included, so `Bearer *` types as written). False when no sub-view shows.
+priv fn app_settings_page_text(mut st: LauncherState, ch: i32) -> bool {
+    if !settings_has_page(st) { return false }
+    if settings_page_query_edit(st.panel.settings.page) is .Some {
+        if ch >= ' ' && ch != 0x7f { app_settings_page_search_insert(mut st, std.text.from_scalar(ch.to_u32())) }
+    } else if ch >= ' ' && ch != 0x7f && settings_ignored_edit(st) is .Some((d, caret, anchor)) {
+        let cap = settings_ignored_draft_max(st.panel.settings.page)
+        if ti_insert_capped(d, caret, anchor, std.text.from_scalar(ch.to_u32()), cap) is .Some((ns, nc, na)) {
+            app_ignored_page_set_edit(mut st, ns, nc, na, "")
+        }
+    }
+    true
+}
+
+/// A click in a sub-view: an input well's caret, an ignore-list row's remove mark, the password editor's `Clear`, or a row.
+priv fn app_settings_page_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    match st.panel.settings.page {
+        SettingsPage.IgnoredApps { draft, items, scroll, caret, anchor, .. } | SettingsPage.IgnoredPatterns { draft, items, scroll, caret, anchor, .. } | SettingsPage.FileIncludeFolders { draft, items, scroll, caret, anchor, .. } | SettingsPage.FileIgnorePatterns { draft, items, scroll, caret, anchor, .. } => {
+            let r = settings_page_input_rect()
+            if hit_test_rect(r, 0.0, px, py) {
+                let d = draft.clone()
+                let pos = settings_field_caret_at(d, caret, r, px)
+                let (nc, na) = ti_move(d, caret, anchor, pos, (mods & MOD_SHIFT) != 0)
+                app_ignored_page_set_caret(mut st, nc, na)
+            } else {
+                let total = items.len()
+                let (start, _) = slot_list_window(ignored_list_viewport(total), scroll)
+                if hit_test_settings_ignored_remove(px, py, total) is .Some(vi) { app_ignored_page_remove(mut st, host, start + vi, now_ns) }
+            }
+        }
+        SettingsPage.Hyperkey { .. } => app_hyperkey_page_click(mut st, host, px, py, now_ns)
+        SettingsPage.Aliases { .. } => app_aliases_page_click(mut st, px, py, now_ns)
+        SettingsPage.Fallbacks { .. } => app_fallbacks_page_click(mut st, px, py, now_ns)
+        SettingsPage.Applications { .. } => app_apps_page_click(mut st, host, px, py, now_ns)
+        SettingsPage.Commands { .. } => app_cmds_page_click(mut st, host, px, py, now_ns)
+        SettingsPage.Currency { query, scroll, .. } => app_currency_page_click(mut st, query.clone(), scroll, px, py, now_ns)
+        SettingsPage.Group { .. } | SettingsPage.None => ()
+    }
+}
+
+/// A click in Settings: a sub-view's own controls while one shows; otherwise a tab switches to it, a
+/// swatch picks its accent, and anywhere else on a row selects and activates it.
+priv fn app_settings_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if settings_has_page(st) {
+        let r = settings_page_input_rect()
+        if settings_page_input_edit(st) is .Some((draft, caret, anchor)) && draft.len() > 0 && hit_test_rect(r, 0.0, px, py) {
+            let d = draft.clone()
+            let pos = settings_field_caret_at(d, caret, r, px)
+            let field = TextDragTarget.SettingsInput { kind: settings_page_kind(st.panel.settings.page) }
+            let (nc, na) = app_text_click(st, mut vs, field, d, caret, anchor, pos, px, py, mods, now_ns)
+            app_settings_page_input_set_caret(mut st, nc, na)
+            return ()
+        }
+        if app_settings_group_click(mut st, mut vs, host, px, py, now_ns) { return () }
+        app_settings_page_click(mut st, host, px, py, mods, now_ns)
+        return ()
+    }
+    if hit_test_settings_tab(vs.settings_tabs, px, py) is .Some(sec) {
+        app_settings_set_tab(mut st, mut vs, host, sec)
+        return ()
+    }
+    let rows = settings_state_rows(st)
+    let lv = settings_state_viewport(st)
+    let row_i = hit_test_list_row(lv, px, py, st.scroll_y) ?? return ()
+    if row_i >= lv.count { return () }
+    st.selected = row_i
+    st.dirty = true
+    let ry = lv.row_y(st.scroll_y, row_i)
+    if row_i < rows.len() && rows[row_i] == SettingRow.Accent {
+        if hit_test_accent_swatch(ry, px, py) is .Some(acc) {
+            app_settings_set_accent(mut st, host, acc, now_ns)
+            return ()
+        }
+    }
+    if row_i < rows.len() && rows[row_i] == SettingRow.Glass {
+        if hit_test_glass_chip(ry, px, py, GlassSlots.chips(st.panel.glass_slots), glass_preset_id(st.panel.glass.preset)) is .Some(id) && GlassSlots.select(st.panel.glass_slots, id) is .Some(g) {
+            app_apply_glass_preset(mut st, host, g)
+            host_haptic(host, HapticKind.Alignment)
+            return ()
+        }
+    }
+    if app_settings_hotkey_click(mut st, mut vs, host, ry, px, py, now_ns) { return () }
+    app_settings_activate(mut st, mut vs, host, now_ns)
+}

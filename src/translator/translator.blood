@@ -1,0 +1,417 @@
+/// Translator: the side-by-side Translate view's pure state. The language list, the source text,
+/// the Google Translate web reply (its web URL and response parser), the remembered languages
+/// and the made-up demo translations. The controller is app_translator.blood and the view is
+/// view_translator.blood.
+namespace switchblade
+
+/// One language the pickers offer: a Google Translate / BCP 47 code and its English name.
+pub struct TrLang {
+    pub code: str
+    pub name: str
+}
+
+/// Index 0 is the source picker's Detect Language; the target picker lists every other entry.
+priv const TR_LANG_COUNT: u64 = 25
+priv const TR_LANG_DETECT: u64 = 0
+priv const TR_LANG_ENGLISH: u64 = 1
+/// Spanish until the user picks a target language; the last pick is remembered after that.
+priv const TR_DEFAULT_TARGET: u64 = 2
+/// Longest source sent anywhere: the Google Translate web URL caps the text near 5,000 characters.
+priv const TR_MAX_SOURCE: u64 = 4800
+/// Pause automatic Google Translate fallback requests after HTTP 429 so typing pauses do not
+/// keep hitting a rate-limited endpoint.
+priv const TR_GOOGLE_COOLDOWN_NS: u64 = 60_000_000_000
+
+priv const TR_LANGS: [TrLang; 25] = [
+    TrLang { code: "auto", name: "Detect Language" },
+    TrLang { code: "en", name: "English" },
+    TrLang { code: "es", name: "Spanish" },
+    TrLang { code: "fr", name: "French" },
+    TrLang { code: "de", name: "German" },
+    TrLang { code: "it", name: "Italian" },
+    TrLang { code: "pt", name: "Portuguese" },
+    TrLang { code: "nl", name: "Dutch" },
+    TrLang { code: "ca", name: "Catalan" },
+    TrLang { code: "sv", name: "Swedish" },
+    TrLang { code: "pl", name: "Polish" },
+    TrLang { code: "uk", name: "Ukrainian" },
+    TrLang { code: "ru", name: "Russian" },
+    TrLang { code: "el", name: "Greek" },
+    TrLang { code: "tr", name: "Turkish" },
+    TrLang { code: "ar", name: "Arabic" },
+    TrLang { code: "he", name: "Hebrew" },
+    TrLang { code: "hi", name: "Hindi" },
+    TrLang { code: "ja", name: "Japanese" },
+    TrLang { code: "ko", name: "Korean" },
+    TrLang { code: "zh-CN", name: "Chinese (Simplified)" },
+    TrLang { code: "zh-TW", name: "Chinese (Traditional)" },
+    TrLang { code: "vi", name: "Vietnamese" },
+    TrLang { code: "th", name: "Thai" },
+    TrLang { code: "id", name: "Indonesian" },
+]
+
+/// One translation run: the text and both languages.
+pub struct TrRequest {
+    pub text: str = ""
+    pub src: u64 = TR_LANG_DETECT
+    pub dst: u64 = TR_DEFAULT_TARGET
+}
+
+pub fn TrRequest.key(r: TrRequest) -> str {
+    tr_request_key(r.src, r.dst, r.text)
+}
+
+@derive(Eq, Copy)
+pub enum TrStatus {
+    Idle,
+    Translating,
+    Ready,
+    Failed,
+}
+
+/// Who translated (or is translating) the text.
+@derive(Eq, Copy)
+pub enum TrEngine {
+    None,
+    Google,
+    Apple,
+}
+
+/// Terminal outcome of one offline Apple (on-device) translation request.
+@derive(Eq)
+pub enum TrAppleReply {
+    Text { seq: u64, text: str },
+    NotInstalled { seq: u64 },
+    Unsupported { seq: u64 },
+    Unavailable { seq: u64 },
+    Failed { seq: u64 },
+}
+
+/// Terminal outcome of one Google Translate fallback request.
+@derive(Eq)
+pub enum TrGoogleReply {
+    Body { seq: u64, body: str },
+    RateLimited { seq: u64 },
+    Failed { seq: u64 },
+}
+
+pub struct TranslatorState {
+    /// Last laid-out editor buffer. Keep byte offsets stable across hard and soft breaks.
+    pub source: str = ""
+    pub left: TrPane = TrPane {}
+    pub right: TrPane = TrPane {}
+    pub upstream: bool = false
+    pub goal_x: f32 = -1.0
+    pub src_lang: u64 = TR_LANG_DETECT
+    pub dst_lang: u64 = TR_DEFAULT_TARGET
+    pub status: TrStatus = TrStatus.Idle
+    pub engine: TrEngine = TrEngine.None
+    /// When true, route every translation solely through Apple's offline Translation framework.
+    pub apple_on_device: bool = false
+    /// True when the running OS supports offline Apple Translation (macOS 26+).
+    pub apple_available: bool = false
+    pub prefs_unreadable: bool = false
+    /// True while text loaded on live entry is staged and waiting for an explicit submit or edit.
+    pub awaiting_submit: bool = false
+    /// True after live entry without a selection until the summon's `ContextReady` arrives or the user edits/submits.
+    pub awaiting_context: bool = false
+    /// Non-zero while a macOS custom hotkey waits for its explicit hidden-panel AX capture before opening Translate.
+    pub pending_open_seq: u64 = 0
+    /// Whether the pending `pending_open_seq` Translate hotkey started from a hidden (or standalone) panel.
+    pub pending_open_direct: bool = false
+    pub result: str = ""
+    /// What `result` answers (`tr_request_key`), so an edited source or a new language shows it stale.
+    pub result_key: str = ""
+    /// The run in flight (or the latest one): what Google Translate or Apple translates.
+    pub pending: TrRequest = TrRequest {}
+    /// The language code Google detected for a Detect Language source.
+    pub detected: str = ""
+    pub error: str = ""
+    pub seq: u64 = 0
+    /// Monotonic one-shot deadline. Zero once canceled or dispatched.
+    pub due_ns: u64 = 0
+    /// Monotonic deadline until which automatic runs skip Google Translate after HTTP 429.
+    pub google_cooldown_until_ns: u64 = 0
+    pub automatic: bool = false
+    pub marked: str = ""
+    pub ime_active: bool = false
+    pub undo: Vec<TrEdit> = []
+    pub redo: Vec<TrEdit> = []
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tr_lang_clamp(i: u64) -> u64 {
+    if i < TR_LANG_COUNT { i } else { TR_LANG_DETECT }
+}
+
+priv fn tr_lang_code(i: u64) -> str {
+    TR_LANGS[tr_lang_clamp(i)].code
+}
+
+priv fn tr_lang_name(i: u64) -> str {
+    TR_LANGS[tr_lang_clamp(i)].name
+}
+
+/// The language with `code` (case-insensitive; accepts `zh` for Simplified Chinese and Google's
+/// legacy `iw` for Hebrew).
+priv fn tr_lang_find(code: str) -> Option<u64> {
+    let raw = std.text.lower(std.text.trim(code))
+    let want = match raw {
+        "zh" => "zh-cn"
+        "iw" => "he"
+        _ => raw
+    }
+    for i: u64 in 0..TR_LANG_COUNT {
+        if std.text.lower(TR_LANGS[i].code) == want { return .Some(i) }
+    }
+    .None
+}
+
+/// Preserve all line breaks in the editor. Trim and bound only the outgoing request.
+priv fn tr_request_text(query: str) -> str {
+    let t = std.text.trim(query)
+    let bounded = if t.len() > TR_MAX_SOURCE { t[0..utf8_floor(t, TR_MAX_SOURCE)].clone() } else { t }
+    // std.text.trim only strips ASCII spaces. A buffer of Unicode spaces is empty too.
+    for c: u32 in bounded.chars() {
+        if !std.text.is_whitespace(std.text.Char(c)) { return bounded }
+    }
+    ""
+}
+
+/// What a finished translation answers: both languages and the text.
+priv fn tr_request_key(src_lang: u64, dst_lang: u64, text: str) -> str {
+    "${tr_lang_code(src_lang)}>${tr_lang_code(dst_lang)}\n$text"
+}
+
+/// True when the shown translation no longer matches the source or languages on screen.
+pub fn TranslatorState.is_stale(tr: TranslatorState, query: str) -> bool {
+    tr.status == TrStatus.Ready && tr.result_key != tr_request_key(tr.src_lang, tr.dst_lang, tr_request_text(query))
+}
+
+/// The source picker's label: the language, a prompt for Apple (on-device), or the detected language.
+priv fn tr_source_label(tr: TranslatorState) -> str {
+    if tr.src_lang == TR_LANG_DETECT {
+        if tr.apple_on_device { return "Choose source language" }
+        if tr.detected.len() > 0 && tr_lang_find(tr.detected) is .Some(i) && i != TR_LANG_DETECT {
+            return "${tr_lang_name(i)} (Detected)"
+        }
+    }
+    tr_lang_name(tr.src_lang)
+}
+
+/// The Google Translate web page with both languages and the text filled in.
+priv fn tr_google_url(src_lang: u64, dst_lang: u64, text: str) -> str {
+    let u = "https://translate.google.com/?sl=${tr_lang_code(src_lang)}&tl=${tr_lang_code(dst_lang)}&text="
+    std.url.encode_component(mut u, text[0..utf8_floor(text, TR_MAX_SOURCE)])
+    u.push("&op=translate")
+    u
+}
+
+/// Parse Google Translate's web reply (`[[["Hola","Hello",…],…],null,"en",…]`): the joined segments and
+/// the detected source language. `.None` when the reply carries no translation.
+priv fn tr_parse_google(raw: str) -> Option<(str, str)> {
+    let root = json_parse(raw) ?? return .None
+    let top = match root {
+        std.json.Value.List { items } => items
+        _ => return .None
+    }
+    if top.len() == 0 { return .None }
+    let segs = match top[0].clone() {
+        std.json.Value.List { items } => items
+        _ => return .None
+    }
+    let out = ""
+    for i: u64 in 0..segs.len() {
+        if segs[i].clone() is std.json.Value.List { items } && items.len() > 0 {
+            if json_as_str(items[0].clone()) is .Some(s) { out.push(s) }
+        }
+    }
+    if std.text.trim(out).len() == 0 { return .None }
+    let detected = if top.len() > 2 { json_as_str(top[2].clone()) ?? "" } else { "" }
+    .Some((out, detected))
+}
+
+/// Honest error copy shown when Google Translate returns HTTP 429 (or is cooling down after one).
+priv fn tr_google_rate_limited_error(mod_sym: str) -> str {
+    "Google Translate rate-limited this request. Press ${mod_sym}K for Open in Browser."
+}
+
+/// Apply a Google Translate reply to the run it answers. False for a stale or foreign reply;
+/// otherwise the translation is Ready, or Failed with an honest message (and a cooldown on 429).
+pub fn TranslatorState.apply_google(mut tr: TranslatorState, reply: TrGoogleReply, now_ns: u64, mod_sym: str) -> bool {
+    let seq = match reply {
+        TrGoogleReply.Body { seq, .. } => seq
+        TrGoogleReply.RateLimited { seq } => seq
+        TrGoogleReply.Failed { seq } => seq
+    }
+    if seq != tr.seq || tr.status != TrStatus.Translating || tr.engine != TrEngine.Google { return false }
+    match reply {
+        TrGoogleReply.Body { body, .. } => match tr_parse_google(body) {
+            .Some((text, detected)) => {
+                tr.result = text
+                tr.detected = detected
+                tr.result_key = tr.pending.key()
+                tr.status = TrStatus.Ready
+                tr.error = ""
+                tr.google_cooldown_until_ns = 0
+            }
+            .None => {
+                tr.status = TrStatus.Failed
+                tr.error = "Couldn't reach Google Translate"
+            }
+        }
+        TrGoogleReply.RateLimited { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = tr_google_rate_limited_error(mod_sym)
+            let max_ns: u64 = 0xffff_ffff_ffff_ffff
+            tr.google_cooldown_until_ns = if now_ns > max_ns - TR_GOOGLE_COOLDOWN_NS { max_ns } else { now_ns + TR_GOOGLE_COOLDOWN_NS }
+        }
+        TrGoogleReply.Failed { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = "Couldn't reach Google Translate"
+        }
+    }
+    true
+}
+
+/// Parse a `TR_V1\t<seq>\t<STATUS>\n<payload>` reply from `switchblade_mac_translate_read`.
+priv fn tr_parse_apple(raw: str) -> Option<TrAppleReply> {
+    let nl = (try std.text.find(raw, "\n")).ok() ?? return .None
+    let hdr = raw[0..nl].clone()
+    let parts = std.text.split(hdr, "\t")
+    if parts.len() != 3 || parts[0] != "TR_V1" { return .None }
+    let seq = (try std.num.parse_u64(parts[1])).ok() ?? return .None
+    if seq == 0 { return .None }
+    let body = raw[(nl + 1)..raw.len()].clone()
+    match parts[2] {
+        "OK" => if body.len() > 0 { .Some(TrAppleReply.Text { seq, text: body }) } else { .Some(TrAppleReply.Failed { seq }) }
+        "NOT_INSTALLED" => .Some(TrAppleReply.NotInstalled { seq })
+        "UNSUPPORTED" => .Some(TrAppleReply.Unsupported { seq })
+        "UNAVAILABLE" => .Some(TrAppleReply.Unavailable { seq })
+        "ERROR" => .Some(TrAppleReply.Failed { seq })
+        _ => .None
+    }
+}
+
+/// Honest local error copy when Apple (on-device) translation cannot run on this OS.
+priv fn tr_apple_unavailable_error(mod_sym: str) -> str {
+    "Apple (on-device) translation requires macOS 26 or later. Press ${mod_sym}K to switch providers."
+}
+
+/// Apply an offline Apple (on-device) reply to the run it answers. False for a stale or foreign
+/// reply; never switches providers or starts a network fallback.
+pub fn TranslatorState.apply_apple(mut tr: TranslatorState, reply: TrAppleReply, mod_sym: str) -> bool {
+    let seq = match reply {
+        TrAppleReply.Text { seq, .. } => seq
+        TrAppleReply.NotInstalled { seq } => seq
+        TrAppleReply.Unsupported { seq } => seq
+        TrAppleReply.Unavailable { seq } => seq
+        TrAppleReply.Failed { seq } => seq
+    }
+    if !tr.apple_on_device || seq != tr.seq || tr.status != TrStatus.Translating || tr.engine != TrEngine.Apple {
+        return false
+    }
+    let src_name = tr_lang_name(tr.pending.src)
+    let dst_name = tr_lang_name(tr.pending.dst)
+    match reply {
+        TrAppleReply.Text { text, .. } => {
+            tr.result = text.clone()
+            tr.detected = ""
+            tr.result_key = tr.pending.key()
+            tr.status = TrStatus.Ready
+            tr.error = ""
+        }
+        TrAppleReply.NotInstalled { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = "$src_name to $dst_name isn't downloaded. Install it in System Settings > General > Language & Region > Translation Languages."
+        }
+        TrAppleReply.Unsupported { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = "Apple (on-device) doesn't support $src_name to $dst_name."
+        }
+        TrAppleReply.Unavailable { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = tr_apple_unavailable_error(mod_sym)
+        }
+        TrAppleReply.Failed { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = "Apple (on-device) couldn't translate this text. Press Return to retry."
+        }
+    }
+    true
+}
+
+/// Swap languages: the translation becomes the source (returned for the editor) and the target
+/// the source language. A detected source becomes the target; with nothing detected, English (or
+/// Spanish when English is the new source).
+pub fn TranslatorState.swap(mut tr: TranslatorState) -> str {
+    let old_src = if tr.src_lang == TR_LANG_DETECT { tr_lang_find(tr.detected) ?? TR_LANG_DETECT } else { tr.src_lang }
+    let new_dst = if old_src != TR_LANG_DETECT && old_src != tr.dst_lang {
+        old_src
+    } else if tr.dst_lang == TR_LANG_ENGLISH {
+        TR_DEFAULT_TARGET
+    } else {
+        TR_LANG_ENGLISH
+    }
+    tr.src_lang = tr.dst_lang
+    tr.dst_lang = new_dst
+    tr.detected = ""
+    if tr.status == TrStatus.Ready && tr.result.len() > 0 {
+        tr.source = tr.result.clone()
+    }
+    tr.result = ""
+    tr.result_key = ""
+    tr.status = TrStatus.Idle
+    tr.source.clone()
+}
+
+/// `translator.tsv`: `v1<TAB>source code<TAB>target code` with an optional `apple-on-device` policy.
+priv fn tr_prefs_encode(tr: TranslatorState) -> str {
+    let policy = if tr.apple_on_device { "\tapple-on-device" } else { "" }
+    "v1\t${tr_lang_code(tr.src_lang)}\t${tr_lang_code(tr.dst_lang)}$policy\n"
+}
+
+/// Restore the remembered languages and on-device preference; unknown language codes and a Detect
+/// Language target are ignored. Short, malformed, multi-line, or non-v1 records mark
+/// `prefs_unreadable` so saves never overwrite the file.
+priv fn tr_prefs_decode(mut tr: TranslatorState, raw: str) {
+    let trimmed = if raw.ends_with("\n") { strip_cr(raw[0..raw.len() - 1].clone()) } else { raw.clone() }
+    let parts = std.text.split(trimmed, "\t")
+    let valid_policy = parts.len() == 4 && parts[3] == "apple-on-device"
+    let valid_cols = parts.len() == 3 || valid_policy
+    if !valid_cols || parts[0] != "v1" || std.text.contains(trimmed, "\n") || std.text.contains(trimmed, "\r") {
+        tr.prefs_unreadable = true
+        return ()
+    }
+    tr.prefs_unreadable = false
+    let pol = if parts.len() == 4 { parts[3] } else { "" }
+    tr.apple_on_device = pol == "apple-on-device"
+    if tr_lang_find(parts[1]) is .Some(s) { tr.src_lang = s }
+    if tr_lang_find(parts[2]) is .Some(d) && d != TR_LANG_DETECT { tr.dst_lang = d }
+}
+
+priv const TR_DEMO_SOURCE: str = "Could you recommend a quiet café near the station? We'd like to sit outside and work for an hour."
+
+/// The made-up source a demo or headless Translate view opens with.
+priv fn tr_demo_source() -> str {
+    TR_DEMO_SOURCE
+}
+
+priv const TR_DEMO_EDIT: str = "Saturday in Barcelona\n\nMeet me at the café near the station at nine.\nBring a notebook and a pencil."
+
+/// Demo translations of the fixtures; other text comes back tagged with its target language.
+priv fn tr_demo_translate(text: str, dst_lang: u64) -> str {
+    if text == TR_DEMO_EDIT && dst_lang == TR_DEFAULT_TARGET {
+        return "Sábado en Barcelona\n\nNos vemos a las nueve en la cafetería cerca de la estación.\nTrae un cuaderno y un lápiz."
+    }
+    if std.text.trim(text) != TR_DEMO_SOURCE { return "[${tr_lang_name(dst_lang)}] ${std.text.trim(text)}" }
+    match tr_lang_code(dst_lang) {
+        "es" => "¿Podrías recomendarnos una cafetería tranquila cerca de la estación? Nos gustaría sentarnos fuera y trabajar durante una hora."
+        "fr" => "Pourriez-vous nous recommander un café calme près de la gare ? Nous aimerions nous installer dehors et travailler pendant une heure."
+        "de" => "Könnten Sie uns ein ruhiges Café in der Nähe des Bahnhofs empfehlen? Wir würden gern draußen sitzen und eine Stunde arbeiten."
+        "it" => "Potresti consigliarci un bar tranquillo vicino alla stazione? Vorremmo sederci fuori e lavorare per un'ora."
+        "pt" => "Você poderia nos recomendar um café tranquilo perto da estação? Gostaríamos de sentar do lado de fora e trabalhar por uma hora."
+        "ja" => "駅の近くに静かなカフェはありますか？外の席で1時間ほど仕事をしたいです。"
+        _ => "[${tr_lang_name(dst_lang)}] $text"
+    }
+}

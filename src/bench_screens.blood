@@ -1,0 +1,332 @@
+/// Deterministic every-screen, every-interaction benchmark across all 31 ViewModes.
+/// Uses synthetic fixtures and an offscreen headless panel (`present_offscreen_us` is NOT onscreen display latency).
+namespace switchblade
+
+@derive(std.Json)
+pub struct ScreenBenchRow {
+    pub mode: str,
+    pub enter_us: u64,
+    pub cold_encode_us: u64,
+    pub warm_encode_ns: u64,
+    pub filter_us: u64,
+    pub arrow_us: u64,
+    pub scroll_us: u64,
+    pub actions_us: u64,
+    pub actions_arrow_us: u64,
+    pub present_offscreen_us: u64,
+}
+
+@derive(std.Json)
+pub struct ScreenBenchReport {
+    pub schema: str,
+    pub version: str,
+    pub platform: str,
+    pub offscreen_only: bool,
+    pub boot_demo_us: u64,
+    pub weather_cold_mesh_us: u64,
+    pub weather_warm_sync_us: u64,
+    pub root_40k_type_4q_us: u64,
+    pub clipboard_500_filter_us: u64,
+    pub screens: Vec<ScreenBenchRow>,
+}
+
+priv fn bs_median(mut xs: Vec<u64>) -> u64 {
+    if xs.len() == 0 { return 0 }
+    xs.sort()
+    xs[xs.len() / 2]
+}
+
+priv fn bs_all_modes() -> Vec<(str, ViewMode, str)> {
+    [
+        ("root", .Root, "safr"),
+        ("clipboard", .Clipboard, "note"),
+        ("emoji", .Emoji, "fire"),
+        ("gif", .Gif, "cat"),
+        ("camera", .Camera, ""),
+        ("processes", .Processes, "node"),
+        ("weather", .Weather, "Tokyo"),
+        ("schedule", .Schedule, "sync"),
+        ("widgets", .Widgets, ""),
+        ("audio", .Audio, "mac"),
+        ("bluetooth", .Bluetooth, "air"),
+        ("snippets", .Snippets, "sig"),
+        ("quicklinks", .Quicklinks, "git"),
+        ("dictionary", .Dictionary, "ephemeral"),
+        ("timers", .Timers, "tea"),
+        ("tabs", .Tabs, "doc"),
+        ("windows", .Windows, "code"),
+        ("menu_items", .MenuItems, "save"),
+        ("calc_history", .CalcHistory, "1"),
+        ("storage", .Storage, "app"),
+        ("settings", .Settings, "glass"),
+        ("app_icon", .AppIcon, ""),
+        ("contacts", .Contacts, "a"),
+        ("system_monitor", .SystemMonitor, ""),
+        ("translate", .Translate, "hello"),
+        ("scratchpad", .Scratchpad, "note"),
+        ("onboarding", .Onboarding, ""),
+        ("speedtest", .Speedtest, ""),
+        ("uninstall", .Uninstall, ""),
+        ("plugin", .Plugin, ""),
+    ]
+}
+
+priv fn bs_seed_mode(mut st: LauncherState, mode: ViewMode, now_s: i64) needs { std.sys.Clock } {
+    match mode {
+        ViewMode.Processes => if st.live.procs.len() == 0 { st.live.procs = demo_processes() }
+        ViewMode.Speedtest => st.live.speed = speedtest_demo("speedtest-done")
+        ViewMode.Uninstall => st.live.uninstall = UninstallState.demo("Sample", "/Applications/Sample.app", true)
+        ViewMode.Camera => {
+            st.live.cam.status = CameraStatus.Live
+            CameraState.apply_demo_scan(mut st.live.cam, "qr", now_s * 1000)
+        }
+        _ => ()
+    }
+}
+
+priv fn bs_seed_large_clipboard(now_s: i64) -> ClipboardHistory {
+    let h = ClipboardHistory.new()
+    h.max_items = ClipMaxItems.TwoThousand
+    ClipboardHistory.set_recording(mut h, true)
+    for i: u64 in 0..500 {
+        let line = "synthetic note entry $i — benchmark payload for filter latency check"
+        let _ = ClipboardHistory.record(mut h, line, now_s - (i.to_i64() + 10) * 60)
+    }
+    h
+}
+
+priv fn bs_sync_gpu(host: HostHandle, mut st: LauncherState, _vs: LauncherViewState, ts: u64) {
+    if st.mode is ViewMode.Weather { host_weather_sync(host, mut st, ts) }
+}
+
+priv fn bs_measure_one(
+    host: HostHandle,
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    name: str,
+    mode: ViewMode,
+    query: str,
+    now_s: i64,
+    mut ts: u64,
+) -> (ScreenBenchRow, u64, u64) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    bs_seed_mode(mut st, mode, now_s)
+    let te0 = std.perf.now_ns()
+    app_enter_mode(mut st, mut vs, host, mode)
+    let enter_us = (std.perf.now_ns() - te0) / 1000
+    if mode is ViewMode.Uninstall {
+        st.live.uninstall = UninstallState.demo("Sample", "/Applications/Sample.app", true)
+    }
+
+    let wx_cold: u64 = 0
+    if mode is ViewMode.Weather {
+        let tw0 = std.perf.now_ns()
+        host_weather_sync(host, mut st, ts)
+        wx_cold = (std.perf.now_ns() - tw0) / 1000
+    }
+
+    let tc0 = std.perf.now_ns()
+    app_encode_frame(mut st, mut vs, ts)
+    let cold_encode_us = (std.perf.now_ns() - tc0) / 1000
+    bs_sync_gpu(host, mut st, vs, ts)
+    host_present_icons(host, mut vs.buffers, mut vs.icons, mut vs.text, PRESENT_KIND_REBUILD)
+
+    // Warm glyph/width caches
+    for _ in 0..4 {
+        ts += 8_333_333
+        app_encode_frame(mut st, mut vs, ts)
+    }
+
+    // 1. Warm CPU frame encode (120x avg, ns)
+    let twm0 = std.perf.now_ns()
+    for _ in 0..120 {
+        ts += 8_333_333
+        app_encode_frame(mut st, mut vs, ts)
+    }
+    let warm_encode_ns = (std.perf.now_ns() - twm0) / 120
+
+    // 2. Filter / query edit (median of 9)
+    let filter_us: u64 = 0
+    if query.len() > 0 {
+        let q_pool: Vec<str> = [
+            query.clone(), query.clone(), query.clone(),
+            query.clone(), query.clone(), query.clone(),
+            query.clone(), query.clone(), query.clone(),
+        ]
+        let fs: Vec<u64> = Vec.with_capacity(9)
+        for _ in 0..9 {
+            ts += 8_333_333
+            app_commit_query_edit(mut st, mut vs, host, ("", 0, 0))
+            let q_in = q_pool.pop() ?? ""
+            let tf0 = std.perf.now_ns()
+            app_commit_query_edit(mut st, mut vs, host, (q_in, query.len(), query.len()))
+            fs.push((std.perf.now_ns() - tf0) / 1000)
+        }
+        app_commit_query_edit(mut st, mut vs, host, ("", 0, 0))
+        filter_us = bs_median(mut fs)
+    }
+
+    // 3. Arrow key step + encode (median of 15)
+    let arrows: Vec<u64> = Vec.with_capacity(15)
+    for k: u64 in 0..15 {
+        ts += 8_333_333
+        let key: u32 = if mode is ViewMode.Weather { if k % 2 == 0 { KEY_RIGHT } else { KEY_LEFT } } else if k % 2 == 0 { KEY_DOWN } else { KEY_UP }
+        let ta0 = std.perf.now_ns()
+        app_handle_key(mut st, mut vs, host, key, 0, ts)
+        app_encode_frame(mut st, mut vs, ts)
+        arrows.push((std.perf.now_ns() - ta0) / 1000)
+    }
+    let arrow_us = bs_median(mut arrows)
+
+    // 4. Scroll delta + encode (median of 15)
+    let scrolls: Vec<u64> = Vec.with_capacity(15)
+    for k: u64 in 0..15 {
+        ts += 8_333_333
+        let dy: f32 = if k % 2 == 0 { -48.0 } else { 48.0 }
+        let ts0 = std.perf.now_ns()
+        app_handle_host_scroll(mut st, mut vs, 0.0, dy, ts)
+        app_encode_frame(mut st, mut vs, ts)
+        scrolls.push((std.perf.now_ns() - ts0) / 1000)
+    }
+    let scroll_us = bs_median(mut scrolls)
+
+    // 5. Actions menu open + encode + close (median of 11)
+    let acts: Vec<u64> = Vec.with_capacity(11)
+    for _ in 0..11 {
+        ts += 8_333_333
+        let tk0 = std.perf.now_ns()
+        app_open_actions(mut st, host)
+        app_encode_frame(mut st, mut vs, ts)
+        let opened = st.overlay.actions.open
+        ActionsMenuState.close(mut st.overlay.actions)
+        if opened { acts.push((std.perf.now_ns() - tk0) / 1000) }
+    }
+    let actions_us = if acts.len() > 0 { bs_median(mut acts) } else { 0 }
+
+    // 5b. Arrow key step + encode inside the open actions popover (median of 15)
+    let actions_arrow_us: u64 = 0
+    ts += 8_333_333
+    app_open_actions(mut st, host)
+    if st.overlay.actions.open {
+        if st.overlay.actions.filtered.len() >= 2 {
+            app_encode_frame(mut st, mut vs, ts)
+            let act_arrows: Vec<u64> = Vec.with_capacity(15)
+            for k: u64 in 0..15 {
+                ts += 8_333_333
+                let key: u32 = if k % 2 == 0 { KEY_DOWN } else { KEY_UP }
+                let ta0 = std.perf.now_ns()
+                app_handle_key(mut st, mut vs, host, key, 0, ts)
+                app_encode_frame(mut st, mut vs, ts)
+                act_arrows.push((std.perf.now_ns() - ta0) / 1000)
+            }
+            actions_arrow_us = bs_median(mut act_arrows)
+        }
+        ActionsMenuState.close(mut st.overlay.actions)
+    }
+
+    // 6. Offscreen encode + Metal/wgpu present (median of 15)
+    let pres: Vec<u64> = Vec.with_capacity(15)
+    let wx_warm: u64 = 0
+    for k: u64 in 0..15 {
+        ts += 40_000_000
+        if mode is ViewMode.Weather && k == 7 {
+            let tws0 = std.perf.now_ns()
+            host_weather_sync(host, mut st, ts)
+            wx_warm = (std.perf.now_ns() - tws0) / 1000
+        } else {
+            bs_sync_gpu(host, mut st, vs, ts)
+        }
+        let tp0 = std.perf.now_ns()
+        app_encode_frame(mut st, mut vs, ts)
+        host_present_icons(host, mut vs.buffers, mut vs.icons, mut vs.text, PRESENT_KIND_REBUILD)
+        pres.push((std.perf.now_ns() - tp0) / 1000)
+    }
+    let present_offscreen_us = bs_median(mut pres)
+
+    (ScreenBenchRow { mode: name.clone(), enter_us, cold_encode_us, warm_encode_ns, filter_us, arrow_us, scroll_us, actions_us, actions_arrow_us, present_offscreen_us }, wx_cold, wx_warm)
+}
+
+priv fn run_benchmarks_screens(as_json: bool) -> u8 needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, DarwinIoPolicy, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let host = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) ?? return 1
+    let now_s: i64 = 1795600000
+    let opts = CliOptions { demo: true, headless: true, start_hidden: true, headless_daemon: true, has_explicit_mode: true }
+    let tb0 = std.perf.now_ns()
+    let (st, vs) = app_boot(host, [], opts, false)
+    let boot_demo_us = (std.perf.now_ns() - tb0) / 1000
+    // Keep st.is_live() == false (demo: true) while preventing AVFoundation host_camera_start.
+    st.headless = false
+    st.visible = true
+    st.overrides.labs_focused_search = false
+    st.idx = bench_root_fixture_index()
+    st.clipboard = bs_seed_large_clipboard(now_s)
+    LauncherViewState.settle_motion(mut vs)
+
+    // Measure live-path 4-keystroke Root typing across 40k files ("s" -> "sa" -> "saf" -> "safr")
+    let ts: u64 = 20_000_000_000
+    app_enter_mode(mut st, mut vs, host, .Root)
+    let rt_samples: Vec<u64> = Vec.with_capacity(9)
+    let steps: [str; 4] = ["s", "sa", "saf", "safr"]
+    for _ in 0..9 {
+        app_commit_query_edit(mut st, mut vs, host, ("", 0, 0))
+        let t0 = std.perf.now_ns()
+        for q in steps {
+            ts += 8_333_333
+            app_commit_query_edit(mut st, mut vs, host, (q.clone(), q.len(), q.len()))
+        }
+        rt_samples.push((std.perf.now_ns() - t0) / 1000)
+    }
+    app_commit_query_edit(mut st, mut vs, host, ("", 0, 0))
+    let root_40k_type_4q_us = bs_median(mut rt_samples)
+
+    // Measure 500-entry synthetic clipboard filter
+    let cf_samples: Vec<u64> = Vec.with_capacity(11)
+    for _ in 0..11 {
+        let t0 = std.perf.now_ns()
+        let _ = ClipboardHistory.filter_by_at(st.clipboard, "payload 42", ClipFilter.All, now_s, 0)
+        cf_samples.push((std.perf.now_ns() - t0) / 1000)
+    }
+    let clipboard_500_filter_us = bs_median(mut cf_samples)
+
+    let screens: Vec<ScreenBenchRow> = []
+    let wx_cold: u64 = 0
+    let wx_warm: u64 = 0
+    for item in bs_all_modes() {
+        ts += 100_000_000
+        let (row, wc, ww) = bs_measure_one(host, mut st, mut vs, item.0, item.1, item.2, now_s, mut ts)
+        if item.1 is ViewMode.Weather { wx_cold = wc; wx_warm = ww }
+        screens.push(row)
+    }
+    host_close(host)
+
+    let report = ScreenBenchReport {
+        schema: "switchblade.screens.v1",
+        version: SWITCHBLADE_VERSION.clone(),
+        platform: if std.os.windows() { "windows" } else if std.os.linux() { "linux" } else { "macos" },
+        offscreen_only: true,
+        boot_demo_us,
+        weather_cold_mesh_us: wx_cold,
+        weather_warm_sync_us: wx_warm,
+        root_40k_type_4q_us,
+        clipboard_500_filter_us,
+        screens,
+    }
+    if as_json {
+        bench_print(std.json.encode<ScreenBenchReport>(report))
+    } else {
+        bench_print("switchblade --bench-screens (31 ViewModes, synthetic fixtures, offscreen headless panel)")
+        bench_print("  boot_demo=${boot_demo_us}us  root_40k_4q=${root_40k_type_4q_us}us  clip_500_filter=${clipboard_500_filter_us}us  wx_cold_mesh=${wx_cold}us  wx_warm_sync=${wx_warm}us")
+        bench_print("  mode            enter_us  cold_us  warm_ns  filter_us  arrow_us  scroll_us  actions_us  act_nav_us  present_us")
+        for r in report.screens {
+            let m = bench_pad(r.mode, 15)
+            let e = bench_pad("${r.enter_us}", 9)
+            let c = bench_pad("${r.cold_encode_us}", 8)
+            let w = bench_pad("${r.warm_encode_ns}", 8)
+            let f = bench_pad("${r.filter_us}", 10)
+            let a = bench_pad("${r.arrow_us}", 9)
+            let s = bench_pad("${r.scroll_us}", 10)
+            let k = bench_pad("${r.actions_us}", 11)
+            let n = bench_pad("${r.actions_arrow_us}", 11)
+            bench_print("  $m $e $c $w $f $a $s $k $n ${r.present_offscreen_us}")
+        }
+    }
+    0
+}

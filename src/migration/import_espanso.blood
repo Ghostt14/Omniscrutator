@@ -1,0 +1,770 @@
+/// Pure-Blood parser for Espanso YAML `matches:` exports.
+///
+/// Supports `trigger:` / `triggers:` (inline flow list or block sequence), `replace:` (unquoted,
+/// single-quoted, double-quoted, and `|` / `>` block scalars with `-` / `+` chomping), and optional
+/// `label:`. Maps `{{clipboard}}` -> `{clipboard}`, `{{date}}` -> `{date}`, `{{time}}` -> `{time}`,
+/// and `$|$` -> `{cursor}`. Skips matches using `vars:`, shell/script keys, `regex:`,
+/// `word:`/`left_word:`/`right_word:` triggers, `form:`, `image_path:`, `html:`/`markdown:`-only,
+/// YAML anchors/aliases/tags, or unmapped `{{...}}`
+/// variables with a clear warning count so nothing executes or imports broken.
+namespace switchblade
+
+priv struct EspansoMatch {
+    triggers: Vec<str> = []
+    label: str = ""
+    replace: str = ""
+    has_replace: bool = false
+    has_rich: bool = false
+    unsafe_reason: str = ""
+    invalid_reason: str = ""
+}
+
+@derive(Copy)
+priv enum EspansoChomp {
+    Clip,
+    Strip,
+    Keep,
+}
+
+@derive(Copy)
+priv struct EspansoBlockSpec {
+    folded: bool
+    chomp: EspansoChomp
+    explicit_indent: u64
+}
+
+priv fn esp_strip_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+        line[0..line.len() - 1].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn esp_count_spaces(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == ' ' { i += 1 }
+    i
+}
+
+priv fn esp_is_blank_or_comment(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    i >= line.len() || line.byte(i) == '#'
+}
+
+/// Strip an unquoted trailing YAML comment (`#` preceded by ASCII space or tab, or at start).
+priv fn esp_strip_inline_comment(s: str) -> str {
+    for i: u64 in 0..s.len() {
+        if s.byte(i) == '#' && (i == 0 || s.byte(i - 1) == ' ' || s.byte(i - 1) == '\t') {
+            return std.text.trim(s[0..i])
+        }
+    }
+    std.text.trim(s)
+}
+
+/// Split a YAML mapping line (`key: value`) without splitting colons inside values.
+/// Accepts single- or double-quoted keys and optional spaces/tabs before the colon.
+priv fn esp_split_key_val(text: str) -> Option<(str, str)> {
+    let t = std.text.trim(text)
+    if t.len() == 0 { return .None }
+    let first = t.byte(0)
+    let (key, after_key) = if first == '"' {
+        esp_parse_double_quoted(t, 0) ?? return .None
+    } else if first == '\'' {
+        esp_parse_single_quoted(t, 0) ?? return .None
+    } else {
+        let i: u64 = 0
+        while i < t.len() {
+            let b = t.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { break () }
+            i += 1
+        }
+        if i == 0 { return .None }
+        (t[0..i].clone(), i)
+    }
+    let c = after_key
+    while c < t.len() && (t.byte(c) == ' ' || t.byte(c) == '\t') { c += 1 }
+    if c >= t.len() || t.byte(c) != ':' { return .None }
+    if c + 1 < t.len() && t.byte(c + 1) != ' ' && t.byte(c + 1) != '\t' {
+        return .None
+    }
+    let val = if c + 1 < t.len() { std.text.trim(t[c + 1..t.len()]) } else { "" }
+    .Some((key, val))
+}
+
+priv fn esp_parse_hex_scalar(s: str, at: u64, digits: u64) -> Option<u32> {
+    if at + digits > s.len() { return .None }
+    let slice = s[at..at + digits]
+    for i: u64 in 0..slice.len() {
+        if !std.text.is_ascii_hexdigit(slice.byte(i)) { return .None }
+    }
+    let cp = (try std.num.parse_u64_radix(slice, 16)).ok() ?? return .None
+    if cp == 0 || cp > 0x10_ffff || (cp >= 0xd800 && cp <= 0xdfff) { return .None }
+    .Some(cp.to_u32())
+}
+
+priv fn esp_parse_double_quoted(s: str, at: u64) -> Option<(str, u64)> {
+    if at >= s.len() || s.byte(at) != '"' { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len() - at)
+    let i = at + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' { return .Some((bytes_into_str(out), i + 1)) }
+        if b == '\\' {
+            if i + 1 >= s.len() { return .None }
+            let esc = s.byte(i + 1)
+            if esc == 'n' { out.push_byte('\n'); i += 2 }
+            else if esc == 'r' { out.push_byte('\r'); i += 2 }
+            else if esc == 't' { out.push_byte('\t'); i += 2 }
+            else if esc == '\\' { out.push_byte('\\'); i += 2 }
+            else if esc == '"' { out.push_byte('"'); i += 2 }
+            else if esc == '\'' { out.push_byte('\''); i += 2 }
+            else if esc == '/' { out.push_byte('/'); i += 2 }
+            else if esc == ' ' { out.push_byte(' '); i += 2 }
+            else if esc == '_' { let _ = out.push_scalar(0x00a0); i += 2 }
+            else if esc == '\n' {
+                i += 2
+                while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+            } else if esc == 'x' {
+                let cp = esp_parse_hex_scalar(s, i + 2, 2) ?? return .None
+                let _ = out.push_scalar(cp)
+                i += 4
+            } else if esc == 'u' {
+                let cp = esp_parse_hex_scalar(s, i + 2, 4) ?? return .None
+                let _ = out.push_scalar(cp)
+                i += 6
+            } else if esc == 'U' {
+                let cp = esp_parse_hex_scalar(s, i + 2, 8) ?? return .None
+                let _ = out.push_scalar(cp)
+                i += 10
+            } else {
+                return .None
+            }
+        } else if b == ' ' || b == '\t' || b == '\n' {
+            i = esp_step_flow_ws(s, i, mut out)
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn esp_parse_single_quoted(s: str, at: u64) -> Option<(str, u64)> {
+    if at >= s.len() || s.byte(at) != '\'' { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len() - at)
+    let i = at + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            if i + 1 < s.len() && s.byte(i + 1) == '\'' {
+                out.push_byte('\'')
+                i += 2
+            } else {
+                return .Some((bytes_into_str(out), i + 1))
+            }
+        } else if b == ' ' || b == '\t' || b == '\n' {
+            i = esp_step_flow_ws(s, i, mut out)
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn esp_trailing_ok(s: str, from: u64) -> bool {
+    let rest = std.text.trim(s[from..s.len()])
+    rest.len() == 0 || rest.byte(0) == '#'
+}
+
+/// Parse one inline YAML scalar. Rejects anchors (`&`), aliases (`*`), and explicit tags (`!`).
+priv fn esp_parse_scalar(raw: str) -> Option<str> {
+    let s = std.text.trim(raw)
+    if s.len() == 0 { return .Some("") }
+    let first = s.byte(0)
+    if first == '"' {
+        let (val, end) = esp_parse_double_quoted(s, 0) ?? return .None
+        if !esp_trailing_ok(s, end) { return .None }
+        return .Some(val)
+    }
+    if first == '\'' {
+        let (val, end) = esp_parse_single_quoted(s, 0) ?? return .None
+        if !esp_trailing_ok(s, end) { return .None }
+        return .Some(val)
+    }
+    if first == '&' || first == '*' || first == '!' || first == '{' || first == '[' {
+        return .None
+    }
+    let plain = esp_strip_inline_comment(s)
+    if plain == "~" || plain == "null" || plain == "Null" || plain == "NULL" {
+        return .Some("")
+    }
+    .Some(plain)
+}
+
+priv fn esp_parse_block_header(raw: str) -> Option<EspansoBlockSpec> {
+    let s = esp_strip_inline_comment(raw)
+    if s.len() == 0 { return .None }
+    let first = s.byte(0)
+    if first != '|' && first != '>' { return .None }
+    let folded = first == '>'
+    let chomp = EspansoChomp.Clip
+    let saw_chomp = false
+    let explicit_indent: u64 = 0
+    for i: u64 in 1..s.len() {
+        let b = s.byte(i)
+        if (b == '-' || b == '+') && !saw_chomp {
+            chomp = if b == '-' { EspansoChomp.Strip } else { EspansoChomp.Keep }
+            saw_chomp = true
+        } else if b >= '1' && b <= '9' && explicit_indent == 0 {
+            explicit_indent = (b - '0').to_u64()
+        } else {
+            return .None
+        }
+    }
+    .Some(EspansoBlockSpec { folded, chomp, explicit_indent })
+}
+
+priv fn esp_read_block_scalar(lines: Vec<str>, start: u64, parent_indent: u64, spec: EspansoBlockSpec, trailing_nl: bool) -> (str, u64) {
+    let base: u64 = if spec.explicit_indent > 0 { parent_indent + spec.explicit_indent } else { 0 }
+    let collected: Vec<str> = []
+    let i = start
+    while i < lines.len() {
+        let line = lines[i]
+        let sp = esp_count_spaces(line)
+        let is_empty = sp == line.len()
+        if is_empty {
+            if base > 0 && sp > base {
+                collected.push(line[base..line.len()].clone())
+            } else {
+                collected.push("")
+            }
+            i += 1
+            continue
+        }
+        if sp <= parent_indent { break () }
+        if base == 0 { base = sp }
+        if sp < base { break () }
+        collected.push(line[base..line.len()].clone())
+        i += 1
+    }
+    let last_non_empty: u64 = collected.len()
+    while last_non_empty > 0 && collected[last_non_empty - 1].len() == 0 {
+        last_non_empty -= 1
+    }
+    let trailing_blanks = collected.len() - last_non_empty
+    let at_unterminated_eof = i == lines.len() && !trailing_nl
+    if last_non_empty == 0 {
+        let empty_breaks = if at_unterminated_eof && trailing_blanks > 0 { trailing_blanks - 1 } else { trailing_blanks }
+        let empty_out = match spec.chomp {
+            EspansoChomp.Keep => std.text.repeat("\n", empty_breaks)
+            EspansoChomp.Clip | EspansoChomp.Strip => ""
+        }
+        return (empty_out, i)
+    }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    if !spec.folded {
+        for k: u64 in 0..last_non_empty {
+            if k > 0 { buf.push_byte('\n') }
+            buf.push_str(collected[k])
+        }
+    } else {
+        let saw_text = false
+        let prev_ind = false
+        let blanks: u64 = 0
+        for k: u64 in 0..last_non_empty {
+            let cur = collected[k]
+            if cur.len() == 0 {
+                blanks += 1
+                continue
+            }
+            let cur_ind = cur.byte(0) == ' ' || cur.byte(0) == '\t'
+            if !saw_text {
+                for _ in 0..blanks { buf.push_byte('\n') }
+            } else if prev_ind || cur_ind {
+                for _ in 0..(blanks + 1) { buf.push_byte('\n') }
+            } else if blanks > 0 {
+                for _ in 0..blanks { buf.push_byte('\n') }
+            } else {
+                buf.push_byte(' ')
+            }
+            buf.push_str(cur)
+            saw_text = true
+            prev_ind = cur_ind
+            blanks = 0
+        }
+    }
+    let raw_breaks = 1 + trailing_blanks
+    let breaks = if at_unterminated_eof { raw_breaks - 1 } else { raw_breaks }
+    match spec.chomp {
+        EspansoChomp.Strip => ()
+        EspansoChomp.Clip => if breaks > 0 { buf.push_byte('\n') }
+        EspansoChomp.Keep => for _ in 0..breaks { buf.push_byte('\n') }
+    }
+    (bytes_into_str(buf), i)
+}
+
+priv fn esp_parse_flow_list(raw: str) -> Option<Vec<str>> {
+    let s = std.text.trim(raw)
+    if s.len() < 2 || s.byte(0) != '[' { return .None }
+    let out: Vec<str> = []
+    let i: u64 = 1
+    while i < s.len() {
+        i = esp_skip_flow_ws(s, i)
+        if i >= s.len() { return .None }
+        if s.byte(i) == ']' {
+            if !esp_trailing_ok(s, i + 1) { return .None }
+            return .Some(out)
+        }
+        let (item, next_i) = if s.byte(i) == '"' {
+            esp_parse_double_quoted(s, i) ?? return .None
+        } else if s.byte(i) == '\'' {
+            esp_parse_single_quoted(s, i) ?? return .None
+        } else {
+            let start = i
+            while i < s.len() && s.byte(i) != ',' && s.byte(i) != ']' && !esp_is_flow_comment_start(s, i) { i += 1 }
+            let tok = std.text.trim(s[start..i])
+            if tok.len() == 0 || tok.byte(0) == '&' || tok.byte(0) == '*' || tok.byte(0) == '!' {
+                return .None
+            }
+            (tok, i)
+        }
+        out.push(item)
+        i = esp_skip_flow_ws(s, next_i)
+        if i >= s.len() { return .None }
+        if s.byte(i) == ',' {
+            i += 1
+        } else if s.byte(i) == ']' {
+            if !esp_trailing_ok(s, i + 1) { return .None }
+            return .Some(out)
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn esp_skip_children(lines: Vec<str>, start: u64, parent_indent: u64) -> u64 {
+    let i = start
+    while i < lines.len() {
+        if esp_is_blank_or_comment(lines[i]) {
+            i += 1
+            continue
+        }
+        if esp_count_spaces(lines[i]) <= parent_indent { break () }
+        i += 1
+    }
+    i
+}
+
+priv fn esp_read_block_list(lines: Vec<str>, start: u64, parent_indent: u64) -> (Option<Vec<str>>, u64) {
+    let out: Vec<str> = []
+    let i = start
+    let ok = true
+    while i < lines.len() {
+        let line = lines[i]
+        if esp_is_blank_or_comment(line) { i += 1; continue }
+        let sp = esp_count_spaces(line)
+        if sp < parent_indent { break () }
+        if sp == parent_indent && line.byte(sp) != '-' { break () }
+        let rest = line[sp..line.len()]
+        if !rest.starts_with("- ") && rest != "-" { break () }
+        let item_raw = if rest.len() > 2 { rest[2..rest.len()].clone() } else { "" }
+        match esp_parse_scalar(item_raw) {
+            .Some(v) => out.push(v)
+            .None => ok = false
+        }
+        i += 1
+    }
+    (if ok { Option<Vec<str>>.Some(out) } else { Option<Vec<str>>.None }, i)
+}
+
+/// Map Espanso placeholders (`{{clipboard}}`, `{{date}}`, `{{time}}`, `$|$`) to Switchblade syntax,
+/// and unescape literal `\{\{` and `\}\}` double braces.
+/// Returns `.Err(reason)` when a `{{...}}` variable is unmapped or shadowed by `global_vars:`.
+priv fn esp_rewrite_replace(raw: str, global_vars: Vec<str>) -> Result<str, str> {
+    let norm = if raw.contains("\r\n") { std.text.replace(raw, "\r\n", "\n") } else { raw.clone() }
+    let buf = std.bytes.Bytes.with_capacity(norm.len())
+    let i: u64 = 0
+    while i < norm.len() {
+        if std.text.matches_at(norm, i, "$|$") {
+            buf.push_str("{cursor}")
+            i += 3
+            continue
+        }
+        if std.text.matches_at(norm, i, "\\{\\{") {
+            buf.push_str("{{")
+            i += 4
+            continue
+        }
+        if std.text.matches_at(norm, i, "\\}\\}") {
+            buf.push_str("}}")
+            i += 4
+            continue
+        }
+        if std.text.matches_at(norm, i, "{{") {
+            let close = std.text.find_sub_in(norm, i + 2, norm.len(), "}}") ?? {
+                return .Err("unclosed Espanso variable")
+            }
+            let inner = std.text.trim(norm[i + 2..close])
+            if global_vars.contains(inner) {
+                let preview = mig_token_preview("{{$inner}}")
+                return .Err("uses global_vars variable $preview")
+            } else if inner == "clipboard" {
+                buf.push_str("{clipboard}")
+            } else if inner == "date" {
+                buf.push_str("{date}")
+            } else if inner == "time" {
+                buf.push_str("{time}")
+            } else {
+                let preview = mig_token_preview("{{$inner}}")
+                return .Err("unsupported Espanso variable $preview")
+            }
+            i = close + 2
+            continue
+        }
+        buf.push_byte(norm.byte(i))
+        i += 1
+    }
+    .Ok(bytes_into_str(buf))
+}
+
+/// Parse an unquoted YAML boolean scalar for Espanso's optional boolean flags (empty/null is false).
+priv fn esp_parse_bool(raw: str) -> Option<bool> {
+    let low = std.text.lower(std.text.trim(raw))
+    if low == "true" || low == "yes" || low == "on" { return .Some(true) }
+    if low.len() == 0 || low == "false" || low == "no" || low == "off" { return .Some(false) }
+    .None
+}
+
+priv fn esp_read_field_scalar(val: str, key_indent: u64, lines: Vec<str>, next_i: u64, trailing_nl: bool) -> (Option<str>, u64) {
+    if esp_parse_block_header(val) is .Some(spec) {
+        let (body, after) = esp_read_block_scalar(lines, next_i, key_indent, spec, trailing_nl)
+        return (.Some(body), after)
+    }
+    esp_read_flow_scalar(val, key_indent, lines, next_i)
+}
+
+priv fn esp_apply_field(mut m: EspansoMatch, key: str, val: str, key_indent: u64, lines: Vec<str>, next_i: u64, trailing_nl: bool) -> u64 {
+    if key == "trigger" {
+        let (parsed, after) = esp_read_field_scalar(val, key_indent, lines, next_i, trailing_nl)
+        match parsed {
+            .Some(v) => m.triggers.push(v)
+            .None => if m.invalid_reason.len() == 0 { m.invalid_reason = "Invalid trigger value" }
+        }
+        return after
+    }
+    if key == "triggers" {
+        let stripped = esp_strip_inline_comment(val)
+        if stripped.len() == 0 {
+            let (parsed, after) = esp_read_block_list(lines, next_i, key_indent)
+            match parsed {
+                .Some(list) => for t in list { m.triggers.push(t.clone()) }
+                .None => if m.invalid_reason.len() == 0 { m.invalid_reason = "Invalid triggers list" }
+            }
+            return after
+        }
+        let tv = std.text.trim(val)
+        let (raw, after) = if tv.len() > 0 && tv.byte(0) == '[' {
+            esp_collect_flow_node(tv, key_indent, ']', lines, next_i)
+        } else {
+            (Option<str>.None, next_i)
+        }
+        let parsed: Option<Vec<str>> = match raw {
+            .Some(text) => esp_parse_flow_list(text)
+            .None => .None
+        }
+        match parsed {
+            .Some(list) => for t in list { m.triggers.push(t.clone()) }
+            .None => if m.invalid_reason.len() == 0 { m.invalid_reason = "Invalid triggers list" }
+        }
+        return after
+    }
+    if key == "label" {
+        let (parsed, after) = esp_read_field_scalar(val, key_indent, lines, next_i, trailing_nl)
+        match parsed {
+            .Some(v) => m.label = v
+            .None => if m.invalid_reason.len() == 0 { m.invalid_reason = "Invalid label value" }
+        }
+        return after
+    }
+    if key == "replace" {
+        let (parsed, after) = esp_read_field_scalar(val, key_indent, lines, next_i, trailing_nl)
+        match parsed {
+            .Some(v) => { m.replace = v; m.has_replace = true }
+            .None => if m.invalid_reason.len() == 0 { m.invalid_reason = "Invalid replace value" }
+        }
+        return after
+    }
+    if key == "vars" {
+        let stripped = esp_strip_inline_comment(val)
+        if stripped == "[]" { return next_i }
+        let after = if stripped.len() == 0 { esp_skip_children(lines, next_i, key_indent) } else { next_i }
+        if stripped.len() > 0 || after > next_i {
+            if m.unsafe_reason.len() == 0 { m.unsafe_reason = "uses vars (dynamic/shell/script)" }
+        }
+        return after
+    }
+    if key == "shell" || key == "script" || key == "cmd" {
+        if m.unsafe_reason.len() == 0 { m.unsafe_reason = "uses shell or script" }
+        return esp_skip_children(lines, next_i, key_indent)
+    }
+    if key == "regex" {
+        if m.unsafe_reason.len() == 0 { m.unsafe_reason = "uses regex trigger" }
+        return next_i
+    }
+    if key == "word" || key == "left_word" || key == "right_word" {
+        let tv = std.text.trim(val)
+        let quoted = tv.len() > 0 && (tv.byte(0) == '"' || tv.byte(0) == '\'')
+        let (parsed, after) = esp_read_field_scalar(val, key_indent, lines, next_i, trailing_nl)
+        let flag: Option<bool> = if quoted {
+            .None
+        } else {
+            match parsed {
+                .Some(v) => esp_parse_bool(v)
+                .None => .None
+            }
+        }
+        match flag {
+            .Some(true) => if m.unsafe_reason.len() == 0 { m.unsafe_reason = "uses word-boundary trigger ($key: true)" }
+            .Some(false) => ()
+            .None => if m.invalid_reason.len() == 0 { m.invalid_reason = "Invalid $key value" }
+        }
+        return after
+    }
+    if key == "form" || key == "form_fields" {
+        if m.unsafe_reason.len() == 0 { m.unsafe_reason = "uses interactive form" }
+        return esp_skip_children(lines, next_i, key_indent)
+    }
+    if key == "image_path" {
+        if m.unsafe_reason.len() == 0 { m.unsafe_reason = "uses image_path" }
+        return next_i
+    }
+    if key == "html" || key == "markdown" {
+        m.has_rich = true
+        return esp_skip_children(lines, next_i, key_indent)
+    }
+    let (ok, after) = esp_skip_field_value(val, key_indent, lines, next_i, trailing_nl)
+    if !ok && m.invalid_reason.len() == 0 { m.invalid_reason = "Malformed match field" }
+    after
+}
+
+priv fn esp_match_label(m: EspansoMatch) -> str {
+    if std.text.trim(m.label).len() > 0 { return m.label.clone() }
+    if m.triggers.len() > 0 && std.text.trim(m.triggers[0]).len() > 0 { return m.triggers[0].clone() }
+    "Espanso match"
+}
+
+priv fn esp_emit_match(m: EspansoMatch, global_vars: Vec<str>, mut batch: MigrationBatch, mut unsafe_count: u64) -> bool {
+    let display = import_line(esp_match_label(m))
+    if m.unsafe_reason.len() > 0 {
+        unsafe_count += 1
+        batch.rejected += 1
+        batch.skips.push("Skip   $display   ·   ${m.unsafe_reason}")
+        return true
+    }
+    if !m.has_replace && m.has_rich {
+        unsafe_count += 1
+        batch.rejected += 1
+        batch.skips.push("Skip   $display   ·   uses html or markdown replacement")
+        return true
+    }
+    if m.invalid_reason.len() > 0 || !m.has_replace || m.triggers.len() == 0 {
+        let reason = if m.invalid_reason.len() > 0 { m.invalid_reason.clone() } else { "Missing trigger or replace" }
+        batch.rejected += 1
+        batch.skips.push("Skip   $display   ·   $reason")
+        return true
+    }
+    let rewritten = match esp_rewrite_replace(m.replace, global_vars) {
+        .Ok(text) => text
+        .Err(reason) => {
+            unsafe_count += 1
+            batch.rejected += 1
+            batch.skips.push("Skip   $display   ·   $reason")
+            return true
+        }
+    }
+    let multi = m.triggers.len() > 1
+    for trig in m.triggers {
+        if batch.items.len() + batch.rejected >= MIGRATION_MAX_ITEMS { return false }
+        let kw = match mig_clean_keyword(MigOptStr.Present { value: trig.clone() }) {
+            .Some(k) => k
+            .None => {
+                batch.rejected += 1
+                batch.skips.push("Skip   $display   ·   Invalid snippet keyword")
+                continue
+            }
+        }
+        let base_label = mig_trim_ws(m.label)
+        let raw_name = if base_label.len() > 0 {
+            if multi { "$base_label (${mig_trim_ws(kw)})" } else { base_label }
+        } else {
+            mig_derive_name(kw, rewritten) ?? ""
+        }
+        let name = match mig_clean_name(MigOptStr.Present { value: raw_name }) {
+            .Some(n) => n
+            .None => {
+                batch.rejected += 1
+                batch.skips.push("Skip   $display   ·   Missing or invalid snippet name")
+                continue
+            }
+        }
+        match mig_build_plain_snippet(name, kw, rewritten) {
+            .Some(item) => batch.items.push(item)
+            .None => {
+                batch.rejected += 1
+                batch.skips.push("Skip   $display   ·   Missing or invalid snippet fields")
+            }
+        }
+    }
+    true
+}
+
+/// True when `raw` contains a top-level YAML `matches:` key.
+priv fn import_looks_like_espanso(raw: str) -> bool {
+    let body = mig_strip_bom(raw)
+    for raw_line in std.text.split(body, "\n") {
+        let line = esp_strip_cr(raw_line)
+        if esp_is_blank_or_comment(line) { continue }
+        if line == "---" || line == "..." { continue }
+        if line.byte(0) == ' ' || line.byte(0) == '\t' { continue }
+        if esp_split_key_val(line) is .Some((key, val)) {
+            if key == "matches" {
+                let rest = esp_strip_inline_comment(val)
+                return rest.len() == 0 || rest == "[]"
+            }
+        }
+    }
+    false
+}
+
+/// Decode an Espanso YAML match file into a `MigrationBatch`.
+priv fn import_espanso_decode(raw: str) -> MigrationBatch {
+    if raw.len() > MIGRATION_MAX_RAW_BYTES {
+        return MigrationBatch { issue: "Choose an export file up to 1 MiB" }
+    }
+    if std.text.find_byte_in(raw, 0, raw.len(), 0) < raw.len() {
+        return MigrationBatch { issue: "Invalid Espanso YAML: contains NUL byte" }
+    }
+    let body = mig_strip_bom(raw)
+    let trailing_nl = body.ends_with("\n")
+    let lines: Vec<str> = []
+    for raw_line in std.text.split(body, "\n") {
+        lines.push(esp_strip_cr(raw_line))
+    }
+    if trailing_nl && lines.len() > 0 && lines[lines.len() - 1].len() == 0 {
+        let _ = (try lines.pop()).ok()
+    }
+    let global_vars = esp_collect_global_vars(lines)
+    let batch = MigrationBatch {}
+    let unsafe_count: u64 = 0
+    let i: u64 = 0
+    let found_matches = false
+    while i < lines.len() {
+        let line = lines[i]
+        if esp_is_blank_or_comment(line) || line == "---" || line == "..." {
+            i += 1
+            continue
+        }
+        if line.byte(0) == '\t' {
+            return MigrationBatch { issue: "Invalid Espanso YAML: tab indentation is not supported" }
+        }
+        if esp_count_spaces(line) == 0 {
+            if esp_split_key_val(line) is .Some((key, val)) && key == "matches" {
+                found_matches = true
+                let rest = esp_strip_inline_comment(val)
+                i += 1
+                if rest == "[]" { continue }
+                if rest.len() > 0 {
+                    return MigrationBatch { issue: "Invalid Espanso YAML: expected a list under matches:" }
+                }
+                let seq_indent: Option<u64> = .None
+                while i < lines.len() {
+                    let ml = lines[i]
+                    if esp_is_blank_or_comment(ml) { i += 1; continue }
+                    if ml == "---" || ml == "..." { break () }
+                    let sp = esp_count_spaces(ml)
+                    if sp < ml.len() && ml.byte(sp) == '\t' {
+                        return MigrationBatch { issue: "Invalid Espanso YAML: tab indentation is not supported" }
+                    }
+                    let rest_ml = ml[sp..ml.len()]
+                    let is_dash = rest_ml == "-" || rest_ml.starts_with("- ")
+                    if seq_indent is .None {
+                        if !is_dash { break () }
+                        seq_indent = .Some(sp)
+                    }
+                    let si = seq_indent ?? 0
+                    if sp < si || (sp == si && !is_dash) { break () }
+                    if !is_dash {
+                        i += 1
+                        continue
+                    }
+                    if batch.items.len() + batch.rejected >= MIGRATION_MAX_ITEMS {
+                        return MigrationBatch { issue: "Choose at most 2,000 entries" }
+                    }
+                    let m = EspansoMatch {}
+                    let after_dash = if rest_ml.len() > 2 { rest_ml[2..rest_ml.len()].clone() } else { "" }
+                    let entry_indent = sp + 2 + esp_count_spaces(after_dash)
+                    i += 1
+                    let is_flow = false
+                    let saw_field = false
+                    if !esp_is_blank_or_comment(after_dash) {
+                        saw_field = true
+                        let ta = std.text.trim(after_dash)
+                        if ta.byte(0) == '{' {
+                            is_flow = true
+                            i = esp_apply_flow_entry(mut m, ta, si, lines, i)
+                        } else {
+                            match esp_split_key_val(after_dash) {
+                                .Some((fk, fv)) => i = esp_apply_field(mut m, fk, fv, entry_indent, lines, i, trailing_nl)
+                                .None => m.invalid_reason = "Malformed match entry"
+                            }
+                        }
+                    }
+                    while i < lines.len() {
+                        let fl = lines[i]
+                        if esp_is_blank_or_comment(fl) { i += 1; continue }
+                        if fl == "---" || fl == "..." { break () }
+                        let fsp = esp_count_spaces(fl)
+                        if fsp <= si { break () }
+                        if is_flow {
+                            if m.invalid_reason.len() == 0 { m.invalid_reason = "Malformed match entry" }
+                            i += 1
+                            continue
+                        }
+                        let ftext = fl[fsp..fl.len()]
+                        if !saw_field && ftext.byte(0) == '{' {
+                            saw_field = true
+                            is_flow = true
+                            i = esp_apply_flow_entry(mut m, std.text.trim(ftext), si, lines, i + 1)
+                            continue
+                        }
+                        saw_field = true
+                        match esp_split_key_val(ftext) {
+                            .Some((fk, fv)) => i = esp_apply_field(mut m, fk, fv, fsp, lines, i + 1, trailing_nl)
+                            .None => {
+                                if m.invalid_reason.len() == 0 { m.invalid_reason = "Malformed match field" }
+                                i += 1
+                            }
+                        }
+                    }
+                    if !esp_emit_match(m, global_vars, mut batch, mut unsafe_count) {
+                        return MigrationBatch { issue: "Choose at most 2,000 entries" }
+                    }
+                }
+                continue
+            }
+        }
+        i += 1
+    }
+    if !found_matches {
+        return MigrationBatch { issue: "No top-level matches: list found in Espanso YAML" }
+    }
+    if unsafe_count > 0 {
+        let noun = if unsafe_count == 1 { "match" } else { "matches" }
+        batch.warnings.push("Skipped $unsafe_count Espanso $noun using vars, scripts, or unsupported features")
+    }
+    batch
+}

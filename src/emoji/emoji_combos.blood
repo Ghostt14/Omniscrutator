@@ -1,0 +1,400 @@
+/// Emoji combos: a run of emoji saved under a name (`Always Has Been` → 🌍👨‍🚀🔫👨‍🚀) that Emoji search
+/// finds like any emoji and pastes whole. They join the catalog after the built-in emoji as
+/// `EmojiCategory.Combos` tiles, follow recent picks on the empty grid, and live in `emoji-combos.tsv` as
+/// `glyphs\tname` rows. The editor (`EmojiComboEditorState`) names a new run or renames a saved one.
+namespace switchblade
+
+priv const EMOJI_COMBOS_TSV_HEADER: str = "SWITCHBLADE_EMOJI_COMBOS_V1"
+/// The config file combos save to.
+priv const EMOJI_COMBOS_FILE: str = "emoji-combos.tsv"
+/// Longest combo name the editor keeps, in bytes.
+priv const EMOJI_COMBO_NAME_MAX: u64 = 48
+/// Most emoji one combo holds; a tile still shows every one of them legibly.
+priv const EMOJI_COMBO_MAX_GLYPHS: u64 = 6
+priv const EMOJI_COMBO_ID_BASE: u32 = 100000
+
+pub struct EmojiCombo {
+    pub glyphs: str
+    pub name: str
+}
+
+pub struct EmojiComboStore {
+    pub source: Option<str> = .None
+    pub items: Vec<EmojiCombo> = []
+    /// Set when the combos file exists but failed to read; blocks saves from overwriting it.
+    pub read_failed: bool = false
+}
+
+/// The full-panel editor over the Emoji grid: the run it names, its saved name (empty for a new
+/// combo), the draft being typed, and why the last save was refused.
+pub struct EmojiComboEditorState {
+    pub open: bool = false
+    pub glyphs: str = ""
+    pub current: str = ""
+    pub draft: str = ""
+    pub note: str = ""
+}
+
+/// What ↵ in the editor does with its draft.
+pub enum EmojiComboVerdict {
+    /// Save the run under `name`.
+    Save { name: str },
+    /// Nothing typed yet.
+    NeedName,
+    /// The draft is the name the combo already has.
+    Unchanged,
+    /// Another combo (`glyphs`) already has this name.
+    Taken { glyphs: str },
+}
+
+/// The scalar starting at byte `at` and its length; a malformed or cut-off sequence reads as its lead byte.
+@budget(max_heap_allocs: 0)
+priv fn combo_scalar_at(s: str, at: u64) -> (u32, u64) {
+    let b0 = s.byte(at).to_u32()
+    let want: u64 = if b0 >= 0xF0 { 4 } else if b0 >= 0xE0 { 3 } else if b0 >= 0xC0 { 2 } else { 1 }
+    if want == 1 || at + want > s.len() { return (b0, 1) }
+    let c: u32 = if want == 2 { b0 & 0x1F } else if want == 3 { b0 & 0x0F } else { b0 & 0x07 }
+    for k: u64 in 1..want { c = (c << 6) | (s.byte(at + k).to_u32() & 0x3F) }
+    (c, want)
+}
+
+/// Scalars that extend the emoji before them: variation selectors, skin tones, the keycap mark and tags.
+@budget(max_heap_allocs: 0)
+priv fn combo_is_extender(c: u32) -> bool {
+    c == 0xFE0E || c == 0xFE0F || c == 0x20E3 || (c >= 0x1F3FB && c <= 0x1F3FF) || (c >= 0xE0020 && c <= 0xE007F)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn combo_is_regional(c: u32) -> bool {
+    c >= 0x1F1E6 && c <= 0x1F1FF
+}
+
+@budget(max_heap_allocs: 0)
+priv fn combo_is_keycap_base(c: u32) -> bool {
+    if c >= 0x80 { return false }
+    let b = c.to_u8()
+    b == '#' || b == '*' || (b >= '0' && b <= '9')
+}
+
+/// Unicode scalars that can start an emoji cluster or follow ZWJ inside one (excluding ASCII keycap
+/// bases and regional indicators, which `emoji_is_cluster` validates structurally).
+@budget(max_heap_allocs: 0)
+priv fn combo_is_emoji_base(c: u32) -> bool {
+    if c == 0x00A9 || c == 0x00AE || c == 0x203C || c == 0x2049 || c == 0x2122 || c == 0x2139 { return true }
+    if (c >= 0x2194 && c <= 0x2199) || c == 0x21A9 || c == 0x21AA { return true }
+    if c == 0x231A || c == 0x231B || c == 0x2328 || c == 0x23CF || (c >= 0x23E9 && c <= 0x23F3) || (c >= 0x23F8 && c <= 0x23FA) { return true }
+    if c == 0x24C2 || c == 0x25AA || c == 0x25AB || c == 0x25B6 || c == 0x25C0 || (c >= 0x25FB && c <= 0x25FE) { return true }
+    if c >= 0x2600 && c <= 0x27BF { return true }
+    if c == 0x2934 || c == 0x2935 || (c >= 0x2B05 && c <= 0x2B07) || c == 0x2B1B || c == 0x2B1C || c == 0x2B50 || c == 0x2B55 { return true }
+    if c == 0x3030 || c == 0x303D || c == 0x3297 || c == 0x3299 { return true }
+    if c == 0x1F004 || c == 0x1F0CF || c == 0x1F170 || c == 0x1F171 || c == 0x1F17E || c == 0x1F17F || c == 0x1F18E || (c >= 0x1F191 && c <= 0x1F19A) { return true }
+    if c == 0x1F201 || c == 0x1F202 || c == 0x1F21A || c == 0x1F22F || (c >= 0x1F232 && c <= 0x1F23A) || c == 0x1F250 || c == 0x1F251 { return true }
+    c >= 0x1F300 && c <= 0x1FAFF
+}
+
+/// True when a single cluster from `emoji_clusters` is a real emoji (keycaps, regional-indicator
+/// flag pairs, ZWJ sequences, skin tones, variation selectors and tag sequences), not an ordinary
+/// ASCII or non-ASCII letter, digit, or punctuation mark.
+@budget(max_heap_allocs: 0)
+priv fn emoji_is_cluster(cluster: str) -> bool {
+    if cluster.len() == 0 { return false }
+    let (c0, n0) = combo_scalar_at(cluster, 0)
+    if combo_is_keycap_base(c0) {
+        if n0 >= cluster.len() { return false }
+        let (c1, n1) = combo_scalar_at(cluster, n0)
+        if c1 == 0x20E3 { return n0 + n1 == cluster.len() }
+        if c1 == 0xFE0F && n0 + n1 < cluster.len() {
+            let (c2, n2) = combo_scalar_at(cluster, n0 + n1)
+            return c2 == 0x20E3 && n0 + n1 + n2 == cluster.len()
+        }
+        return false
+    }
+    if combo_is_regional(c0) {
+        if n0 >= cluster.len() { return false }
+        let (c1, n1) = combo_scalar_at(cluster, n0)
+        return combo_is_regional(c1) && n0 + n1 == cluster.len()
+    }
+    if !combo_is_emoji_base(c0) { return false }
+    let i = n0
+    let want_base = false
+    while i < cluster.len() {
+        let (c, n) = combo_scalar_at(cluster, i)
+        if c == 0x200D {
+            if want_base { return false }
+            want_base = true
+        } else if want_base {
+            if !combo_is_emoji_base(c) { return false }
+            want_base = false
+        } else if !combo_is_extender(c) {
+            return false
+        }
+        i = i + n
+    }
+    !want_base
+}
+
+/// `s` split into the emoji a reader sees: a base with its selectors, skin tone, keycap and tags,
+/// ZWJ sequences (👨‍🚀) and flag pairs (🇮🇹) stay whole. Every other scalar stands alone.
+priv fn emoji_clusters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0
+    while i < s.len() {
+        let start = i
+        let (c0, n0) = combo_scalar_at(s, i)
+        i = i + n0
+        let flag_open = combo_is_regional(c0)
+        let joined = false
+        let more = true
+        while more && i < s.len() {
+            let (c, n) = combo_scalar_at(s, i)
+            if c == 0x200D {
+                joined = true
+                i = i + n
+            } else if joined || combo_is_extender(c) {
+                joined = false
+                i = i + n
+            } else if flag_open && combo_is_regional(c) {
+                flag_open = false
+                i = i + n
+            } else {
+                more = false
+            }
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+/// The emoji in `text` with spaces dropped, or "" when it holds anything else (letters, digits,
+/// punctuation) or more than `EMOJI_COMBO_MAX_GLYPHS` emoji. A keycap (`1️⃣`) counts as an emoji.
+priv fn emoji_combo_run(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n: u64 = 0
+    for c in emoji_clusters(text) {
+        if c.len() == 1 && std.text.is_ascii_space(c.byte(0)) { continue }
+        if !emoji_is_cluster(c) { return "" }
+        n = n + 1
+        if n > EMOJI_COMBO_MAX_GLYPHS { return "" }
+        out.push_str(c)
+    }
+    bytes_into_str(out)
+}
+
+/// How a combo's name is matched for clashes: trimmed and lowercased.
+priv fn emoji_combo_name_key(name: str) -> str {
+    std.text.lower(std.text.trim(name))
+}
+
+/// Four starters for demo runs and a first launch with no combos file.
+pub fn EmojiComboStore.starter() -> EmojiComboStore {
+    let st = EmojiComboStore {}
+    EmojiComboStore.put(mut st, "🌍👨‍🚀🔫👨‍🚀", "Always Has Been")
+    EmojiComboStore.put(mut st, "🐶☕🔥", "This Is Fine")
+    EmojiComboStore.put(mut st, "🚢🐿️", "Ship It")
+    EmojiComboStore.put(mut st, "🤯💥", "Mind Blown")
+    st
+}
+
+/// The index of the combo whose run is `glyphs`.
+pub fn EmojiComboStore.find(st: EmojiComboStore, glyphs: str) -> Option<u64> {
+    for i: u64 in 0..st.items.len() { if st.items[i].glyphs == glyphs { return .Some(i) } }
+    .None
+}
+
+/// Save `glyphs` under `name`: a saved run is renamed in place, a new one is added last.
+pub fn EmojiComboStore.put(mut st: EmojiComboStore, glyphs: str, name: str) {
+    let nm = std.text.trim(name)
+    match EmojiComboStore.find(st, glyphs) {
+        .Some(i) => { st.items[i].name = nm.clone() }
+        .None => { st.items.push(EmojiCombo { glyphs: glyphs.clone(), name: nm.clone() }) }
+    }
+}
+
+/// Remove the combo whose run is `glyphs`; false when there is none.
+pub fn EmojiComboStore.remove(mut st: EmojiComboStore, glyphs: str) -> bool {
+    let before = st.items.len()
+    st.items.retain(|c: EmojiCombo| -> bool { c.glyphs != glyphs })
+    st.items.len() < before
+}
+
+/// The header line, then one `glyphs\tname` line per combo with both fields escaped.
+pub fn EmojiComboStore.encode_tsv(st: EmojiComboStore) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + st.items.len() * 48)
+    buf.push_str(EMOJI_COMBOS_TSV_HEADER)
+    buf.push_byte('\n')
+    for c in st.items {
+        tsv_push_escaped(mut buf, c.glyphs)
+        buf.push_byte('\t')
+        tsv_push_escaped(mut buf, c.name)
+        buf.push_byte('\n')
+    }
+    bytes_into_str(buf)
+}
+
+/// True when `s` begins with the hash keycap (`#️⃣` or unqualified `#⃣`), which shares its leading
+/// ASCII `#` byte with TSV comment lines.
+@budget(max_heap_allocs: 0)
+priv fn combo_starts_with_hash_keycap(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '#' { return false }
+    let (c1, n1) = combo_scalar_at(s, 1)
+    if c1 == 0x20E3 { return true }
+    if c1 == 0xFE0F && 1 + n1 < s.len() {
+        let (c2, _) = combo_scalar_at(s, 1 + n1)
+        return c2 == 0x20E3
+    }
+    false
+}
+
+/// Parse `encode_tsv` output. The header, blank and `#` comment lines are skipped (while keeping
+/// rows starting with the `#️⃣` keycap), and so is a line without a name or whose run is no emoji
+/// combo; a later line for the same run renames it.
+pub fn EmojiComboStore.decode_tsv(raw: str) -> EmojiComboStore {
+    let st = EmojiComboStore {}
+    for line_raw in std.text.split(raw, "\n") {
+        let line = strip_cr(line_raw)
+        let trimmed = std.text.trim(line)
+        let is_comment = trimmed.len() > 0 && trimmed.byte(0) == '#' && !combo_starts_with_hash_keycap(trimmed)
+        if trimmed.len() == 0 || is_comment || trimmed == EMOJI_COMBOS_TSV_HEADER { continue }
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if fields.len() < 2 { continue }
+        let glyphs = emoji_combo_run(tsv_unescape(fields[0]))
+        let name = std.text.trim(tsv_unescape(fields[1]))
+        if glyphs.len() == 0 || name.len() == 0 { continue }
+        EmojiComboStore.put(mut st, glyphs, name)
+    }
+    st
+}
+
+/// What saving `draft` as the name of `glyphs` would do.
+priv fn emoji_combo_verdict(st: EmojiComboStore, glyphs: str, draft: str) -> EmojiComboVerdict {
+    let name = std.text.trim(draft)
+    if name.len() == 0 { return .NeedName }
+    let key = emoji_combo_name_key(name)
+    for c in st.items {
+        if emoji_combo_name_key(c.name) == key {
+            if c.glyphs != glyphs { return .Taken { glyphs: c.glyphs.clone() } }
+            if c.name == name { return .Unchanged }
+        }
+    }
+    .Save { name: name.clone() }
+}
+
+/// `draft` plus `text` without control characters, cut on a character boundary at `EMOJI_COMBO_NAME_MAX` bytes.
+priv fn emoji_combo_draft_append(draft: str, text: str) -> str {
+    draft_append_capped(draft, text, EMOJI_COMBO_NAME_MAX)
+}
+
+/// Up to this many saved combos, scan `catalog` directly instead of building a full glyph→name map.
+priv const EMOJI_COMBO_SCAN_MAX: u64 = 16
+
+/// The searchable words a combo carries besides its name: `combo` and the names of its emoji, so
+/// `astronaut` finds 🌍👨‍🚀🔫👨‍🚀 too (below the astronaut itself).
+priv fn emoji_combo_keywords(glyphs: str, names: Map<str, str>) -> str {
+    let out = std.text.Builder.with_capacity(64)
+    out.push_str("combo")
+    for c in emoji_clusters(glyphs) {
+        if names.lookup_str(c) is .Some(nm) {
+            out.push_byte(' ')
+            out.push_str(nm)
+        } else {
+            let base = emoji_favorite_base(c)
+            if base.len() > 0 {
+                if names.lookup_str(base) is .Some(nm) {
+                    out.push_byte(' ')
+                    out.push_str(nm)
+                }
+            }
+        }
+    }
+    out.finish()
+}
+
+/// True when `emoji_favorite_base(glyph) == target`, without allocating.
+priv fn emoji_base_eq(glyph: str, target: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < glyph.len() {
+        let (c, n) = combo_scalar_at(glyph, i)
+        if c != 0xFE0F && !(c >= 0x1F3FB && c <= 0x1F3FF) {
+            if j + n > target.len() { return false }
+            for k: u64 in 0..n {
+                if glyph.byte(i + k) != target.byte(j + k) { return false }
+            }
+            j = j + n
+        }
+        i = i + n
+    }
+    j == target.len()
+}
+
+/// Match `names.lookup_str(key)` from `emoji_catalog_set_combos`: exact glyph (last entry wins),
+/// else `U+FE0F`/skin-tone-stripped base glyph (first entry wins).
+priv fn emoji_combo_lookup_scan(catalog: Vec<EmojiEntry>, base_len: u64, key: str) -> Option<u64> {
+    let k = base_len
+    while k > 0 {
+        k = k - 1
+        if catalog[k].glyph == key { return .Some(k) }
+    }
+    if key.len() == 0 { return .None }
+    for i: u64 in 0..base_len {
+        let g = catalog[i].glyph
+        if g.len() > key.len() && emoji_base_eq(g, key) { return .Some(i) }
+    }
+    .None
+}
+
+/// Same as `emoji_combo_keywords`, scanning `catalog[0..base_len]` directly so small combo sets
+/// skip cloning every catalog glyph and name into a `Map` while keeping exact + base-glyph parity.
+priv fn emoji_combo_keywords_scan(glyphs: str, catalog: Vec<EmojiEntry>, base_len: u64) -> str {
+    let out = std.text.Builder.with_capacity(64)
+    out.push_str("combo")
+    for c in emoji_clusters(glyphs) {
+        let idx = if emoji_combo_lookup_scan(catalog, base_len, c) is .Some(k) {
+            Option<u64>.Some(k)
+        } else {
+            let base = emoji_favorite_base(c)
+            if base.len() > 0 && base != c { emoji_combo_lookup_scan(catalog, base_len, base) } else { Option<u64>.None }
+        }
+        if idx is .Some(k) {
+            out.push_byte(' ')
+            out.push_str(catalog[k].name)
+        }
+    }
+    out.finish()
+}
+
+/// Swap `catalog`'s combo tiles for `store`'s. Combos go after the built-in emoji so built-in
+/// indices, and the semantic matcher's, never move.
+priv fn emoji_catalog_set_combos(mut catalog: Vec<EmojiEntry>, store: EmojiComboStore) {
+    catalog.retain(|e: EmojiEntry| -> bool { e.category != EmojiCategory.Combos })
+    if store.items.len() == 0 { return () }
+    let base_len = catalog.len()
+    if store.items.len() <= EMOJI_COMBO_SCAN_MAX {
+        for i: u64 in 0..store.items.len() {
+            let c = store.items[i]
+            let kw = emoji_combo_keywords_scan(c.glyphs, catalog, base_len)
+            catalog.push(emoji_make_entry(EMOJI_COMBO_ID_BASE + i.to_u32(), c.glyphs, c.name, kw, EmojiCategory.Combos))
+        }
+        return ()
+    }
+    let names: Map<str, str> = Map.with_capacity(base_len * 2)
+    for e in catalog { names.insert(e.glyph.clone(), e.name.clone()) }
+    for e in catalog {
+        let base = emoji_favorite_base(e.glyph)
+        if base.len() > 0 && base != e.glyph && !names.contains_str(base) {
+            names.insert(base, e.name.clone())
+        }
+    }
+    for i: u64 in 0..store.items.len() {
+        let c = store.items[i]
+        let kw = emoji_combo_keywords(c.glyphs, names)
+        catalog.push(emoji_make_entry(EMOJI_COMBO_ID_BASE + i.to_u32(), c.glyphs, c.name, kw, EmojiCategory.Combos))
+    }
+}
+
+/// The built-in emoji with `store`'s combos after them.
+priv fn emoji_catalog_with_combos(store: EmojiComboStore) -> Vec<EmojiEntry> {
+    let out = builtin_emojis()
+    emoji_catalog_set_combos(mut out, store)
+    out
+}

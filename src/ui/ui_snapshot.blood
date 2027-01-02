@@ -1,0 +1,581 @@
+/// Deterministic semantic UI snapshot (`UiSnapshot`, `UiElement`) and automatic GPU frame-buffer
+/// layout audit (`ui.audit_frame`) for Switchblade's `inspect` and `screenshot` control ops.
+/// Pure Blood over `LauncherState`, `LauncherViewState` and `TextMeasure` (zero host calls).
+/// Per-mode element emitters live in `ui_snapshot_modes.blood`.
+namespace switchblade
+
+priv const REDACTED_CLIP: str = "<redacted:live-clipboard>"
+priv const REDACTED_CONTACT: str = "<redacted:live-contact>"
+
+priv fn root_has_clipboard(st: LauncherState) -> bool {
+    (st.mode is ViewMode.Root) && st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.Clipboard })
+}
+
+priv fn root_has_snippet(st: LauncherState) -> bool {
+    (st.mode is ViewMode.Root) && st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.Snippet })
+}
+
+priv fn root_has_secret(st: LauncherState) -> bool {
+    (st.mode is ViewMode.Root) && st.rows.any(|r: DisplayRow| -> bool { (r.sensitive && !(r.kind is DisplayRowKind.Extension)) || row_transform_pastes(r) })
+}
+
+/// True when a Root row carries private user content hidden by inspect and screenshot without --allow-private.
+priv fn ui_root_row_redacts(r: DisplayRow) -> bool {
+    r.kind is DisplayRowKind.Clipboard || r.kind is DisplayRowKind.Contact
+        || r.kind is DisplayRowKind.Bookmark || r.kind is DisplayRowKind.SshHost
+        || r.kind is DisplayRowKind.RecentProject || r.kind is DisplayRowKind.Snippet
+        || (r.sensitive && !(r.kind is DisplayRowKind.Extension))
+        || row_transform_pastes(r)
+}
+
+priv fn root_has_private_row(st: LauncherState) -> bool {
+    (st.mode is ViewMode.Root) && st.rows.any(|r: DisplayRow| -> bool { ui_root_row_redacts(r) })
+}
+
+/// True when the active view mode renders private user content.
+priv fn ui_mode_redacts(st: LauncherState) -> bool {
+    st.mode is ViewMode.Clipboard || st.mode is ViewMode.Contacts || st.mode is ViewMode.Translate
+        || st.mode is ViewMode.Scratchpad || st.mode is ViewMode.Snippets
+        || st.mode is ViewMode.Schedule || st.mode is ViewMode.Storage || st.mode is ViewMode.CalcHistory
+        || st.mode is ViewMode.Timers || st.mode is ViewMode.Weather
+        || (st.mode is ViewMode.Plugin && st.live.plugin.grants.sensitive)
+}
+
+/// True for Root widget kinds whose card text carries live user content.
+@budget(max_heap_allocs: 0)
+priv fn ui_widget_redacts(kind: WidgetKind) -> bool {
+    match kind {
+        WidgetKind.Clipboard | WidgetKind.Schedule
+        | WidgetKind.NowPlaying | WidgetKind.Timer | WidgetKind.Plugin
+        | WidgetKind.Price | WidgetKind.Weather => true
+    }
+}
+
+priv fn ui_redact_text(redact: bool, text: str) -> str {
+    if redact { REDACTED_CLIP } else { text.clone() }
+}
+
+priv fn ui_redacted_query(st: LauncherState, redact: bool) -> str {
+    if !redact || st.query.len() == 0 { return st.query.clone() }
+    if st.mode is ViewMode.Contacts || root_has_contact(st) {
+        REDACTED_CONTACT
+    } else if ui_mode_redacts(st)
+        || root_has_clipboard(st) || root_has_snippet(st) || root_has_secret(st)
+        || root_has_staged_create_event(st) || template_form_open(st) || script_output_open(st) || st.overlay.dev_inspect.open {
+        REDACTED_CLIP
+    } else {
+        st.query.clone()
+    }
+}
+
+@derive(Eq, Copy)
+pub enum UiRole {
+    SearchBox,
+    Row,
+    Tile,
+    Widget,
+    Button,
+    Pill,
+    Switch,
+    Swatch,
+    Tab,
+    Slider,
+    SectionHeader,
+    Popover,
+    ModalCard,
+    EmptyState,
+    Scrollbar,
+}
+
+pub fn UiRole.slug(r: UiRole) -> str {
+    match r {
+        UiRole.SearchBox => "search_box"
+        UiRole.Row => "row"
+        UiRole.Tile => "tile"
+        UiRole.Widget => "widget"
+        UiRole.Button => "button"
+        UiRole.Pill => "pill"
+        UiRole.Switch => "switch"
+        UiRole.Swatch => "swatch"
+        UiRole.Tab => "tab"
+        UiRole.Slider => "slider"
+        UiRole.SectionHeader => "section_header"
+        UiRole.Popover => "popover"
+        UiRole.ModalCard => "modal_card"
+        UiRole.EmptyState => "empty_state"
+        UiRole.Scrollbar => "scrollbar"
+    }
+}
+
+priv fn ui_role_interactive(r: UiRole) -> bool {
+    !(r is UiRole.SectionHeader || r is UiRole.Popover || r is UiRole.ModalCard || r is UiRole.EmptyState || r is UiRole.Scrollbar)
+}
+
+pub struct UiElement {
+    pub ref_id: str
+    pub uri_key: str = ""
+    pub parent_ref: str = ""
+    pub role: UiRole
+    pub label: str
+    pub subtitle: str = ""
+    pub value: str = ""
+    pub shortcut: str = ""
+    pub rect: ui.Rect
+    pub layer: u8 = 0
+    pub selected: bool = false
+    pub hovered: bool = false
+    pub checked: Option<bool> = Option<bool>.None
+    pub disabled: bool = false
+    pub offscreen: bool = false
+    pub scrollable: bool = false
+    pub interactive_override: Option<bool> = Option<bool>.None
+}
+
+pub struct UiRowOptions {
+    pub ref_id: str = ""
+    pub uri_key: str = ""
+    pub role: UiRole = UiRole.Row
+    pub subtitle: str = ""
+    pub value: str = ""
+    pub checked: Option<bool> = .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_rect_offscreen(r: ui.Rect, crisp_vp: ui.Rect) -> bool {
+    if crisp_vp.h <= 0.0 { false } else { r.y < crisp_vp.y - 0.5 || r.bottom() > crisp_vp.bottom() + 0.5 }
+}
+
+/// Build a scrollable list or grid `UiElement` with uniform hover, offscreen, and viewport flags.
+pub fn UiElement.list_row(
+    idx: u64,
+    move label: str,
+    rect: ui.Rect,
+    crisp_vp: ui.Rect,
+    selected: bool,
+    hover_row: Option<u64>,
+    move options: UiRowOptions,
+) -> UiElement {
+    let ref_id = if options.ref_id.len() > 0 { options.ref_id } else { "row:$idx" }
+    UiElement {
+        ref_id,
+        uri_key: options.uri_key,
+        role: options.role,
+        label,
+        subtitle: options.subtitle,
+        value: options.value,
+        rect,
+        selected,
+        hovered: hover_row == Option<u64>.Some(idx),
+        checked: options.checked,
+        offscreen: ui_rect_offscreen(rect, crisp_vp),
+        scrollable: true,
+    }
+}
+
+@derive(Copy)
+pub struct FrameStats {
+    pub quads: u64
+    pub icons: u64
+    pub text_runs: u64
+    pub strokes: u64
+    pub images: u64
+    pub any_active: bool
+}
+
+pub struct UiSnapshot {
+    pub mode: ViewMode
+    pub visible: bool
+    pub query: str
+    pub selected: u64
+    pub scroll_y: f32
+    pub max_scroll: f32
+    pub knobs_open: bool
+    pub actions_open: bool
+    pub card_name: str
+    pub toast: str
+    pub cmd_held: bool
+    pub elements: Vec<UiElement>
+    pub audit_warnings: Vec<ui.AuditWarning>
+    pub stats: FrameStats
+}
+
+priv fn ui_slugify(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_sep = true
+    for i: u64 in 0..s.len() {
+        let b = std.text.ascii_lower(s.byte(i))
+        if std.text.is_ascii_alnum(b) {
+            out.push_byte(b)
+            prev_sep = false
+        } else if !prev_sep {
+            out.push_str("_")
+            prev_sep = true
+        }
+    }
+    let raw = bytes_into_str(out)
+    if raw.len() > 0 && raw.byte(raw.len() - 1) == '_' { raw[0..(raw.len() - 1)].clone() } else { raw }
+}
+
+priv fn ui_card_slug(card: PanelCard) -> str {
+    match card {
+        PanelCard.None => ""
+        PanelCard.AxPrimer { .. } => "ax_primer"
+        PanelCard.OpenWith { .. } => "open_with"
+    }
+}
+
+priv fn ui_emit_chrome(
+    st: LauncherState,
+    vs: LauncherViewState,
+    max_scroll: f32,
+    mut els: Vec<UiElement>,
+) needs { TextMeasure } {
+    if st.mode is ViewMode.Camera {
+        els.push(UiElement { ref_id: "chrome:back", role: UiRole.Button, label: "Back", shortcut: "Escape", rect: BACK_BTN_RECT })
+        let is_live = st.live.cam.status is CameraStatus.Live
+        if !st.overlay.actions.open {
+            let (pw, ph) = app_panel_size(st)
+            els.push(UiElement { ref_id: "chrome:actions_btn", role: UiRole.Button, label: "Actions", shortcut: if st.platform.is_macos() { "Cmd+K" } else { "Ctrl+K" }, rect: cam_action_pill_in(pw, ph, is_live, false, st.platform).actions })
+        }
+        return ()
+    }
+    if template_form_open(st) || script_output_open(st) || whats_new_open(st) || emoji_combo_editor_open(st) || snip_editor_open(st) || win_layout_editor_open(st) {
+        els.push(UiElement { ref_id: "chrome:back", role: UiRole.Button, label: "Back", shortcut: "Escape", rect: BACK_BTN_RECT })
+        return ()
+    }
+    if st.mode is ViewMode.Uninstall { return () }
+    if !(st.mode is ViewMode.Root) {
+        els.push(UiElement { ref_id: "chrome:back", role: UiRole.Button, label: "Back", shortcut: "Escape", rect: BACK_BTN_RECT })
+    }
+    if st.mode is ViewMode.Speedtest { return () }
+    if st.mode is ViewMode.Root {
+        let x0 = if vs.scope_pill_w > 0.0 {
+            let pr = SCOPE_PILL_RECT.with_w(vs.scope_pill_w)
+            els.push(UiElement { ref_id: "chrome:scope_pill", role: UiRole.Pill, label: if root_has_staged_create_event(st) { "Create Event" } else { "Scope" }, rect: pr, hovered: view_hovered(vs, pr) })
+            pr.right() + 10.0
+        } else {
+            SPINE_X
+        }
+        let right = if screenshots_is_active(st) {
+            ui_emit_screenshots_view_toggle(st, vs, mut els)
+            screenshots_search_right()
+        } else {
+            PANEL_W - SPINE_X
+        }
+        let event = root_has_staged_create_event(st)
+        let input = if event { calendar_input_rect(vs) } else { ui.Rect.new(x0, 11.0, std.num.max(right - x0, 40.0), 34.0) }
+        els.push(UiElement { ref_id: "chrome:search", role: UiRole.SearchBox,
+            label: if event { "Event description" } else { "Search" }, value: ui_redacted_query(st, st.redacts_private()), rect: input })
+        if !event && st.panel.knobs_open && !st.overlay.actions.open {
+            els.push(UiElement { ref_id: "chrome:glass_pill", role: UiRole.Pill, label: "Glass Preset", value: st.panel.glass_slots.preset_name(st.panel.glass.preset), rect: footer_glass_pill_rect() })
+            els.push(UiElement { ref_id: "chrome:knobs_btn", role: UiRole.Button, label: "Glass Knobs", rect: footer_knobs_pill_rect() })
+        }
+    } else if vs.mode_search is .Some(input) {
+        let qv = ui_redacted_query(st, st.redacts_private())
+        let picker = ql_picker_open(st)
+        let label = if picker { "Search applications" } else if st.mode is ViewMode.Widgets { "Price symbol" } else if st.mode is ViewMode.Weather { "Search for a city" } else { "Search" }
+        let value = if picker { st.overlay.ql_editor.picker.query.clone() } else if settings_has_page(st) { settings_page_query(st.panel.settings.page) ?? qv } else { qv }
+        els.push(UiElement { ref_id: "chrome:search", role: UiRole.SearchBox, label, value, rect: input })
+    }
+    if !st.overlay.actions.open {
+        if weather_scene_enabled(st) && st.weather.query_city.len() > 0 && st.overlay.card is PanelCard.None {
+            els.push(UiElement { ref_id: "weather:location", role: UiRole.Button, label: "Use Current Location", shortcut: if st.platform.is_macos() { "Cmd+L" } else { "Ctrl+L" }, rect: weather_location_btn_rect() })
+        }
+        for h in vs.footer_hits {
+            if h.label == "Actions" {
+                els.push(UiElement { ref_id: "chrome:actions_btn", role: UiRole.Button, label: "Actions", shortcut: if st.platform.is_macos() { "Cmd+K" } else { "Ctrl+K" }, rect: h.rect })
+            } else if st.mode is ViewMode.AppIcon {
+                let finish = h.label == "Finish"
+                els.push(UiElement { ref_id: if finish { "studio3d:finish" } else { "studio3d:thread" }, role: UiRole.Button, label: h.label.clone(), shortcut: if finish { "← →" } else { "B" }, rect: h.rect, hovered: view_hovered(vs, h.rect) })
+            } else if st.mode is ViewMode.SystemMonitor && h.label == "Processes" {
+                els.push(UiElement { ref_id: "sysmon:all_processes", role: UiRole.Button, label: h.label.clone(), shortcut: if st.platform.is_macos() { "Cmd+O" } else { "Ctrl+O" }, rect: h.rect, hovered: view_hovered(vs, h.rect) })
+            } else if st.mode is ViewMode.Processes && h.key == "⇥" {
+                els.push(UiElement { ref_id: "processes:sort", role: UiRole.Button, label: h.label.clone(), shortcut: "Tab", rect: h.rect, hovered: view_hovered(vs, h.rect) })
+            } else if st.mode is ViewMode.Schedule && h.label == "Create Event" {
+                els.push(UiElement { ref_id: "schedule:create", role: UiRole.Button, label: h.label.clone(), shortcut: if st.platform.is_macos() { "Cmd+N" } else { "Ctrl+N" }, rect: h.rect, hovered: view_hovered(vs, h.rect) })
+            } else if st.mode is ViewMode.Root && h.label == "Cancel" && root_has_staged_create_event(st) {
+                els.push(UiElement { ref_id: "schedule:back", role: UiRole.Button, label: h.label.clone(), shortcut: "Escape", rect: h.rect, hovered: view_hovered(vs, h.rect) })
+            } else if st.mode is ViewMode.Root && root_has_staged_create_event(st) && h.label == "Save Event" {
+                els.push(UiElement { ref_id: "event:save", role: UiRole.Button, label: h.label.clone(), shortcut: "Return", rect: h.rect, hovered: view_hovered(vs, h.rect) })
+            } else if st.mode is ViewMode.Root && h.label == "Review Event" && st.selected < st.rows.len() && st.rows[st.selected].kind is DisplayRowKind.CalendarCreate {
+                els.push(UiElement { ref_id: "event:review", role: UiRole.Button, label: h.label.clone(), shortcut: "Return", rect: h.rect, hovered: view_hovered(vs, h.rect) })
+            } else if st.mode is ViewMode.Root && h.key == "↵" && st.selected < st.rows.len() && st.rows[st.selected].run_label == h.label {
+                els.push(UiElement { ref_id: "chrome:command_btn", role: UiRole.Button, label: h.label.clone(), shortcut: "Return", rect: h.rect })
+            }
+        }
+    }
+    let in_dev_inspect = (st.mode is ViewMode.Root) && st.overlay.dev_inspect.open
+    if !weather_scene_enabled(st) && vs.sb_alpha > 0.01 && max_scroll > 0.0 {
+        let sb_x = if in_dev_inspect { CLIP_SPLIT_X - SCROLLBAR_X_INSET } else { app_scrollbar_x(st) }
+        let sb_top = if in_dev_inspect { DEV_INSPECT_TOP + 4.0 } else if settings_has_page(st) && settings_page_list(st.panel.settings.page) is .Some((lv, _)) { lv.top + 4.0 } else if st.mode is ViewMode.Settings { SETTINGS_LIST_TOP + 4.0 } else if emoji_draft_active(st) { EMOJI_DRAFT_LIST_TOP + 4.0 } else { LIST_TOP + 4.0 }
+        els.push(UiElement { ref_id: "chrome:scrollbar", role: UiRole.Scrollbar, label: "Scrollbar", rect: ui.Rect.new(sb_x, sb_top, SCROLLBAR_W, LIST_BOTTOM - sb_top - 4.0) })
+    }
+}
+
+priv fn ui_emit_sections(lv: ListViewport, scroll_y: f32, mut els: Vec<UiElement>) {
+    for s: u64 in 0..lv.sections.len() {
+        let hy = lv.header_y(scroll_y, s)
+        if hy + SECTION_HEADER_H > lv.top - SCROLL_FADE_TOP && hy < lv.top + lv.h {
+            els.push(UiElement {
+                ref_id: "section:$s",
+                role: UiRole.SectionHeader,
+                label: lv.sections[s].title.clone(),
+                rect: ui.Rect.new(SPINE_X, hy, PANEL_W - SPINE_X * 2.0, SECTION_HEADER_H),
+            })
+        }
+    }
+}
+
+/// The recorder exposes its target, live chord, inline warning and just the controls drawn this frame.
+priv fn ui_emit_hotkey_recorder(rec: HotkeyRecorderState, redact: bool, pop_r: ui.Rect, vs: LauncherViewState, mut els: Vec<UiElement>) {
+    let lbl = if redact && rec.key.starts_with("snip:") { REDACTED_CLIP } else { rec.title.clone() }
+    els.push(UiElement { ref_id: "popover:hotkey", role: UiRole.Popover, label: lbl, subtitle: if rec.note.len() == 0 && rec.chord().len() == 0 { "Press a shortcut" } else { rec.note.clone() }, value: rec.chord(), rect: pop_r, layer: 1 })
+    for h in vs.footer_hits {
+        if h.label != "Cancel" && !(h.label == rec.confirm_label() && rec.pending is .Some) && !(h.label == rec.remove_label() && rec.can_remove()) { continue }
+        els.push(UiElement { ref_id: "hotkey:${std.text.lower(h.label)}", parent_ref: "popover:hotkey", role: UiRole.Button, label: h.label.clone(), shortcut: h.key.clone(), rect: h.rect, hovered: vs.ptr_in && hit_test_rect(h.rect, 0.0, vs.ptr_x, vs.ptr_y), layer: 1 })
+    }
+}
+
+priv fn ui_emit_overlays(st: LauncherState, vs: LauncherViewState, mut els: Vec<UiElement>) {
+    let redact = st.redacts_private()
+    if alias_editor_open(st) {
+        let ed = st.overlay.actions.alias_ed
+        let pop = actions_popover_rect(st.overlay.actions)
+        let redact_ed = redact && ed.key.starts_with("snip:")
+        els.push(UiElement { ref_id: "popover:alias", role: UiRole.Popover, uri_key: if redact_ed { "" } else { ed.key.clone() }, label: if redact_ed { REDACTED_CLIP } else { ed.title.clone() }, rect: pop, layer: 1 })
+        els.push(UiElement { ref_id: "alias:input", parent_ref: "popover:alias", role: UiRole.SearchBox, label: "Alias", subtitle: ed.note.clone(), value: ed.draft.clone(), rect: alias_input_rect(PopLayout.of(pop)), layer: 1 })
+        for h in vs.footer_hits {
+            let key = if h.label == "Remove" && !st.platform.is_macos() { "Ctrl+⌫" } else { h.key.clone() }
+            els.push(UiElement { ref_id: "alias:${std.text.lower(h.label)}", parent_ref: "popover:alias", role: UiRole.Button, label: h.label.clone(), shortcut: key, rect: h.rect, hovered: vs.ptr_in && hit_test_rect(h.rect, 0.0, vs.ptr_x, vs.ptr_y), layer: 1 })
+        }
+    } else if st.overlay.actions.open && st.overlay.actions.rec.active {
+        ui_emit_hotkey_recorder(st.overlay.actions.rec, redact, actions_popover_rect(st.overlay.actions), vs, mut els)
+    } else if st.overlay.actions.open {
+        let (pw, ph) = app_panel_size(st)
+        let pop_r = actions_popover_rect_in(st.overlay.actions, pw, ph)
+        els.push(UiElement { ref_id: "popover:actions", role: UiRole.Popover, label: "Actions", rect: pop_r, layer: 1 })
+        let n = st.overlay.actions.filtered.len()
+        let vis = actions_popover_rows(st.overlay.actions)
+        let hovered: Option<u64> = if vs.ptr_in { hit_test_actions_popover_in(vs.ptr_x, vs.ptr_y, st.overlay.actions, pw, ph) } else { .None }
+        for vi: u64 in 0..vis {
+            let ai = st.overlay.actions.scroll + vi
+            if ai >= n { break () }
+            let act = st.overlay.actions.filtered[ai]
+            let slug = ui_slugify(act.title_lower)
+            els.push(UiElement {
+                ref_id: "action:$ai",
+                uri_key: "action:$slug",
+                parent_ref: "popover:actions",
+                role: UiRole.Row,
+                label: act.title.clone(),
+                shortcut: if st.platform.is_linux() { std.text.replace(act.shortcut, "⌘", "Ctrl+") }
+                    else if st.platform.is_windows() && !act_shortcut_visible(act.shortcut, true) { "" }
+                    else { shortcut_text(st.platform, act.shortcut) },
+                checked: match act.kind {
+                    RowActionKind.AudioToggleMute => .Some(st.live.audio.muted),
+                    RowActionKind.AudioToggleShowIgnored => .Some(st.live.audio.show_ignored),
+                    RowActionKind.CameraToggleMirror => .Some(st.live.cam.mirrored),
+                    RowActionKind.StudioBlood => .Some(st.overrides.app_icon_blood),
+                    _ => .None,
+                },
+                rect: actions_row_rect_in(st.overlay.actions, vi, pw, ph),
+                layer: 1,
+                selected: ai == st.overlay.actions.selected,
+                hovered: hovered == Option<u64>.Some(ai),
+            })
+        }
+        els.push(UiElement {
+            ref_id: "action:search",
+            parent_ref: "popover:actions",
+            role: UiRole.SearchBox,
+            label: "Filter actions",
+            value: st.overlay.actions.query.clone(),
+            rect: actions_search_rect_in(st.overlay.actions, pw, ph),
+            layer: 1,
+        })
+    }
+    match st.overlay.card {
+        PanelCard.None => ()
+        PanelCard.AxPrimer { .. } => {
+            els.push(UiElement { ref_id: "card:ax_primer", role: UiRole.ModalCard, label: "Accessibility Required", rect: panel_card_rect(st.overlay.card), layer: 2 })
+            els.push(UiElement { ref_id: "card:cancel", parent_ref: "card:ax_primer", role: UiRole.Button, label: "Not Now", shortcut: "Escape", rect: ax_primer_cancel_rect(), layer: 2 })
+            els.push(UiElement { ref_id: "card:primary", parent_ref: "card:ax_primer", role: UiRole.Button, label: "Open Settings", shortcut: "Enter", rect: ax_primer_btn_rect(), layer: 2 })
+        }
+        PanelCard.OpenWith { shown } => ui_emit_open_with(mut els, st.overlay.open_with, shown, panel_card_rect(st.overlay.card))
+    }
+}
+
+/// The `Open In…` picker's card, filter well and visible app rows.
+priv fn ui_emit_open_with(mut els: Vec<UiElement>, ow: OpenWithState, shown: u64, card_r: ui.Rect) {
+    els.push(UiElement { ref_id: "card:open_with", role: UiRole.ModalCard, label: "Open In…", subtitle: ow.file_name.clone(), rect: card_r, layer: 2 })
+    els.push(UiElement { ref_id: "card:input", parent_ref: "card:open_with", role: UiRole.SearchBox, label: "Filter apps…", value: ow.query.clone(), rect: open_with_input_rect(shown), layer: 2 })
+    let total = ow.filtered.len()
+    let start = open_with_window_start(ow.selected, total, shown)
+    for i: u64 in 0..shown {
+        let fi = start + i
+        if fi >= total { break () }
+        let app = ow.apps[ow.filtered[fi]]
+        els.push(UiElement {
+            ref_id: "card:open_with:row:$i",
+            parent_ref: "card:open_with",
+            role: UiRole.Row,
+            label: app.name.clone(),
+            subtitle: if app.is_default { "Default" } else { "" },
+            rect: open_with_row_rect(i, shown),
+            layer: 2,
+            selected: fi == ow.selected,
+        })
+    }
+}
+
+priv fn ui_measure_runs(vs: LauncherViewState) -> Vec<f32> needs { TextMeasure } {
+    let raw = vs.text.view_of()
+    let out: Vec<f32> = []
+    for ri: u64 in 0..vs.buffers.runs.len() {
+        let tr = vs.buffers.runs[ri]
+        let start = tr.byte_off.to_u64()
+        let end = start + tr.byte_len.to_u64()
+        if tr.byte_len == 0 || end > raw.len() {
+            out.push(0.0)
+        } else {
+            let s = std.bytes.to_str(raw[start..end]) ?? ""
+            let w = if s.len() == 0 { 0.0 } else { TextMeasure.width_pt(s, tr.size_milli.to_u64(), tr.face.to_u64()) }
+            out.push(w)
+        }
+    }
+    out
+}
+
+/// Build a complete `UiSnapshot` + automatic `ui.AuditWarning` list for `(st, vs)`.
+priv fn build_ui_snapshot(st: LauncherState, vs: LauncherViewState) -> UiSnapshot needs { TextMeasure } {
+    let (scroll_y, max_scroll, list_vp, crisp_vp) = ui_mode_scroll_metrics(st)
+    let redact_clip = st.redacts_private()
+    let els: Vec<UiElement> = []
+    ui_emit_chrome(st, vs, max_scroll, mut els)
+    if template_form_open(st) { ui_emit_template_form(st, redact_clip, vs, mut els) } else if script_output_open(st) { ui_emit_script_output(st, vs, mut els) } else if whats_new_open(st) { ui_emit_whats_new(vs, mut els) } else { ui_emit_mode_elements(st, vs, redact_clip, crisp_vp, mut els) }
+    // The mode can already contain a modal (Paste Deck) and a nested preview.
+    // Actions and panel cards draw above them and receive input first.
+    let overlay_start = els.len()
+    ui_emit_overlays(st, vs, mut els)
+    if els.len() > overlay_start {
+        let top: u8 = 0
+        for i: u64 in 0..overlay_start { top = std.num.max(top, els[i].layer) }
+        for i: u64 in overlay_start..els.len() { els[i].layer += top }
+    }
+
+    let audit_items: Vec<ui.AuditItem> = []
+    for el in els {
+        let inter = match el.interactive_override {
+            .Some(b) => b,
+            .None => ui_role_interactive(el.role),
+        }
+        audit_items.push(ui.AuditItem {
+            ref_id: el.ref_id.clone(),
+            parent_ref: el.parent_ref.clone(),
+            rect: el.rect,
+            layer: el.layer,
+            interactive: inter,
+            // A nested swatch (e.g. Settings' active accent color) records a saved value, not the
+            // focused list row, so scrolling its parent row offscreen is not an offscreen selection.
+            selected: el.selected && !(el.role is UiRole.Swatch && el.parent_ref.len() > 0),
+            in_scroll_vp: el.scrollable,
+        })
+    }
+    let advs = ui_measure_runs(vs)
+    let warnings: Vec<ui.AuditWarning> = []
+    let cfg = ui.AuditConfig {
+        viewport: { let (pw, ph) = app_panel_size(st); ui.Rect.new(0.0, 0.0, pw, if st.mode is ViewMode.Camera { ph } else if template_form_open(st) || script_output_open(st) || whats_new_open(st) { PANEL_H } else { app_target_panel_height(st) }) },
+        list_viewport: list_vp,
+        crisp_viewport: crisp_vp,
+        // A plugin's detail pane scrolls apart from its list.
+        scroll_y: std.num.max(scroll_y, vs.plugin_pane.y),
+        // Row-local clips are hard masks. The only top feather on Storage
+        // is an explicit scroll pass, which is absent at rest.
+        top_fade_h: if st.mode is ViewMode.Storage { 0.0 } else { SCROLL_FADE_TOP },
+    }
+    ui.audit_frame(vs.buffers, vs.icons.view_of(), advs.view_of(), audit_items.view_of(), cfg, mut warnings)
+
+    let sel_idx: u64 = if st.mode is ViewMode.Timers { st.live.timers.selected } else if st.mode is ViewMode.Root && st.overlay.dev_inspect.open { st.overlay.dev_inspect.selected } else { st.selected }
+    let q_val: str = if ql_picker_open(st) { st.overlay.ql_editor.picker.query.clone() } else { ui_redacted_query(st, redact_clip) }
+    UiSnapshot {
+        mode: st.mode,
+        visible: st.visible,
+        query: q_val,
+        selected: sel_idx,
+        scroll_y,
+        max_scroll,
+        knobs_open: st.panel.knobs_open,
+        actions_open: st.overlay.actions.open,
+        card_name: ui_card_slug(st.overlay.card),
+        toast: if redact_clip && st.overlay.toast.len() > 0 { REDACTED_CLIP } else { st.overlay.toast.clone() },
+        cmd_held: st.panel.cmd_held,
+        elements: els,
+        audit_warnings: warnings,
+        stats: FrameStats {
+            quads: vs.buffers.quads.len(),
+            icons: vs.icons.len() + vs.buffers.icons.len(),
+            text_runs: vs.buffers.runs.len(),
+            strokes: vs.buffers.strokes.len(),
+            images: vs.buffers.images.len(),
+            any_active: vs.any_active,
+        },
+    }
+}
+
+priv fn ui_fmt_f32(v: f32) -> str {
+    let neg = v < 0.0
+    let scaled = (v.abs() * 10.0 + 0.5).floor().to_u64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    if frac == 0 { "$sign$whole" } else { "$sign$whole.$frac" }
+}
+
+priv fn ui_rect_json(r: ui.Rect) -> str {
+    "[${ui_fmt_f32(r.x)},${ui_fmt_f32(r.y)},${ui_fmt_f32(r.w)},${ui_fmt_f32(r.h)}]"
+}
+
+priv fn ui_warnings_json(ws: Vec<ui.AuditWarning>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("[")
+    for i: u64 in 0..ws.len() {
+        if i > 0 { buf.push_str(",") }
+        let w = ws[i]
+        buf.push_str("{\"kind\":${jstr(w.kind.slug())},\"ref\":${jstr(w.ref_id)},\"detail\":${jstr(w.detail)},\"rect\":${ui_rect_json(w.rect)},\"limit_rect\":${ui_rect_json(w.limit_rect)}}")
+    }
+    buf.push_str("]")
+    bytes_into_str(buf)
+}
+
+priv fn ui_element_json(el: UiElement) -> str {
+    let chk = match el.checked {
+        .Some(b) => jbool(b),
+        .None => "null",
+    }
+    "{\"ref\":${jstr(el.ref_id)},\"key\":${jstr(el.uri_key)},\"role\":${jstr(el.role.slug())},\"label\":${jstr(el.label)},\"subtitle\":${jstr(el.subtitle)},\"value\":${jstr(el.value)},\"shortcut\":${jstr(el.shortcut)},\"rect\":${ui_rect_json(el.rect)},\"layer\":${el.layer},\"selected\":${jbool(el.selected)},\"hovered\":${jbool(el.hovered)},\"checked\":$chk,\"disabled\":${jbool(el.disabled)},\"offscreen\":${jbool(el.offscreen)}}"
+}
+
+/// Serialize `UiSnapshot` to compact canonical JSON for `ControlOp.Inspect`.
+priv fn ui_snapshot_json(snap: UiSnapshot) -> str {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    buf.push_str("{\"mode\":${jstr(ctl_mode_name(snap.mode))}")
+    buf.push_str(",\"visible\":${jbool(snap.visible)}")
+    buf.push_str(",\"query\":${jstr(snap.query)}")
+    buf.push_str(",\"selected\":${snap.selected}")
+    buf.push_str(",\"scroll_y\":${ui_fmt_f32(snap.scroll_y)}")
+    buf.push_str(",\"max_scroll\":${ui_fmt_f32(snap.max_scroll)}")
+    buf.push_str(",\"knobs_open\":${jbool(snap.knobs_open)}")
+    buf.push_str(",\"actions_open\":${jbool(snap.actions_open)}")
+    buf.push_str(",\"card\":${jstr(snap.card_name)}")
+    buf.push_str(",\"toast\":${jstr(snap.toast)}")
+    buf.push_str(",\"cmd_held\":${jbool(snap.cmd_held)}")
+    buf.push_str(",\"elements\":[")
+    for i: u64 in 0..snap.elements.len() {
+        if i > 0 { buf.push_str(",") }
+        buf.push_str(ui_element_json(snap.elements[i]))
+    }
+    buf.push_str("],\"audit_warnings\":")
+    buf.push_str(ui_warnings_json(snap.audit_warnings))
+    buf.push_str(",\"frame_stats\":{\"quads\":${snap.stats.quads},\"icons\":${snap.stats.icons},\"text_runs\":${snap.stats.text_runs},\"strokes\":${snap.stats.strokes},\"images\":${snap.stats.images},\"any_active\":${jbool(snap.stats.any_active)}}}")
+    bytes_into_str(buf)
+}

@@ -1,0 +1,156 @@
+/// An export is reviewed against one destination. Only accepted rows are appended;
+/// the user's comments, line endings and disabled built-ins survive byte for byte.
+namespace switchblade
+
+pub struct ImportPlan {
+    pub ready: u64 = 0
+    pub triggers: u64 = 0
+    pub skipped: u64 = 0
+    pub review: str = ""
+    pub after: str = ""
+}
+
+pub struct ImportUndo {
+    pub file: str = ""
+    pub before: str = ""
+    pub after: str = ""
+    /// Cached clip image/preview paths evicted by a clipboard import, kept until undo runs or expires.
+    pub deferred_unlinks: Vec<str> = []
+}
+
+priv fn import_items(raw: str) -> MigrationBatch {
+    if raw.starts_with(LAUNCHER_IMPORT_ERR_TAG) {
+        return MigrationBatch { issue: raw[LAUNCHER_IMPORT_ERR_TAG.len()..raw.len()].clone() }
+    }
+    if raw.starts_with(LAUNCHER_IMPORT_RAY_TAG) {
+        return import_rayconfig_decode_json(raw[LAUNCHER_IMPORT_RAY_TAG.len()..raw.len()])
+    }
+    if raw.starts_with(LAUNCHER_IMPORT_CSV_TAG) {
+        return import_decode_text(raw[LAUNCHER_IMPORT_CSV_TAG.len()..raw.len()], "import.csv", ImportFormat.Csv).1
+    }
+    if raw.starts_with(LAUNCHER_IMPORT_TSV_TAG) {
+        return import_decode_text(raw[LAUNCHER_IMPORT_TSV_TAG.len()..raw.len()], "import.tsv", ImportFormat.Csv).1
+    }
+    import_decode_text(raw, "", ImportFormat.Auto).1
+}
+
+priv fn import_unique_link_kw(base: str, links: Vec<Quicklink>) -> str {
+    if quicklink_find_folded_idx(links, base) is .None { return base.clone() }
+    let n: u64 = 2
+    loop {
+        let cand = "$base$n"
+        if quicklink_find_folded_idx(links, cand) is .None { return cand }
+        n += 1
+    }
+}
+
+priv fn import_line(s: str) -> str {
+    let flat = std.text.replace(std.text.replace(std.text.replace(s, "\t", " "), "\r", " "), "\n", " ")
+    if flat.len() > 160 { "${flat[0..utf8_floor(flat, 156)]}…" } else { flat }
+}
+
+/// Matches `SNIP_MAX_TEMPLATE_UTF8` in `libs/switchblade_host/mac/snippets_mac.m`.
+priv const IMPORT_MAX_TEMPLATE_UTF8: u64 = 16_384
+
+priv fn import_trigger(keyword: str, content: str) -> bool {
+    let units: u32 = 0
+    for c: u32 in mig_trim_ws(keyword).chars() { units += if c > 0xffff { 2 } else { 1 } }
+    units >= 2 && units.to_u64() <= SNIPPET_MAX_KEYWORD_UTF16
+        && content.len() > 0 && content.len() <= IMPORT_MAX_TEMPLATE_UTF8 && !tpl_has_args(content)
+}
+
+priv fn import_snippet(mut store: SnippetStore, item: MigrationItem, mut buf: std.bytes.Bytes) -> str {
+    let clean_name = mig_trim_ws(item.name)
+    for s in store.items {
+        if mig_trim_ws(s.name) == clean_name && s.content == item.value { return "Already saved" }
+    }
+    let ed = SnippetEditorState {
+        name: SnipEdField { text: item.name.clone() },
+        keyword: SnipEdField { text: item.keyword.clone() },
+        content: SnipEdField { text: item.value.clone() },
+    }
+    match snippet_edit_verdict(store, ed) {
+        SnippetEditVerdict.Refused { note, .. } => return note
+        SnippetEditVerdict.Save { keyword, name, symbol, content } => {
+            let _ = SnippetStore.add(mut store, SnippetInput { keyword: keyword.clone(), name: name.clone(), symbol: symbol.clone(), content: content.clone() })
+            snippet_push_record(mut buf, store.items[store.items.len() - 1])
+        }
+    }
+    ""
+}
+
+priv fn import_link(mut links: Vec<Quicklink>, item: MigrationItem, kw: str, mut buf: std.bytes.Bytes) -> str {
+    let low = std.text.lower(kw)
+    let fold = idx_lower(kw)
+    for link in links {
+        if link.url == item.value && link.name == item.name && link.app == item.app { return "Already saved" }
+        if idx_lower(link.keyword) == fold { return "Keyword already in use" }
+    }
+    if mig_url_safe(item.value) is .None { return "Invalid web address" }
+    let issue = quicklink_validate(QuicklinkInput { keyword: kw.clone(), name: item.name.clone(), url: item.value.clone(), app: item.app.clone() })
+    if issue.len() > 0 { return issue }
+    if import_line(kw) != kw || mig_has_ctrl(item.name) || mig_has_ctrl(item.app) ||
+        item.value.contains("\n") || item.value.contains("\t") || item.value.contains("\r") {
+        return "Invalid link fields"
+    }
+    links.push(Quicklink {
+        id: QuicklinkId { raw: links.len().to_u32() }, keyword: kw.clone(), keyword_lower: low,
+        name: item.name.clone(), name_lower: idx_lower(item.name), symbol: "globe", url: item.value.clone(), app: item.app.clone(),
+    })
+    buf.push_str("$kw\t${item.name}\t${item.value}\tglobe")
+    if item.app.len() > 0 { buf.push_str("\t${item.app}") }
+    ""
+}
+
+priv fn import_plan(items: Vec<MigrationItem>, snippets: bool, original: str) -> ImportPlan {
+    let store = if snippets { SnippetStore.decode_tsv(original) } else { SnippetStore.new() }
+    let links: Vec<Quicklink> = if snippets { [] } else { merge_quicklinks_tsv(original) }
+    let buf = std.bytes.Bytes.with_capacity(original.len() + 128)
+    buf.push_str(original)
+    let eol = if original.contains("\r\n") { "\r\n" } else { "\n" }
+    if original.len() > 0 && !original.ends_with("\n") { buf.push_str(eol) }
+    let plan = ImportPlan {}
+    let lines: Vec<str> = []
+    let existing: u64 = 0
+    for snip in store.items {
+        if import_trigger(snip.keyword, snip.content) { existing += 1 }
+    }
+    for item in items {
+        let kw = std.text.trim(item.keyword)
+        let issue = if (item.kind is MigrationKind.Snippet) != snippets {
+            if snippets { "Import this in Quicklinks" } else { "Import this in Snippets" }
+        } else if item.warning.len() > 0 {
+            item.warning.clone()
+        } else if item.name.len() == 0 || item.value.len() == 0 || import_line(kw) != kw {
+            "Missing or invalid fields"
+        } else if tpl_collect_fields(item.value).overflow {
+            "More than three input fields"
+        } else if snippets {
+            import_snippet(mut store, item, mut buf)
+        } else {
+            if kw.len() == 0 {
+                let (suggested, _, _, _) = quicklink_suggest_from_page(item.value, item.name, links)
+                kw = import_unique_link_kw(suggested, links)
+            }
+            import_link(mut links, item, kw, mut buf)
+        }
+        let name = import_line(item.name)
+        if issue.len() > 0 {
+            plan.skipped = plan.skipped + 1
+            lines.push("Skip   $name   ·   ${import_line(issue)}")
+        } else {
+            plan.ready = plan.ready + 1
+            if snippets && import_trigger(kw, item.value) { plan.triggers += 1 }
+            buf.push_str(eol)
+            let trigger = if kw.len() > 0 { "   ·   $kw" } else { "   ·   Manual" }
+            let app = if item.app.len() > 0 { "   ·   Open in ${import_line(item.app)}" } else { "" }
+            lines.push("Add   $name$trigger$app\n          ${import_line(item.value)}")
+        }
+    }
+    plan.review = std.text.join(lines, "\n\n")
+    if plan.triggers > 0 && existing + plan.triggers > 512 {
+        plan.review = "Only the first 512 eligible keywords can expand automatically. All snippets remain available by name.\n\n${plan.review}"
+    }
+    plan.after = if plan.ready > 0 { bytes_into_str(buf) } else { original.clone() }
+    plan
+}

@@ -1,0 +1,720 @@
+/// Application controller for Switch Window (`ViewMode.Windows`) and the opt-in hold-and-release
+/// app switcher (Cmd+Tab / Cmd+` on macOS, Alt+Tab / Alt+Shift+Tab on Windows).
+namespace switchblade
+
+/// Start a window list refresh. Synthetic runs load the demo fixture; live runs read any warm
+/// cached snapshot immediately so frame 0 has rows, then queue a fresh enumeration pass.
+priv fn windows_refresh(mut w: WindowsState, host: HostHandle, run_mode: RunMode, query: str, now_s: i64) needs { Windows } {
+    if run_mode is RunMode.Synthetic {
+        let d = WindowsState.demo()
+        w.items = d.items
+        w.status = d.status
+        w.refresh_pending = false
+        w.last_fetched_s = now_s
+        w.filtered = windows_filter(w.items, query, w.same_app_pid)
+        if w.selected >= w.filtered.len() { w.selected = 0 }
+        return ()
+    }
+    let cached = host_windows_read(host)
+    if cached.len() > 0 {
+        w.items = windows_parse_tsv(cached)
+        w.filtered = windows_filter(w.items, query, w.same_app_pid)
+        if w.selected >= w.filtered.len() { w.selected = 0 }
+    } else if w.same_app_pid == WINDOWS_SAME_APP_PENDING {
+        w.filtered = []
+        w.selected = 0
+    }
+    let seq = host_windows_request(host)
+    if seq != 0 {
+        w.request_seq = windows_seq_tag(seq)
+        w.refresh_pending = true
+        if w.items.len() == 0 || w.same_app_pid == WINDOWS_SAME_APP_PENDING {
+            w.status = WindowsStatus.Loading
+        } else if w.status is WindowsStatus.Unsupported {
+            w.status = WindowsStatus.Ready
+        }
+        w.last_fetched_s = now_s
+    } else {
+        // Drop deferred gesture/action state so a rejected scan cannot act on an earlier snapshot.
+        // Keep cmd_tab_hold while the modifier is still held so releasing it hides the panel.
+        if w.commit_on_ready { w.cmd_tab_hold = false }
+        w.hover = SwitcherHover.Unanchored
+        w.refresh_pending = false
+        w.pending_step = .None
+        w.commit_on_ready = false
+        w.committed_steps = []
+        w.pending_action = PendingWindowAction.None
+        w.status = WindowsStatus.Unsupported
+        w.items = []
+        w.filtered = []
+        w.selected = 0
+    }
+}
+
+/// Queue a startup window-list prewarm unless a scan is already in flight (for example when
+/// booting directly into `ViewMode.Windows`).
+priv fn windows_prewarm(mut w: WindowsState, host: HostHandle) needs { Windows } {
+    if w.refresh_pending { return () }
+    let seq = host_windows_request(host)
+    if seq != 0 {
+        w.request_seq = windows_seq_tag(seq)
+        w.refresh_pending = true
+        if w.status is WindowsStatus.Unsupported { w.status = WindowsStatus.Loading }
+    }
+}
+
+/// The currently selected window, copied so it outlives mutations of `w`.
+priv fn windows_selected_win(w: WindowsState) -> Option<OpenWindow> {
+    if w.selected < w.filtered.len() {
+        let idx = w.filtered[w.selected]
+        if idx < w.items.len() {
+            return Option<OpenWindow>.Some(w.items[idx].clone())
+        }
+    }
+    Option<OpenWindow>.None
+}
+
+/// True when live Close and Quit wait for a fresh `WINS_V1` snapshot from the native worker.
+priv fn windows_confirms_async(st: LauncherState) -> bool {
+    st.is_live() && (st.platform.is_windows() || st.platform.is_macos())
+}
+
+/// Refresh a resumed live Switch Window view so windows closed while hidden are dropped promptly.
+priv fn app_windows_resume(mut st: LauncherState, host: HostHandle, now_s: i64) needs { AppServices } {
+    let prev_sel = windows_selected_win(st.live.windows)
+    windows_refresh(mut st.live.windows, host, st.run_mode(), st.query, now_s)
+    if st.overlay.actions.open
+        && !windows_same_action_target(prev_sel, windows_selected_win(st.live.windows), st.platform.is_macos()) {
+        app_close_stale_actions(mut st, host)
+    }
+    st.selected = st.live.windows.selected
+    st.scroll_y = windows_list_viewport(st.live.windows.filtered.len()).reveal(st.scroll_y, st.selected)
+}
+
+/// Apply a `MENU_WINDOWS_READY` event tagged with its host scan sequence `seq` (`ev.b`), dropping
+/// superseded replies so an overlapping stale scan cannot consume `pending_step` or commit early.
+priv fn app_windows_on_ready_seq(mut st: LauncherState, host: HostHandle, seq: i32, now_s: i64) needs { AppServices, std.sys.Clock } {
+    if !windows_accept_ready_seq(mut st.live.windows, seq) { return () }
+    app_windows_on_ready(mut st, host, now_s)
+}
+
+/// Apply a finished `MENU_WINDOWS_READY` pass; honours deferred Cmd+Tab steps and ultra-fast
+/// tap-and-release commits that arrived before the first enumeration completed.
+priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64) needs { AppServices, std.sys.Clock } {
+    st.live.windows.refresh_pending = false
+    let raw = host_windows_read(host)
+    if raw.len() == 0 {
+        // An empty slot indicates a cleared/failed scan: drop warm-cached rows so holding Tab
+        // through the failure and releasing later cannot focus a stale window.
+        let prev_sel = windows_selected_win(st.live.windows)
+        st.live.windows.items = []
+        st.live.windows.filtered = []
+        st.live.windows.selected = 0
+        st.live.windows.status = WindowsStatus.Ready
+        st.live.windows.pending_step = .None
+        st.live.windows.committed_steps = []
+        let was_commit = st.live.windows.commit_on_ready
+        st.live.windows.commit_on_ready = false
+        st.live.windows.pending_action = PendingWindowAction.None
+        if was_commit {
+            st.live.windows.cmd_tab_hold = false
+            st.panel.reset_to_root_on_show = true
+            app_hide(mut st, host)
+            return ()
+        }
+        if st.mode is ViewMode.Windows {
+            if st.overlay.actions.open && (prev_sel is .Some) {
+                app_close_stale_actions(mut st, host)
+            }
+            st.selected = 0
+            st.scroll_y = 0.0
+            st.dirty = true
+        }
+        return ()
+    }
+    let prev_sel = windows_selected_win(st.live.windows)
+    let (prev_sel_wid, prev_sel_pid): (u64, u64) = match prev_sel {
+        .Some(win) => (win.wid, win.pid)
+        .None => (0, 0)
+    }
+    let parsed = windows_parse_tsv(raw)
+    st.live.windows.items = parsed
+    st.live.windows.status = WindowsStatus.Ready
+    st.live.windows.last_fetched_s = now_s
+    if st.live.windows.same_app_pid == WINDOWS_SAME_APP_PENDING {
+        // Keep the sentinel when no window is flagged frontmost so a 0-window active app stays
+        // empty instead of falling back to another app's windows.
+        let front = windows_frontmost_pid(st.live.windows.items)
+        if front != 0 { st.live.windows.same_app_pid = front }
+    }
+    st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, st.live.windows.same_app_pid)
+    let cnt = st.live.windows.filtered.len()
+    if cnt == 0 {
+        st.live.windows.selected = 0
+        st.live.windows.pending_step = .None
+    } else if st.live.windows.pending_step is .Some(step) {
+        st.live.windows.selected = windows_replay_steps(st.live.windows.items, st.live.windows.filtered, st.live.windows.committed_steps, step)
+        st.live.windows.pending_step = .None
+    } else if prev_sel_wid != 0 {
+        // Keep the user's highlighted window selected across background refresh if still present.
+        let kept = for i: u64 in 0..cnt {
+            let it = st.live.windows.items[st.live.windows.filtered[i]]
+            if it.wid == prev_sel_wid && it.pid == prev_sel_pid { break Option<u64>.Some(i) }
+        } else { Option<u64>.None }
+        st.live.windows.selected = match kept {
+            .Some(i) => i
+            .None => if st.live.windows.selected < cnt { st.live.windows.selected } else { 0 }
+        }
+    } else if st.live.windows.selected >= cnt {
+        st.live.windows.selected = 0
+    }
+    st.live.windows.committed_steps = []
+    let pending = st.live.windows.pending_action.clone()
+    st.live.windows.pending_action = PendingWindowAction.None
+    if st.mode is ViewMode.Windows {
+        if st.overlay.actions.open
+            && !windows_same_action_target(prev_sel, windows_selected_win(st.live.windows), st.platform.is_macos()) {
+            app_close_stale_actions(mut st, host)
+        }
+        if windows_pending_action_toast(pending, st.live.windows.items) is .Some(msg) {
+            app_set_toast(mut st, msg, std.sys.Clock.now())
+        }
+    }
+    if st.live.windows.commit_on_ready {
+        st.live.windows.commit_on_ready = false
+        st.live.windows.cmd_tab_hold = false
+        st.live.windows.hover = SwitcherHover.Unanchored
+        if windows_selected_win(st.live.windows) is .Some(target)
+            && !host_window_focus(host, target.wid, target.pid) {
+            app_notify_hud(mut st, host, "Couldn't focus window", AUDIO_TOAST_TTL_MS, std.sys.Clock.now())
+        } else {
+            st.panel.reset_to_root_on_show = true
+            app_hide(mut st, host)
+            return ()
+        }
+    }
+    if st.mode is ViewMode.Windows {
+        st.selected = st.live.windows.selected
+        st.scroll_y = windows_list_viewport(cnt).reveal(st.scroll_y, st.selected)
+        st.dirty = true
+    }
+}
+
+/// Handle opt-in `⌘Tab` (`delta = 1`), `⌘⇧Tab` (`delta = -1`), or `⌘\`` (`same_app = true`).
+priv fn app_cmd_tab_step(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, delta: i64, same_app: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.overrides.cmd_tab_switcher { return () }
+    let in_switcher = st.visible && (st.mode is ViewMode.Windows) && st.live.windows.cmd_tab_hold
+    let awaiting_commit = in_switcher && st.live.windows.commit_on_ready
+    let already_holding = in_switcher && !awaiting_commit
+    if same_app && !already_holding && !st.overrides.cmd_grave_switcher { return () }
+    if awaiting_commit && same_app == (st.live.windows.same_app_pid != 0) {
+        // The previous gesture already released its modifier while this scan was still in flight.
+        // Record it as a completed switch so a second quick tap flips back in MRU order instead
+        // of extending the first hold to the third window.
+        let prev_step = match st.live.windows.pending_step {
+            .Some(s) => s
+            .None => {
+                let offset: i64 = if windows_first_is_active(st.live.windows.items, st.live.windows.filtered) { 0 } else { 1 }
+                st.live.windows.selected.to_i64() + offset
+            }
+        }
+        st.live.windows.committed_steps.push(prev_step)
+        st.live.windows.commit_on_ready = false
+        st.live.windows.hover = SwitcherHover.Unanchored
+        st.live.windows.pending_step = .Some(delta)
+        let cnt = st.live.windows.filtered.len()
+        if cnt > 0 {
+            st.live.windows.selected = windows_replay_steps(st.live.windows.items, st.live.windows.filtered, st.live.windows.committed_steps, delta)
+            st.selected = st.live.windows.selected
+            st.scroll_y = windows_list_viewport(cnt).reveal(st.scroll_y, st.selected)
+        } else {
+            st.selected = 0
+        }
+        st.dirty = true
+        return ()
+    }
+    if !already_holding {
+        st.live.windows.cmd_tab_hold = true
+        st.live.windows.hover = SwitcherHover.Unanchored
+        st.live.windows.commit_on_ready = false
+        st.live.windows.committed_steps = []
+        st.live.windows.same_app_pid = if same_app { WINDOWS_SAME_APP_PENDING } else { 0 }
+        st.live.windows.pending_step = .Some(delta)
+        app_set_query_plain(mut st, "")
+        if !st.visible {
+            app_summon(mut st, mut vs, host, now_ns)
+        }
+        app_template_form_reset(mut st)
+        app_script_output_reset(mut st)
+        app_whats_new_reset(mut st)
+        app_win_layout_editor_reset(mut st)
+        app_emoji_combo_editor_reset(mut st)
+        app_snip_editor_reset(mut st)
+        if st.overlay.ql_editor.editing { QuicklinkEditorState.cancel(mut st.overlay.ql_editor) }
+        if st.screenshots.active { app_leave_screenshots(mut st, host) }
+        let _ = app_clear_system_confirm(mut st)
+        st.mode = ViewMode.Windows
+        st.overlay.actions.open = false
+        st.overlay.card = PanelCard.None
+        st.selected = 0
+        st.scroll_y = 0.0
+        windows_refresh(mut st.live.windows, host, st.run_mode(), "", now_epoch_s())
+        // Live runs keep WINDOWS_SAME_APP_PENDING until the fresh scan lands so a warm cache from
+        // the previous app never locks the filter or commits against the wrong app.
+        if same_app && !st.live.windows.refresh_pending && st.live.windows.items.len() > 0 {
+            let front = windows_frontmost_pid(st.live.windows.items)
+            if front != 0 {
+                st.live.windows.same_app_pid = front
+                st.live.windows.filtered = windows_filter(st.live.windows.items, "", front)
+            }
+        }
+        let cnt = st.live.windows.filtered.len()
+        if cnt > 0 {
+            st.live.windows.selected = windows_initial_step_index(st.live.windows.items, st.live.windows.filtered, delta)
+            st.selected = st.live.windows.selected
+            st.scroll_y = windows_list_viewport(cnt).reveal(0.0, st.selected)
+        }
+        st.dirty = true
+        return ()
+    }
+    // Already open in a Cmd+Tab gesture: toggle same-app filter if switching between Tab and `.
+    st.live.windows.commit_on_ready = false
+    switcher_hover_reanchor(mut st.live.windows.hover, vs.ptr_in, vs.ptr_x, vs.ptr_y)
+    if same_app && st.live.windows.same_app_pid == 0 {
+        if st.live.windows.refresh_pending {
+            st.live.windows.same_app_pid = WINDOWS_SAME_APP_PENDING
+            st.live.windows.filtered = []
+            st.live.windows.selected = 0
+            st.live.windows.pending_step = .Some(0)
+            st.live.windows.committed_steps = []
+            st.live.windows.status = WindowsStatus.Loading
+        } else if st.live.windows.items.len() > 0 {
+            let front = windows_frontmost_pid(st.live.windows.items)
+            st.live.windows.same_app_pid = if front != 0 { front } else { WINDOWS_SAME_APP_PENDING }
+            st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, st.live.windows.same_app_pid)
+            st.live.windows.selected = 0
+        }
+    } else if !same_app && st.live.windows.same_app_pid != 0 {
+        st.live.windows.same_app_pid = 0
+        st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, 0)
+        st.live.windows.selected = 0
+        st.live.windows.pending_step = if st.live.windows.refresh_pending { .Some(0) } else { .None }
+        st.live.windows.committed_steps = []
+        if st.live.windows.items.len() > 0 && (st.live.windows.status is WindowsStatus.Loading) {
+            st.live.windows.status = WindowsStatus.Ready
+        }
+    }
+    let cnt = st.live.windows.filtered.len()
+    if cnt > 0 {
+        if st.live.windows.refresh_pending {
+            if st.live.windows.pending_step is .Some(prev) {
+                let next_step = prev + delta
+                st.live.windows.pending_step = .Some(next_step)
+                st.live.windows.selected = if st.live.windows.committed_steps.len() > 0 {
+                    windows_replay_steps(st.live.windows.items, st.live.windows.filtered, st.live.windows.committed_steps, next_step)
+                } else {
+                    windows_step_index(st.live.windows.selected, cnt, delta)
+                }
+            } else {
+                // Selection was anchored to a specific row (such as End, Home, or arrows); keep
+                // pending_step cleared so the arriving scan preserves the stepped window.
+                st.live.windows.selected = windows_step_index(st.live.windows.selected, cnt, delta)
+            }
+        } else {
+            st.live.windows.selected = windows_step_index(st.live.windows.selected, cnt, delta)
+            st.live.windows.pending_step = .None
+            st.live.windows.committed_steps = []
+        }
+        st.selected = st.live.windows.selected
+        st.scroll_y = windows_list_viewport(cnt).reveal(st.scroll_y, st.selected)
+    } else {
+        st.selected = 0
+        if st.live.windows.refresh_pending || (st.live.windows.status is WindowsStatus.Loading) {
+            st.live.windows.pending_step = .Some((st.live.windows.pending_step ?? 0) + delta)
+        }
+    }
+    st.dirty = true
+}
+
+/// Handle `⌘` release while a Cmd+Tab gesture is active: focus the selected window and hide. The
+/// next summon opens on root, not on the switcher the gesture left behind.
+priv fn app_cmd_tab_commit(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Windows) || !st.live.windows.cmd_tab_hold { return () }
+    // Wait for an in-flight scan even when a warm cached snapshot populated frame 0, so a quick
+    // second tap commits against the fresh window order instead of the previous switch's list.
+    if st.live.windows.refresh_pending
+        || (st.live.windows.filtered.len() == 0 && (st.live.windows.status is WindowsStatus.Loading)) {
+        st.live.windows.commit_on_ready = true
+        st.live.windows.hover = SwitcherHover.Unanchored
+        return ()
+    }
+    windows_clear_hold(mut st.live.windows)
+    if windows_selected_win(st.live.windows) is .Some(win) {
+        if !host_window_focus(host, win.wid, win.pid) {
+            app_notify_hud(mut st, host, "Couldn't focus window", AUDIO_TOAST_TTL_MS, std.sys.Clock.now())
+            return ()
+        }
+    }
+    st.panel.reset_to_root_on_show = true
+    app_hide(mut st, host)
+}
+
+/// Handle `Esc` while a Cmd+Tab gesture is active: cancel without switching windows. The next summon
+/// opens on root.
+priv fn app_cmd_tab_cancel(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Windows) { return () }
+    windows_clear_hold(mut st.live.windows)
+    st.live.windows.same_app_pid = 0
+    st.panel.reset_to_root_on_show = true
+    app_hide(mut st, host)
+}
+
+priv fn build_windows_view_actions(w: WindowsState, platform: Platform) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if windows_selected_win(w) is .Some(win) {
+        out.push(act_make(RowActionKind.WinFocus, "Switch to Window", "macwindow", "↵"))
+        if platform.is_macos() {
+            out.push(RowAction { keywords: "split tile side by side half left right pair", ..act_make(RowActionKind.WinPairCurrent, "Pair with Current", "rectangle.split.2x1", "⌘J") })
+        }
+        out.push(act_make(RowActionKind.WinMinimize, if win.minimized { "Restore Window" } else { "Minimize Window" }, "minus.rectangle", "⌘M"))
+        out.push(act_make(RowActionKind.WinClose, "Close Window", "xmark", "⌘W"))
+        out.push(act_make(RowActionKind.WinQuitApp, "Quit ${win.app}", "power", "⌘Q"))
+    }
+    act_push_refresh(mut out, RowActionKind.WinRefresh, "Refresh Windows")
+    out
+}
+
+priv fn app_exec_window_action(mut st: LauncherState, host: HostHandle, act: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if act is RowActionKind.WinRefresh {
+        windows_refresh(mut st.live.windows, host, st.run_mode(), st.query, now_epoch_s())
+        st.selected = st.live.windows.selected
+        if st.live.windows.filtered.len() == 0 { st.scroll_y = 0.0 }
+        st.dirty = true
+    } else if windows_selected_win(st.live.windows) is .Some(win) {
+        match act {
+            RowActionKind.WinFocus => {
+                st.live.windows.cmd_tab_hold = false
+                st.live.windows.hover = SwitcherHover.Unanchored
+                if !host_window_focus(host, win.wid, win.pid) {
+                    app_notify_hud(mut st, host, "Couldn't focus window", AUDIO_TOAST_TTL_MS, now_ns)
+                } else {
+                    app_hide(mut st, host)
+                }
+            }
+            RowActionKind.WinPairCurrent => app_windows_pair_with_current(mut st, host, win, now_ns)
+            RowActionKind.WinClose => {
+                let async_confirm = windows_confirms_async(st)
+                if !host_window_close(host, win.wid, win.pid) {
+                    app_set_toast(mut st, "Couldn't close window", now_ns)
+                    if async_confirm {
+                        let seq = host_windows_request(host)
+                        if seq != 0 {
+                            st.live.windows.request_seq = windows_seq_tag(seq)
+                            st.live.windows.refresh_pending = true
+                        }
+                    }
+                } else if async_confirm {
+                    // Close is asynchronous and may be declined; wait for the worker's snapshot.
+                    st.live.windows.pending_action = PendingWindowAction.Close { wid: win.wid, pid: win.pid }
+                    app_set_toast(mut st, "Closing window…", now_ns)
+                } else {
+                    WindowsState.remove_window(mut st.live.windows, win.wid, win.pid)
+                    st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, st.live.windows.same_app_pid)
+                    if st.live.windows.selected >= st.live.windows.filtered.len() && st.live.windows.filtered.len() > 0 {
+                        st.live.windows.selected = st.live.windows.filtered.len() - 1
+                    }
+                    st.selected = st.live.windows.selected
+                    app_set_toast(mut st, "Closed window", now_ns)
+                }
+            }
+            RowActionKind.WinMinimize => {
+                if !host_window_minimize(host, win.wid, win.pid) {
+                    app_set_toast(mut st, "Couldn't update window", now_ns)
+                    if windows_confirms_async(st) {
+                        let seq = host_windows_request(host)
+                        if seq != 0 {
+                            st.live.windows.request_seq = windows_seq_tag(seq)
+                            st.live.windows.refresh_pending = true
+                        }
+                    }
+                } else {
+                    WindowsState.toggle_minimized(mut st.live.windows, win.wid, win.pid)
+                    app_set_toast(mut st, if win.minimized { "Restored window" } else { "Minimized window" }, now_ns)
+                }
+            }
+            RowActionKind.WinQuitApp => {
+                if !host_window_quit_app(host, win.wid, win.pid) {
+                    app_set_toast(mut st, "Couldn't quit ${win.app}", now_ns)
+                } else if windows_confirms_async(st) {
+                    // Quit is asynchronous and may be declined; wait for the worker's snapshot.
+                    let frame_wid = if st.platform.is_windows() && windows_is_shared_app_frame(win.app_path) { win.wid } else { 0 }
+                    st.live.windows.pending_action = PendingWindowAction.Quit { pid: win.pid, app: win.app.clone(), frame_wid }
+                    app_set_toast(mut st, "Quitting ${win.app}…", now_ns)
+                } else {
+                    WindowsState.remove_app(mut st.live.windows, win.pid)
+                    st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, st.live.windows.same_app_pid)
+                    if st.live.windows.selected >= st.live.windows.filtered.len() && st.live.windows.filtered.len() > 0 {
+                        st.live.windows.selected = st.live.windows.filtered.len() - 1
+                    }
+                    st.selected = st.live.windows.selected
+                    app_set_toast(mut st, "Quit ${win.app}", now_ns)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn app_windows_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, is_repeat: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let win_hold = st.platform.is_windows() && st.live.windows.cmd_tab_hold
+    let only_alt = mods.alt && !mods.cmd && !mods.ctrl && !mods.shift
+    let pin_mod = if st.platform.is_windows() { mods.alt && !mods.cmd && !mods.ctrl } else { mods.cmd }
+    if pin_mod && (key == 'f' || key == '/') && st.live.windows.cmd_tab_hold {
+        // Pin the Cmd+Tab / Alt+Tab switcher open so the user can release the modifier and type to search.
+        windows_clear_hold(mut st.live.windows)
+        st.dirty = true
+    } else if mods.only_cmd() && key == 'r' {
+        app_exec_window_action(mut st, host, RowActionKind.WinRefresh, now_ns)
+    } else if (mods.only_cmd() || (win_hold && only_alt)) && key == 'w' {
+        if !is_repeat { app_exec_window_action(mut st, host, RowActionKind.WinClose, now_ns) }
+    } else if mods.only_cmd() && key == 'm' {
+        if !is_repeat { app_exec_window_action(mut st, host, RowActionKind.WinMinimize, now_ns) }
+    } else if mods.only_cmd() && key == 's' && st.platform.is_macos() && !st.live.windows.cmd_tab_hold {
+        app_exec_window_layout_action(mut st, host, RowActionKind.WinLayoutSave, 0, now_ns)
+    } else if mods.only_cmd() && key == 'j' && st.platform.is_macos() && !st.live.windows.cmd_tab_hold {
+        app_exec_window_action(mut st, host, RowActionKind.WinPairCurrent, now_ns)
+    } else if mods.only_cmd() && key == 'q' {
+        if !is_repeat { app_exec_window_action(mut st, host, RowActionKind.WinQuitApp, now_ns) }
+    } else if key == KEY_RETURN {
+        if !is_repeat { app_exec_window_action(mut st, host, RowActionKind.WinFocus, now_ns) }
+    } else {
+        // Strip the held switcher modifier on Up/Down so arrows step one row instead of jumping to
+        // Top/Bottom (macOS Cmd) or PageUp/PageDown (Windows Alt).
+        let nav_mods = if st.live.windows.cmd_tab_hold && (key == KEY_UP || key == KEY_DOWN) {
+            if st.platform.is_macos() { KeyMods { cmd: false, ..mods } } else { KeyMods { alt: false, ..mods } }
+        } else {
+            mods
+        }
+        let prev = st.selected
+        app_step_list(mut st, mut vs, windows_list_viewport(st.live.windows.filtered.len()), key, nav_mods, now_ns)
+        st.live.windows.selected = st.selected
+        if st.selected != prev { st.live.windows.pending_step = .None; st.live.windows.committed_steps = [] }
+        if st.live.windows.cmd_tab_hold && (NavStep.for_key(key, nav_mods) is .Some) {
+            switcher_hover_reanchor(mut st.live.windows.hover, vs.ptr_in, vs.ptr_x, vs.ptr_y)
+        }
+    }
+}
+
+/// True when deliberate pointer hover may update the held app-switcher selection.
+priv fn app_switcher_hover_allowed(st: LauncherState, vs: LauncherViewState) -> bool {
+    st.visible
+        && (st.mode is ViewMode.Windows)
+        && st.live.windows.cmd_tab_hold
+        && !st.live.windows.commit_on_ready
+        && !st.overlay.actions.open
+        && (st.overlay.card is PanelCard.None)
+        && !context_click_blocked_by_overlay(st)
+        && (vs.sb_drag is .None)
+}
+
+/// Select `hr` in the held app switcher without jumping scroll. Clears deferred `pending_step` and
+/// `committed_steps` so an in-flight scan preserves the hovered window instead of replaying stale
+/// Tab steps on top of it.
+priv fn app_switcher_select_hovered(mut st: LauncherState, hr: Option<u64>) {
+    let row = hr ?? return ()
+    if row >= st.live.windows.filtered.len() { return () }
+    if (st.live.windows.pending_step is .Some) || st.live.windows.committed_steps.len() > 0 {
+        st.live.windows.pending_step = .None
+        st.live.windows.committed_steps = []
+    }
+    if row != st.selected || row != st.live.windows.selected {
+        st.selected = row
+        st.live.windows.selected = row
+        st.dirty = true
+    }
+}
+
+/// Update held-switcher hover-to-select for a pointer move to `(px, py)` with hit row `hr`.
+priv fn app_windows_hover_move(mut st: LauncherState, vs: LauncherViewState, px: f32, py: f32, hr: Option<u64>) {
+    if !app_switcher_hover_allowed(st, vs) { return () }
+    if switcher_hover_move(mut st.live.windows.hover, px, py) {
+        app_switcher_select_hovered(mut st, hr)
+    }
+}
+
+/// Keep held-switcher selection synced with the row scrolling under the pointer once hover is
+/// already armed, without advancing or breaking the resting-cursor deadzone.
+priv fn app_windows_hover_scroll(mut st: LauncherState, vs: LauncherViewState, hr: Option<u64>) {
+    if !app_switcher_hover_allowed(st, vs) { return () }
+    if st.live.windows.hover is SwitcherHover.Armed {
+        app_switcher_select_hovered(mut st, hr)
+    }
+}
+
+priv fn app_windows_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.live.windows.cmd_tab_hold = false
+    st.live.windows.hover = SwitcherHover.Unanchored
+    if hit_test_window_row(px, py, st.scroll_y, st.live.windows.filtered.len()) is .Some(row) {
+        st.selected = row
+        st.live.windows.selected = row
+        app_exec_window_action(mut st, host, RowActionKind.WinFocus, now_ns)
+    }
+}
+
+/// Map a built-in window-management SystemAction to its WinCommand.
+priv fn window_cmd_for_action(act: SystemAction) -> Option<WinCommand> {
+    match act {
+        SystemAction.WindowLeftHalf => Option<WinCommand>.Some(WinCommand.LeftHalf)
+        SystemAction.WindowRightHalf => Option<WinCommand>.Some(WinCommand.RightHalf)
+        SystemAction.WindowTopHalf => Option<WinCommand>.Some(WinCommand.TopHalf)
+        SystemAction.WindowBottomHalf => Option<WinCommand>.Some(WinCommand.BottomHalf)
+        SystemAction.WindowCenterHalf => Option<WinCommand>.Some(WinCommand.CenterHalf)
+        SystemAction.WindowFirstThird => Option<WinCommand>.Some(WinCommand.FirstThird)
+        SystemAction.WindowCenterThird => Option<WinCommand>.Some(WinCommand.CenterThird)
+        SystemAction.WindowLastThird => Option<WinCommand>.Some(WinCommand.LastThird)
+        SystemAction.WindowFirstTwoThirds => Option<WinCommand>.Some(WinCommand.FirstTwoThirds)
+        SystemAction.WindowCenterTwoThirds => Option<WinCommand>.Some(WinCommand.CenterTwoThirds)
+        SystemAction.WindowLastTwoThirds => Option<WinCommand>.Some(WinCommand.LastTwoThirds)
+        SystemAction.WindowFirstFourth => Option<WinCommand>.Some(WinCommand.FirstFourth)
+        SystemAction.WindowSecondFourth => Option<WinCommand>.Some(WinCommand.SecondFourth)
+        SystemAction.WindowThirdFourth => Option<WinCommand>.Some(WinCommand.ThirdFourth)
+        SystemAction.WindowLastFourth => Option<WinCommand>.Some(WinCommand.LastFourth)
+        SystemAction.WindowFirstThreeFourths => Option<WinCommand>.Some(WinCommand.FirstThreeFourths)
+        SystemAction.WindowCenterThreeFourths => Option<WinCommand>.Some(WinCommand.CenterThreeFourths)
+        SystemAction.WindowLastThreeFourths => Option<WinCommand>.Some(WinCommand.LastThreeFourths)
+        SystemAction.WindowTopLeftSixth => Option<WinCommand>.Some(WinCommand.TopLeftSixth)
+        SystemAction.WindowTopCenterSixth => Option<WinCommand>.Some(WinCommand.TopCenterSixth)
+        SystemAction.WindowTopRightSixth => Option<WinCommand>.Some(WinCommand.TopRightSixth)
+        SystemAction.WindowBottomLeftSixth => Option<WinCommand>.Some(WinCommand.BottomLeftSixth)
+        SystemAction.WindowBottomCenterSixth => Option<WinCommand>.Some(WinCommand.BottomCenterSixth)
+        SystemAction.WindowBottomRightSixth => Option<WinCommand>.Some(WinCommand.BottomRightSixth)
+        SystemAction.WindowTopLeftQuarter => Option<WinCommand>.Some(WinCommand.TopLeftQuarter)
+        SystemAction.WindowTopRightQuarter => Option<WinCommand>.Some(WinCommand.TopRightQuarter)
+        SystemAction.WindowBottomLeftQuarter => Option<WinCommand>.Some(WinCommand.BottomLeftQuarter)
+        SystemAction.WindowBottomRightQuarter => Option<WinCommand>.Some(WinCommand.BottomRightQuarter)
+        SystemAction.WindowMaximize => Option<WinCommand>.Some(WinCommand.Maximize)
+        SystemAction.WindowAlmostMaximize => Option<WinCommand>.Some(WinCommand.AlmostMaximize)
+        SystemAction.WindowMaximizeWidth => Option<WinCommand>.Some(WinCommand.MaximizeWidth)
+        SystemAction.WindowMaximizeHeight => Option<WinCommand>.Some(WinCommand.MaximizeHeight)
+        SystemAction.WindowCenter => Option<WinCommand>.Some(WinCommand.Center)
+        SystemAction.WindowReasonableSize => Option<WinCommand>.Some(WinCommand.ReasonableSize)
+        SystemAction.WindowRestore => Option<WinCommand>.Some(WinCommand.Restore)
+        SystemAction.WindowNextDisplay => Option<WinCommand>.Some(WinCommand.NextDisplay)
+        SystemAction.WindowPreviousDisplay => Option<WinCommand>.Some(WinCommand.PreviousDisplay)
+        SystemAction.WindowDisplayAbove => Option<WinCommand>.Some(WinCommand.DisplayAbove)
+        SystemAction.WindowDisplayBelow => Option<WinCommand>.Some(WinCommand.DisplayBelow)
+        SystemAction.WindowMakeLarger => Option<WinCommand>.Some(WinCommand.MakeLarger)
+        SystemAction.WindowMakeSmaller => Option<WinCommand>.Some(WinCommand.MakeSmaller)
+        SystemAction.WindowMoveUp => Option<WinCommand>.Some(WinCommand.MoveUp)
+        SystemAction.WindowMoveDown => Option<WinCommand>.Some(WinCommand.MoveDown)
+        SystemAction.WindowMoveLeft => Option<WinCommand>.Some(WinCommand.MoveLeft)
+        SystemAction.WindowMoveRight => Option<WinCommand>.Some(WinCommand.MoveRight)
+        SystemAction.WindowMoveToLeftEdge => Option<WinCommand>.Some(WinCommand.MoveToLeftEdge)
+        SystemAction.WindowMoveToRightEdge => Option<WinCommand>.Some(WinCommand.MoveToRightEdge)
+        SystemAction.WindowMoveToTopEdge => Option<WinCommand>.Some(WinCommand.MoveToTopEdge)
+        SystemAction.WindowMoveToBottomEdge => Option<WinCommand>.Some(WinCommand.MoveToBottomEdge)
+        SystemAction.WindowToggleFullscreen => Option<WinCommand>.Some(WinCommand.ToggleFullscreen)
+        _ => Option<WinCommand>.None
+    }
+}
+
+/// Run a built-in window-management command on the previously frontmost window. Demo and headless
+/// runs exercise the pure planner over a synthetic snapshot; live macOS and Windows runs read the
+/// WINFRAME_V1 snapshot (Windows seeds it from the externally focused window and its monitors),
+/// live Linux runs read the WINFRAME_LINUX_V1 snapshot from the session's X11 or Wayland compositor
+/// backend, then each applies the resolved frame or fullscreen.
+priv fn app_run_window_system_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, act: SystemAction, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let cmd = window_cmd_for_action(act) ?? return ()
+    let gap = st.overrides.window_gaps_pt.to_f32()
+    if !st.is_live() {
+        if (cmd is WinCommand.Restore) && app_try_restore_window_group_demo(mut st, now_ns) { return () }
+        let opts = WinPlanOptions { gap, half_cycle: st.overrides.window_cycling, almost_max_pct: st.overrides.almost_maximize_pct }
+        let plan = win_plan_command_opts(mut st.live.win_layout, cmd, WinGeometry.demo(), now_ns, opts)
+        match plan {
+            WinPlan.NoOp => ()
+            WinPlan.NoTarget => app_set_toast(mut st, "No active window to resize", now_ns)
+            WinPlan.NoRestoreHistory => app_set_toast(mut st, "No previous frame to restore", now_ns)
+            WinPlan.SetFrame { .. } => app_set_toast(mut st, "Window: ${cmd.title()}", now_ns)
+            WinPlan.ToggleFullscreen { .. } => app_set_toast(mut st, "Window: ${cmd.title()}", now_ns)
+        }
+        return ()
+    }
+    if st.platform.is_linux() {
+        let snap = win_linux_parse(host_window_metrics_read(host))
+        if snap.backend is WinLinuxBackend.Unsupported {
+            app_notify_hud(mut st, host, WIN_LINUX_UNSUPPORTED_TOAST, AUDIO_TOAST_TTL_MS, now_ns)
+            return ()
+        }
+        match win_linux_geometry(snap) {
+            .Some(g) => app_apply_window_plan(mut st, host, cmd, g, gap, now_ns)
+            .None => app_notify_hud(mut st, host, "No active window to resize", AUDIO_TOAST_TTL_MS, now_ns)
+        }
+        return ()
+    }
+    // Windows has no TCC Accessibility gate: the Win32 bridge validates the actual window handle.
+    if !st.platform.is_windows() && (host_permissions_status() & 3) != 1 {
+        if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+        st.overlay.card = PanelCard.AxPrimer { copied: "", emoji: false, window_mgmt: true }
+        st.dirty = true
+        return ()
+    }
+    let raw = if st.platform.is_macos() {
+        host_window_metrics_read_target(host, win_command_target_kind(cmd))
+    } else {
+        host_window_metrics_read(host)
+    }
+    match win_geometry_parse_tsv(raw) {
+        .Some(g) => {
+            if !((cmd is WinCommand.Restore) && app_try_restore_window_group(mut st, host, raw, g, now_ns)) {
+                app_apply_window_plan(mut st, host, cmd, g, gap, now_ns)
+            }
+        }
+        .None => app_notify_hud(mut st, host, "No active window to resize", AUDIO_TOAST_TTL_MS, now_ns)
+    }
+}
+
+/// Plan cmd over a live snapshot, apply the resolved frame or fullscreen change, and only commit
+/// planner state and hide the panel once the host accepts it.
+priv fn app_apply_window_plan(mut st: LauncherState, host: HostHandle, cmd: WinCommand, geom: WinGeometry, gap: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let (set_pid, set_wid): (u64, u64) = match geom.target {
+        .Some(t) => (t.pid, t.wid)
+        .None => (0, 0)
+    }
+    // Without a real CGWindowID on macOS, Restore cannot verify that a saved (pid, 0) frame belongs
+    // to this window rather than a sibling or main window of the same app.
+    if st.platform.is_macos() && (cmd is WinCommand.Restore) && set_pid > 0 && !win_id_valid(WinId { pid: set_pid, wid: set_wid }) {
+        app_notify_hud(mut st, host, "No previous frame to restore", AUDIO_TOAST_TTL_MS, now_ns)
+        return ()
+    }
+    // Windows WINFRAME_V1 is in physical pixels: the planner converts gaps, steps and caps per
+    // display. macOS and Linux snapshots are already in points and plan unchanged.
+    let next_layout = st.live.win_layout.clone()
+    let opts = WinPlanOptions { gap, physical: st.platform.is_windows(), half_cycle: st.overrides.window_cycling, almost_max_pct: st.overrides.almost_maximize_pct }
+    let plan = win_plan_command_opts(mut next_layout, cmd, geom, now_ns, opts)
+    match plan {
+        WinPlan.NoOp => if st.visible { st.panel.reset_to_root_on_show = true; app_hide(mut st, host) }
+        WinPlan.NoTarget => app_notify_hud(mut st, host, "No active window to resize", AUDIO_TOAST_TTL_MS, now_ns)
+        WinPlan.NoRestoreHistory => app_notify_hud(mut st, host, "No previous frame to restore", AUDIO_TOAST_TTL_MS, now_ns)
+        WinPlan.SetFrame { rect, .. } => {
+            let applied = if st.platform.is_macos() && (win_command_target_kind(cmd) is WinTargetKind.Move) {
+                host_window_set_frame_move(host, set_wid, set_pid, rect)
+            } else {
+                host_window_set_frame(host, set_wid, set_pid, rect)
+            }
+            if applied {
+                st.live.win_layout = next_layout
+                if st.visible { st.panel.reset_to_root_on_show = true; app_hide(mut st, host) }
+            } else {
+                app_notify_hud(mut st, host, "Couldn't move window", AUDIO_TOAST_TTL_MS, now_ns)
+            }
+        }
+        WinPlan.ToggleFullscreen { enter } => {
+            if host_window_set_fullscreen(host, set_wid, set_pid, enter) {
+                st.live.win_layout = next_layout
+                if st.visible { st.panel.reset_to_root_on_show = true; app_hide(mut st, host) }
+            } else {
+                app_notify_hud(mut st, host, "Couldn't update window", AUDIO_TOAST_TTL_MS, now_ns)
+            }
+        }
+    }
+}

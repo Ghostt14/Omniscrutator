@@ -1,0 +1,182 @@
+/// Plugin widget sync, refresh turns, and activation extracted from `app_plugin_root.blood`.
+namespace switchblade
+
+/// Sync `plugin_widgets` against enabled `schema = 2` packs in `st.catalog.exts.packs`.
+priv fn app_plugin_sync_widgets(mut st: LauncherState, host: HostHandle) needs { Http, Store } {
+    let old = std.mem.replace(mut st.live.plugin_root.plugin_widgets, [])
+    let next: Vec<PluginWidgetEntry> = []
+    for pack in st.catalog.exts.packs {
+        if pack.wasm_path.len() == 0 || pack.widgets.len() == 0 { continue }
+        if !OverrideStore.ext_allows(st.overrides, ext_pack_key(pack.slug)) { continue }
+        for w in pack.widgets {
+            let key = "${pack.slug}/${w.name}"
+            let reused: Option<PluginWidgetEntry> = .None
+            for i: u64 in 0..old.len() {
+                if old[i].key == key
+                    && old[i].wasm_path == pack.wasm_path
+                    && old[i].version == pack.version
+                    && old[i].grants == pack.wasm_grants
+                {
+                    let existing = std.mem.replace(mut old[i], PluginWidgetEntry {})
+                    existing.title = w.title.clone()
+                    existing.pack_title = pack.title.clone()
+                    existing.symbol = pack.symbol.clone()
+                    existing.tint = pack.tint
+                    existing.refresh_s = if w.refresh_s < 60 { 60 } else { w.refresh_s }
+                    reused = .Some(move existing)
+                    break ()
+                }
+            }
+            match reused {
+                .Some(e) => next.push(move e)
+                .None => next.push(PluginWidgetEntry {
+                    key,
+                    slug: pack.slug.clone(),
+                    name: w.name.clone(),
+                    title: w.title.clone(),
+                    pack_title: pack.title.clone(),
+                    wasm_path: pack.wasm_path.clone(),
+                    version: pack.version.clone(),
+                    symbol: pack.symbol.clone(),
+                    tint: pack.tint,
+                    grants: pack.wasm_grants.clone(),
+                    refresh_s: if w.refresh_s < 60 { 60 } else { w.refresh_s },
+                })
+            }
+        }
+    }
+    for i: u64 in 0..old.len() {
+        if old[i].inst is .Some || old[i].req_map.len() > 0 {
+            let e = std.mem.replace(mut old[i], PluginWidgetEntry {})
+            plugin_root_close_widget_entry(mut st, host, mut e)
+        }
+    }
+    st.live.plugin_root.plugin_widgets = move next
+    WidgetConfig.sync_plugins(mut st.live.widgets_cfg, st.live.plugin_root.plugin_widgets)
+}
+
+priv fn app_plugin_widget_finish_turn(
+    mut st: LauncherState,
+    host: HostHandle,
+    idx: u64,
+    instance_id: u64,
+    slug: str,
+    ok: bool,
+    move inst: plugin.host.PluginInstance,
+    move req_map: Vec<(u64, u64)>,
+) -> bool needs { Http, Store, std.sys.Clock } {
+    let still_there = idx < st.live.plugin_root.plugin_widgets.len()
+        && st.live.plugin_root.plugin_widgets[idx].instance_id == instance_id
+    let turn_ok = ok
+    let card_opt: Option<plugin.WidgetCard> = .None
+    let clear_card = false
+    if still_there && turn_ok {
+        let now_ms: i64 = now_epoch_ms()
+        match inst.render_view(plugin.SLOT_MAIN, now_ms) {
+            .Ok(.Widget(card)) => card_opt = .Some(card)
+            .Ok(.None) => clear_card = true
+            .Ok(_) => ()
+            .Err(_) => turn_ok = false
+        }
+    }
+    if !still_there || !turn_ok {
+        plugin_cancel_req_map(mut st.live.http, host, mut req_map)
+        plugin_flush_logs(st.home, slug, inst)
+        inst.close()
+        if still_there {
+            st.live.plugin_root.plugin_widgets[idx].instance_id = 0
+            st.live.plugin_root.plugin_widgets[idx].trapped = true
+        }
+        return false
+    }
+    st.live.plugin_root.plugin_widgets[idx].trapped = false
+    let changed = if card_opt is .Some(card) {
+        st.live.plugin_root.plugin_widgets[idx].card = .Some(card)
+        true
+    } else if clear_card && inst.in_flight_count() == 0 && st.live.plugin_root.plugin_widgets[idx].card is .Some {
+        st.live.plugin_root.plugin_widgets[idx].card = .None
+        true
+    } else {
+        false
+    }
+    if inst.in_flight_count() == 0 {
+        plugin_cancel_req_map(mut st.live.http, host, mut req_map)
+        plugin_flush_logs(st.home, slug, inst)
+        inst.close()
+        st.live.plugin_root.plugin_widgets[idx].instance_id = 0
+    } else {
+        st.live.plugin_root.plugin_widgets[idx].req_map = move req_map
+        st.live.plugin_root.plugin_widgets[idx].inst = .Some(move inst)
+    }
+    changed
+}
+
+/// Refresh any due `[[widgets]]` entries while the panel is live and visible.
+priv fn app_plugin_refresh_widgets(
+    mut st: LauncherState,
+    host: HostHandle,
+    now_s: i64,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() || !st.visible || st.mode is ViewMode.Onboarding { return () }
+    let prev_count = st.live.plugin_root.plugin_widgets.len()
+    app_plugin_sync_widgets(mut st, host)
+    let count = st.live.plugin_root.plugin_widgets.len()
+    let changed = count != prev_count
+    for i: u64 in 0..count {
+        if i >= st.live.plugin_root.plugin_widgets.len() { break () }
+        let e = st.live.plugin_root.plugin_widgets[i]
+        if !st.live.widgets_cfg.plugin_enabled(e.key) {
+            if e.inst is .Some || e.req_map.len() > 0 {
+                let closed = std.mem.replace(mut st.live.plugin_root.plugin_widgets[i], PluginWidgetEntry {})
+                plugin_root_close_widget_entry(mut st, host, mut closed)
+                st.live.plugin_root.plugin_widgets[i] = move closed
+            }
+            continue
+        }
+        if e.inst is .Some { continue }
+        if !widget_due(e.last_fetch_s.to_i64(), now_s, e.refresh_s.to_i64()) { continue }
+        let slug = e.slug.clone()
+        let name = e.name.clone()
+        let title = e.title.clone()
+        let version = e.version.clone()
+        let wasm_path = e.wasm_path.clone()
+        let grants = e.grants.clone()
+        st.live.plugin_root.plugin_widgets[i].last_fetch_s = if now_s > 0 { now_s.to_u64() } else { 0 }
+        st.live.plugin_root.plugin_widgets[i].trapped = false
+        let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+        st.live.plugin_root.plugin_widgets[i].instance_id = instance_id
+        let spawned = plugin_root_spawn(st, host, slug, version, wasm_path, grants, .Widget { name }, now_ns)
+        let .Some((inst, outcome)) = spawned else {
+            st.live.plugin_root.plugin_widgets[i].instance_id = 0
+            st.live.plugin_root.plugin_widgets[i].trapped = true
+            continue
+        }
+        let req_map: Vec<(u64, u64)> = []
+        let ctx = PluginRootEffectContext { slug: slug.clone(), title, instance_id, grants }
+        let (ok, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, outcome, now_ns, 0)
+        if app_plugin_widget_finish_turn(mut st, host, i, instance_id, slug, ok, move inst, move req_map) {
+            changed = true
+        }
+    }
+    if changed {
+        app_sync_live_widgets(mut st, now_s)
+        st.dirty = true
+    }
+}
+
+/// Activate a `WidgetKind.Plugin` card by launching its target `ext:<slug>/<command>`.
+priv fn app_plugin_activate_widget(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    aw: ActiveWidget,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if aw.plugin_slug.len() == 0 || aw.plugin_command.len() == 0 { return () }
+    let uri = "ext:${aw.plugin_slug}/${aw.plugin_command}"
+    if !OverrideStore.ext_allows(st.overrides, uri) { return () }
+    if st.catalog.exts.find_uri(uri) is .Some(cmd) {
+        app_launch_ext_cmd(mut st, mut vs, host, cmd, aw.plugin_arg, now_ns)
+    }
+}

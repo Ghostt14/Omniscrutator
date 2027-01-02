@@ -1,0 +1,720 @@
+/// Compact storage behind SearchIndex: names in one shared text buffer, parent folders interned
+/// once, and a path lookup table holding only slot numbers.
+namespace switchblade
+
+/// `IndexSlot.form` of a tombstoned slot, of a slot split into folder and name, and of a slot kept whole.
+priv const IDX_FORM_FREE: u8 = 0
+priv const IDX_FORM_SPLIT: u8 = 1
+priv const IDX_FORM_WHOLE: u8 = 2
+priv const IDX_MAX_SPLIT_NAME: u64 = 65535
+/// Dead bytes the shared text buffer tolerates before it is compacted.
+priv const IDX_COMPACT_MIN: u64 = 65536
+priv const IDX_TABLE_MIN: u64 = 64
+
+/// One indexed entry. A split slot's `path` is its folder's `prefix` followed by `name`, and its
+/// `path_lower` is `lower_prefix` followed by `name_lower`. `link` is a folder for split slots and
+/// a `whole` index otherwise. Tombstones keep `kind` and `depth`.
+@derive(Copy)
+pub struct IndexSlot {
+    text_at: u32
+    link: u32
+    pub depth: u32
+    name_len: u16
+    /// Bytes of `name_lower` stored right after `name`; 0 when both are equal.
+    lower_len: u16
+    pub kind: EntryKind
+    form: u8
+}
+
+priv struct IndexFolder {
+    prefix: str = ""
+    lower_prefix: str = ""
+    disp: str = ""
+    key: u64 = 0
+    /// Cached `std.hash.fnv1a(prefix)` so split-slot hashing only hashes the entry name.
+    prefix_fnv: u64 = 0
+    refs: u32 = 0
+}
+
+priv struct IndexStore {
+    text: str = ""
+    dead_bytes: u64 = 0
+    folders: Vec<IndexFolder> = []
+    free_folders: Vec<u32> = []
+    folder_keys: Map<u64, u32> = Map.new()
+    last_folder: u32 = 0
+    whole: Vec<FileEntry> = []
+    free_whole: Vec<u32> = []
+    /// Open-addressed table of `slot + 1` (0 is empty), a power of two long.
+    table: Vec<u32> = []
+    live: u64 = 0
+    /// Live split slots whose `name` contains `/` or `\`, so ancestor collection covers them too.
+    sep_names: u32 = 0
+}
+
+@inline
+priv fn idx_name_len(idx: SearchIndex, i: u64) -> u64 {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_WHOLE { idx.store.whole[s.link.to_u64()].name.len() } else { s.name_len.to_u64() }
+}
+
+@inline
+priv fn idx_name(idx: SearchIndex, i: u64) -> view str from { idx } {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_WHOLE { return idx.store.whole[s.link.to_u64()].name }
+    let at = s.text_at.to_u64()
+    idx.store.text[at..(at + s.name_len.to_u64())]
+}
+
+@inline
+priv fn idx_name_lower(idx: SearchIndex, i: u64) -> view str from { idx } {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_WHOLE { return idx.store.whole[s.link.to_u64()].name_lower }
+    let at = s.text_at.to_u64()
+    let end = at + s.name_len.to_u64()
+    if s.lower_len == 0 { idx.store.text[at..end] } else { idx.store.text[end..(end + s.lower_len.to_u64())] }
+}
+
+/// Folders have no extension; a tombstone's empty name has none either.
+priv fn idx_kind_ext(kind: EntryKind, lower: str) -> view str from { lower } {
+    if kind is EntryKind.Dir { "" } else { idx_ext_view(lower) }
+}
+
+priv fn idx_ext(idx: SearchIndex, i: u64) -> view str from { idx } {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_WHOLE { return idx.store.whole[s.link.to_u64()].ext }
+    idx_kind_ext(s.kind, idx_name_lower(idx, i))
+}
+
+priv fn idx_dir_display(idx: SearchIndex, i: u64) -> view str from { idx } {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_WHOLE { idx.store.whole[s.link.to_u64()].dir_display }
+    else if s.form == IDX_FORM_SPLIT { idx.store.folders[s.link.to_u64()].disp }
+    else { "" }
+}
+
+/// The two pieces whose concatenation is the slot's `path`.
+@inline
+priv fn idx_path_head(idx: SearchIndex, i: u64) -> view str from { idx } {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_WHOLE { idx.store.whole[s.link.to_u64()].path }
+    else if s.form == IDX_FORM_SPLIT { idx.store.folders[s.link.to_u64()].prefix }
+    else { "" }
+}
+
+@inline
+priv fn idx_path_tail(idx: SearchIndex, i: u64) -> view str from { idx } {
+    if idx.entries[i].form == IDX_FORM_SPLIT { idx_name(idx, i) } else { "" }
+}
+
+@inline
+priv fn idx_path_len(idx: SearchIndex, i: u64) -> u64 {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_SPLIT { idx.store.folders[s.link.to_u64()].prefix.len() + s.name_len.to_u64() }
+    else if s.form == IDX_FORM_WHOLE { idx.store.whole[s.link.to_u64()].path.len() }
+    else { 0 }
+}
+
+/// Replaces `out` with the slot's `path`, reusing its storage.
+priv fn idx_path_into(mut out: str, idx: SearchIndex, i: u64) {
+    std.text.clear(mut out)
+    out.push(idx_path_head(idx, i))
+    out.push(idx_path_tail(idx, i))
+}
+
+priv fn idx_path(idx: SearchIndex, i: u64) -> str {
+    let head = idx_path_head(idx, i)
+    let tail = idx_path_tail(idx, i)
+    "$head$tail"
+}
+
+/// The `file:` usage key of the slot.
+priv fn idx_usage_key(idx: SearchIndex, i: u64) -> str {
+    let head = idx_path_head(idx, i)
+    let tail = idx_path_tail(idx, i)
+    "file:$head$tail"
+}
+
+@inline
+priv fn idx_path_eq(idx: SearchIndex, i: u64, path: str) -> bool {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_SPLIT {
+        // Slice `[u8]`, not `str`, so a mismatched `h` can never trap mid-UTF-8.
+        let hb: [u8] = idx.store.folders[s.link.to_u64()].prefix
+        let pb: [u8] = path
+        let h = hb.len
+        let t = s.name_len.to_u64()
+        let n = pb.len
+        if n != h + t { return false }
+        let at = s.text_at.to_u64()
+        let text: [u8] = idx.store.text
+        pb[h..n] == text[at..(at + t)] && pb[0..h] == hb
+    } else if s.form == IDX_FORM_WHOLE {
+        idx.store.whole[s.link.to_u64()].path == path
+    } else {
+        path.len() == 0
+    }
+}
+
+@inline
+priv fn idx_path_eq_split(idx: SearchIndex, i: u64, prefix: str, name: str) -> bool {
+    let s = idx.entries[i]
+    let pb: [u8] = prefix
+    let nb: [u8] = name
+    let want = pb.len + nb.len
+    if s.form == IDX_FORM_SPLIT {
+        let hb: [u8] = idx.store.folders[s.link.to_u64()].prefix
+        let t = s.name_len.to_u64()
+        if hb.len + t != want { return false }
+        let at = s.text_at.to_u64()
+        let text: [u8] = idx.store.text
+        if hb.len == pb.len {
+            return text[at..(at + t)] == nb && hb == pb
+        }
+        // Different split points (e.g. a name holding a separator): compare raw bytes without UTF-8 slicing.
+        let tb = text[at..(at + t)]
+        for k: u64 in 0..want {
+            let a = if k < hb.len { hb[k] } else { tb[k - hb.len] }
+            let b = if k < pb.len { pb[k] } else { nb[k - pb.len] }
+            if a != b { return false }
+        }
+        true
+    } else if s.form == IDX_FORM_WHOLE {
+        let wb: [u8] = idx.store.whole[s.link.to_u64()].path
+        wb.len == want && wb[pb.len..want] == nb && wb[0..pb.len] == pb
+    } else {
+        want == 0
+    }
+}
+
+@inline
+priv fn idx_path_starts_with(idx: SearchIndex, i: u64, prefix: str) -> bool {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_SPLIT {
+        let hb: [u8] = idx.store.folders[s.link.to_u64()].prefix
+        let pb: [u8] = prefix
+        let h = hb.len
+        let n = pb.len
+        if n <= h { return hb[0..n] == pb }
+        let rem = n - h
+        if rem > s.name_len.to_u64() || hb != pb[0..h] { return false }
+        let at = s.text_at.to_u64()
+        let text: [u8] = idx.store.text
+        text[at..(at + rem)] == pb[h..n]
+    } else if s.form == IDX_FORM_WHOLE {
+        let wb: [u8] = idx.store.whole[s.link.to_u64()].path
+        let pb: [u8] = prefix
+        pb.len <= wb.len && wb[0..pb.len] == pb
+    } else {
+        prefix.len() == 0
+    }
+}
+
+/// True when `needle` occurs in `head` followed by `tail` and ends inside `tail`.
+/// When `check_tail` is false the caller has already proven `needle` is absent from `tail`.
+/// When `may_have_slash` is false and `head` ends in `'/'`, no match can straddle the join.
+priv fn idx_joined_tail_contains(head: str, tail: str, needle: str, check_tail: bool, may_have_slash: bool) -> bool {
+    let m = needle.len()
+    let t = tail.len()
+    if m == 0 { return true }
+    if check_tail && m <= t && std.text.find_sub_in(tail, 0, t, needle) is .Some { return true }
+    let h = head.len()
+    if m < 2 || h == 0 || t == 0 { return false }
+    let hb: [u8] = head
+    let last = hb[h - 1]
+    if last == '/' && !may_have_slash { return false }
+    let tb: [u8] = tail
+    let nb: [u8] = needle
+    let first = tb[0]
+    // `k` bytes of `needle` lie in `head` and the rest in `tail`.
+    let k: u64 = if m > t { m - t } else { 1 }
+    let k_end = std.num.min(m - 1, h)
+    while k <= k_end {
+        if nb[k - 1] == last && nb[k] == first
+            && hb[(h - k)..(h - 1)] == nb[0..(k - 1)] && tb[1..(m - k)] == nb[(k + 1)..m] {
+            return true
+        }
+        k = k + 1
+    }
+    false
+}
+
+/// True when the slot's `path_lower` contains `needle`.
+priv fn idx_path_lower_contains(idx: SearchIndex, i: u64, needle: str) -> bool {
+    let s = idx.entries[i]
+    if s.form != IDX_FORM_SPLIT {
+        if s.form == IDX_FORM_WHOLE { return find_sub_from(idx.store.whole[s.link.to_u64()].path_lower, needle, 0) is .Some }
+        return needle.len() == 0
+    }
+    let head = idx.store.folders[s.link.to_u64()].lower_prefix
+    find_sub_from(head, needle, 0) is .Some || idx_joined_tail_contains(head, idx_name_lower(idx, i), needle, true, true)
+}
+
+/// Remembers whether one needle occurs in the folder prefix of the last slot asked about.
+@derive(Copy)
+priv struct FolderMatch {
+    folder: u64 = 0xffff_ffff_ffff_ffff
+    found: bool = false
+}
+
+/// `idx_path_lower_contains` for a scan with one fixed `needle`; siblings share the folder result.
+@inline
+priv fn idx_path_lower_contains_memo(mut memo: FolderMatch, idx: SearchIndex, i: u64, needle: str) -> bool {
+    idx_path_lower_contains_memo_opt(mut memo, idx, i, needle, true, true)
+}
+
+priv fn idx_path_lower_contains_memo_opt(mut memo: FolderMatch, idx: SearchIndex, i: u64, needle: str, check_tail: bool, may_have_slash: bool) -> bool {
+    let s = idx.entries[i]
+    if s.form != IDX_FORM_SPLIT { return idx_path_lower_contains(idx, i, needle) }
+    let f = s.link.to_u64()
+    let head = idx.store.folders[f].lower_prefix
+    if memo.folder != f {
+        memo.folder = f
+        memo.found = find_sub_from(head, needle, 0) is .Some
+    }
+    if memo.found { return true }
+    if !check_tail && !may_have_slash && head.len() > 0 && head.byte(head.len() - 1) == '/' { return false }
+    idx_joined_tail_contains(head, idx_name_lower(idx, i), needle, check_tail, may_have_slash)
+}
+
+/// Zero-allocation folder-prefix memo for up to 64 query terms across sibling split slots.
+@derive(Copy)
+priv struct FolderMatchMulti {
+    folder: u64 = 0xffff_ffff_ffff_ffff
+    valid: u64 = 0
+    found: u64 = 0
+}
+
+/// Multi-term `idx_path_lower_contains` for a caller that already ruled out `needle` inside `name_lower`.
+priv fn idx_path_lower_contains_multi(mut memo: FolderMatchMulti, idx: SearchIndex, i: u64, term_idx: u64, needle: str, may_have_slash: bool) -> bool {
+    let s = idx.entries[i]
+    if s.form != IDX_FORM_SPLIT { return idx_path_lower_contains(idx, i, needle) }
+    let f = s.link.to_u64()
+    let head = idx.store.folders[f].lower_prefix
+    let in_head = if term_idx < 64 {
+        if memo.folder != f {
+            memo.folder = f
+            memo.valid = 0
+            memo.found = 0
+        }
+        let bit: u64 = 1 << term_idx
+        if (memo.valid & bit) == 0 {
+            memo.valid = memo.valid | bit
+            if find_sub_from(head, needle, 0) is .Some { memo.found = memo.found | bit }
+        }
+        (memo.found & bit) != 0
+    } else {
+        find_sub_from(head, needle, 0) is .Some
+    }
+    if in_head { return true }
+    if !may_have_slash && head.len() > 0 && head.byte(head.len() - 1) == '/' { return false }
+    idx_joined_tail_contains(head, idx_name_lower(idx, i), needle, false, may_have_slash)
+}
+
+priv fn idx_empty_entry(kind: EntryKind, depth: u32) -> FileEntry {
+    FileEntry { name: "", name_lower: "", path: "", path_lower: "", dir_display: "", ext: "", kind_label: "", kind, depth }
+}
+
+priv fn idx_materialize(idx: SearchIndex, i: u64) -> FileEntry {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_WHOLE { return idx.store.whole[s.link.to_u64()].clone() }
+    if s.form == IDX_FORM_FREE { return idx_empty_entry(s.kind, s.depth) }
+    let f = idx.store.folders[s.link.to_u64()]
+    let name = idx_name(idx, i)
+    let lower = idx_name_lower(idx, i)
+    let ext = idx_ext(idx, i)
+    FileEntry {
+        name: name.to_owned(),
+        name_lower: lower.to_owned(),
+        path: idx_path(idx, i),
+        path_lower: "${f.lower_prefix}$lower",
+        dir_display: f.disp.clone(),
+        ext: ext.to_owned(),
+        kind_label: idx_kind_label(s.kind, ext),
+        kind: s.kind,
+        depth: s.depth,
+    }
+}
+
+@inline
+priv fn idx_path_hash_from(prefix_fnv: u64, tail: str) -> u64 {
+    std.hash.mix64(if tail.len() == 0 { prefix_fnv } else { std.hash.fnv1a_from(prefix_fnv, tail) })
+}
+
+@inline
+priv fn idx_path_hash(head: str, tail: str) -> u64 {
+    idx_path_hash_from(std.hash.fnv1a(head), tail)
+}
+
+@inline
+priv fn idx_slot_hash(idx: SearchIndex, i: u64) -> u64 {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_SPLIT {
+        let at = s.text_at.to_u64()
+        let tail = idx.store.text[at..(at + s.name_len.to_u64())]
+        idx_path_hash_from(idx.store.folders[s.link.to_u64()].prefix_fnv, tail)
+    } else if s.form == IDX_FORM_WHOLE {
+        idx_path_hash(idx.store.whole[s.link.to_u64()].path, "")
+    } else {
+        idx_path_hash("", "")
+    }
+}
+
+/// Table position holding `path`, or the empty position where it would go. The table must be non-empty.
+priv fn idx_table_probe(idx: SearchIndex, path: str) -> u64 {
+    let mask = idx.store.table.len() - 1
+    let pos = idx_path_hash(path, "") & mask
+    loop {
+        let cell = idx.store.table[pos]
+        if cell == 0 || idx_path_eq(idx, cell.to_u64() - 1, path) { return pos }
+        pos = (pos + 1) & mask
+    }
+}
+
+/// Table position holding `prefix + name` (with precomputed `hash`), or the empty position where it
+/// would go. The table must be non-empty.
+priv fn idx_table_probe_split(idx: SearchIndex, prefix: str, name: str, hash: u64) -> u64 {
+    let mask = idx.store.table.len() - 1
+    let pos = hash & mask
+    loop {
+        let cell = idx.store.table[pos]
+        if cell == 0 || idx_path_eq_split(idx, cell.to_u64() - 1, prefix, name) { return pos }
+        pos = (pos + 1) & mask
+    }
+}
+
+@inline
+priv fn idx_lookup(idx: SearchIndex, path: str) -> Option<u32> {
+    if idx.store.live == 0 { return .None }
+    let cell = idx.store.table[idx_table_probe(idx, path)]
+    if cell == 0 { .None } else { .Some(cell - 1) }
+}
+
+priv fn idx_table_grow(mut idx: SearchIndex, want: u64) {
+    let size = std.num.max(idx.store.table.len() * 2, IDX_TABLE_MIN)
+    while want * 4 > size * 3 { size = size * 2 }
+    let old = std.mem.replace(mut idx.store.table, Vec.filled(size, 0u32))
+    let mask = size - 1
+    for cell in old {
+        if cell == 0 { continue }
+        let pos = idx_slot_hash(idx, cell.to_u64() - 1) & mask
+        while idx.store.table[pos] != 0 { pos = (pos + 1) & mask }
+        idx.store.table[pos] = cell
+    }
+}
+
+/// Maps `path` to `slot`; a later slot with the same path takes over the mapping.
+priv fn idx_table_insert(mut idx: SearchIndex, path: str, slot: u64) {
+    if (idx.store.live + 1) * 4 > idx.store.table.len() * 3 {
+        let want = idx.store.live + 1
+        idx_table_grow(mut idx, want)
+    }
+    let pos = idx_table_probe(idx, path)
+    if idx.store.table[pos] == 0 { idx.store.live = idx.store.live + 1 }
+    idx.store.table[pos] = (slot + 1).to_u32()
+}
+
+/// Drops the mapping of slot `i`'s path, shifting later probes back so no tombstones remain.
+priv fn idx_table_remove(mut idx: SearchIndex, i: u64) {
+    let size = idx.store.table.len()
+    if size == 0 { return () }
+    let mask = size - 1
+    let hole = idx_slot_hash(idx, i) & mask
+    while true {
+        let cell = idx.store.table[hole]
+        if cell == 0 { return () }
+        let j = cell.to_u64() - 1
+        if j == i || idx_paths_same(idx, i, j) { break () }
+        hole = (hole + 1) & mask
+    }
+    let next = (hole + 1) & mask
+    while idx.store.table[next] != 0 {
+        let cell = idx.store.table[next]
+        let home = idx_slot_hash(idx, cell.to_u64() - 1) & mask
+        if ((next + size - home) & mask) >= ((next + size - hole) & mask) {
+            idx.store.table[hole] = cell
+            hole = next
+        }
+        next = (next + 1) & mask
+    }
+    idx.store.table[hole] = 0
+    idx.store.live = idx.store.live - 1
+}
+
+priv fn idx_joined_byte(head: str, tail: str, at: u64) -> u8 {
+    if at < head.len() { head.byte(at) } else { tail.byte(at - head.len()) }
+}
+
+/// Compares two slots' paths even when they are split at different points.
+priv fn idx_paths_same(idx: SearchIndex, a: u64, b: u64) -> bool {
+    let n = idx_path_len(idx, a)
+    if n != idx_path_len(idx, b) { return false }
+    let ah = idx_path_head(idx, a)
+    let at = idx_path_tail(idx, a)
+    let bh = idx_path_head(idx, b)
+    let bt = idx_path_tail(idx, b)
+    for k: u64 in 0..n {
+        if idx_joined_byte(ah, at, k) != idx_joined_byte(bh, bt, k) { return false }
+    }
+    true
+}
+
+priv fn idx_folder_is(f: IndexFolder, prefix: str, lower_prefix: str, disp: str) -> bool {
+    f.refs > 0 && f.prefix == prefix && f.lower_prefix == lower_prefix && f.disp == disp
+}
+
+/// Returns the interned folder for `(path[0..prefix_len], path_lower[0..lower_len], disp)` with one
+/// more reference taken. Takes full strings + lengths so callers need not pass slice views past `mut idx`.
+priv fn idx_folder_acquire_parts(mut idx: SearchIndex, path: str, prefix_len: u64, path_lower: str, lower_len: u64, disp: str) -> u32 {
+    let prefix = path[0..prefix_len]
+    let lower_prefix = path_lower[0..lower_len]
+    let last = idx.store.last_folder.to_u64()
+    if last < idx.store.folders.len() && idx_folder_is(idx.store.folders[last], prefix, lower_prefix, disp) {
+        idx.store.folders[last].refs = idx.store.folders[last].refs + 1
+        return last.to_u32()
+    }
+    let prefix_fnv = std.hash.fnv1a(prefix)
+    let key = idx_path_hash_from(prefix_fnv, lower_prefix) ^ std.hash.wymix(std.hash.fnv1a(disp), prefix.len())
+    let known = idx.store.folder_keys.lookup(key)
+    if known is .Some(id) && idx_folder_is(idx.store.folders[id.to_u64()], prefix, lower_prefix, disp) {
+        idx.store.folders[id.to_u64()].refs = idx.store.folders[id.to_u64()].refs + 1
+        idx.store.last_folder = id
+        return id
+    }
+    let folder = IndexFolder { prefix: prefix.clone(), lower_prefix: lower_prefix.clone(), disp: disp.clone(), key, prefix_fnv, refs: 1 }
+    let id = if idx.store.free_folders.try_pop() is .Some(free) {
+        idx.store.folders[free.to_u64()] = folder
+        free
+    } else {
+        idx.store.folders.push(folder)
+        (idx.store.folders.len() - 1).to_u32()
+    }
+    // On a hash collision the newcomer stays unshared; lookups remain correct either way.
+    if known is .None { idx.store.folder_keys.insert(key, id) }
+    idx.store.last_folder = id
+    id
+}
+
+/// Returns the folder of a splittable entry with one more reference taken.
+priv fn idx_folder_acquire(mut idx: SearchIndex, e: FileEntry) -> u32 {
+    idx_folder_acquire_parts(mut idx, e.path, e.path.len() - e.name.len(), e.path_lower, e.path_lower.len() - e.name_lower.len(), e.dir_display)
+}
+
+priv fn idx_folder_release(mut idx: SearchIndex, id: u32) {
+    let f = id.to_u64()
+    idx.store.folders[f].refs = idx.store.folders[f].refs - 1
+    if idx.store.folders[f].refs > 0 { return () }
+    let key = idx.store.folders[f].key
+    if (idx.store.folder_keys.lookup(key) ?? std.u32.MAX) == id { let _ = idx.store.folder_keys.remove(key) }
+    idx.store.folders[f] = IndexFolder {}
+    idx.store.free_folders.push(id)
+}
+
+/// True when every field of `e` can be rebuilt from a folder and its names.
+priv fn idx_can_split(e: FileEntry) -> bool {
+    let n = e.name.len()
+    let l = e.name_lower.len()
+    if e.kind is EntryKind.App || n == 0 || l == 0 || n > IDX_MAX_SPLIT_NAME || l > IDX_MAX_SPLIT_NAME { return false }
+    if !e.path.ends_with(e.name) || !e.path_lower.ends_with(e.name_lower) { return false }
+    let ext = idx_kind_ext(e.kind, e.name_lower)
+    e.ext == ext && e.kind_label == idx_kind_label(e.kind, ext)
+}
+
+priv fn idx_encode(mut idx: SearchIndex, e: FileEntry) -> IndexSlot {
+    if idx_can_split(e) {
+        let link = idx_folder_acquire(mut idx, e)
+        let at = idx.store.text.len()
+        idx.store.text.push(e.name)
+        let lower_len: u64 = if e.name == e.name_lower { 0 } else { e.name_lower.len() }
+        if lower_len > 0 { idx.store.text.push(e.name_lower) }
+        if idx_has_path_sep(e.name) { idx.store.sep_names = idx.store.sep_names + 1 }
+        return IndexSlot {
+            text_at: at.to_u32(), link, depth: e.depth, name_len: e.name.len().to_u16(),
+            lower_len: lower_len.to_u16(), kind: e.kind, form: IDX_FORM_SPLIT,
+        }
+    }
+    let link = if idx.store.free_whole.try_pop() is .Some(free) {
+        idx.store.whole[free.to_u64()] = e.clone()
+        free
+    } else {
+        idx.store.whole.push(e.clone())
+        (idx.store.whole.len() - 1).to_u32()
+    }
+    IndexSlot { text_at: 0, link, depth: e.depth, name_len: 0, lower_len: 0, kind: e.kind, form: IDX_FORM_WHOLE }
+}
+
+/// Per-directory state reused across sibling insertions in `idx_scan_dir_files_only`.
+/// `folder_id` is acquired lazily on the first stored split entry (so empty or all-skipped folders
+/// never leak a 0-ref `IndexFolder`); do not reuse across external mutations of `SearchIndex`.
+priv struct IdxScanDir {
+    dir: IndexDir
+    prefix: str
+    lower_prefix: str
+    prefix_fnv: u64
+    dir_mask: u64
+    dir_bi: u64
+    dir_last: u8
+    folder_id: u32 = std.u32.MAX
+}
+
+priv fn idx_scan_dir_new(cur_dir: str, home: str) -> IdxScanDir {
+    let dir_disp = format_dir_display(cur_dir, home)
+    let dir_lower = idx_dir_lower(cur_dir, dir_disp)
+    let (dir_mask, dir_bi) = ascii_masks(dir_lower)
+    let dir_last: u8 = if dir_lower.len() > 0 { dir_lower.byte(dir_lower.len() - 1) } else { 0 }
+    let dir = IndexDir { path: cur_dir.clone(), lower: dir_lower, disp: dir_disp }
+    let (prefix, lower_prefix) = idx_dir_prefixes(dir)
+    let prefix_fnv = std.hash.fnv1a(prefix)
+    IdxScanDir { dir, prefix, lower_prefix, prefix_fnv, dir_mask, dir_bi, dir_last }
+}
+
+/// Fast path for `idx_push`: appends a split-eligible, non-duplicate entry directly into `idx`
+/// without allocating a `FileEntry` and with a single `store.table` probe. Returns `false` when
+/// the caller must fall back to `idx_push` (non-splittable, duplicate, free slot, or at `cap`).
+priv fn idx_try_push_split(
+    mut idx: SearchIndex,
+    mut sdir: IdxScanDir,
+    name: str,
+    raw_lower: str,
+    same_lower: bool,
+    is_dir: bool,
+    depth: u32,
+    cap: u64,
+) -> bool {
+    if idx.free_slots.len() > 0 || idx.entries.len() >= cap { return false }
+    let n = name.len()
+    let l = raw_lower.len()
+    if n == 0 || l == 0 || n > IDX_MAX_SPLIT_NAME || l > IDX_MAX_SPLIT_NAME { return false }
+    let (kind, _) = if is_dir {
+        idx_classify(raw_lower, "", true)
+    } else {
+        idx_classify(raw_lower, idx_ext_view(raw_lower), false)
+    }
+    if kind is EntryKind.App { return false }
+    let lower_len: u64 = if same_lower || name == raw_lower { 0 } else { l }
+    idx_compact(mut idx)
+    if idx.store.text.len() > std.u32.MAX.to_u64() - (n + lower_len) { return false }
+    if (idx.store.live + 1) * 4 > idx.store.table.len() * 3 {
+        let want = idx.store.live + 1
+        idx_table_grow(mut idx, want)
+    }
+    let hash = idx_path_hash_from(sdir.prefix_fnv, name)
+    let pos = idx_table_probe_split(idx, sdir.prefix, name, hash)
+    if idx.store.table[pos] != 0 { return false }
+    let m = idx_masks_for_parts(name, raw_lower, raw_lower, false, sdir.dir_mask, sdir.dir_bi, sdir.dir_last)
+    idx_reserve_to(mut idx, cap)
+    let link = if sdir.folder_id != std.u32.MAX {
+        let fi = sdir.folder_id.to_u64()
+        idx.store.folders[fi].refs = idx.store.folders[fi].refs + 1
+        idx.store.last_folder = sdir.folder_id
+        sdir.folder_id
+    } else {
+        let id = idx_folder_acquire_parts(mut idx, sdir.prefix, sdir.prefix.len(), sdir.lower_prefix, sdir.lower_prefix.len(), sdir.dir.disp)
+        sdir.folder_id = id
+        id
+    }
+    let at = idx.store.text.len()
+    idx.store.text.push(name)
+    if lower_len > 0 { idx.store.text.push(raw_lower) }
+    if idx_has_path_sep(name) { idx.store.sep_names = idx.store.sep_names + 1 }
+    let slot = idx.entries.len()
+    idx.entries.push(IndexSlot {
+        text_at: at.to_u32(), link, depth, name_len: n.to_u16(),
+        lower_len: lower_len.to_u16(), kind, form: IDX_FORM_SPLIT,
+    })
+    idx_push_masks(mut idx, m)
+    idx.store.live = idx.store.live + 1
+    idx.store.table[pos] = (slot + 1).to_u32()
+    true
+}
+
+/// Releases the storage of slot `i` and leaves a tombstone. Its table mapping must already be gone.
+priv fn idx_release(mut idx: SearchIndex, i: u64) {
+    let s = idx.entries[i]
+    if s.form == IDX_FORM_SPLIT {
+        if idx_has_path_sep(idx_name(idx, i)) { idx.store.sep_names = idx.store.sep_names - 1 }
+        idx.store.dead_bytes = idx.store.dead_bytes + s.name_len.to_u64() + s.lower_len.to_u64()
+        idx_folder_release(mut idx, s.link)
+    } else if s.form == IDX_FORM_WHOLE {
+        idx.store.whole[s.link.to_u64()] = idx_empty_entry(s.kind, 0)
+        idx.store.free_whole.push(s.link)
+    }
+    idx.entries[i] = IndexSlot { text_at: 0, link: 0, depth: s.depth, name_len: 0, lower_len: 0, kind: s.kind, form: IDX_FORM_FREE }
+}
+
+/// Rewrites the shared text buffer without dead bytes once they outweigh the live ones.
+priv fn idx_compact(mut idx: SearchIndex) {
+    let dead = idx.store.dead_bytes
+    if dead < IDX_COMPACT_MIN || dead * 2 < idx.store.text.len() { return () }
+    let text = std.text.with_capacity(idx.store.text.len() - dead)
+    for i: u64 in 0..idx.entries.len() {
+        let s = idx.entries[i]
+        if s.form != IDX_FORM_SPLIT { continue }
+        let at = s.text_at.to_u64()
+        idx.entries[i].text_at = text.len().to_u32()
+        text.push(idx.store.text[at..(at + s.name_len.to_u64() + s.lower_len.to_u64())])
+    }
+    idx.store.text = text
+    idx.store.dead_bytes = 0
+}
+@inline
+priv fn idx_has_path_sep(s: str) -> bool {
+    let b: [u8] = s
+    for i: u64 in 0..b.len {
+        if is_path_sep(b[i]) { return true }
+    }
+    false
+}
+
+/// Inserts every prefix of `path` strictly before a `/` or `\` separator into `out`, walking from
+/// deepest to shallowest and stopping once an ancestor is already recorded.
+priv fn idx_collect_ancestors_of(path: str, mut out: Set<str>) {
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        if is_path_sep(path.byte(i)) {
+            if !out.insert_str_view(path[0..i]) { return () }
+        }
+    }
+}
+
+/// Collects every prefix that could match a descendant scan in `idx_remove_descendants`.
+/// Walks live interned folders and whole entries directly, plus any split slots whose name holds
+/// a path separator (such as `a\b.txt` on POSIX).
+priv fn idx_collect_ancestors(idx: SearchIndex) -> Set<str> {
+    let live_folders = idx.store.folders.len() - idx.store.free_folders.len()
+    let live_whole = idx.store.whole.len() - idx.store.free_whole.len()
+    let out: Set<str> = Set.with_capacity(live_folders + live_whole)
+    for f in idx.store.folders {
+        if f.refs > 0 { idx_collect_ancestors_of(f.prefix, mut out) }
+    }
+    for e in idx.store.whole {
+        if e.path.len() > 0 { idx_collect_ancestors_of(e.path, mut out) }
+    }
+    if idx.store.sep_names > 0 {
+        let left = idx.store.sep_names
+        let buf = ""
+        for i: u64 in 0..idx.entries.len() {
+            if idx.entries[i].form == IDX_FORM_SPLIT && idx_has_path_sep(idx_name(idx, i)) {
+                idx_path_into(mut buf, idx, i)
+                idx_collect_ancestors_of(buf, mut out)
+                left = left - 1
+                if left == 0 { break () }
+            }
+        }
+    }
+    out
+}
+
+/// True when non-empty `abs_path` could have an indexed descendant under a superset `ancestors`
+/// built by `idx_collect_ancestors`.
+@budget(max_heap_allocs: 0)
+priv fn idx_may_have_descendants(ancestors: Set<str>, abs_path: str) -> bool {
+    let n = abs_path.len()
+    let win_like = idx_is_win_like(abs_path, std.os.windows())
+    if is_path_sep_on(abs_path.byte(n - 1), win_like) {
+        ancestors.contains_str(abs_path[0..(n - 1)])
+    } else {
+        ancestors.contains_str(abs_path)
+    }
+}

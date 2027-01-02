@@ -1,0 +1,514 @@
+/// Deterministic simulation tests (DST) and programmatic UX walker across all 30 `ViewMode`s
+/// and the pure Weather HTTP state machines. Always `home = ""` with zero raw host FFI (`AppTest`).
+namespace switchblade
+
+priv const SW_MAX_VIOLATIONS: u64 = 60
+priv const SW_FRAME_NS: u64 = 16_666_667
+priv const SW_PAUSE_NS: u64 = 250_000_000
+
+priv fn sw_next(mut rng: u64) -> u64 {
+    rng = rng ^ (rng << 13u64)
+    rng = rng ^ (rng >> 7u64)
+    rng = rng ^ (rng << 17u64)
+    rng
+}
+
+priv fn sw_record(mut out: Vec<str>, mut keys: Vec<str>, key: str, msg: str) {
+    if out.len() >= SW_MAX_VIOLATIONS { return () }
+    for k in keys { if k == key { return () } }
+    keys.push(key.clone())
+    out.push(msg.clone())
+}
+
+priv fn sw_report(label: str, violations: Vec<str>) needs { std.os.Libc } {
+    if violations.len() == 0 { return () }
+    let _ = std.os.eprint("[$label] ${violations.len()} violation(s):\n") ?? ()
+    for v in violations { let _ = std.os.eprint("  - $v\n") ?? () }
+    assert std.text.join(violations, "\n") == ""
+}
+
+priv fn sw_utf8_ok(s: str, pos: u64) -> bool { pos <= s.len() && (pos == s.len() || (s.byte(pos) & 0xc0) != 0x80) }
+priv fn sw_clean_root(st: LauncherState) -> bool { (!st.visible || st.mode is ViewMode.Root) && !st.overlay.actions.open && st.overlay.card is PanelCard.None }
+priv fn sw_is_quit(el: UiElement) -> bool { el.label.contains("Quit") || el.label.contains("quit") || el.ref_id.contains("quit") }
+
+priv fn sw_check_state(st: LauncherState, ctx: str, min_scroll: f32, dedup_mode: bool, mut out: Vec<str>, mut keys: Vec<str>) {
+    let mn = ctl_mode_name(st.mode)
+    let tag = if dedup_mode { mn.clone() } else { "$mn:$ctx" }
+    let qlen = st.query.len()
+    if !sw_utf8_ok(st.query, st.input.query_cursor) { sw_record(mut out, mut keys, "cur:$tag", "$ctx [$mn] invalid cursor=${st.input.query_cursor} qlen=$qlen") }
+    if !sw_utf8_ok(st.query, st.input.query_anchor) { sw_record(mut out, mut keys, "anc:$tag", "$ctx [$mn] invalid anchor=${st.input.query_anchor} qlen=$qlen") }
+    if !(st.scroll_y == st.scroll_y) || st.scroll_y < min_scroll { sw_record(mut out, mut keys, "scroll:$tag", "$ctx [$mn] bad scroll_y=${ui_fmt_f32(st.scroll_y)}") }
+}
+
+priv fn sw_check_warnings(snap: UiSnapshot, ctx: str, dedup_mode: bool, free_scroll: bool, mut out: Vec<str>, mut keys: Vec<str>) {
+    let mn = ctl_mode_name(snap.mode)
+    for w in snap.audit_warnings {
+        // A wheel scroll deliberately keeps the main list/grid selection anchored (unlike the
+        // Actions popover, which clamps its selection). The next nav key or refresh reveals it.
+        if free_scroll && w.kind == ui.AuditKind.OffscreenSelection && !w.ref_id.starts_with("action:") { continue }
+        let kind = w.kind.slug()
+        let key = if dedup_mode { "warn:$mn:$kind:${w.ref_id}" } else { "warn:$ctx:$mn:$kind:${w.ref_id}" }
+        sw_record(mut out, mut keys, key, "$ctx [$mn] audit $kind ref=${w.ref_id} detail=${w.detail}")
+    }
+}
+
+priv fn sw_demo_state() -> LauncherState {
+    let st = snap_demo_state()
+    st.home = ""
+    st.visible = true
+    st.platform = Platform.MacOS
+    assert st.demo && st.headless && !st.is_live() && st.home.len() == 0
+    st
+}
+
+priv fn sw_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, mode: ViewMode) needs { AppServices, std.sys.Clock } {
+    app_enter_mode(mut st, mut vs, host, mode)
+    bs_seed_mode(mut st, mode, SNAP_NOW_S)
+    st.visible = true
+    st.should_quit = false
+}
+
+priv fn sw_fresh(mode: ViewMode, host: HostHandle) -> (LauncherState, LauncherViewState) needs { AppServices, std.sys.Clock } {
+    let st = sw_demo_state()
+    let vs = LauncherViewState.new()
+    sw_enter_mode(mut st, mut vs, host, mode)
+    (st, vs)
+}
+
+priv fn sw_render(st: LauncherState, mut vs: LauncherViewState, now_ns: u64) -> UiSnapshot {
+    LauncherViewState.settle_motion(mut vs)
+    provide { TextMeasure.Proportional } {
+        render_launcher(mut vs, st, FrameOptions { mode: st.mode, headless: true }, SNAP_NOW_S, now_ns)
+        build_ui_snapshot(st, vs)
+    }
+}
+
+priv fn sw_is_interactive(el: UiElement) -> bool {
+    if el.offscreen || el.disabled || el.rect.w <= 1.0 || el.rect.h <= 1.0 { return false }
+    if el.interactive_override is .Some(ok) { return ok }
+    ui_role_interactive(el.role)
+}
+
+priv fn sw_push_recent(mut recent: Vec<str>, entry: str) {
+    if recent.len() >= 5 { let _ = (try recent.remove(0)).ok() }
+    recent.push(entry.clone())
+}
+
+priv fn sw_all_modes() -> Vec<ViewMode> {
+    [.Root, .Clipboard, .Emoji, .Gif, .Camera, .Processes, .Weather, .Schedule, .Widgets,
+     .Audio, .Bluetooth, .Snippets, .Quicklinks, .Dictionary, .Timers, .Tabs, .Windows, .MenuItems, .CalcHistory,
+     .Storage, .Settings, .AppIcon, .Contacts, .SystemMonitor, .Translate, .Onboarding, .Speedtest, .Uninstall, .Plugin]
+}
+
+priv fn sw_check_mode_footer(mode: ViewMode, labels: Vec<str>, host: HostHandle, mut out: Vec<str>, mut keys: Vec<str>) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let mn = ctl_mode_name(mode)
+    for label in labels {
+        if label.len() == 0 || label == "Actions" { continue }
+        let (st, vs) = sw_fresh(mode, host)
+        let _ = sw_render(st, mut vs, SNAP_T0_NS)
+        let handled = app_handle_footer_hint_click(mut st, mut vs, host, label, SNAP_T0_NS + SW_FRAME_NS)
+        st.should_quit = false
+        if !handled { sw_record(mut out, mut keys, "footer:$mn:$label", "footer [$mn] dead/unhandled hint '$label'") }
+    }
+}
+
+priv fn sw_check_mode_clicks(mode: ViewMode, snap: UiSnapshot, host: HostHandle, mut out: Vec<str>, mut keys: Vec<str>) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let clicked: u64 = 0
+    for el in snap.elements {
+        if clicked >= 12 { break () }
+        if !sw_is_interactive(el) || sw_is_quit(el) { continue }
+        clicked += 1
+        let (st, vs) = sw_fresh(mode, host)
+        let _ = sw_render(st, mut vs, SNAP_T0_NS)
+        let t = SNAP_T0_NS + SW_FRAME_NS
+        app_handle_mouse_down(mut st, mut vs, host, el.rect.x + el.rect.w * 0.5, el.rect.y + el.rect.h * 0.5, 0, t)
+        app_pin_drag_up(mut st, mut vs, host, el.rect.x + el.rect.w * 0.5, el.rect.y + el.rect.h * 0.5, t)
+        app_file_drag_up(mut st, mut vs, host, el.rect.x + el.rect.w * 0.5, el.rect.y + el.rect.h * 0.5, t)
+        st.should_quit = false
+        let ctx = "click:${ctl_mode_name(mode)}:${el.ref_id}"
+        sw_check_state(st, ctx, 0.0, false, mut out, mut keys)
+        if st.visible { sw_check_warnings(sw_render(st, mut vs, t + SW_FRAME_NS), ctx, true, false, mut out, mut keys) }
+    }
+}
+
+test "DST: every ViewMode passes systematic UX invariants" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let modes = sw_all_modes()
+        assert modes.len() == 30
+        let out: Vec<str> = []
+        let keys: Vec<str> = []
+        let nomatch = "zzzz_no_match_99"
+
+        for mode in modes {
+            let mn = ctl_mode_name(mode)
+            let t = SNAP_T0_NS
+            // (a) Enter mode, render + snapshot, check audit_warnings.
+            let (st, vs) = sw_fresh(mode, host)
+            if st.mode != mode { sw_record(mut out, mut keys, "enter:$mn", "enter [$mn] landed in ${ctl_mode_name(st.mode)}") }
+            let snap = sw_render(st, mut vs, t)
+            sw_check_state(st, "enter", 0.0, false, mut out, mut keys)
+            sw_check_warnings(snap, "enter", false, false, mut out, mut keys)
+
+            // (b) Footer hint clickability.
+            let labels: Vec<str> = []
+            for h in vs.footer_hits { labels.push(h.label.clone()) }
+            sw_check_mode_footer(mode, labels, host, mut out, mut keys)
+
+            // (c) Cmd+K invariant and Esc dismissal without leaving mode.
+            t += SW_FRAME_NS
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, t)
+            sw_check_warnings(sw_render(st, mut vs, t + SW_FRAME_NS), "cmdk", false, false, mut out, mut keys)
+            if st.overlay.actions.open {
+                app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, t + SW_FRAME_NS * 2)
+                if st.overlay.actions.open { sw_record(mut out, mut keys, "cmdk_open:$mn", "cmdk [$mn] Esc did not close actions") }
+                if st.mode != mode || !st.visible {
+                    sw_record(mut out, mut keys, "cmdk_mode:$mn", "cmdk [$mn] Esc left mode (now=${ctl_mode_name(st.mode)} vis=${jbool(st.visible)})")
+                }
+            }
+
+            // (d) Empty-query Esc escape hatch (<= 6 presses; flag > 2).
+            let (st_d, vs_d) = sw_fresh(mode, host)
+            let td = SNAP_T0_NS
+            let presses: u64 = 0
+            while presses < 6 && st_d.visible && (mode is ViewMode.Root || !(st_d.mode is ViewMode.Root)) {
+                td += SW_FRAME_NS
+                app_handle_key(mut st_d, mut vs_d, host, KEY_ESCAPE, 0, td)
+                presses += 1
+            }
+            if st_d.visible && (mode is ViewMode.Root || !(st_d.mode is ViewMode.Root)) {
+                sw_record(mut out, mut keys, "esc_trap:$mn", "esc [$mn] trapped after 6 Escs (now=${ctl_mode_name(st_d.mode)})")
+            } else if presses > 2 {
+                sw_record(mut out, mut keys, "esc_slow:$mn", "esc [$mn] took $presses Escs to escape (> 2)")
+            }
+
+            // (e) Type no-match query, navigate, Cmd+K, then Esc out cleanly.
+            let (st_e, vs_e) = sw_fresh(mode, host)
+            let te = SNAP_T0_NS
+            for i: u64 in 0..nomatch.len() {
+                app_handle_text(mut st_e, mut vs_e, host, nomatch.byte(i).to_i32(), te)
+                te += SW_FRAME_NS
+            }
+            sw_check_state(st_e, "nomatch", 0.0, false, mut out, mut keys)
+            sw_check_warnings(sw_render(st_e, mut vs_e, te), "nomatch", false, false, mut out, mut keys)
+            app_handle_key(mut st_e, mut vs_e, host, KEY_DOWN, 0, te + SW_FRAME_NS)
+            app_handle_key(mut st_e, mut vs_e, host, KEY_UP, 0, te + SW_FRAME_NS * 2)
+            app_handle_key(mut st_e, mut vs_e, host, 'k', MOD_CMD, te + SW_FRAME_NS * 3)
+            te += SW_FRAME_NS * 4
+            for _ in 0..6 {
+                if sw_clean_root(st_e) { break () }
+                app_handle_key(mut st_e, mut vs_e, host, KEY_ESCAPE, 0, te)
+                te += SW_FRAME_NS
+            }
+            if !sw_clean_root(st_e) {
+                sw_record(mut out, mut keys, "nomatch_esc:$mn", "nomatch [$mn] stuck (now=${ctl_mode_name(st_e.mode)} vis=${jbool(st_e.visible)} act=${jbool(st_e.overlay.actions.open)})")
+            }
+
+            // (f) Unicode/multi-byte input and cursor/backspace UTF-8 boundaries.
+            let (st_f, vs_f) = sw_fresh(mode, host)
+            let tf = SNAP_T0_NS
+            let u_chars: Vec<i32> = [0xE9, 0x65E5, 'a']
+            for ch in u_chars { app_handle_text(mut st_f, mut vs_f, host, ch, tf); tf += SW_FRAME_NS }
+            let u_keys: Vec<u32> = [KEY_LEFT, KEY_BACKSPACE, KEY_RIGHT, KEY_BACKSPACE]
+            for uk in u_keys {
+                app_handle_key(mut st_f, mut vs_f, host, uk, 0, tf)
+                tf += SW_FRAME_NS
+                sw_check_state(st_f, "utf8", 0.0, false, mut out, mut keys)
+            }
+
+            // (g) Mode-switch overlay leak check.
+            let (st_g, vs_g) = sw_fresh(mode, host)
+            app_handle_key(mut st_g, mut vs_g, host, 'k', MOD_CMD, SNAP_T0_NS + SW_FRAME_NS)
+            app_enter_mode(mut st_g, mut vs_g, host, ViewMode.Root)
+            if st_g.overlay.actions.open || !(st_g.overlay.card is PanelCard.None) {
+                sw_record(mut out, mut keys, "leak:$mn", "leak [$mn] overlay survived enter Root (act=${jbool(st_g.overlay.actions.open)})")
+            }
+
+            // (h) Click up to 12 visible interactive elements on fresh mode states.
+            sw_check_mode_clicks(mode, snap, host, mut out, mut keys)
+        }
+        sw_report("DST systematic", out)
+    }
+}
+
+test "DST: seeded random walk across 30 modes preserves invariants" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let modes = sw_all_modes()
+        let ks: Vec<u32> = [KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_TAB, KEY_TAB, KEY_RETURN, KEY_ESCAPE, KEY_BACKSPACE, KEY_HOME, KEY_END, KEY_PAGEUP, KEY_PAGEDOWN, 'k', 'a', 'c', 'r', 'n', 'e', 'f', 'l']
+        let ms: Vec<u32> = [0, 0, 0, 0, 0, MOD_SHIFT, 0, 0, 0, 0, 0, 0, 0, MOD_CMD, MOD_CMD, MOD_CMD, MOD_CMD, MOD_CMD, MOD_CMD, MOD_CMD, MOD_CMD]
+        let kn: Vec<str> = ["Up", "Down", "Left", "Right", "Tab", "S-Tab", "Ret", "Esc", "BS", "Home", "End", "PgUp", "PgDn", "C-k", "C-a", "C-c", "C-r", "C-n", "C-e", "C-f", "C-l"]
+        let chars: Vec<i32> = ['a', 'e', 's', 'z', '0', '9', ' ', '/', ':', '-', '.', '?', 0xE9, 0x65E5, 0x1F525]
+        let scrolls: Vec<f32> = [-120.0, -40.0, 40.0, 120.0]
+        let seeds: Vec<u64> = [101, 202, 303, 404, 505]
+        let out: Vec<str> = []
+        let keys: Vec<str> = []
+
+        for seed in seeds {
+            let rng = seed ^ 0x9e37_79b9_7f4a_7c15u64
+            let st = sw_demo_state()
+            let vs = LauncherViewState.new()
+            let now_ns = SNAP_T0_NS
+            let last_snap = sw_render(st, mut vs, now_ns)
+            let recent: Vec<str> = []
+            let free_scroll = false
+
+            for step: u64 in 0..200 {
+                if !st.visible { st.visible = true; app_show_panel(mut st, host) }
+                let prev_mode = st.mode
+                let prev_sel = st.selected
+                let prev_q = st.query.clone()
+                let prev_modal = st.overlay.actions.open || !(st.overlay.card is PanelCard.None)
+                let pick = sw_next(mut rng) % 10u64
+                let need_snap = false
+                if pick == 0 {
+                    let m = modes[sw_next(mut rng) % modes.len()]
+                    sw_enter_mode(mut st, mut vs, host, m)
+                    sw_push_recent(mut recent, "mode:${ctl_mode_name(m)}")
+                    free_scroll = false
+                    need_snap = true
+                } else if pick <= 2 {
+                    let ch = chars[sw_next(mut rng) % chars.len()]
+                    app_handle_text(mut st, mut vs, host, ch, now_ns)
+                    sw_push_recent(mut recent, "ch:$ch")
+                    if st.query != prev_q || st.mode != prev_mode { free_scroll = false }
+                } else if pick <= 6 {
+                    let ki = sw_next(mut rng) % ks.len()
+                    let k = ks[ki]
+                    app_handle_key(mut st, mut vs, host, k, ms[ki], now_ns)
+                    sw_push_recent(mut recent, "key:${kn[ki]}")
+                    let is_nav = k == KEY_UP || k == KEY_DOWN || k == KEY_PAGEUP || k == KEY_PAGEDOWN
+                        || ((k == KEY_HOME || k == KEY_END) && prev_q.len() == 0)
+                    if (!prev_modal && is_nav) || st.query != prev_q || st.mode != prev_mode { free_scroll = false }
+                } else if pick == 7 {
+                    let dy = scrolls[sw_next(mut rng) % scrolls.len()]
+                    app_handle_scroll(mut st, mut vs, dy, now_ns)
+                    sw_push_recent(mut recent, "scroll:${ui_fmt_f32(dy)}")
+                    free_scroll = true
+                } else if pick == 8 {
+                    let px = (sw_next(mut rng) % 750u64).to_f32()
+                    let py = (sw_next(mut rng) % 460u64).to_f32()
+                    let tag = "pt"
+                    if (sw_next(mut rng) % 2u64) == 0 && last_snap.elements.len() > 0 {
+                        let el = last_snap.elements[sw_next(mut rng) % last_snap.elements.len()]
+                        if sw_is_interactive(el) && !sw_is_quit(el) {
+                            px = el.rect.x + el.rect.w * 0.5
+                            py = el.rect.y + el.rect.h * 0.5
+                            tag = el.ref_id.clone()
+                        }
+                    }
+                    app_handle_mouse_down(mut st, mut vs, host, px, py, 0, now_ns)
+                    app_pin_drag_up(mut st, mut vs, host, px, py, now_ns)
+                    app_file_drag_up(mut st, mut vs, host, px, py, now_ns)
+                    sw_push_recent(mut recent, "click:$tag")
+                    if st.mode != prev_mode || st.selected != prev_sel || st.query != prev_q { free_scroll = false }
+                    need_snap = true
+                } else {
+                    app_hide(mut st, host)
+                    now_ns += SW_FRAME_NS
+                    app_summon(mut st, mut vs, host, now_ns)
+                    sw_push_recent(mut recent, "hide_show")
+                    if st.mode != prev_mode || st.mode is ViewMode.Root { free_scroll = false }
+                    need_snap = true
+                }
+
+                st.should_quit = false
+                now_ns += if (sw_next(mut rng) % 8u64) == 0 { SW_PAUSE_NS } else { SW_FRAME_NS }
+                let ctx = "s$seed#$step"
+                sw_check_state(st, ctx, -0.01, true, mut out, mut keys)
+                if st.visible && (need_snap || (step % 10u64) == 0) {
+                    last_snap = sw_render(st, mut vs, now_ns)
+                    sw_check_warnings(last_snap, ctx, true, free_scroll, mut out, mut keys)
+                }
+                if step > 0 && (step % 50u64) == 0 {
+                    let esc_mode = st.mode
+                    let start_mode = ctl_mode_name(st.mode)
+                    for _ in 0..8 {
+                        if sw_clean_root(st) { break () }
+                        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, now_ns)
+                        st.should_quit = false
+                        now_ns += SW_FRAME_NS
+                    }
+                    if st.mode != esc_mode { free_scroll = false }
+                    if !sw_clean_root(st) {
+                        let hist = std.text.join(recent, ",")
+                        sw_record(mut out, mut keys, "walk_esc:$seed:$step", "walk seed=$seed step=$step stuck from=$start_mode now=${ctl_mode_name(st.mode)} act=${jbool(st.overlay.actions.open)} last=[$hist]")
+                    }
+                }
+            }
+        }
+        sw_report("DST random walk", out)
+    }
+}
+
+priv fn sw_live_state() -> LauncherState {
+    let st = snap_demo_state()
+    st.demo = false
+    st.headless = false
+    st.home = ""
+    st.visible = true
+    st.platform = Platform.MacOS
+    assert st.is_live() && st.home.len() == 0
+    st
+}
+
+test "DST live-state walker: all 30 modes enter, render, type, navigate, and escape with zero raw FFI" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let host = HostHandle { raw: 0 }
+            let modes = sw_all_modes()
+            assert modes.len() == 30
+            let out: Vec<str> = []
+            let keys: Vec<str> = []
+            std.sim.ClockCtrl.set_mono(SNAP_T0_NS)
+
+            for mode in modes {
+                let mn = ctl_mode_name(mode)
+                let st = sw_live_state()
+                let vs = LauncherViewState.new()
+                sw_enter_mode(mut st, mut vs, host, mode)
+                if st.mode != mode { sw_record(mut out, mut keys, "live_enter:$mn", "live enter [$mn] landed in ${ctl_mode_name(st.mode)}") }
+                let snap = sw_render(st, mut vs, std.sys.Clock.now())
+                sw_check_state(st, "live_enter", 0.0, false, mut out, mut keys)
+                sw_check_warnings(snap, "live_enter", false, false, mut out, mut keys)
+
+                let nav_keys: Vec<u32> = [KEY_DOWN, KEY_UP]
+                for nk in nav_keys {
+                    std.sim.ClockCtrl.advance(SW_FRAME_NS)
+                    app_handle_key(mut st, mut vs, host, nk, 0, std.sys.Clock.now())
+                    st.should_quit = false
+                }
+                std.sim.ClockCtrl.advance(SW_FRAME_NS)
+                app_handle_text(mut st, mut vs, host, 'a', std.sys.Clock.now())
+                st.should_quit = false
+                sw_check_state(st, "live_type", 0.0, false, mut out, mut keys)
+
+                let tail_keys: Vec<u32> = [KEY_BACKSPACE, 'k', KEY_ESCAPE, KEY_ESCAPE]
+                let tail_mods: Vec<u32> = [0, MOD_CMD, 0, 0]
+                for i: u64 in 0..tail_keys.len() {
+                    std.sim.ClockCtrl.advance(SW_FRAME_NS)
+                    app_handle_key(mut st, mut vs, host, tail_keys[i], tail_mods[i], std.sys.Clock.now())
+                    st.should_quit = false
+                    if i == 1 && st.visible {
+                        sw_check_warnings(sw_render(st, mut vs, std.sys.Clock.now()), "live_cmdk", false, false, mut out, mut keys)
+                    }
+                }
+                sw_check_state(st, "live_esc", 0.0, false, mut out, mut keys)
+                if st.visible {
+                    sw_check_warnings(sw_render(st, mut vs, std.sys.Clock.now()), "live_esc", false, false, mut out, mut keys)
+                }
+            }
+            sw_report("DST live-state walker", out)
+        }
+    }
+}
+
+priv fn sw_wx_resp(status: u16, body_str: str, rflags: u8) -> HttpEvent {
+    let b = std.bytes.Bytes.with_capacity(body_str.len())
+    b.push_str(body_str)
+    HttpEvent { kind: HttpEventKind.Response, rflags, status, req_id: 1, meta: "", body: b }
+}
+
+priv fn sw_wx_body(idx: u64) -> str {
+    match idx % 11u64 {
+        0 => "{\"results\":[{\"latitude\":30.2672,\"longitude\":-97.7431,\"name\":\"Austin\",\"admin1\":\"Texas\",\"country\":\"United States\"}]}"
+        1 => "[{\"lat\":\"35.6762\",\"lon\":\"139.6503\",\"display_name\":\"Tokyo, Kanto, Japan\"}]"
+        2 => "{\"success\":true,\"latitude\":30.26,\"longitude\":-97.74,\"city\":\"Austin\",\"region\":\"Texas\"}"
+        3 => "{\"latitude\":\"59.9139\",\"longitude\":\"10.7522\",\"city\":\"Oslo\",\"region\":\"\"}"
+        4 => "{\"utc_offset_seconds\":0,\"current\":{\"time\":\"2026-12-20T14:15\",\"temperature_2m\":12.5,\"apparent_temperature\":11.0,\"weather_code\":1,\"is_day\":1,\"relative_humidity_2m\":50,\"wind_speed_10m\":5.0,\"wind_direction_10m\":180},\"hourly\":{\"time\":[\"2026-12-20T14:00\"],\"temperature_2m\":[12.5],\"weather_code\":[1]},\"daily\":{\"time\":[\"2026-12-20\"],\"temperature_2m_max\":[15.0],\"temperature_2m_min\":[7.0],\"weather_code\":[1]}}"
+        5 => "{\"properties\":{\"timeseries\":[{\"time\":\"1970-01-01T00:30:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":4.0}}}}]}}"
+        6 => "{\"results\":[]}"
+        7 => "{\"success\":false}"
+        8 => "{}"
+        9 => "[]"
+        _ => "{bad_json"
+    }
+}
+
+priv fn sw_wx_event(mut rng: u64) -> (HttpEvent, bool) {
+    let k = sw_next(mut rng) % 10u64
+    if k == 0 { return (HttpEvent { kind: HttpEventKind.Headers }, false) }
+    if k == 1 { return (HttpEvent { kind: HttpEventKind.Chunk }, false) }
+    if k == 2 { return (HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }, true) }
+    let statuses: Vec<u16> = [200, 200, 200, 200, 404, 429, 500]
+    let status = statuses[sw_next(mut rng) % statuses.len()]
+    let rflags: u8 = if (sw_next(mut rng) % 6u64) == 0 { HTTP_RFLAG_TRUNCATED } else { 0 }
+    let body = if (sw_next(mut rng) % 8u64) == 0 { "" } else { sw_wx_body(sw_next(mut rng)) }
+    (sw_wx_resp(status, body, rflags), true)
+}
+
+test "DST: Weather HTTP state machine handles out-of-order and faulted events" {
+    provide { std.os.Libc } {
+        let seeds: Vec<u64> = [11, 22, 33]
+        let cities: Vec<str> = ["", "Austin", "  São Paulo  ", "   ", "Oslo", "東京"]
+        let jumps: Vec<i64> = [1, 30, 599, 600, 601, 1200, -300]
+        let out: Vec<str> = []
+        let keys: Vec<str> = []
+
+        for seed in seeds {
+            let rng = seed ^ 0x9e37_79b9_7f4a_7c15u64
+            let wx = WeatherNetState {}
+            let http = HttpRouter {}
+            let now_s: i64 = 1_795_608_000
+            let term_count: u64 = 0
+
+            for step: u64 in 0..150 {
+                let ctx = "wx s$seed#$step"
+                let op = sw_next(mut rng) % 10u64
+                if op == 0 {
+                    let delta = jumps[sw_next(mut rng) % jumps.len()]
+                    if now_s + delta > 1000 { now_s += delta }
+                } else if op == 1 || (!wx.active && op <= 3) {
+                    let flags = sw_next(mut rng) % 4u64
+                    let city = cities[sw_next(mut rng) % cities.len()]
+                    let started = if (sw_next(mut rng) % 3u64) == 0 { weather_net_begin_place(mut wx, city, 30.2672, -97.7431, "Austin, TX", flags, now_s) } else { weather_net_begin(mut wx, city, flags, now_s) }
+                    if started is .Some || !wx.active { term_count = 0 }
+                } else if op == 4 {
+                    let stale = if wx.seq > 0 && (sw_next(mut rng) % 2u64) == 0 { wx.seq - 1 } else { wx.seq + 1 + (sw_next(mut rng) % 7u64) }
+                    let (ev, _) = sw_wx_event(mut rng)
+                    let prev_phase = wx.phase
+                    let prev_active = wx.active
+                    let res = weather_net_step(mut wx, stale, ev, now_s, 0)
+                    if !(res is WxStep.Ignore) || wx.phase != prev_phase || wx.active != prev_active {
+                        sw_record(mut out, mut keys, "wx_stale:$seed:$step", "$ctx stale seq=$stale (cur=${wx.seq}) mutated state")
+                    }
+                } else if op == 5 {
+                    let sq = http.wx_suggest.seq + 1
+                    http.wx_suggest = WeatherSuggestNetState { seq: sq, req_id: 42, active: true, query: "aus" }
+                    let (ev, is_term) = sw_wx_event(mut rng)
+                    if weather_suggest_net_on_event(mut http, sq + 1, sw_wx_resp(200, "{}", 0)) is .Some || !http.wx_suggest.active { sw_record(mut out, mut keys, "wxs_stale:$seed:$step", "$ctx suggest accepted stale seq") }
+                    let reply = weather_suggest_net_on_event(mut http, sq, ev)
+                    if is_term {
+                        if reply is .None || http.wx_suggest.active || http.wx_suggest.req_id != 0 { sw_record(mut out, mut keys, "wxs_term:$seed:$step", "$ctx suggest did not finish on terminal event") }
+                        if weather_suggest_net_on_event(mut http, sq, sw_wx_resp(200, "{}", 0)) is .Some { sw_record(mut out, mut keys, "wxs_dup:$seed:$step", "$ctx suggest accepted duplicate terminal event") }
+                    } else if reply is .Some || !http.wx_suggest.active { sw_record(mut out, mut keys, "wxs_frame:$seed:$step", "$ctx suggest ended on non-terminal frame") }
+                } else {
+                    let seq = wx.seq
+                    let was_active = wx.active
+                    let prev_phase = wx.phase
+                    let (ev, is_term) = sw_wx_event(mut rng)
+                    let res = weather_net_step(mut wx, seq, ev, now_s, 0)
+                    if !was_active || !is_term {
+                        if !(res is WxStep.Ignore) || wx.phase != prev_phase || wx.active != was_active {
+                            sw_record(mut out, mut keys, "wx_ign:$seed:$step", "$ctx expected Ignore on inactive/non-terminal")
+                        }
+                    } else {
+                        term_count += 1
+                        match res {
+                            WxStep.Done { .. } => {
+                                if wx.active || !(wx.phase is WxPhase.Idle) || term_count > 4 { sw_record(mut out, mut keys, "wx_done:$seed:$step", "$ctx bad Done active=${jbool(wx.active)} terms=$term_count") }
+                                let dup = weather_net_step(mut wx, seq, sw_wx_resp(200, "{}", 0), now_s, 0)
+                                if !(dup is WxStep.Ignore) || wx.active || !(wx.phase is WxPhase.Idle) { sw_record(mut out, mut keys, "wx_dup:$seed:$step", "$ctx duplicate after Done not ignored") }
+                                term_count = 0
+                            }
+                            WxStep.Send { .. } => if !wx.active || term_count >= 4 { sw_record(mut out, mut keys, "wx_send:$seed:$step", "$ctx exceeded 4 terminal hops (terms=$term_count)") }
+                            WxStep.Ignore => sw_record(mut out, mut keys, "wx_drop:$seed:$step", "$ctx active terminal event ignored")
+                        }
+                    }
+                }
+                if !wx.active && !(wx.phase is WxPhase.Idle) { sw_record(mut out, mut keys, "wx_idle:$seed:$step", "$ctx !active while phase != Idle") }
+            }
+        }
+        sw_report("DST weather net", out)
+    }
+}

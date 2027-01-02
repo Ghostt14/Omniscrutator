@@ -1,0 +1,634 @@
+/// Unit and integration tests for `schema = 2` WASM plugin manifests, `PluginState` helpers,
+/// `ViewMode.Plugin` rendering/redaction, and `app_plugin_spawn_bytes` (valid + fuel-trap).
+namespace switchblade
+
+priv fn pt_push_uleb(mut out: Vec<u8>, value: u32) {
+    let remaining: u32 = value
+    while true {
+        let byte: u8 = (remaining & 0x7f).to_u8()
+        remaining = remaining >> 7
+        if remaining == 0 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80)
+    }
+}
+
+priv fn pt_push_sleb_i32(mut out: Vec<u8>, value: i32) {
+    let remaining: i32 = value
+    while true {
+        let byte: u8 = (remaining & 0x7f).to_u8()
+        remaining = remaining >> 7
+        let sign_set: bool = (byte & 0x40) != 0
+        if (remaining == 0 && !sign_set) || (remaining == -1 && sign_set) {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80)
+    }
+}
+
+priv fn pt_push_name(mut out: Vec<u8>, name: str) {
+    pt_push_uleb(mut out, name.len().to_u32())
+    for i in 0..name.len() { out.push(name.byte(i)) }
+}
+
+priv fn pt_push_section(mut out: Vec<u8>, id: u8, payload: Vec<u8>) {
+    out.push(id)
+    pt_push_uleb(mut out, payload.len().to_u32())
+    for i in 0..payload.len() { out.push(payload[i]) }
+}
+
+priv fn pt_push_func_type(mut out: Vec<u8>, params: [u8], results: [u8]) {
+    out.push(0x60)
+    pt_push_uleb(mut out, params.len().to_u32())
+    for p in params { out.push(p) }
+    pt_push_uleb(mut out, results.len().to_u32())
+    for r in results { out.push(r) }
+}
+
+priv fn pt_push_code_body(mut out: Vec<u8>, body: Vec<u8>) {
+    pt_push_uleb(mut out, (1 + body.len() + 1).to_u32())
+    out.push(0x00)
+    for i in 0..body.len() { out.push(body[i]) }
+    out.push(0x0b)
+}
+
+/// Build a minimal `plugin_abi = 1` WebAssembly module importing `env.plugin_output_write` (idx 0)
+/// and exporting `memory`, `plugin_abi_version`, `plugin_init`, `plugin_update`, and `plugin_view`.
+priv fn pt_build_wasm(init_body: Vec<u8>, view_body: Vec<u8>, data_bytes: Vec<u8>) -> Vec<u8> {
+    pt_build_wasm_ex(init_body, [0x41, 0x00], view_body, data_bytes)
+}
+
+priv fn pt_build_wasm_ex(init_body: Vec<u8>, update_body: Vec<u8>, view_body: Vec<u8>, data_bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+
+    // Types: 0=(i32,i32)->(), 1=()->(i32), 2=(i32)->(i64), 3=(i64,i32)->(i32)
+    let types: Vec<u8> = []
+    pt_push_uleb(mut types, 4)
+    pt_push_func_type(mut types, [0x7f, 0x7f], [])
+    pt_push_func_type(mut types, [], [0x7f])
+    pt_push_func_type(mut types, [0x7f], [0x7e])
+    pt_push_func_type(mut types, [0x7e, 0x7f], [0x7f])
+    pt_push_section(mut out, 1, types)
+
+    let imports: Vec<u8> = []
+    pt_push_uleb(mut imports, 1)
+    pt_push_name(mut imports, "env")
+    pt_push_name(mut imports, "plugin_output_write")
+    imports.push(0x00)
+    pt_push_uleb(mut imports, 0)
+    pt_push_section(mut out, 2, imports)
+
+    let funcs: Vec<u8> = []
+    pt_push_uleb(mut funcs, 4)
+    pt_push_uleb(mut funcs, 1)
+    pt_push_uleb(mut funcs, 2)
+    pt_push_uleb(mut funcs, 3)
+    pt_push_uleb(mut funcs, 3)
+    pt_push_section(mut out, 3, funcs)
+
+    let mems: Vec<u8> = [0x01, 0x00, 0x01]
+    pt_push_section(mut out, 5, mems)
+
+    let exports: Vec<u8> = []
+    pt_push_uleb(mut exports, 5)
+    pt_push_name(mut exports, "memory"); exports.push(0x02); pt_push_uleb(mut exports, 0)
+    pt_push_name(mut exports, "plugin_abi_version"); exports.push(0x00); pt_push_uleb(mut exports, 1)
+    pt_push_name(mut exports, "plugin_init"); exports.push(0x00); pt_push_uleb(mut exports, 2)
+    pt_push_name(mut exports, "plugin_update"); exports.push(0x00); pt_push_uleb(mut exports, 3)
+    pt_push_name(mut exports, "plugin_view"); exports.push(0x00); pt_push_uleb(mut exports, 4)
+    pt_push_section(mut out, 7, exports)
+
+    let code: Vec<u8> = []
+    pt_push_uleb(mut code, 4)
+    pt_push_code_body(mut code, [0x41, 0x01]) // version = 1
+    pt_push_code_body(mut code, init_body)
+    pt_push_code_body(mut code, update_body)
+    pt_push_code_body(mut code, view_body)
+    pt_push_section(mut out, 10, code)
+
+    if !data_bytes.is_empty() {
+        let data: Vec<u8> = [0x01, 0x00, 0x41, 0x00, 0x0b]
+        pt_push_uleb(mut data, data_bytes.len().to_u32())
+        for i in 0..data_bytes.len() { data.push(data_bytes[i]) }
+        pt_push_section(mut out, 11, data)
+    }
+    out
+}
+
+priv fn pt_render_text(st: LauncherState) -> (str, u64) needs { TextMeasure } {
+    let vs = LauncherViewState.new()
+    render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Plugin, headless: true }, 1_000_000_000, 1_000_000_000)
+    let quads = vs.buffers.quads.len()
+    let txt = bytes_into_str(vs.text)
+    (txt, quads)
+}
+
+test "ext_icons includes newspaper and arrow.triangle.branch" {
+    assert ext_icon_known("newspaper")
+    assert ext_icon_known("arrow.triangle.branch")
+}
+
+test "parse_ext_manifest accepts schema = 2 uuid, hackernews, and github manifests" {
+    let uuid_toml = """
+schema = 2
+abi = 1
+slug = "uuid"
+title = "UUID Generator"
+version = "0.1.0"
+icon = "number"
+tint = "purple"
+wasm = "plugin.wasm"
+
+[budget]
+memory_mb = 32
+
+[capabilities]
+clipboard = "write"
+store = true
+notify = true
+sensitive = true
+
+[[commands]]
+name = "paste"
+title = "Paste UUID v4"
+mode = "no-view"
+keywords = ["uuid", "guid", "random"]
+
+[[commands]]
+name = "generate"
+title = "Generate UUIDs"
+mode = "view"
+keywords = ["uuid", "guid", "id"]
+"""
+    let r_uuid = parse_ext_manifest(uuid_toml, true)
+    assert r_uuid.ok
+    assert r_uuid.diagnostics.len() == 0
+    assert r_uuid.manifest.schema == 2
+    assert r_uuid.manifest.abi == 1
+    assert r_uuid.manifest.version == "0.1.0"
+    assert r_uuid.manifest.wasm == "plugin.wasm"
+    assert r_uuid.manifest.wasm_grants.memory_mb == 32
+    assert r_uuid.manifest.wasm_grants.clipboard is .Write
+    assert r_uuid.manifest.wasm_grants.store
+    assert r_uuid.manifest.wasm_grants.notify
+    assert r_uuid.manifest.wasm_grants.sensitive
+    assert r_uuid.manifest.commands.len() == 2
+    assert r_uuid.manifest.commands[0].wasm_no_view
+    assert !r_uuid.manifest.commands[1].wasm_no_view
+
+    let hn_toml = """
+schema = 2
+abi = 1
+slug = "hackernews"
+title = "Hacker News"
+version = "0.1.0"
+icon = "newspaper"
+tint = "amber"
+wasm = "plugin.wasm"
+
+[capabilities]
+http = ["hn.algolia.com"]
+clipboard = "write"
+notify = true
+open = ["https://", "http://"]
+
+[[commands]]
+name = "top"
+title = "Hacker News"
+mode = "view"
+"""
+    let r_hn = parse_ext_manifest(hn_toml, true)
+    assert r_hn.ok && r_hn.diagnostics.len() == 0
+    assert r_hn.manifest.wasm_grants.http.len() == 1
+    assert r_hn.manifest.wasm_grants.open_schemes.len() == 2
+
+    let gh_toml = """
+schema = 2
+abi = 1
+slug = "github"
+title = "GitHub"
+version = "0.1.0"
+icon = "arrow.triangle.branch"
+tint = "blue"
+wasm = "dist/plugin.wasm"
+
+[capabilities]
+http = ["api.github.com"]
+secrets = true
+clipboard = "read_write"
+notify = true
+selection = true
+open = ["https://"]
+
+[[commands]]
+name = "prs"
+title = "Search Pull Requests"
+mode = "view"
+"""
+    let r_gh = parse_ext_manifest(gh_toml, true)
+    assert r_gh.ok && r_gh.diagnostics.len() == 0
+    assert r_gh.manifest.wasm_grants.secrets
+    assert r_gh.manifest.wasm_grants.selection
+    assert r_gh.manifest.wasm_grants.clipboard is .ReadWrite
+
+    // Registry resolves wasm_path safely for UserExt and refuses ProvidersD / compiled-in / bare paths.
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut reg, mut seen, r_gh.manifest, ExtSourceKind.UserExt, "/cfg/extensions/github/switchblade.toml", "", "")
+    assert reg.packs[0].wasm_path == "/cfg/extensions/github/dist/plugin.wasm"
+    assert reg.packs[0].version == "0.1.0"
+    assert reg.items[0].exec is ExtExec.Wasm { .. }
+    assert ext_resolve_wasm_path("/cfg/providers.d/gh.toml", "plugin.wasm", ExtSourceKind.ProvidersD) == ""
+    assert ext_resolve_wasm_path("bundled:gh", "plugin.wasm", ExtSourceKind.UserExt) == ""
+    assert ext_resolve_wasm_path("switchblade.toml", "plugin.wasm", ExtSourceKind.UserExt) == ""
+}
+
+test "parse_ext_manifest rejects invalid schema = 2 manifests and v2 keys in schema = 1" {
+    let bad_dotdot = parse_ext_manifest("schema = 2\nslug = \"x\"\nwasm = \"../evil.wasm\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\n", true)
+    assert !bad_dotdot.ok
+
+    let bad_abs = parse_ext_manifest("schema = 2\nslug = \"x\"\nwasm = \"/abs/evil.wasm\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\n", true)
+    assert !bad_abs.ok
+
+    let bad_abi = parse_ext_manifest("schema = 2\nabi = 2\nslug = \"x\"\nwasm = \"p.wasm\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\n", true)
+    assert !bad_abi.ok
+
+    let bad_mem = parse_ext_manifest("schema = 2\nslug = \"x\"\nwasm = \"p.wasm\"\n[budget]\nmemory_mb = 128\n[[commands]]\nname = \"a\"\ntitle = \"A\"\n", true)
+    assert !bad_mem.ok
+
+    let wasm_in_v1 = parse_ext_manifest("wasm = \"p.wasm\"\nschema = 1\nslug = \"x\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\nurl = \"https://example.com\"\n", true)
+    assert !wasm_in_v1.ok
+
+    let noview_url = parse_ext_manifest("schema = 2\nslug = \"x\"\nwasm = \"p.wasm\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\nmode = \"no-view\"\nurl = \"https://example.com\"\n", true)
+    assert !noview_url.ok
+
+    let bad_schema = parse_ext_manifest("schema = 3\nslug = \"x\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\nurl = \"https://example.com\"\n", true)
+    assert !bad_schema.ok
+}
+
+test "plugin_rebuild_flat, plugin_primary_action, and build_plugin_actions" {
+    let items: Vec<plugin.ListItem> = [
+        plugin.ListItem {
+            id: "1",
+            title: "Alpha",
+            subtitle: "First item",
+            keywords: ["rocket"],
+            actions: [
+                plugin.Action { id: "delete", title: "Delete", destructive: true },
+                plugin.Action { id: "open", title: "Open", icon: "globe" },
+            ],
+        },
+        plugin.ListItem { id: "2", title: "Beta", subtitle: "Second item" },
+    ]
+    let ps = PluginState {
+        slug: "demo",
+        title: "Demo",
+        view: .List(plugin.ListView {
+            filter: .Host,
+            sections: [plugin.Section { title: "All", items: items.clone() }],
+            actions: [plugin.Action { id: "refresh", title: "Refresh", icon: "arrow.clockwise" }],
+        }),
+    }
+    plugin_rebuild_flat(mut ps, "ROCKET")
+    assert ps.flat_items.len() == 1
+    assert ps.flat_items[0].id == "1"
+
+    // Primary action skips destructive "delete" and picks "open".
+    let .Some((aid, iid, atitle)) = plugin_primary_action(ps, 0) else { assert false; return () }
+    assert aid == "open" && iid == "1" && atitle == "Open"
+
+    let acts = build_plugin_actions(mut ps, 0)
+    // delete, open, refresh, Reload Plugin, Reset Plugin Data
+    assert acts.len() == 5
+    assert ps.menu_actions.len() == 3
+    assert acts[3].kind is RowActionKind.PluginReload
+    assert acts[4].kind is RowActionKind.PluginResetData
+
+    // FilterMode.Plugin leaves all items unfiltered on the host.
+    ps.view = .List(plugin.ListView {
+        filter: .Plugin,
+        sections: [plugin.Section { title: "All", items }],
+    })
+    plugin_rebuild_flat(mut ps, "zzzz")
+    assert ps.flat_items.len() == 2
+}
+
+test "split plugin rows blur into search without covering the detail or fading the first row at rest" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Plugin, true)
+        st.live.plugin = plugin_demo_state()
+        for i: u64 in 0..16 {
+            st.live.plugin.flat_items.push(plugin.ListItem { id: "story-$i", title: "Story $i" })
+        }
+        let vp = plugin_list_viewport(st.live.plugin)
+        assert vp.overflows()
+        let opts = FrameOptions { mode: ViewMode.Plugin, headless: true }
+        let vs = LauncherViewState.new()
+        render_launcher(mut vs, st, opts, 1_000_000_000, 1_000_000_000)
+        let lower = false
+        for q in vs.buffers.quads {
+            assert q.flags != (LAYER_OV_FROST_UP | ui.QUAD_FROST)
+            if q.flags == (LAYER_OV_FROST_DOWN | ui.QUAD_FROST) { lower = true }
+        }
+        assert lower
+        assert vp.hit(vp.top + 1.0, 0.0) is .None
+        assert vp.hit(vp.row_y(0.0, 0) + 1.0, 0.0) == Option<u64>.Some(0)
+
+        // The first story is out of the hit area, but still supplies ink for the blur.
+        st.scroll_y = vp.row_top(1) + 4.0
+        st.selected = 3
+        assert vp.hit(vp.top + 1.0, st.scroll_y) == Option<u64>.Some(1)
+        render_launcher(mut vs, st, opts, 1_016_000_000, 1_000_000_000)
+        let upper = false
+        for q in vs.buffers.quads {
+            if q.flags != (LAYER_OV_FROST_UP | ui.QUAD_FROST) { continue }
+            let r = std.simd.f32x4.to_array(q.rect)
+            assert r[1] < HEADER_PILL_Y && r[1] + r[3] == vp.top + SCROLL_CHROME_FEATHER
+            assert r[0] + r[2] < CLIP_SPLIT_X
+            upper = true
+        }
+        assert upper
+        assert bytes_into_str(vs.text).contains("Fuel-Metered WebAssembly")
+    }
+}
+
+test "ViewMode.Plugin renders empty, list, grid, detail, masked-secret form, and trap screens" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+
+        // Empty
+        let st = test_launcher(ViewMode.Plugin, true)
+        st.live.plugin = PluginState {}
+        let (t_empty, q_empty) = pt_render_text(st)
+        assert q_empty > 0 && t_empty.contains("No plugin open")
+
+        // List with split detail
+        st.live.plugin = plugin_demo_state()
+        let (t_list, q_list) = pt_render_text(st)
+        assert q_list > 0 && t_list.contains("Fuel-Metered WebAssembly")
+
+        // Grid
+        st.live.plugin.view = .Grid(plugin.GridView {
+            columns: 4,
+            items: [
+                plugin.GridItem { id: "g1", title: "Tile One", subtitle: "Sub", icon: "star" },
+                plugin.GridItem { id: "g2", title: "Tile Two", icon: "globe" },
+            ],
+        })
+        plugin_rebuild_flat(mut st.live.plugin, "")
+        let (t_grid, q_grid) = pt_render_text(st)
+        assert q_grid > 0 && t_grid.contains("Tile One")
+
+        // Detail with metadata
+        st.live.plugin.view = .Detail(plugin.DetailView {
+            title: "PR #42",
+            markdown: "# Summary\nAdds plugin views.",
+            metadata: [plugin.meta("Author", "kit")],
+            can_go_back: true,
+        })
+        let (t_det, q_det) = pt_render_text(st)
+        assert q_det > 0 && t_det.contains("PR #42") && t_det.contains("Author")
+
+        // Form with masked Secret never echoed in rendered text, cleared on suspend
+        st.live.plugin.view = .Form(plugin.FormView {
+            title: "Sign In",
+            submit_label: "Save Token",
+            fields: [
+                .Secret { id: "token", label: "Token", placeholder: "ghp_...", error: "" },
+                .Checkbox { id: "remember", label: "Remember", value: true, error: "" },
+                .Dropdown { id: "scope", label: "Scope", options: [plugin.ChoiceOption { value: "repo", label: "Repo" }], value: "repo", error: "" },
+            ],
+        })
+        plugin_sync_form(mut st.live.plugin)
+        app_plugin_form_insert(mut st, host, "supersecret99", 1000)
+        let (t_form, q_form) = pt_render_text(st)
+        assert q_form > 0
+        assert !t_form.contains("supersecret99")
+        assert t_form.contains("•••••••••••••")
+        app_plugin_suspend(mut st, host, 2000)
+        assert st.live.plugin.form_secrets.len() == 0
+
+        // Trap screen
+        st.live.plugin.last_trap = .Some(plugin.TrapInfo { reason: "out of fuel", fuel_used: 5_000_000, at_ms: 1000 })
+        let (t_trap, q_trap) = pt_render_text(st)
+        assert q_trap > 0 && t_trap.contains("Plugin stopped") && t_trap.contains("out of fuel")
+    }
+}
+
+test "app_plugin_spawn_bytes runs a valid WASM module and traps an infinite loop cleanly" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+
+        let encoded_view = plugin.encode_view(.List(plugin.ListView {
+            placeholder: "Search…",
+            sections: [plugin.Section {
+                title: "Items",
+                items: [plugin.ListItem { id: "ok", title: "Hello WASM" }],
+            }],
+        }))
+        let view_body: Vec<u8> = [0x41, 0x00, 0x41]
+        pt_push_sleb_i32(mut view_body, encoded_view.len().to_i32())
+        view_body.push(0x10) // call env.plugin_output_write (idx 0)
+        view_body.push(0x00)
+        view_body.push(0x41) // i32.const VIEW_OK (0)
+        view_body.push(0x00)
+        let ok_wasm = pt_build_wasm([0x42, 0x01], view_body, encoded_view)
+
+        let meta = PluginLaunchMeta { slug: "hello", title: "Hello", version: "0.1.0", command: "run" }
+        app_plugin_spawn_bytes(mut st, mut vs, host, meta, ok_wasm.view_of(), 1_000_000)
+        assert st.mode is ViewMode.Plugin
+        assert st.live.plugin.last_trap is .None
+        assert st.live.plugin.flat_items.len() == 1
+        assert st.live.plugin.flat_items[0].title == "Hello WASM"
+
+        // Hostile infinite loop in plugin_init: loop (br 0) end; i64.const 1
+        let loop_wasm = pt_build_wasm([0x03, 0x40, 0x0c, 0x00, 0x0b, 0x42, 0x01], [0x41, 0x00], [])
+        let bad_meta = PluginLaunchMeta { slug: "looper", title: "Looper", version: "0.1.0", command: "spin" }
+        app_plugin_spawn_bytes(mut st, mut vs, host, bad_meta, loop_wasm.view_of(), 2_000_000)
+        assert st.mode is ViewMode.Plugin
+        assert st.live.plugin.inst is .None
+        assert st.live.plugin.last_trap is .Some
+    }
+}
+
+test "FormView plugin_form_ensure_visible scrolls 10 fields down and back up" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let fields: Vec<plugin.FormField> = []
+        for i: u64 in 0..10 {
+            fields.push(.Text { id: "f$i", label: "Field $i", placeholder: "val", value: "", error: "" })
+        }
+        let fv = plugin.FormView { title: "Long Form", submit_label: "Save", fields }
+        let st = test_launcher(ViewMode.Plugin, true)
+        let vs = LauncherViewState.new()
+        st.visible = true
+        st.live.plugin = PluginState { slug: "form", title: "Form", view: .Form(fv.clone()) }
+        plugin_sync_form(mut st.live.plugin)
+        assert st.live.plugin.form_first == 0
+        let vis = plugin_form_visible_count()
+        assert vis > 0 && vis < 10
+
+        let (t_top, _) = pt_render_text(st)
+        assert t_top.contains("Field 0") && t_top.contains("more")
+
+        // Step down to the last field via Down key.
+        for _i: u64 in 0..9 {
+            app_plugin_handle_key(mut st, mut vs, host, KEY_DOWN, KeyMods {}, false, 100)
+            let slot = st.live.plugin.form_focus - st.live.plugin.form_first
+            assert plugin_form_field_rect(slot).bottom() <= plugin_form_bottom_limit()
+        }
+        assert st.live.plugin.form_focus == 9
+        assert st.live.plugin.form_first > 0
+
+        let (t_bot, _) = pt_render_text(st)
+        assert t_bot.contains("Field 9") && !t_bot.contains("Field 0") && t_bot.contains("above")
+
+        // Step back up to field 0.
+        for _i: u64 in 0..9 {
+            app_plugin_handle_key(mut st, mut vs, host, KEY_UP, KeyMods {}, false, 200)
+            assert st.live.plugin.form_focus >= st.live.plugin.form_first
+        }
+        assert st.live.plugin.form_focus == 0
+        assert st.live.plugin.form_first == 0
+    }
+}
+
+test "Action.confirm prompts for explicit confirm and destructive actions, cancels on Esc, fires on Return, and audits clean" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Plugin, true)
+        let vs = LauncherViewState.new()
+        st.visible = true
+
+        // Build a WASM module whose plugin_update executes `unreachable` (0x00) so we can detect
+        // with certainty whether Event.Action was actually dispatched to the guest.
+        let encoded_view = plugin.encode_view(.List(plugin.ListView {
+            placeholder: "Search…",
+            filter: .Host,
+            sections: [plugin.Section {
+                title: "Items",
+                items: [plugin.ListItem {
+                    id: "item-1",
+                    title: "Deploy",
+                    actions: [
+                        plugin.Action { id: "ship", title: "Ship It", confirm: "Deploy to production?" },
+                        plugin.Action { id: "nuke", title: "Delete Repo", destructive: true },
+                    ],
+                }],
+            }],
+        }))
+        let view_body: Vec<u8> = [0x41, 0x00, 0x41]
+        pt_push_sleb_i32(mut view_body, encoded_view.len().to_i32())
+        view_body.push(0x10)
+        view_body.push(0x00)
+        view_body.push(0x41)
+        view_body.push(0x00)
+        let wasm = pt_build_wasm_ex([0x42, 0x01], [0x00], view_body, encoded_view)
+        let meta = PluginLaunchMeta { slug: "ops", title: "Ops", version: "0.1.0", command: "open" }
+        app_plugin_spawn_bytes(mut st, mut vs, host, meta, wasm.view_of(), 1_000_000)
+        assert st.live.plugin.last_trap is .None
+
+        // 1. Primary non-destructive action with explicit confirm stages prompt without firing.
+        app_plugin_handle_key(mut st, mut vs, host, KEY_RETURN, KeyMods {}, false, 2_000_000)
+        assert st.live.plugin.last_trap is .None
+        assert st.live.plugin.pending_confirm == .Some(PendingPluginConfirm {
+            action_id: "ship",
+            item_id: "item-1",
+            title: "Ship It",
+            prompt: "Deploy to production?",
+        })
+
+        // Snapshot + layout audit while confirmation is shown.
+        let snap_vs = LauncherViewState.new()
+        LauncherViewState.settle_motion(mut snap_vs)
+        render_launcher(mut snap_vs, st, FrameOptions { mode: ViewMode.Plugin, headless: true }, 1_000_000_000, 2_000_000)
+        let snap = build_ui_snapshot(st, snap_vs)
+        assert snap.audit_warnings.len() == 0
+        let rendered = bytes_into_str(snap_vs.text)
+        assert rendered.contains("Ship It") && rendered.contains("Deploy to production?")
+        assert rendered.contains("Confirm") && rendered.contains("Cancel")
+
+        // Esc cancels without firing Event.Action and returns true (consumed).
+        assert app_plugin_on_escape(mut st, host, 3_000_000)
+        assert st.live.plugin.pending_confirm is .None
+        assert st.live.plugin.last_trap is .None
+
+        // 2. Destructive action via Cmd-K uses default "Run '<title>'?" prompt.
+        let _acts = build_plugin_actions(mut st.live.plugin, 0)
+        app_plugin_dispatch_action(mut st, mut vs, host, RowActionKind.PluginAction { index: 1 }, 4_000_000)
+        assert st.live.plugin.last_trap is .None
+        assert st.live.plugin.pending_confirm == .Some(PendingPluginConfirm {
+            action_id: "nuke",
+            item_id: "item-1",
+            title: "Delete Repo",
+            prompt: "Run 'Delete Repo'?",
+        })
+
+        // Query change clears pending_confirm (host filter avoids calling plugin_update).
+        st.query = "dep"
+        app_plugin_on_query(mut st, host, 4_500_000)
+        assert st.live.plugin.pending_confirm is .None
+        assert st.live.plugin.last_trap is .None
+        st.query = ""
+        app_plugin_on_query(mut st, host, 4_600_000)
+
+        // 3. Re-trigger destructive action; held Return is ignored, fresh Return fires Event.Action.
+        app_plugin_dispatch_action(mut st, mut vs, host, RowActionKind.PluginAction { index: 1 }, 5_000_000)
+        assert st.live.plugin.pending_confirm is .Some
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_REPEAT, 5_500_000)
+        assert st.live.plugin.pending_confirm is .Some && st.live.plugin.last_trap is .None
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 6_000_000)
+        assert st.live.plugin.pending_confirm is .None
+        assert st.live.plugin.last_trap is .Some
+    }
+}
+
+test "no_view plugin stays alive for pending yields and timers and closes once idle" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        let encoded_view = plugin.encode_view(.List(plugin.ListView { placeholder: "", sections: [] }))
+        let view_body: Vec<u8> = [0x41, 0x00, 0x41]
+        pt_push_sleb_i32(mut view_body, encoded_view.len().to_i32())
+        view_body.push(0x10)
+        view_body.push(0x00)
+        view_body.push(0x41)
+        view_body.push(0x00)
+        let ok_wasm = pt_build_wasm([0x42, 0x01], view_body, encoded_view)
+
+        // Idle no_view plugin closes immediately on spawn.
+        let nv_meta = PluginLaunchMeta { slug: "nv", title: "NV", version: "0.1.0", command: "run", no_view: true }
+        app_plugin_spawn_bytes(mut st, mut vs, host, nv_meta, ok_wasm.view_of(), 1_000_000)
+        assert st.live.plugin.inst is .None
+
+        // Pending yield keeps a no_view plugin alive until app_plugin_tick drains it.
+        let view_meta = PluginLaunchMeta { slug: "nv", title: "NV", version: "0.1.0", command: "run" }
+        app_plugin_spawn_bytes(mut st, mut vs, host, view_meta, ok_wasm.view_of(), 1_000_000)
+        assert st.live.plugin.inst is .Some
+        assert !app_plugin_no_view_idle(st)
+        st.live.plugin.no_view = true
+        st.live.plugin.yield_pending = true
+        assert !app_plugin_no_view_idle(st)
+        let iid = st.live.plugin.instance_id
+        app_plugin_on_http(mut st, host, iid, 1, HttpEvent { kind: HttpEventKind.Done, status: 200 }, 2_000_000)
+        assert st.live.plugin.inst is .Some
+        app_plugin_tick(mut st, host, 3_000_000)
+        assert st.live.plugin.inst is .None
+
+        // Pending timer keeps a no_view plugin alive until its deadline passes and no work remains.
+        app_plugin_spawn_bytes(mut st, mut vs, host, view_meta, ok_wasm.view_of(), 1_000_000)
+        st.live.plugin.no_view = true
+        st.live.plugin.next_timer_ms = .Some(500)
+        assert !app_plugin_no_view_idle(st)
+        app_plugin_tick(mut st, host, 100_000_000)
+        assert st.live.plugin.inst is .Some
+        app_plugin_tick(mut st, host, 500_000_000)
+        assert st.live.plugin.inst is .None
+    }
+}

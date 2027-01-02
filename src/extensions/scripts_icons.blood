@@ -1,0 +1,129 @@
+/// Local image-path resolution and validation for `@switchblade.icon` / `@raycast.icon` (and `iconDark`).
+namespace switchblade
+
+/// Matches `resolve_thumb`'s 2048-byte path cap in `thumb_mac.m` and `image_linux.h`.
+priv const SCRIPT_ICON_MAX_PATH_BYTES: u64 = 2048
+
+@budget(max_heap_allocs: 0)
+priv fn script_is_win_drive_abs(v: str) -> bool {
+    v.len() >= 3 && is_win_drive_prefix(v) && is_path_sep(v.byte(2))
+}
+
+/// True when `v` begins with an RFC 3986 `scheme:` prefix (before any path separator).
+/// Callers check `script_is_win_drive_abs` first so `C:\...` and `C:/...` remain allowed on Windows.
+@budget(max_heap_allocs: 0)
+priv fn script_has_url_scheme(v: str) -> bool {
+    if v.len() == 0 || !std.text.is_ascii_alpha(v.byte(0)) { return false }
+    for i: u64 in 1..v.len() {
+        let b = v.byte(i)
+        if b == ':' { return true }
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return false }
+    }
+    false
+}
+
+/// True when `ext_low` (lowercase, no leading dot) is a common image extension that must not be
+/// mistaken for an SF Symbol name even when the current platform's thumbnail decoder skips it.
+@budget(max_heap_allocs: 0)
+priv fn script_is_image_ext(ext_low: str) -> bool {
+    match ext_low {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "icns" | "ico" | "svg" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif" => true
+        _ => false
+    }
+}
+
+/// True when `ext_low` (lowercase, no leading dot) is decoded by `DesktopHost.resolve_thumb` on `platform`.
+/// SVG is excluded because none of the three thumbnail decoders (ImageIO, image_linux, WIC) rasterize it.
+@budget(max_heap_allocs: 0)
+priv fn script_icon_ext_ok_for(ext_low: str, platform: Platform) -> bool {
+    match ext_low {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => true
+        "ico" => !(platform is Platform.Linux)
+        "icns" => platform is Platform.MacOS
+        _ => false
+    }
+}
+
+priv fn script_icon_ext_lower(v: str, flavor: std.path.PathFlavor) -> str {
+    let ext = (try std.path.extension_in(flavor, v)).ok() ?? return ""
+    std.text.ascii_lower_str(ext)
+}
+
+/// Resolve and lexically normalize a local image path from `@switchblade.icon` / `@raycast.icon`
+/// (or `iconDark`) against `script_path`'s parent directory or `home`. Rejects URLs/schemes,
+/// UNC/protocol-relative paths, NUL/control bytes, trailing separators, and unsupported extensions.
+priv fn script_resolve_icon_path_for(raw_val: str, script_path: str, home: str, platform: Platform) -> str {
+    let v = script_unquote(raw_val)
+    if v.len() == 0 { return "" }
+    for i: u64 in 0..v.len() {
+        let b = v.byte(i)
+        if b < ' ' || b == 0x7f { return "" }
+    }
+    if v.len() >= 2 && is_path_sep(v.byte(0)) && is_path_sep(v.byte(1)) { return "" }
+    if is_path_sep(v.byte(v.len() - 1)) { return "" }
+    let win_abs = script_is_win_drive_abs(v)
+    let win_ctx = (platform is Platform.Windows) || script_is_win_drive_abs(script_path)
+    if win_abs {
+        if !win_ctx { return "" }
+    } else if script_has_url_scheme(v) {
+        return ""
+    }
+    let flavor = if win_ctx { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let ext_low = script_icon_ext_lower(v, flavor)
+    if !script_icon_ext_ok_for(ext_low, platform) { return "" }
+    let out: str = if win_abs {
+        std.path.normalize_in(std.path.PathFlavor.Windows, v)
+    } else if v.starts_with("~/") || (win_ctx && v.starts_with("~\\")) {
+        let clean_home = trim_trailing_slash(home)
+        if clean_home.len() == 0 { return "" }
+        let home_win = win_ctx || script_is_win_drive_abs(clean_home)
+        let home_ok = if home_win { script_is_win_drive_abs(clean_home) } else { clean_home.byte(0) == '/' }
+        if !home_ok { return "" }
+        let hf = if home_win { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+        let tail = v[2..v.len()].clone()
+        std.path.normalize_in(hf, std.path.join_in(hf, clean_home, tail))
+    } else if v.byte(0) == '/' {
+        if win_ctx { return "" }
+        std.path.normalize_in(std.path.PathFlavor.Posix, v)
+    } else if win_ctx && v.byte(0) == '\\' {
+        return ""
+    } else {
+        let base = (try std.path.parent_in(flavor, script_path)).ok() ?? return ""
+        let base_ok = if win_ctx { script_is_win_drive_abs(base) } else { base.len() > 0 && base.byte(0) == '/' }
+        if !base_ok { return "" }
+        std.path.normalize_in(flavor, std.path.join_in(flavor, base, v))
+    }
+    if out.len() == 0 || out.len() > SCRIPT_ICON_MAX_PATH_BYTES { "" } else { out }
+}
+
+/// Return `path` (or its resolved target for symlinks, since Linux's thumbnail loader opens with
+/// `O_NOFOLLOW`) when it refers to a non-empty regular file on disk; otherwise `""`.
+priv fn script_existing_icon_path(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0 || path.len() > SCRIPT_ICON_MAX_PATH_BYTES { return "" }
+    let meta = (try std.sys.Fs.stat(path)).ok() ?? return ""
+    if meta.kind is std.sys.FileKind.File {
+        return if meta.len > 0 { path.clone() } else { "" }
+    }
+    if meta.kind is std.sys.FileKind.Symlink {
+        let target = (try std.sys.Fs.resolve(path)).ok() ?? return ""
+        if target.len() == 0 || target.len() > SCRIPT_ICON_MAX_PATH_BYTES { return "" }
+        let tmeta = (try std.sys.Fs.stat(target)).ok() ?? return ""
+        return if (tmeta.kind is std.sys.FileKind.File) && tmeta.len > 0 { target } else { "" }
+    }
+    ""
+}
+
+/// Resolved local image icon path for a `DisplayRowKind.Script` row, or `""` when the script has no
+/// image icon or the row no longer matches the catalog slot at `row.script_id`.
+priv fn script_row_icon_path(row: DisplayRow, cat: ScriptCatalog, dark: bool) -> str {
+    if !(row.kind is DisplayRowKind.Script) { return "" }
+    let i = row.script_id.raw.to_u64()
+    if i >= cat.items.len() { return "" }
+    let sc = cat.items[i]
+    if sc.uri_key != row.uri_key { return "" }
+    if dark && sc.icon_dark_path.len() > 0 {
+        sc.icon_dark_path.clone()
+    } else {
+        sc.icon_path.clone()
+    }
+}

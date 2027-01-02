@@ -1,0 +1,454 @@
+/// Bluetooth paired-device domain model: the BT_V1 wire parser, deterministic sort, multi-term
+/// filtering and ranking, Connected / Not Connected sections, battery formatting (single and split
+/// L/R/Case), per-device `Connect <Name>` / `Disconnect <Name>` Root commands, and privacy-safe demo
+/// fixtures. Pure Blood with no host dependencies.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum BluetoothStatus {
+    Idle,
+    Loading,
+    Ready,
+    NeedsPermission,
+    Denied,
+    PowerOff,
+    Unsupported,
+}
+
+@derive(Eq, Copy)
+pub enum BluetoothDeviceKind {
+    Earbuds,
+    Headphones,
+    Speaker,
+    Keyboard,
+    Mouse,
+    Trackpad,
+    Controller,
+    Other,
+}
+
+/// The 48-bit address and desired direction a per-device command or custom hotkey names.
+@derive(Eq, Copy)
+pub struct BluetoothCmdTarget {
+    pub addr48: u64
+    pub connect: bool
+}
+
+pub struct BluetoothDevice {
+    pub addr48: u64
+    pub addr_hex: str
+    pub name: str
+    pub name_lower: str
+    pub kind: BluetoothDeviceKind
+    pub connected: bool
+    pub battery: Option<u32> = Option<u32>.None
+    pub battery_left: Option<u32> = Option<u32>.None
+    pub battery_right: Option<u32> = Option<u32>.None
+    pub battery_case: Option<u32> = Option<u32>.None
+    pub recent_s: i64 = 0
+    /// True while a live connect/disconnect is still in flight on the host.
+    pub in_flight: bool = false
+}
+
+pub struct BluetoothState {
+    pub status: BluetoothStatus = BluetoothStatus.Idle
+    pub devices: Vec<BluetoothDevice> = []
+    pub filtered: Vec<u64> = []
+    pub last_fetched_s: i64 = 0
+}
+
+pub fn BluetoothState.new() -> BluetoothState {
+    BluetoothState {}
+}
+
+/// The most devices one BT_V1 payload may contribute.
+priv const BLUETOOTH_MAX_ITEMS: u64 = 64
+priv const BT_HEX_DIGITS: str = "0123456789abcdef"
+
+/// A device's 48-bit address as 12 lowercase hex characters (`021122334401`).
+priv fn bluetooth_format_addr12(addr: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(12)
+    let i: u64 = 0
+    while i < 12 {
+        let nib = (addr >> ((11 - i) * 4)) & 0xf
+        buf.push_byte(BT_HEX_DIGITS.byte(nib))
+        i = i + 1
+    }
+    bytes_into_str(buf)
+}
+
+/// Parse a 48-bit address from 12 hex digits (optionally `:`- or `-`-separated); rejects 0 and
+/// anything over `0xffff_ffff_ffff`.
+priv fn bluetooth_parse_addr12(s: str) -> Option<u64> {
+    let out: u64 = 0
+    let digits: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ':' || b == '-' || b == ' ' { continue }
+        let v: u64 = match std.enc.hex_nibble(b) {
+            .Some(n) => n.to_u64()
+            .None => return Option<u64>.None
+        }
+        out = (out << 4) | v
+        digits = digits + 1
+    }
+    if digits != 12 || out == 0 || out > 0xffff_ffff_ffff { Option<u64>.None } else { Option<u64>.Some(out) }
+}
+
+/// The kind a `BT` row's kind column names.
+priv fn bluetooth_kind_from_wire(w: str) -> BluetoothDeviceKind {
+    if w == "earbuds" { BluetoothDeviceKind.Earbuds }
+    else if w == "headphones" { BluetoothDeviceKind.Headphones }
+    else if w == "speaker" { BluetoothDeviceKind.Speaker }
+    else if w == "keyboard" { BluetoothDeviceKind.Keyboard }
+    else if w == "mouse" { BluetoothDeviceKind.Mouse }
+    else if w == "trackpad" { BluetoothDeviceKind.Trackpad }
+    else if w == "controller" { BluetoothDeviceKind.Controller }
+    else { BluetoothDeviceKind.Other }
+}
+
+/// Extra search words for a kind, used by both the Bluetooth view filter and per-device commands.
+priv fn bluetooth_kind_keywords(kind: BluetoothDeviceKind) -> str {
+    match kind {
+        BluetoothDeviceKind.Earbuds => "earbuds earbud",
+        BluetoothDeviceKind.Headphones => "headphones headphone headset",
+        BluetoothDeviceKind.Speaker => "speaker",
+        BluetoothDeviceKind.Keyboard => "keyboard",
+        BluetoothDeviceKind.Mouse => "mouse",
+        BluetoothDeviceKind.Trackpad => "trackpad touchpad",
+        BluetoothDeviceKind.Controller => "controller gamepad",
+        BluetoothDeviceKind.Other => "",
+    }
+}
+
+/// The SF Symbol a device row and its Root commands draw with.
+priv fn bluetooth_device_symbol(d: BluetoothDevice) -> str {
+    match d.kind {
+        BluetoothDeviceKind.Earbuds => "airpodspro",
+        BluetoothDeviceKind.Headphones => "headphones",
+        BluetoothDeviceKind.Speaker => "speaker.wave.2.fill",
+        BluetoothDeviceKind.Keyboard => "keyboard",
+        BluetoothDeviceKind.Mouse => "computermouse.fill",
+        BluetoothDeviceKind.Trackpad => "hand.point.up.left.fill",
+        BluetoothDeviceKind.Controller => "gamecontroller.fill",
+        BluetoothDeviceKind.Other => "dot.radiowaves.left.and.right",
+    }
+}
+
+/// The headline battery to display: a single value, else the left bud, else the right bud.
+priv fn bluetooth_display_pct(battery: Option<u32>, left: Option<u32>, right: Option<u32>) -> Option<u32> {
+    match battery {
+        .Some(p) => Option<u32>.Some(p)
+        .None => match left {
+            .Some(p) => Option<u32>.Some(p)
+            .None => right
+        }
+    }
+}
+
+/// Ordered accessories shared by the row and inspection. Only battery readings have a gauge.
+pub struct BluetoothDetail {
+    pub text: str
+    pub pct: Option<u32> = .None
+}
+
+pub fn BluetoothDevice.row_parts(d: BluetoothDevice) -> Vec<BluetoothDetail> {
+    if d.in_flight {
+        return [BluetoothDetail { text: if d.connected { "Disconnecting…" } else { "Connecting…" } }]
+    }
+    let parts: Vec<BluetoothDetail> = []
+    if d.battery_left is .Some(l) { parts.push(BluetoothDetail { text: "L ${l}%", pct: d.battery_left }) }
+    if d.battery_right is .Some(r) { parts.push(BluetoothDetail { text: "R ${r}%", pct: d.battery_right }) }
+    // The combined level is a fallback for the buds, never a replacement for a case reading.
+    if parts.len() == 0 && d.battery is .Some(b) { parts.push(BluetoothDetail { text: "${b}%", pct: d.battery }) }
+    if d.battery_case is .Some(c) { parts.push(BluetoothDetail { text: "Case ${c}%", pct: d.battery_case }) }
+    parts
+}
+
+pub fn BluetoothDevice.row_detail(d: BluetoothDevice) -> str {
+    std.text.join([part.text.clone() for part in BluetoothDevice.row_parts(d)], " · ")
+}
+
+/// A device's live Root-command subtitle: `Bluetooth · Connected · 82%` or `Bluetooth · Not Connected`.
+priv fn bluetooth_device_subtitle(d: BluetoothDevice) -> str {
+    let conn = if d.connected { "Connected" } else { "Not Connected" }
+    match bluetooth_display_pct(d.battery, d.battery_left, d.battery_right) {
+        .Some(p) => "Bluetooth · $conn · ${p}%"
+        .None => "Bluetooth · $conn"
+    }
+}
+
+/// Parse an integer battery column: `-`, 0 and out-of-range all become None.
+priv fn bluetooth_parse_battery_pct(field: str) -> Option<u32> {
+    let t = std.text.trim(field)
+    if t.len() == 0 || t == "-" { return Option<u32>.None }
+    let v = std.num.parse_u64(t) ?? return Option<u32>.None
+    if v == 0 || v > 100 { Option<u32>.None } else { Option<u32>.Some(v.to_u32()) }
+}
+
+priv fn bluetooth_status_from_wire(w: str) -> BluetoothStatus {
+    if w == "needs_permission" { BluetoothStatus.NeedsPermission }
+    else if w == "denied" { BluetoothStatus.Denied }
+    else if w == "power_off" { BluetoothStatus.PowerOff }
+    else { BluetoothStatus.Ready }
+}
+
+/// Stable comparator: connected first, then `recent_s` descending, then case-insensitive name.
+priv fn bluetooth_cmp_devices(a: BluetoothDevice, b: BluetoothDevice) -> std.Ordering {
+    if a.connected != b.connected {
+        return if a.connected { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    let by_recent = std.Ord.cmp(b.recent_s, a.recent_s)
+    if !(by_recent is std.Ordering.Equal) { return by_recent }
+    a.name_lower.cmp(b.name_lower)
+}
+
+/// Parse a BT_V1 payload (`STATUS` + `BT` rows) into `bt.devices`, skipping malformed, zero-address
+/// and blank-name rows, and sorting deterministically.
+pub fn BluetoothState.parse_tsv(mut bt: BluetoothState, raw: str) {
+    let devs: Vec<BluetoothDevice> = []
+    let status: BluetoothStatus = BluetoothStatus.Idle
+    for raw_ln in std.text.split(raw, "\n") {
+        let ln = strip_cr(raw_ln)
+        if ln.len() == 0 || ln == "BT_V1" { continue }
+        if std.text.starts_with(ln, "STATUS\t") {
+            status = bluetooth_status_from_wire(ln[7..ln.len()])
+            continue
+        }
+        if !std.text.starts_with(ln, "BT\t") { continue }
+        let f = std.text.split(ln, "\t")
+        if f.len() < 10 { continue }
+        let addr: u64 = match bluetooth_parse_addr12(f[1]) {
+            .Some(a) => a
+            .None => 0
+        }
+        if addr == 0 { continue }
+        let dup: bool = for i in 0..devs.len() {
+            if devs[i].addr48 == addr { break true }
+        } else { false }
+        if dup { continue }
+        let name = std.text.trim(f[2])
+        if name.len() == 0 { continue }
+        if devs.len() >= BLUETOOTH_MAX_ITEMS { break () }
+        devs.push(BluetoothDevice {
+            addr48: addr,
+            addr_hex: f[1].clone(),
+            name: name.clone(),
+            name_lower: std.text.lower(name),
+            kind: bluetooth_kind_from_wire(f[3]),
+            connected: f[4] == "1",
+            battery: bluetooth_parse_battery_pct(f[5]),
+            battery_left: bluetooth_parse_battery_pct(f[6]),
+            battery_right: bluetooth_parse_battery_pct(f[7]),
+            battery_case: bluetooth_parse_battery_pct(f[8]),
+            recent_s: std.num.parse_i64(f[9]) ?? 0,
+        })
+    }
+    devs.sort_by(|a: BluetoothDevice, b: BluetoothDevice| -> std.Ordering { bluetooth_cmp_devices(a, b) })
+    bt.devices = devs
+    bt.status = status
+}
+
+/// True when `term`'s bytes appear in `hay` in order (a typed subsequence fallback like `apds`).
+priv fn bt_subseq(hay: str, term: str) -> bool {
+    let j: u64 = 0
+    for i in 0..hay.len() {
+        if j < term.len() && hay.byte(i) == term.byte(j) { j = j + 1 }
+    }
+    j == term.len()
+}
+
+/// True when `term` matches the start of any space-separated keyword in `aux`,
+/// so `connected` does not match `disconnected`.
+priv fn bt_aux_matches(aux: str, term: str) -> bool {
+    if term.len() == 0 { return false }
+    for w in std.text.split(aux, " ") {
+        if w.len() > 0 && w.starts_with(term) { return true }
+    }
+    false
+}
+
+priv fn bt_device_score(d: BluetoothDevice, terms: Vec<str>) -> i64 {
+    let name_ws = compute_word_starts(d.name)
+    let conn = if d.connected { "connected" } else { "disconnected" }
+    let has_bat = d.battery is .Some || d.battery_left is .Some
+        || d.battery_right is .Some || d.battery_case is .Some
+    let aux = "${bluetooth_kind_keywords(d.kind)} $conn ${if has_bat { "battery" } else { "" }}"
+    let total: i64 = 0
+    let all: bool = for t in terms {
+        let sc: i64 = match_sw_full(d.name, d.name_lower, name_ws, t, false).lexical_cb
+        if sc > 0 {
+            total = total + sc
+        } else if bt_aux_matches(aux, t) {
+            total = total + 30
+        } else if bt_subseq(d.name_lower, t) {
+            total = total + 12
+        } else {
+            break false
+        }
+    } else {
+        true
+    }
+    if all { total } else { 0 }
+}
+
+@derive(Copy)
+pub struct BtScoredHit {
+    pub idx: u64
+    pub score: i64
+    pub connected: bool
+}
+
+priv fn bt_cmp_hits(a: BtScoredHit, b: BtScoredHit) -> std.Ordering {
+    let by_score = std.Ord.cmp(b.score, a.score)
+    if !(by_score is std.Ordering.Equal) { return by_score }
+    if a.connected != b.connected {
+        return if a.connected { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    std.Ord.cmp(a.idx, b.idx)
+}
+
+/// Refilter the list for `query`. Blank preserves the sorted order; a query scores every term as a
+/// name match (word-start > substring > subsequence), then kind keyword, connection and battery
+/// words, with connected devices breaking ties first.
+pub fn BluetoothState.rebuild_filtered(mut bt: BluetoothState, query: str) {
+    let trimmed = std.text.trim(query)
+    if trimmed.len() == 0 {
+        bt.filtered = [i for i: u64 in 0..bt.devices.len()]
+        return ()
+    }
+    let terms = split_query_terms(trimmed)
+    let hits: Vec<BtScoredHit> = []
+    for i in 0..bt.devices.len() {
+        let sc = bt_device_score(bt.devices[i], terms)
+        if sc > 0 { hits.push(BtScoredHit { idx: i, score: sc, connected: bt.devices[i].connected }) }
+    }
+    hits.sort_by(|a: BtScoredHit, b: BtScoredHit| -> std.Ordering { bt_cmp_hits(a, b) })
+    bt.filtered = [h.idx for h in hits]
+}
+
+/// The Bluetooth list's sections at rest: `Connected` and `Not Connected`; a query flattens the list.
+pub fn BluetoothState.sections(bt: BluetoothState, query: str) -> Vec<ListSection> {
+    let out: Vec<ListSection> = []
+    if std.text.trim(query).len() == 0 {
+        for row: u64 in 0..bt.filtered.len() {
+            let conn = bt.devices[bt.filtered[row]].connected
+            if row == 0 || bt.devices[bt.filtered[row - 1]].connected != conn {
+                out.push(ListSection { start_row: row, title: if conn { "Connected" } else { "Not Connected" } })
+            }
+        }
+    }
+    out
+}
+
+/// The accessible Settings route that lists and pairs Bluetooth devices on `platform`.
+priv fn bluetooth_settings_url(platform: Platform) -> str {
+    if platform.is_windows() { "ms-settings:bluetooth" } else { "x-apple.systempreferences:com.apple.BluetoothSettings" }
+}
+
+/// The slug of a per-device command: `bt:connect:<12hex>` or `bt:disconnect:<12hex>`.
+priv fn bluetooth_cmd_slug(addr48: u64, connect: bool) -> str {
+    if connect { "bt:connect:${bluetooth_format_addr12(addr48)}" } else { "bt:disconnect:${bluetooth_format_addr12(addr48)}" }
+}
+
+/// The round-trip parser for a per-device command slug, shared with custom hotkeys.
+priv fn bluetooth_parse_cmd_slug(slug: str) -> Option<BluetoothCmdTarget> {
+    let connect = std.text.starts_with(slug, "bt:connect:")
+    if !connect && !std.text.starts_with(slug, "bt:disconnect:") { return Option<BluetoothCmdTarget>.None }
+    let prefix_len = if connect { "bt:connect:".len() } else { "bt:disconnect:".len() }
+    let addr = bluetooth_parse_addr12(slug[prefix_len..slug.len()]) ?? return Option<BluetoothCmdTarget>.None
+    Option<BluetoothCmdTarget>.Some(BluetoothCmdTarget { addr48: addr, connect })
+}
+
+priv fn bluetooth_cmd_for(addr48: u64, symbol: str, subtitle: str, kind: BluetoothDeviceKind, name: str, connect: bool) -> SystemCmd {
+    let verb = if connect { "Connect" } else { "Disconnect" }
+    let title = "$verb $name"
+    let keywords = "$verb $name ${bluetooth_kind_keywords(kind)} bluetooth"
+    let title_lower = std.text.lower(title)
+    let ws_mask = compute_word_starts(title)
+    let keywords_lower = std.text.lower(keywords)
+    let kws = split_query_terms(keywords_lower)
+    let ws: Vec<u64> = []
+    for i in 0..kws.len() { ws.push(compute_word_starts(kws[i].clone())) }
+    SystemCmd {
+        action: SystemAction.OpenBluetooth,
+        bt_target: Option<BluetoothCmdTarget>.Some(BluetoothCmdTarget { addr48, connect }),
+        support: PlatformSupport.MacOnly,
+        slug: bluetooth_cmd_slug(addr48, connect),
+        title,
+        title_lower,
+        ws_mask,
+        subtitle: subtitle.clone(),
+        keywords_lower,
+        kws_lower: kws,
+        kws_ws: ws,
+        symbol: symbol.clone(),
+    }
+}
+
+/// The `Connect <Name>` / `Disconnect <Name>` Root commands for every paired device. Both directions
+/// are always emitted (so either is searchable and permanently hotkey-bindable); the currently
+/// applicable toggle leads so a device-name query ranks the active opposite action first.
+priv fn bluetooth_device_commands(bt: BluetoothState) -> Vec<SystemCmd> {
+    let out: Vec<SystemCmd> = []
+    for i in 0..bt.devices.len() {
+        let d = bt.devices[i].clone()
+        let symbol = bluetooth_device_symbol(d)
+        let sub = bluetooth_device_subtitle(d)
+        let first_connect = !d.connected
+        for pass: u64 in 0..2 {
+            let connect = if pass == 0 { first_connect } else { !first_connect }
+            out.push(bluetooth_cmd_for(d.addr48, symbol, sub, d.kind, d.name, connect))
+        }
+    }
+    out
+}
+
+/// Deterministic in-memory toggle for demo/synthetic runs; re-sorts the list (connected first)
+/// and returns the renamed device so section grouping stays correct after a toggle.
+pub fn BluetoothState.set_connected_local(mut bt: BluetoothState, addr48: u64, connect: bool, now_s: i64) -> Option<str> {
+    for i in 0..bt.devices.len() {
+        if bt.devices[i].addr48 == addr48 {
+            bt.devices[i].connected = connect
+            if connect { bt.devices[i].recent_s = now_s }
+            let name = bt.devices[i].name.clone()
+            bt.devices.sort_by(|a: BluetoothDevice, b: BluetoothDevice| -> std.Ordering { bluetooth_cmp_devices(a, b) })
+            return Option<str>.Some(name)
+        }
+    }
+    Option<str>.None
+}
+
+/// The live subtitle on Root's Bluetooth row: `AirPods Pro · 82%` for one connected device,
+/// `AirPods Pro + 2 connected` for several, and empty when none are connected.
+pub fn BluetoothState.root_preview(bt: BluetoothState) -> str {
+    let first: str = ""
+    let first_pct: Option<u32> = Option<u32>.None
+    let connected: u64 = 0
+    for i in 0..bt.devices.len() {
+        if bt.devices[i].connected {
+            connected = connected + 1
+            if first.len() == 0 {
+                first = bt.devices[i].name.clone()
+                first_pct = bluetooth_display_pct(bt.devices[i].battery, bt.devices[i].battery_left, bt.devices[i].battery_right)
+            }
+        }
+    }
+    if connected == 0 { return "" }
+    if connected == 1 {
+        return match first_pct {
+            .Some(p) => "$first · ${p}%",
+            .None => first,
+        }
+    }
+    "$first + ${connected - 1} connected"
+}
+
+/// Privacy-safe synthetic fixture for `--demo` and headless proofs (locally-administered test MACs).
+pub fn BluetoothState.demo() -> BluetoothState {
+    let raw = "BT_V1\nSTATUS\tready\nBT\t021122334401\tAirPods Pro\tearbuds\t1\t-\t82\t79\t65\t1764590300\nBT\t021122334402\tMagic Keyboard\tkeyboard\t1\t64\t-\t-\t-\t1764590200\nBT\t021122334403\tMX Master 3S\tmouse\t1\t24\t-\t-\t-\t1764590100\nBT\t021122334404\tSony WH-1000XM5\theadphones\t0\t-\t-\t-\t-\t1764586000\nBT\t021122334405\tKeychron Q1 Pro\tkeyboard\t0\t12\t-\t-\t-\t1764580000\nBT\t021122334406\tDualSense Wireless Controller\tcontroller\t0\t-\t-\t-\t-\t1764570000\n"
+    let bt = BluetoothState { status: BluetoothStatus.Ready }
+    BluetoothState.parse_tsv(mut bt, raw)
+    BluetoothState.rebuild_filtered(mut bt, "")
+    bt
+}

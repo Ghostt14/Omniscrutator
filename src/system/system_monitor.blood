@@ -1,0 +1,343 @@
+/// System Monitor domain: the raw counter snapshot the host reports once a second (macOS
+/// `SYSMON_V1` rows, or Linux `SYSMON_LINUX_V1` carrying raw `/proc` and `/sys` lines), the rate and
+/// percentage math between two snapshots, and the aggregate chart histories.
+namespace switchblade
+
+/// The live view samples once a second, and only while it is open.
+priv const SYSMON_INTERVAL_NS: u64 = 1_000_000_000
+/// Two snapshots closer together than this give no usable rate.
+priv const SYSMON_MIN_DT_NS: u64 = 50_000_000
+/// A longer gap (the panel was hidden) restarts the histories instead of averaging across it.
+priv const SYSMON_MAX_GAP_NS: u64 = 5_000_000_000
+/// Samples kept for the CPU, memory and network sparklines (a minute at 1 Hz).
+priv const SYSMON_HIST_LEN: u64 = 60
+/// Cores read from one snapshot.
+priv const SYSMON_MAX_CORES: u64 = 64
+priv const SYSMON_READ_CAP: u64 = 32768
+
+@derive(Eq, Copy)
+pub enum MemPressure { Normal, Warn, Critical }
+
+@derive(Eq, Copy)
+pub enum BatState { Absent, Discharging, Charging, Charged, OnAc }
+
+/// One core's cumulative busy and total scheduler ticks.
+@derive(Copy)
+pub struct CoreTicks {
+    pub busy: u64 = 0
+    pub total: u64 = 0
+}
+
+/// One network interface's cumulative received and sent bytes.
+pub struct NetCount {
+    pub name: str
+    pub rx: u64 = 0
+    pub tx: u64 = 0
+}
+
+/// Battery charge, state and wear; `-1` marks a value the host could not read.
+@derive(Copy)
+pub struct BatteryInfo {
+    pub state: BatState = BatState.Absent
+    pub pct: i32 = -1
+    pub health_pct: i32 = -1
+    pub cycles: i32 = -1
+    pub time_min: i32 = -1
+}
+
+/// One host snapshot: cumulative CPU and network counters plus point-in-time memory, disk and battery.
+pub struct SysMonSample {
+    pub mono_ns: u64 = 0
+    pub cores: Vec<CoreTicks> = []
+    pub mem_used: u64 = 0
+    pub mem_total: u64 = 0
+    pub swap_used: u64 = 0
+    pub pressure: MemPressure = MemPressure.Normal
+    pub disk_free: u64 = 0
+    pub disk_total: u64 = 0
+    pub bat: BatteryInfo = BatteryInfo {}
+    pub nets: Vec<NetCount> = []
+}
+
+/// Aggregate readings and bounded chart histories. Processes owns its own list.
+pub struct SysMonState {
+    pub ready: bool = false
+    pub last_poll_ns: u64 = 0
+    pub has_prev: bool = false
+    pub prev: SysMonSample = SysMonSample {}
+    pub cpu_x10: u32 = 0
+    pub cpu_hist: Vec<u32> = []
+    pub mem_hist: Vec<u32> = []
+    pub rx_bps: u64 = 0
+    pub tx_bps: u64 = 0
+    pub rx_hist: Vec<u64> = []
+    pub tx_hist: Vec<u64> = []
+    pub mem_used: u64 = 0
+    pub mem_total: u64 = 0
+    pub pressure: MemPressure = MemPressure.Normal
+    pub disk_free: u64 = 0
+    pub disk_total: u64 = 0
+    pub bat: BatteryInfo = BatteryInfo {}
+}
+
+/// Busy share of the ticks between two readings in tenths of a percent (`0..=1000`); a counter that
+/// went backwards or did not move reads 0.
+@budget(max_heap_allocs: 0)
+priv fn sysmon_cpu_x10(prev: CoreTicks, cur: CoreTicks) -> u32 {
+    if cur.total <= prev.total || cur.busy < prev.busy { return 0 }
+    let busy = cur.busy - prev.busy
+    let total = cur.total - prev.total
+    std.num.min((busy * 1000) / total, 1000).to_u32()
+}
+
+/// `part / whole` in tenths of a percent, clamped to `0..=1000`; an empty whole reads 0.
+@budget(max_heap_allocs: 0)
+priv fn sysmon_pct_x10(part: u64, whole: u64) -> u32 {
+    if whole == 0 { return 0 }
+    if whole > 18_000_000_000_000_000 { return sysmon_pct_x10(part / 1000, whole / 1000) }
+    let p = if part > whole { whole } else { part }
+    ((p / whole) * 1000 + ((p % whole) * 1000) / whole).to_u32()
+}
+
+/// Bytes per second between two cumulative byte counters `dt_ns` apart, without overflowing on
+/// terabyte counters; a reset counter or a too-short interval reads 0.
+@budget(max_heap_allocs: 0)
+priv fn sysmon_rate_bps(prev: u64, cur: u64, dt_ns: u64) -> u64 {
+    if dt_ns < SYSMON_MIN_DT_NS || cur <= prev { return 0 }
+    if dt_ns > 18_000_000_000 { return (cur - prev) / (dt_ns / SYSMON_INTERVAL_NS) }
+    let delta = cur - prev
+    (delta / dt_ns) * SYSMON_INTERVAL_NS + ((delta % dt_ns) * SYSMON_INTERVAL_NS) / dt_ns
+}
+
+/// True for a Unix interface name with `prefix` followed by ASCII digits (at least one when
+/// `need_digit` is true) and an optional `:alias` suffix, without rejecting user-chosen adapter
+/// aliases such as `lobby`, `local` or `bondi`.
+@budget(max_heap_allocs: 0)
+priv fn sysmon_is_numbered_iface(name: str, prefix: str, need_digit: bool) -> bool {
+    if !std.text.starts_with(name, prefix) { return false }
+    let i: u64 = prefix.len()
+    let digits: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == ':' { break () }
+        if !std.text.is_ascii_digit(b) { return false }
+        digits = digits + 1
+        i = i + 1
+    }
+    !need_digit || digits > 0
+}
+
+/// True for an interface whose traffic counts: not loopback, and not a tunnel, bridge, VLAN or
+/// bond master that would count the same bytes twice.
+@budget(max_heap_allocs: 0)
+priv fn sysmon_net_counted(name: str) -> bool {
+    if name.len() == 0 || sysmon_is_numbered_iface(name, "lo", false) || sysmon_is_numbered_iface(name, "bond", true) || sysmon_is_numbered_iface(name, "vlan", true) { return false }
+    for pre in ["utun", "ipsec", "gif", "stf", "tun", "tap", "wg", "docker", "veth", "br-", "virbr", "bridge"] {
+        if std.text.starts_with(name, pre) { return false }
+    }
+    true
+}
+
+/// Total receive and send rates across interfaces present in both snapshots, matched by name, so
+/// an interface that comes or goes never adds a spike or a negative delta.
+priv fn sysmon_net_rates(prev: Vec<NetCount>, cur: Vec<NetCount>, dt_ns: u64) -> (u64, u64) {
+    let rx: u64 = 0
+    let tx: u64 = 0
+    for c in cur {
+        if sysmon_net_counted(c.name) {
+            for p in prev {
+                if p.name == c.name {
+                    rx = rx + sysmon_rate_bps(p.rx, c.rx, dt_ns)
+                    tx = tx + sysmon_rate_bps(p.tx, c.tx, dt_ns)
+                    break ()
+                }
+            }
+        }
+    }
+    (rx, tx)
+}
+
+/// The sum of every core's ticks, for the total CPU figure.
+@budget(max_heap_allocs: 0)
+priv fn sysmon_sum_cores(cores: Vec<CoreTicks>) -> CoreTicks {
+    let out = CoreTicks {}
+    for c in cores {
+        out.busy = out.busy + c.busy
+        out.total = out.total + c.total
+    }
+    out
+}
+
+/// Append `v`, dropping the oldest samples beyond `cap`.
+priv fn sysmon_hist_push(mut h: Vec<u32>, v: u32, cap: u64) {
+    h.push(v)
+    if h.len() > cap { h.drop_front(h.len() - cap) }
+}
+
+priv fn sysmon_hist_push64(mut h: Vec<u64>, v: u64, cap: u64) {
+    h.push(v)
+    if h.len() > cap { h.drop_front(h.len() - cap) }
+}
+
+/// Fold one snapshot in: memory, disk and battery update at once; CPU and network rates need the
+/// previous snapshot, and a gap longer than `SYSMON_MAX_GAP_NS` restarts the histories.
+pub fn SysMonState.apply(mut s: SysMonState, move cur: SysMonSample) {
+    // Ignore duplicate/too-close polls. A clock restart or a long gap needs a new baseline.
+    let dt = if s.has_prev && cur.mono_ns >= s.prev.mono_ns { cur.mono_ns - s.prev.mono_ns } else { SYSMON_MAX_GAP_NS + 1 }
+    if dt < SYSMON_MIN_DT_NS { return () }
+    let consecutive = dt <= SYSMON_MAX_GAP_NS
+    s.ready = true
+    s.mem_used = cur.mem_used
+    s.mem_total = cur.mem_total
+    s.pressure = cur.pressure
+    s.disk_free = cur.disk_free
+    s.disk_total = cur.disk_total
+    s.bat = cur.bat
+
+    // Memory is absolute, so the first reading is useful. Never bridge a missing sample.
+    if !consecutive || cur.mem_total == 0 || cur.mem_total != s.prev.mem_total { s.mem_hist.clear() }
+    if cur.mem_total > 0 {
+        sysmon_hist_push(mut s.mem_hist, sysmon_pct_x10(cur.mem_used, cur.mem_total), SYSMON_HIST_LEN)
+    }
+    if consecutive && cur.cores.len() > 0 && s.prev.cores.len() == cur.cores.len() {
+        s.cpu_x10 = sysmon_cpu_x10(sysmon_sum_cores(s.prev.cores), sysmon_sum_cores(cur.cores))
+        sysmon_hist_push(mut s.cpu_hist, s.cpu_x10, SYSMON_HIST_LEN)
+    } else {
+        s.cpu_hist.clear()
+    }
+    if consecutive && cur.nets.len() > 0 && s.prev.nets.len() > 0 {
+        let (rx, tx) = sysmon_net_rates(s.prev.nets, cur.nets, dt)
+        s.rx_bps = rx
+        s.tx_bps = tx
+        sysmon_hist_push64(mut s.rx_hist, rx, SYSMON_HIST_LEN)
+        sysmon_hist_push64(mut s.tx_hist, tx, SYSMON_HIST_LEN)
+    } else {
+        s.rx_hist.clear()
+        s.tx_hist.clear()
+    }
+    s.prev = cur
+    s.has_prev = true
+}
+
+/// `"24.6%"` from tenths of a percent.
+priv fn sysmon_fmt_pct(x10: u32) -> str {
+    "${x10 / 10}.${x10 % 10}%"
+}
+
+/// A byte count in `base` steps (1024 for memory, 1000 for disks and links): one decimal under 100.
+priv fn sysmon_fmt_scaled(v: u64, base: u64, unit_suffix: str) -> str {
+    if v < base { return "$v B$unit_suffix" }
+    let units = ["KB", "MB", "GB", "TB", "PB"]
+    let div: u64 = base
+    let i: u64 = 0
+    while i + 1 < units.len() && v / div >= base {
+        div = div * base
+        i = i + 1
+    }
+    let x10 = (v / div) * 10 + ((v % div) * 10 + div / 2) / div
+    if x10 >= 1000 { "${x10 / 10} ${units[i]}$unit_suffix" } else { "${x10 / 10}.${x10 % 10} ${units[i]}$unit_suffix" }
+}
+
+/// Memory size in binary steps (`"19.8 GB"`).
+priv fn sysmon_fmt_mem(b: u64) -> str {
+    sysmon_fmt_scaled(b, 1024, "")
+}
+
+/// Disk size in decimal steps, as Finder counts (`"412 GB"`).
+priv fn sysmon_fmt_disk(b: u64) -> str {
+    sysmon_fmt_scaled(b, 1000, "")
+}
+
+/// Link rate in decimal steps (`"1.2 MB/s"`).
+priv fn sysmon_fmt_rate(bps: u64) -> str {
+    sysmon_fmt_scaled(bps, 1000, "/s")
+}
+
+/// `"2h 12m"`, `"45m"`, or `"—"` when unknown.
+priv fn sysmon_fmt_minutes(mins: i32) -> str {
+    if mins < 0 { return "—" }
+    let m = mins.to_u64()
+    if m >= 60 { "${m / 60}h ${m % 60}m" } else { "${m}m" }
+}
+
+priv fn sysmon_pressure_label(p: MemPressure) -> str {
+    match p {
+        MemPressure.Normal => "Normal"
+        MemPressure.Warn => "Elevated"
+        MemPressure.Critical => "Critical"
+    }
+}
+
+priv fn sysmon_battery_label(b: BatteryInfo) -> str {
+    match b.state {
+        BatState.Absent => "No battery"
+        BatState.Discharging => "On battery"
+        BatState.Charging => "Charging"
+        BatState.Charged => "Charged"
+        BatState.OnAc => "Not charging"
+    }
+}
+
+/// A plain-text summary of the latest figures for Copy Summary.
+priv fn sysmon_summary(s: SysMonState) -> str {
+    let cpu = if s.cpu_hist.len() > 0 { sysmon_fmt_pct(s.cpu_x10) } else { "—" }
+    let mem = if s.mem_total == 0 { "—" } else { "${sysmon_fmt_mem(s.mem_used)} of ${sysmon_fmt_mem(s.mem_total)} (${sysmon_pressure_label(s.pressure)})" }
+    let disk = if s.disk_total == 0 { "—" } else { "${sysmon_fmt_disk(s.disk_free)} free of ${sysmon_fmt_disk(s.disk_total)}" }
+    let bat = if s.bat.state is BatState.Absent {
+        "No battery"
+    } else if s.bat.pct < 0 {
+        sysmon_battery_label(s.bat)
+    } else {
+        "${s.bat.pct}% ${sysmon_battery_label(s.bat)}"
+    }
+    let net = if s.rx_hist.len() > 0 { "↓ ${sysmon_fmt_rate(s.rx_bps)} ↑ ${sysmon_fmt_rate(s.tx_bps)}" } else { "—" }
+    "CPU: $cpu\nMemory: $mem\nDisk: $disk\nBattery: $bat\nNetwork: $net"
+}
+
+/// A smooth deterministic curve of `n` samples around `mid` swinging by `amp`, for demo histories.
+priv fn sysmon_demo_wave(n: u64, mid: f64, amp: f64, phase: f64) -> Vec<f64> {
+    [mid + amp * (0.62 * std.f64.sin(i.to_f64() * 0.21 + phase) + 0.38 * std.f64.sin(i.to_f64() * 0.57 + phase * 1.7)) for i: u64 in 0..n]
+}
+
+/// Deterministic made-up figures for `--demo` and headless proofs: a 32 GB machine, a
+/// charging battery and a steady download.
+pub fn SysMonState.demo() -> SysMonState {
+    let s = SysMonState { ready: true }
+    for v in sysmon_demo_wave(SYSMON_HIST_LEN, 230.0, 90.0, 0.4) { s.cpu_hist.push(std.num.clamp(v, 0.0, 1000.0).to_u32()) }
+    s.cpu_x10 = 246
+    s.cpu_hist[SYSMON_HIST_LEN - 1] = 246
+    for v in sysmon_demo_wave(SYSMON_HIST_LEN, 900_000.0, 420_000.0, 1.3) { s.rx_hist.push(std.num.max(v, 0.0).to_u64()) }
+    for v in sysmon_demo_wave(SYSMON_HIST_LEN, 150_000.0, 70_000.0, 2.1) { s.tx_hist.push(std.num.max(v, 0.0).to_u64()) }
+    s.rx_bps = 1_258_291
+    s.tx_bps = 188_416
+    s.rx_hist[SYSMON_HIST_LEN - 1] = s.rx_bps
+    s.tx_hist[SYSMON_HIST_LEN - 1] = s.tx_bps
+    s.mem_total = 34_359_738_368
+    s.mem_used = 21_260_088_115
+    for v in sysmon_demo_wave(SYSMON_HIST_LEN, 606.0, 24.0, 2.8) { s.mem_hist.push(v.to_u32()) }
+    s.mem_hist[SYSMON_HIST_LEN - 1] = sysmon_pct_x10(s.mem_used, s.mem_total)
+    s.disk_total = 994_662_584_320
+    s.disk_free = 412_400_000_000
+    s.bat = BatteryInfo { state: BatState.Charging, pct: 84, health_pct: 94, cycles: 212, time_min: 52 }
+    s
+}
+
+/// Offscreen fixtures for inspecting short curves, worst-case mesh density and absent sensors.
+priv fn sysmon_demo_fixture(mut s: SysMonState, name: str) {
+    if name == "empty" { s = SysMonState {}; return () }
+    if name == "desktop" { s.bat = BatteryInfo {}; return () }
+    if name != "spikes" && name != "dense" { return () }
+    let n = if name == "dense" { SYSMON_HIST_LEN } else { 7 }
+    s.cpu_hist = [if i % 2 == 0 { 0u32 } else { 1000u32 } for i: u64 in 0..n]
+    s.mem_hist = [if i % 2 == 0 { 1000u32 } else { 0u32 } for i: u64 in 0..n]
+    s.rx_hist = [if i % 2 == 0 { 98_400_000u64 } else { 0u64 } for i: u64 in 0..n]
+    s.tx_hist = [if i % 2 == 0 { 0u64 } else { 12_500_000u64 } for i: u64 in 0..n]
+    s.cpu_x10 = s.cpu_hist[n - 1]
+    s.mem_used = s.mem_total * s.mem_hist[n - 1].to_u64() / 1000
+    s.rx_bps = s.rx_hist[n - 1]
+    s.tx_bps = s.tx_hist[n - 1]
+    if name == "spikes" {
+        s.pressure = MemPressure.Critical
+        s.bat = BatteryInfo { state: BatState.Discharging, pct: 9 }
+    }
+}

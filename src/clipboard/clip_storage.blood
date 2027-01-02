@@ -1,0 +1,185 @@
+/// Compact in-memory storage for `ClipEntry`: exact-size text copies, search matching that needs no
+/// lowercase copy for most clips, and the out-of-line `LinkPreview` only link clips carry.
+namespace switchblade
+
+/// Blood rounds a cloned `str` longer than this up to a power of two, while a `Builder` sized up
+/// front keeps the exact length.
+priv const CLIP_EXACT_COPY_MIN: u64 = 4096
+
+/// What a clip without a stored `LinkPreview` reads as.
+priv const CLIP_NO_LINK_META: LinkPreview = LinkPreview {}
+
+/// An owned copy of `s` for long-lived storage, without power-of-two slack on long text.
+/// `concat` rather than `clone`, which stays a borrow when `s` is a `view str`.
+priv fn clip_copy(s: str) -> str {
+    if s.len() > CLIP_EXACT_COPY_MIN { std.text.Builder.from_str(s).finish() } else { std.text.concat(s, "") }
+}
+
+/// Whether `idx_lower(text)` differs from `text` in ASCII case alone, so `text` can be searched in place.
+priv fn clip_folds_only_ascii(text: str) -> bool {
+    let n = text.len()
+    let i = std.bytes.find_non_ascii(text, 0, n)
+    if i == n { return true }
+    if nfc_needs_work(text) { return false }
+    while i < n {
+        let dec = std.text.decode_char_bounded(text, i, n)
+        let cp: u32 = dec.c
+        // `idx_fold_unicode` rewrites these two beyond simple case folding.
+        if cp == 0x0130 || cp == 0x0307 || std.text.fold_char(dec.c) != dec.c { return false }
+        i = std.bytes.find_non_ascii(text, i + (if dec.len > 0 { dec.len } else { 1 }), n)
+    }
+    true
+}
+
+/// The folded search copy a plain text clip keeps, or "" when `text` itself is searched.
+priv fn clip_text_lower(text: str) -> str {
+    if clip_folds_only_ascii(text) { "" } else { idx_lower(text) }
+}
+
+/// Whether `e`'s folded text contains the folded `term`; `probe` is `clip_probe(term)`.
+priv fn clip_has_term(e: ClipEntry, term: str, probe: ClipProbe) -> bool {
+    if e.lower.len() > 0 {
+        find_sub_from(e.lower, term, 0) is .Some
+    } else {
+        clip_probe_find(e.text, term, probe, false) < e.text.len()
+    }
+}
+
+/// True when `e`'s folded text contains `term`, requiring a word-start match for terms shorter than 5 bytes.
+priv fn clip_has_root_term(e: ClipEntry, term: str, probe: ClipProbe) -> bool {
+    let word_start = term.len() < 5
+    if e.lower.len() == 0 { return clip_probe_find(e.text, term, probe, word_start) < e.text.len() }
+    let from: u64 = 0
+    while find_sub_from(e.lower, term, from) is .Some(pos) {
+        if !word_start || pos == 0 || !ti_is_word_byte(e.lower.byte(pos - 1)) {
+            return true
+        }
+        from = pos + 1
+    }
+    false
+}
+
+/// Out-of-line storage holding just `meta`.
+priv fn clip_link_slot(move meta: LinkPreview) -> Vec<LinkPreview> {
+    let slot: Vec<LinkPreview> = Vec.with_capacity(1)
+    slot.push(move meta)
+    slot
+}
+
+/// `e`'s link preview, or `empty` when it has none.
+priv fn clip_link_meta_or(e: ClipEntry, empty: LinkPreview) -> view LinkPreview {
+    if e.link_slot.len() > 0 { e.link_slot[0] } else { empty }
+}
+
+priv fn clip_link_status(e: ClipEntry) -> LinkPreviewStatus {
+    if e.link_slot.len() > 0 { e.link_slot[0].status } else { LinkPreviewStatus.LocalOnly }
+}
+
+priv fn clip_link_title(e: ClipEntry) -> view str {
+    if e.link_slot.len() > 0 { e.link_slot[0].title } else { "" }
+}
+
+priv fn clip_link_domain(e: ClipEntry) -> view str {
+    if e.link_slot.len() > 0 { e.link_slot[0].domain } else { "" }
+}
+
+priv fn clip_link_thumb(e: ClipEntry) -> view str {
+    if e.link_slot.len() > 0 { e.link_slot[0].thumb_path } else { "" }
+}
+
+priv fn clip_link_avatar(e: ClipEntry) -> view str {
+    if e.link_slot.len() > 0 { e.link_slot[0].avatar_path } else { "" }
+}
+
+/// Whether `e`'s link preview has body or title text to copy.
+priv fn clip_has_link_body(e: ClipEntry) -> bool {
+    e.link_slot.len() > 0 && (e.link_slot[0].body.len() > 0 || e.link_slot[0].title.len() > 0)
+}
+
+/// Replace `e`'s link preview, leaving its search copy alone.
+priv fn clip_store_link_meta(mut e: ClipEntry, move meta: LinkPreview) {
+    if e.link_slot.len() > 0 { e.link_slot[0] = move meta } else { e.link_slot = clip_link_slot(move meta) }
+}
+
+/// Replace `e`'s link preview and refresh its search copy.
+priv fn clip_attach_link_meta(mut e: ClipEntry, move meta: LinkPreview) {
+    e.lower = clip_link_lower(e.text, meta)
+    clip_store_link_meta(mut e, move meta)
+}
+
+priv fn clip_set_link_status(mut e: ClipEntry, status: LinkPreviewStatus) {
+    if e.link_slot.len() > 0 {
+        e.link_slot[0].status = status
+    } else if !(status is LinkPreviewStatus.LocalOnly) {
+        e.link_slot = clip_link_slot(LinkPreview { status })
+    }
+}
+
+priv fn clip_mark_link_refresh_failed(mut e: ClipEntry, at_s: i64) {
+    if e.link_slot.len() > 0 { e.link_slot[0].refresh_failed_at_s = at_s }
+}
+
+priv fn clip_clear_link_art(mut e: ClipEntry) {
+    if e.link_slot.len() > 0 {
+        e.link_slot[0].thumb_path = ""
+        e.link_slot[0].avatar_path = ""
+    }
+}
+
+priv fn clip_is_tsv_escape(code: u8) -> bool {
+    code == '\\' || code == 't' || code == 'n' || code == 'r'
+}
+
+/// `tsv_unescape(s)` in one allocation of the decoded length.
+priv fn clip_tsv_unescape(s: str) -> str {
+    let n = s.len()
+    let at = std.text.find_byte_in(s, 0, n, '\\')
+    if at == n { return clip_copy(s) }
+    let escapes: u64 = 0
+    let first = n
+    while at + 1 < n {
+        if clip_is_tsv_escape(s.byte(at + 1)) {
+            if escapes == 0 { first = at }
+            escapes += 1
+            at = std.text.find_byte_in(s, at + 2, n, '\\')
+        } else {
+            at = std.text.find_byte_in(s, at + 1, n, '\\')
+        }
+    }
+    if escapes == 0 { return clip_copy(s) }
+    let out = std.text.Builder.with_capacity(n - escapes)
+    let run: u64 = 0
+    at = first
+    while at + 1 < n {
+        let code = s.byte(at + 1)
+        if clip_is_tsv_escape(code) {
+            if at > run { out.push_str(s[run..at]) }
+            out.push_byte(if code == 't' { '\t' } else if code == 'n' { '\n' } else if code == 'r' { '\r' } else { '\\' })
+            run = at + 2
+            at = std.text.find_byte_in(s, run, n, '\\')
+        } else {
+            at = std.text.find_byte_in(s, at + 1, n, '\\')
+        }
+    }
+    if n > run { out.push_str(s[run..n]) }
+    out.finish()
+}
+
+/// Bounded upfront row estimate for `ClipboardHistory.decode_tsv`, counting lines that open like a
+/// row so corrupt input reserves little; genuine rows past the cap still grow normally.
+priv fn clip_tsv_row_estimate(raw: str) -> u64 {
+    let n = raw.len()
+    let pinned: u64 = 0
+    let unpinned: u64 = 0
+    let at: u64 = 0
+    while at + 1 < n {
+        if raw.byte(at + 1) == '\t' {
+            if raw.byte(at) == '1' { pinned += 1 } else if raw.byte(at) == '0' { unpinned += 1 }
+        }
+        at = std.text.find_byte_in(raw, at, n, '\n') + 1
+    }
+    // Each row needs at least 12 bytes; cap pinned too so corrupt or duplicate input cannot
+    // trigger a multi-hundred-MiB upfront reserve (real pinned rows past the cap still load).
+    let capped = std.num.min(pinned, CLIP_DECODE_MAX_ROWS) + std.num.min(unpinned, CLIP_DECODE_MAX_ROWS)
+    std.num.min(capped, n / 12)
+}

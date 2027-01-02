@@ -1,0 +1,639 @@
+/// Glue controllers wiring Timers, Browser Tabs, and Media Controls into LauncherState.
+namespace switchblade
+
+priv fn build_timer_root_actions(category: str) -> Vec<RowAction> {
+    let (lbl, sym) = match category {
+        "Alarm" => ("Set Alarm", "clock")
+        "Reminder" => ("Set Reminder", "clock")
+        "Stopwatch" => ("Start Stopwatch", "timer")
+        _ => ("Start Timer", "timer")
+    }
+    [act_make(RowActionKind.Open, lbl, sym, "↵")]
+}
+
+priv fn build_tab_root_actions() -> Vec<RowAction> {
+    [act_make(RowActionKind.Open, "Open Browser Tabs", "macwindow", "↵")]
+}
+
+priv fn build_tabs_view_actions(tabs: TabsState) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if tabs_selected_tab(tabs) is .Some(tab) {
+        out.push(act_make(RowActionKind.TabFocus, "Switch to Tab", "macwindow", "↵"))
+        if tab.can_close { out.push(act_make(RowActionKind.TabClose, "Close Tab", "xmark", "⌘W")) }
+        if tab.url.len() > 0 { out.push(act_make(RowActionKind.TabCopyUrl, "Copy Tab URL", "doc.on.doc", "⌘C")) }
+        if tabs_host_from_url(tab.url).len() > 0 {
+            out.push(act_make(RowActionKind.SaveCurrentPageQuicklink, "Save as Quicklink", "bookmark.fill", "⌘S"))
+        }
+    }
+    act_push_refresh(mut out, RowActionKind.TabRefresh, "Refresh Tabs")
+    out
+}
+
+priv fn build_timers_view_actions(timers: TimersState) -> Vec<RowAction> {
+    build_timers_view_actions_for(timers, Platform.Linux, 0)
+}
+
+priv fn build_timers_view_actions_for(timers: TimersState, platform: Platform, floating_id: u32) -> Vec<RowAction> {
+    let raw = timers_build_actions_for(timers, platform.is_macos(), floating_id)
+    let out: Vec<RowAction> = []
+    for a in raw {
+        let rk = match a.kind {
+            TimerActionKind.Pause => RowActionKind.TimerPause
+            TimerActionKind.Resume => RowActionKind.TimerResume
+            TimerActionKind.Float => RowActionKind.TimerFloat
+            TimerActionKind.AddMinute => RowActionKind.TimerAddMinute
+            TimerActionKind.Reset => RowActionKind.TimerReset
+            TimerActionKind.Remove => RowActionKind.TimerRemove
+            TimerActionKind.ClearDone => RowActionKind.TimerClearDone
+            TimerActionKind.Lap => RowActionKind.TimerLap
+            TimerActionKind.Copy => RowActionKind.TimerCopy
+            TimerActionKind.CopyLaps => RowActionKind.TimerCopyLaps
+            TimerActionKind.Snooze => RowActionKind.TimerSnooze
+        }
+        let action = act_make(rk, a.title, a.symbol, a.shortcut)
+        action.payload_idx = a.id.to_u64()
+        if rk is RowActionKind.TimerClearDone { action.keywords = "clear done" }
+        if rk is RowActionKind.TimerFloat { action.keywords = "float pin overlay" }
+        out.push(action)
+    }
+    out
+}
+
+/// The ⌘K rows for a focused Root widget card: customizing the strip plus the card's own action.
+priv fn build_widget_strip_actions(aw: ActiveWidget) -> Vec<RowAction> {
+    let out: Vec<RowAction> = if aw.kind is WidgetKind.Price { price_actions() } else { [] }
+    out.push(act_make(RowActionKind.OpenWidgets, "Customize Root Widgets", "square.grid.2x2", ""))
+    if aw.action_label.len() > 0 {
+        let sym = if aw.action_symbol.len() > 0 { aw.action_symbol.clone() } else { "timer" }
+        match aw.action {
+            WidgetAction.TimerToggle => out.push(act_make(RowActionKind.TimerPause, aw.action_label, sym, ""))
+            WidgetAction.TimerClear => out.push(act_make(RowActionKind.TimerClearDone, aw.action_label, sym, ""))
+            WidgetAction.MediaToggle => out.push(act_make(RowActionKind.MediaPlayPause, aw.action_label, sym, ""))
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Push the active menu bar title (running timer first, else optional next-meeting countdown) only when it changes.
+priv fn app_sync_menu_bar_timer(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Notify } {
+    let next = app_menu_bar_title(st, now_s)
+    if next != st.live.menu_bar_title {
+        st.live.menu_bar_title = next.clone()
+        host_set_menu_bar_title(host, next)
+    }
+    app_sync_floating_timer(mut st, host, now_s)
+}
+
+priv fn app_timers_ensure_notify_auth(mut st: LauncherState, host: HostHandle) needs { Notify } {
+    if !st.live.asked_notify {
+        st.live.asked_notify = true
+        host_notify_ask(host)
+    }
+}
+
+priv fn app_timers_commit(mut st: LauncherState, host: HostHandle, now_s: i64) -> bool needs { AppServices } {
+    let saved = !st.is_live() || timers_save_to_disk(st.home, st.live.timers)
+    app_sync_live_widgets(mut st, now_s)
+    app_sync_menu_bar_timer(mut st, host, now_s)
+    app_sync_menu_bar_meeting(mut st, host, now_s)
+    st.dirty = true
+    saved
+}
+
+/// Start a countdown, alarm, reminder, or stopwatch; ask notification auth once for alerting kinds.
+priv fn app_start_timer_entry(mut st: LauncherState, host: HostHandle, entry: TimerEntrySpec, now_s: i64, now_ns: u64) needs { AppServices } {
+    app_start_timer_entry_ms(mut st, host, entry, now_s * 1000, now_ns)
+}
+
+/// Like `app_start_timer_entry`, preserving millisecond precision for stopwatches.
+priv fn app_start_timer_entry_ms(mut st: LauncherState, host: HostHandle, entry: TimerEntrySpec, now_ms: i64, now_ns: u64) needs { AppServices } {
+    let now_s = dt_floor_div(now_ms, 1000)
+    if entry.kind != TimerKind.Stopwatch { app_timers_ensure_notify_auth(mut st, host) }
+    let _ = TimersState.start_entry_ms(mut st.live.timers, entry, now_ms)
+    if st.mode is ViewMode.Timers {
+        st.selected = st.live.timers.selected
+        st.scroll_y = timers_reveal_scroll(st.scroll_y, st.live.timers.items.len(), st.live.timers.selected)
+    }
+    let saved = app_timers_commit(mut st, host, now_s)
+    let msg = if !saved {
+        timers_save_error_toast(st.live.timers)
+    } else if entry.kind == TimerKind.Countdown {
+        let dur = timer_format_duration(entry.secs)
+        if entry.label.len() > 0 { "Started $dur timer · ${entry.label}" } else { "Started $dur timer" }
+    } else {
+        timer_entry_start_toast(entry, now_s, st.rt.tz_offset_s, st.rt.locale)
+    }
+    app_set_toast(mut st, msg, now_ns)
+}
+
+/// Start a countdown from a preset or parsed `TimerSpec`.
+priv fn app_start_timer_spec(mut st: LauncherState, host: HostHandle, spec: TimerSpec, now_s: i64, now_ns: u64) needs { AppServices } {
+    app_start_timer_entry(mut st, host, TimerEntrySpec { kind: TimerKind.Countdown, secs: spec.secs, ends_s: now_s + spec.secs, label: spec.label.clone() }, now_s, now_ns)
+}
+
+priv fn app_exec_timer_action(mut st: LauncherState, host: HostHandle, act: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let now_ms = now_epoch_ms()
+    let now_s = dt_floor_div(now_ms, 1000)
+    let sel_id: u32 = if payload_idx > 0 {
+        payload_idx.to_u32()
+    } else if st.live.timers.items.len() > 0 {
+        st.live.timers.items[TimersState.hero_index(st.live.timers)].id
+    } else {
+        0
+    }
+    match act {
+        RowActionKind.TimerPause | RowActionKind.TimerResume => {
+            if sel_id > 0 { timers_pause_toggle_local_ms(mut st.live.timers, sel_id, now_ms, st.rt.tz_offset_s) }
+        }
+        RowActionKind.TimerFloat => {
+            app_toggle_floating_timer(mut st, host, sel_id, now_s, now_ns)
+            return ()
+        }
+        RowActionKind.TimerAddMinute => if sel_id > 0 && TimersState.add_seconds(mut st.live.timers, sel_id, 60, now_s) {
+            app_set_toast(mut st, "+1 minute", now_ns)
+        }
+        RowActionKind.TimerLap => if sel_id > 0 {
+            if TimersState.lap_ms(mut st.live.timers, sel_id, now_ms) is .Some((n, split_ms)) {
+                app_set_toast(mut st, "Lap $n · ${stopwatch_format_clock(split_ms)}", now_ns)
+            }
+        }
+        RowActionKind.TimerCopy | RowActionKind.TimerCopyLaps => {
+            let copied: Option<(str, str)> = .None
+            if sel_id > 0 {
+                for it in st.live.timers.items {
+                    if it.id == sel_id && it.kind == TimerKind.Stopwatch {
+                        let with_laps = act is RowActionKind.TimerCopyLaps && it.laps.len() > 0
+                        let text = if with_laps { stopwatch_format_laps_ms(it, now_ms) } else { stopwatch_format_clock(stopwatch_elapsed_ms(it, now_ms)) }
+                        let msg = if with_laps { "Copied stopwatch laps" } else { "Copied $text" }
+                        copied = .Some((text, msg))
+                        break ()
+                    }
+                }
+            }
+            if copied is .Some((text, msg)) { app_copy_to_clipboard(mut st, host, text, msg, now_ns) }
+            return ()
+        }
+        RowActionKind.TimerSnooze => if sel_id > 0 && TimersState.snooze(mut st.live.timers, sel_id, ALARM_SNOOZE_S, now_s) {
+            app_set_toast(mut st, "Snoozed 5 minutes", now_ns)
+        }
+        RowActionKind.TimerReset => if sel_id > 0 {
+            let is_sched = st.live.timers.items.any(|t: TimerItem| -> bool { t.id == sel_id && t.kind.is_scheduled() })
+            if !is_sched {
+                TimersState.reset(mut st.live.timers, sel_id, now_s)
+                app_set_toast(mut st, "Reset timer", now_ns)
+            }
+        }
+        RowActionKind.TimerRemove => if sel_id > 0 {
+            TimersState.remove(mut st.live.timers, sel_id)
+            app_set_toast(mut st, "Removed timer", now_ns)
+        }
+        RowActionKind.TimerClearDone => {
+            TimersState.clear_done(mut st.live.timers)
+            app_set_toast(mut st, "Cleared finished timers", now_ns)
+        }
+        _ => ()
+    }
+    if sel_id > 0 { timers_exec_action_haptic(st, host, act) }
+    timers_sync_due_tz(mut st.live.timers, now_s, st.rt.tz_offset_s)
+    if !app_timers_commit(mut st, host, now_s) {
+        app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+    }
+    if st.mode is ViewMode.Timers {
+        let max_s = timers_max_scroll(st.live.timers.items.len())
+        if st.scroll_y > max_s { st.scroll_y = max_s }
+    }
+}
+
+priv fn app_exec_tab_action(mut st: LauncherState, host: HostHandle, act: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if act is RowActionKind.TabRefresh {
+        tabs_refresh(mut st.live.tabs, host, st.run_mode(), st.query, now_epoch_s())
+        st.dirty = true
+    } else if tabs_selected_tab(st.live.tabs) is .Some(tab) {
+        let live_io = st.is_live()
+        let quicklink_ok = tabs_host_from_url(tab.url).len() > 0
+        if (tab.url.len() == 0 && act is RowActionKind.TabCopyUrl) || (!tab.can_close && act is RowActionKind.TabClose)
+            || (act is RowActionKind.SaveCurrentPageQuicklink && !quicklink_ok) {
+            app_set_toast(mut st, "Browser does not expose this action", now_ns)
+            return ()
+        }
+        match act {
+            RowActionKind.TabFocus => {
+                if live_io && !host_tab_focus(host, tab.bundle, tab.win_idx, tab.tab_idx) {
+                    app_set_toast(mut st, "Tab unavailable · Refresh the list", now_ns)
+                } else {
+                    app_hide(mut st, host)
+                }
+            }
+            RowActionKind.TabClose => {
+                if live_io && !tab.stable_id && st.live.tabs.status is TabsStatus.Loading {
+                    app_set_toast(mut st, "Refreshing tabs · Try again", now_ns)
+                    return ()
+                }
+                if live_io && !host_tab_close(host, tab.bundle, tab.win_idx, tab.tab_idx) {
+                    app_set_toast(mut st, "Tab unavailable · Refresh the list", now_ns)
+                    return ()
+                }
+                if live_io && tab.stable_id {
+                    tabs_refresh(mut st.live.tabs, host, st.run_mode(), st.query, now_epoch_s())
+                    st.dirty = true
+                    return ()
+                }
+                TabsState.remove_tab(mut st.live.tabs, tab.bundle, tab.win_idx, tab.tab_idx)
+                st.live.tabs.filtered = tabs_filter(st.live.tabs.items, st.query)
+                if st.live.tabs.selected >= st.live.tabs.filtered.len() && st.live.tabs.filtered.len() > 0 {
+                    st.live.tabs.selected = st.live.tabs.filtered.len() - 1
+                }
+                st.selected = st.live.tabs.selected
+                app_set_toast(mut st, "Closed tab", now_ns)
+            }
+            RowActionKind.TabCopyUrl => app_copy_to_clipboard(mut st, host, tab.url, "Copied tab URL", now_ns)
+            RowActionKind.SaveCurrentPageQuicklink => {
+                let tab_vs = LauncherViewState.scratch()
+                app_save_tab_as_quicklink(mut st, mut tab_vs, host, tab, now_ns)
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn app_timers_handle_key(mut st: LauncherState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let cmd = mods.cmd
+    let now_ms = now_epoch_ms()
+    let now_s = dt_floor_div(now_ms, 1000)
+    let n_items = st.live.timers.items.len()
+    let presets = timer_presets()
+    let total = n_items + presets.len()
+    if key == KEY_RETURN {
+        if st.query.len() == 0 && st.live.timers.selected >= n_items && st.live.timers.selected - n_items < presets.len() {
+            let pi = st.live.timers.selected - n_items
+            app_start_timer_spec(mut st, host, presets[pi], now_s, now_ns)
+        } else {
+            let (acted, msg) = timers_handle_enter_live_ms(mut st, host, now_ms)
+            if acted {
+                let sel_i = st.live.timers.selected
+                if sel_i < st.live.timers.items.len() && st.live.timers.items[sel_i].kind != TimerKind.Stopwatch {
+                    app_timers_ensure_notify_auth(mut st, host)
+                }
+                if st.query.len() > 0 {
+                    app_set_query_plain(mut st, "")
+                    app_sync_query_metrics(mut st, host)
+                }
+                st.selected = st.live.timers.selected
+                st.scroll_y = timers_reveal_scroll(st.scroll_y, st.live.timers.items.len(), st.live.timers.selected)
+                if !app_timers_commit(mut st, host, now_s) {
+                    app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+                } else if msg.len() > 0 {
+                    app_set_toast(mut st, msg, now_ns)
+                }
+            }
+        }
+    } else if cmd && key >= '1' && key <= '6' {
+        let pi = (key - '1').to_u64()
+        if pi < presets.len() { app_start_timer_spec(mut st, host, presets[pi], now_s, now_ns) }
+    } else if cmd && key == '=' {
+        app_exec_timer_action(mut st, host, RowActionKind.TimerAddMinute, 0, now_ns)
+    } else if cmd && key == 'l' {
+        app_exec_timer_action(mut st, host, RowActionKind.TimerLap, 0, now_ns)
+    } else if cmd && key == 's' {
+        app_exec_timer_action(mut st, host, RowActionKind.TimerSnooze, 0, now_ns)
+    } else if cmd && key == 'r' {
+        app_exec_timer_action(mut st, host, RowActionKind.TimerReset, 0, now_ns)
+    } else if cmd && key == KEY_BACKSPACE {
+        app_exec_timer_action(mut st, host, RowActionKind.TimerRemove, 0, now_ns)
+    } else if total > 0 && NavStep.for_key_on(key, mods, st.platform) is .Some(step) {
+        let page = std.num.max((TIMERS_LIST_VISIBLE_H / TIMERS_ROW_H).to_u64(), 1)
+        if st.live.timers.selected < n_items { st.live.timers.last_timer = st.live.timers.selected }
+        st.live.timers.selected = step_wrapping_list(st.live.timers.selected, total, page, step)
+        if st.live.timers.selected < n_items { st.live.timers.last_timer = st.live.timers.selected }
+        st.selected = st.live.timers.selected
+        st.scroll_y = timers_reveal_scroll(st.scroll_y, n_items, st.live.timers.selected)
+        st.dirty = true
+    }
+}
+
+priv fn app_timers_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let now_ms = now_epoch_ms()
+    let now_s = dt_floor_div(now_ms, 1000)
+    if hit_test_timer_hero_action(px, py, st.live.timers, st.query, now_s, st.rt.tz_offset_s) is .Some(act) {
+        match act {
+            TimerHeroAction.StartGhost => {
+                if timer_parse_view_entry_local(st.query, now_s, st.rt.tz_offset_s) is .Some(entry) {
+                    app_start_timer_entry_ms(mut st, host, entry, now_ms, now_ns)
+                    app_set_query_plain(mut st, "")
+                    app_sync_query_metrics(mut st, host)
+                }
+            }
+            TimerHeroAction.PauseToggle => app_exec_timer_action(mut st, host, RowActionKind.TimerPause, 0, now_ns),
+            TimerHeroAction.Reset => app_exec_timer_action(mut st, host, RowActionKind.TimerReset, 0, now_ns),
+            TimerHeroAction.AddMinute => app_exec_timer_action(mut st, host, RowActionKind.TimerAddMinute, 0, now_ns),
+            TimerHeroAction.Dismiss => app_exec_timer_action(mut st, host, RowActionKind.TimerRemove, 0, now_ns),
+            TimerHeroAction.Lap => app_exec_timer_action(mut st, host, RowActionKind.TimerLap, 0, now_ns),
+            TimerHeroAction.Snooze => app_exec_timer_action(mut st, host, RowActionKind.TimerSnooze, 0, now_ns),
+        }
+        return ()
+    }
+    if hit_test_timer_row(px, py, st.scroll_y, st.live.timers.items.len()) is .Some(ri) {
+        let was_sel = st.live.timers.selected == ri
+        st.live.timers.selected = ri
+        st.live.timers.last_timer = ri
+        st.selected = ri
+        if was_sel && st.live.timers.items[ri].run != TimerRun.Done {
+            let id = st.live.timers.items[ri].id
+            timers_pause_toggle_local_ms(mut st.live.timers, id, now_ms, st.rt.tz_offset_s)
+            if !app_timers_commit(mut st, host, now_s) {
+                app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+            }
+        } else {
+            st.dirty = true
+        }
+        return ()
+    }
+    let presets = timer_presets()
+    if hit_test_timer_preset(px, py, st.scroll_y, st.live.timers.items.len()) is .Some(pi) {
+        if pi < presets.len() {
+            app_start_timer_spec(mut st, host, presets[pi], now_s, now_ns)
+        }
+    }
+}
+
+priv fn app_tabs_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, is_repeat: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if mods.cmd && key == 'r' {
+        app_exec_tab_action(mut st, host, RowActionKind.TabRefresh, now_ns)
+    } else if mods.cmd && key == 'w' {
+        if !is_repeat { app_exec_tab_action(mut st, host, RowActionKind.TabClose, now_ns) }
+    } else if mods.only_cmd() && key == 's' {
+        app_exec_tab_action(mut st, host, RowActionKind.SaveCurrentPageQuicklink, now_ns)
+    } else if key == KEY_RETURN {
+        if !is_repeat { app_exec_tab_action(mut st, host, RowActionKind.TabFocus, now_ns) }
+    } else {
+        app_step_list(mut st, mut vs, tabs_list_viewport(st.live.tabs.filtered.len()), key, mods, now_ns)
+        st.live.tabs.selected = st.selected
+    }
+}
+
+priv fn app_tabs_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if hit_test_tab_row(px, py, st.scroll_y, st.live.tabs.filtered.len()) is .Some(ri) {
+        st.live.tabs.selected = ri
+        st.selected = ri
+        app_exec_tab_action(mut st, host, RowActionKind.TabFocus, now_ns)
+    }
+}
+
+/// Coalesce deferred `usage.tsv` writes from rapid panel-less hotkeys (volume steps, window nudges).
+priv const USAGE_SAVE_DEBOUNCE_NS: u64 = 2_000_000_000
+
+priv fn app_cmd_records_usage(st: LauncherState, act: SystemAction) -> bool {
+    !(act is SystemAction.ResetAllRanking | SystemAction.QuitSwitchblade)
+        && !(st.platform.is_windows() && !windows_command_available(act, cmd_support(act)))
+}
+
+/// Record a query-less launch (global frecency only, no query affinity) and persist on live runs.
+priv fn app_record_global_launch(mut st: LauncherState, key: str) needs { Store, std.sys.Clock } {
+    UsageStore.record_launch(mut st.catalog.usage, key, "", now_epoch_s())
+    if st.is_live() {
+        st.catalog.usage_save_due_ns = 0
+        save_usage_store(st.home, st.catalog.usage)
+    }
+}
+
+/// Record a query-less built-in command launch, skipping ranking resets, quit, and unavailable commands.
+priv fn app_record_cmd_launch(mut st: LauncherState, key: str, act: SystemAction) needs { Store, std.sys.Clock } {
+    if !app_cmd_records_usage(st, act) { return () }
+    app_record_global_launch(mut st, key)
+}
+
+/// Record a panel-less command launch in memory now and coalesce its `usage.tsv` write on live runs.
+priv fn app_record_cmd_launch_deferred(mut st: LauncherState, key: str, act: SystemAction, now_ns: u64) needs { std.sys.Clock } {
+    if !app_cmd_records_usage(st, act) { return () }
+    UsageStore.record_launch(mut st.catalog.usage, key, "", now_epoch_s())
+    if st.is_live() && st.catalog.usage_save_due_ns == 0 {
+        let max_ns: u64 = 0xffff_ffff_ffff_ffff
+        st.catalog.usage_save_due_ns = if now_ns > max_ns - USAGE_SAVE_DEBOUNCE_NS { max_ns } else { now_ns + USAGE_SAVE_DEBOUNCE_NS }
+    }
+}
+
+/// Flush a pending deferred `usage.tsv` write immediately (on hide or clean shutdown).
+priv fn app_usage_flush(mut st: LauncherState) needs { Store } {
+    if st.catalog.usage_save_due_ns == 0 { return () }
+    st.catalog.usage_save_due_ns = 0
+    if st.is_live() { save_usage_store(st.home, st.catalog.usage) }
+}
+
+/// Flush a pending deferred `usage.tsv` write once its coalesce deadline arrives.
+priv fn app_usage_save_tick(mut st: LauncherState, now_ns: u64) needs { Store } {
+    if st.catalog.usage_save_due_ns > 0 && now_ns >= st.catalog.usage_save_due_ns {
+        app_usage_flush(mut st)
+    }
+}
+
+/// Open Clipboard from the Root widget strip and record one global `cmd:clipboard` launch.
+priv fn app_open_clipboard_widget(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Clipboard) { app_record_global_launch(mut st, "cmd:clipboard") }
+    app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+}
+
+/// Handle Root widget strip card action pill click or primary activation for Timer, Now Playing and Price.
+priv fn app_exec_widget_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, aw: ActiveWidget, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let now_ms = now_epoch_ms()
+    let now_s = dt_floor_div(now_ms, 1000)
+    match aw.action {
+        WidgetAction.OpenUrl => {
+            if aw.action_url.len() > 0 {
+                let url = aw.action_url.clone()
+                app_hide(mut st, host)
+                open_url(url)
+            }
+        }
+        WidgetAction.TimerToggle => {
+            if TimersState.primary_index(st.live.timers) is .Some(ti) {
+                let id = st.live.timers.items[ti].id
+                timers_pause_toggle_local_ms(mut st.live.timers, id, now_ms, st.rt.tz_offset_s)
+                if !app_timers_commit(mut st, host, now_s) {
+                    app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+                }
+            }
+        }
+        WidgetAction.TimerClear => {
+            TimersState.clear_done(mut st.live.timers)
+            if !app_timers_commit(mut st, host, now_s) {
+                app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+            }
+        }
+        WidgetAction.MediaToggle => app_set_toast(mut st, media_run_command(host, st.home, st.run_mode(), MEDIA_CMD_TOGGLE), now_ns)
+        WidgetAction.None => {
+            match aw.kind {
+                WidgetKind.Schedule => app_enter_mode(mut st, mut vs, host, ViewMode.Schedule)
+                WidgetKind.Price => app_view_price(mut st, mut vs, host)
+                WidgetKind.Weather => app_enter_mode(mut st, mut vs, host, ViewMode.Weather)
+                WidgetKind.Clipboard => app_open_clipboard_widget(mut st, mut vs, host)
+                WidgetKind.Timer => app_enter_mode(mut st, mut vs, host, ViewMode.Timers)
+                WidgetKind.NowPlaying => app_set_toast(mut st, media_run_command(host, st.home, st.run_mode(), MEDIA_CMD_TOGGLE), now_ns)
+                WidgetKind.Plugin => app_plugin_activate_widget(mut st, mut vs, host, aw, now_ns)
+            }
+        }
+    }
+}
+
+priv const CLIP_POLL_VISIBLE_MS: u64 = 750
+priv const CLIP_POLL_VISIBLE_NS: u64 = 750_000_000
+priv const CLIP_POLL_HIDDEN_MS: u64 = 10000
+priv const CLIP_POLL_HIDDEN_NS: u64 = 10_000_000_000
+priv const BLUR_DEFERRED_WAIT_MS: u64 = 250
+
+/// Sub-second millisecond offset [0, 999] of a wall-clock timestamp in nanoseconds.
+@budget(max_heap_allocs: 0)
+priv fn wall_subsec_ms(wall_ns: i64) -> u64 {
+    let rem_ns = wall_ns % 1_000_000_000
+    let pos_ns = if rem_ns < 0 { rem_ns + 1_000_000_000 } else { rem_ns }
+    (pos_ns / 1_000_000).to_u64()
+}
+
+/// True only while the panel is visible and a running stopwatch is on screen (Timers view, or a
+/// visible Root/Widgets strip card showing a running stopwatch).
+@budget(max_heap_allocs: 0)
+priv fn app_shows_running_stopwatch(st: LauncherState) -> bool {
+    if !st.visible { return false }
+    if st.mode is ViewMode.Timers {
+        return TimersState.has_running_stopwatch(st.live.timers)
+    }
+    if root_widgets_visible(st) {
+        let n = std.num.min(st.live.root_widgets.len(), WIDGET_STRIP_MAX)
+        for i: u64 in 0..n {
+            if widget_is_running_stopwatch(st.live.root_widgets[i]) { return true }
+        }
+    }
+    false
+}
+
+/// Pure sleep ladder: 8ms animating, 33ms visible running stopwatch, 250ms deferred-blur/owed-focus-check/toast/scan, 1Hz live clock, 750ms visible / 10s hidden clip, 60s idle.
+@budget(max_heap_allocs: 0)
+priv fn app_base_wait_ms(st: LauncherState, any_active: bool, has_toast: bool, now_s: i64, now_ns: u64, wall_ms: u64) -> u64 {
+    if st.visible && (any_active || st.live.cam.shutter_flash > 0.0) { return 8 }
+    if app_shows_running_stopwatch(st) { return STOPWATCH_TICK_MS }
+    if st.visible && (st.panel.blur_deferred || FocusRetry.holds_blur(st.panel.focus_retry, now_ns)) { return BLUR_DEFERRED_WAIT_MS }
+    if st.visible && (st.mode is ViewMode.Camera) && CameraState.has_scan(st.live.cam) { return 250 }
+    let has_live_timer = TimersState.needs_tick_hz(st.live.timers, st.visible)
+    let has_live_np = NowPlayingState.is_playing_live(st.live.np) && root_widgets_shows(st.live.root_widgets, WidgetKind.NowPlaying)
+    let has_live_clock = has_live_timer || has_live_np
+    let show_live = (st.live.speed.phase is SpeedPhase.Running) || has_live_timer || (st.visible && root_widgets_visible(st) && st.live.root_widgets.len() > 0 && has_live_clock)
+    if show_live {
+        // Align to the wall-clock second boundary (where now_epoch_s() ticks), not monotonic phase.
+        let rem = wall_ms % 1000
+        let w = 1004 - rem
+        return if w < 40 { 40 } else { w }
+    }
+    let meeting_wait = app_menu_bar_meeting_wait_ms(st, now_s, wall_ms)
+    let due = TimersState.soonest_due_ms(st.live.timers, now_s)
+    if due < 60000 {
+        let tw = if due + 4 < 40 { 40 } else { due + 4 }
+        return std.num.min(tw, meeting_wait)
+    }
+    let idle = if st.visible && has_toast { 250 }
+        else if st.clipboard.recording { if st.visible { CLIP_POLL_VISIBLE_MS } else { CLIP_POLL_HIDDEN_MS } }
+        else if st.visible && st.should_hide_on_blur() { CLIP_POLL_VISIBLE_MS }
+        else { 60000 }
+    std.num.min(idle, meeting_wait)
+}
+
+@derive(Copy)
+pub struct WaitActivity {
+    pub any_active: bool = false
+    pub has_toast: bool = false
+    pub wall_subsec_ms: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_wait_ms_for(st: LauncherState, activity: WaitActivity, now_s: i64, now_ns: u64) -> u64 {
+    if (st.visible && st.panel.pending_summon_refresh) || app_file_scan_due(st) { return 1 }
+    let base = app_base_wait_ms(st, activity.any_active, activity.has_toast, now_s, now_ns, activity.wall_subsec_ms)
+    if weather_animating(st) {
+        let due = st.scenery.gpu.last + WX_FRAME_NS
+        let delay = if due > now_ns { (due - now_ns + 999_999) / 1_000_000 } else { 1 }
+        base = std.num.min(base, delay)
+    }
+    if st.visible && st.mode is ViewMode.Weather && st.suggest.due_ns > 0 {
+        let d = if now_ns >= st.suggest.due_ns { 1 } else { (st.suggest.due_ns - now_ns + 999_999) / 1_000_000 }
+        base = std.num.min(base, d)
+    }
+    base = screenshots_wait_ms(st, base, now_ns)
+    base = gif_anim_wait_ms(st, base, now_ns)
+    let tr_due = st.live.translator.due_ns
+    if tr_due > 0 && st.visible && st.mode is ViewMode.Translate && st.live.translator.marked.len() == 0 {
+        base = if now_ns >= tr_due { 1 } else { std.num.min(base, (tr_due - now_ns + 999_999) / 1_000_000) }
+    }
+    let quit_due = st.catalog.quitting.next_ns
+    if quit_due > 0 {
+        base = if now_ns >= quit_due { 1 } else { std.num.min(base, (quit_due - now_ns + 999_999) / 1_000_000) }
+    }
+    let usage_due = st.catalog.usage_save_due_ns
+    if usage_due > 0 {
+        base = if now_ns >= usage_due { 1 } else { std.num.min(base, (usage_due - now_ns + 999_999) / 1_000_000) }
+    }
+    if app_settings_perm_refresh_pending(st) {
+        let due = st.panel.perm_refresh_due_ns
+        base = if now_ns >= due { 1 } else { std.num.min(base, (due - now_ns + 999_999) / 1_000_000) }
+    }
+    let w1 = if st.rt.dev_session.pending_save_ns > 0 {
+        let rem_ms = if st.rt.dev_session.pending_save_ns > now_ns { (st.rt.dev_session.pending_save_ns - now_ns) / 1000000 + 2 } else { 10 }
+        std.num.min(base, std.num.max(10, rem_ms))
+    } else {
+        base
+    }
+    if hyperkey_wants_poll(st) {
+        w1 = std.num.min(w1, if st.panel.hyperkey_status == HyperkeyStatus.Pending { 80 } else { 1000 })
+    }
+    if app_wants_ax_watch(st) {
+        w1 = std.num.min(w1, AX_WATCH_WAIT_MS)
+    }
+    let badge_due_ns = st.panel.cmd_held_since_ns + CMD_BADGE_DELAY_NS
+    let w_badge = if st.visible && st.panel.cmd_held && st.panel.cmd_held_since_ns > 0 && now_ns < badge_due_ns {
+        std.num.min(w1, (badge_due_ns - now_ns + 999_999) / 1000000)
+    } else {
+        w1
+    }
+    let w2 = if sysmon_wants_tick(st) { std.num.min(w_badge, sysmon_wait_ms(st.live.sysmon.last_poll_ns, now_ns)) } else { w_badge }
+    let w3 = w2
+    if app_plugin_next_wait_ms(st, now_ns) is .Some(pw) {
+        w3 = std.num.min(w3, pw)
+    }
+    if st.rt.dev_session.shader_dir.len() > 0 {
+        std.num.min(w3, 120)
+    } else {
+        w3
+    }
+}
+
+/// Tick live wall-clock timers, menu-bar countdown, and visible clocks with zero idle CPU.
+priv fn app_tick_clocks(mut st: LauncherState, host: HostHandle, now_s: i64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let toast = timers_tick_and_notify(mut st.live.timers, host, st.run_mode(), now_s)
+    if toast.len() > 0 {
+        let _ = app_timers_commit(mut st, host, now_s)
+        app_set_toast(mut st, toast, now_ns)
+    } else {
+        app_sync_menu_bar_timer(mut st, host, now_s)
+    }
+    app_sync_menu_bar_meeting(mut st, host, now_s)
+    app_clip_prune_tick(mut st, host, now_s)
+    app_tick_widgets(mut st, host, now_s)
+    app_refresh_stale_schedule(mut st, host, now_s)
+    app_price_tick(mut st, host, now_s, false)
+    if (st.mode is ViewMode.Camera) && !st.is_live() && CameraState.expire_stale_scan(mut st.live.cam, (now_ns / 1000000).to_i64()) {
+        st.dirty = true
+    }
+    let has_live_np = NowPlayingState.is_playing_live(st.live.np) && root_widgets_shows(st.live.root_widgets, WidgetKind.NowPlaying)
+    let has_live_clock = TimersState.has_live(st.live.timers) || has_live_np
+    if st.visible && has_live_clock && now_s != st.live.last_clock_s {
+        st.live.last_clock_s = now_s
+        if st.mode is ViewMode.Timers || (root_widgets_visible(st) && st.live.root_widgets.len() > 0) {
+            st.dirty = true
+        }
+    }
+    if app_shows_running_stopwatch(st) {
+        let now_cs = dt_floor_div(now_epoch_ms(), 10)
+        if now_cs != st.live.last_stopwatch_cs {
+            st.live.last_stopwatch_cs = now_cs
+            st.dirty = true
+        }
+    }
+}

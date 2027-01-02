@@ -1,0 +1,375 @@
+/// Reconcile only controls and their ancestry. This is live input authority;
+/// neither node indices nor membership in the latest frame confer a grant.
+namespace ui.slab
+
+const SCOPE_ACTION: u32 = 0
+const PRESS_ACTION: u32 = 1
+const FIELD_ACTION: u32 = 2
+const SCROLL_ACTION: u32 = 3
+const SHORTCUT_ACTION: u32 = 4
+
+@derive(Copy)
+struct Managed {
+    owner: ui_authority.Owner
+    action: u32
+    editor: Option<EditorTarget>
+    disabled: bool
+    blocked: bool = false
+    /// The resolved parent this incarnation was last bound under.
+    parent: Option<ui_authority.Owner> = .None
+}
+
+@derive(Copy)
+struct MountPoint {
+    wanted: bool
+    disabled: bool = false
+    blocked: bool = false
+    /// Kept from the previous declaration, with the parent it was bound under.
+    kept: bool = false
+    mark: u32 = NO_SLOT
+    live_at: u32 = NO_SLOT
+    was_parent: Option<ui_authority.Owner> = .None
+    owner: Option<ui_authority.Owner> = .None
+    editor: Option<EditorTarget> = .None
+    target: Option<ui_authority.Target> = .None
+}
+
+pub struct Membership {
+    live: Vec<Managed>
+    shortcuts: Vec<ui_authority.Owner>
+    nodes: Vec<MountPoint>
+    ids: Vec<ui.Id> = []
+    index: IdIndex
+}
+
+pub fn Membership.new(cap: u64) -> Membership {
+    Membership {
+        live: Vec.with_capacity(cap)
+        shortcuts: Vec.with_capacity(std.num.max<u64>(32, cap))
+        nodes: Vec.with_capacity(cap)
+        ids: Vec.with_capacity(std.num.max<u64>(32, cap))
+        index: IdIndex.new(std.num.max<u64>(32, cap))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn role_tag(d: Decl, i: u64) -> u32 {
+    if d.kind[i] is .Scroll { return SCROLL_ACTION }
+    if !(d.kind[i] is .Button) { return SCOPE_ACTION }
+    if d.msg[i] is .Some(_) { PRESS_ACTION } else { FIELD_ACTION }
+}
+
+/// Mark paths to input targets, including currently disabled or clipped ones.
+/// Static paint trees have no such paths and never enter this pass.
+fn mark_paths(mut m: Membership, d: Decl, fields: [FieldBinding]) {
+    m.nodes.clear()
+    m.ids.clear()
+    if !d.has_routes { return }
+    m.ids.append_copy(d.id)
+    m.index.fill(m.ids)
+    for k in d.kind { m.nodes.push(MountPoint { wanted: k is .Button | .Scroll }) }
+    for f in fields {
+        if f.editor is .Some(_) && m.index.find(m.ids, f.id) is .Some(i) {
+            m.nodes[i].editor = f.editor
+        }
+    }
+    for k in d.keys {
+        if m.index.find(m.ids, k.scope) is .Some(i) { m.nodes[i].wanted = true }
+    }
+    for i in 0..d.marks.len() {
+        let mk = d.marks[i]
+        let at = mk.node.to_u64()
+        if m.nodes[at].mark == NO_SLOT { m.nodes[at].mark = i.to_u32() }
+        if (mk.flags & DISABLED) != 0 { m.nodes[at].disabled = true }
+    }
+    for offset in 0..d.len() {
+        let i = d.len() - offset - 1
+        let p = d.parent[i]
+        if p != ui.NO_NODE && m.nodes[i].wanted { m.nodes[p.to_u64()].wanted = true }
+    }
+}
+
+/// A pane move transfers its entire subtree, including shortcut jobs.
+/// The source window may forget those owners but cannot end their lives.
+@budget(max_heap_allocs: 0)
+fn retire_local(mut a: ui_authority.Authority, window: u64, owner: ui_authority.Owner) {
+    if a.right(owner.key) is .Some(r) && r.target.window == window {
+        let _ = a.retire(owner)
+    }
+}
+
+/// Retire before attaching: replacing every key can still fit the same budget.
+fn prune(mut m: Membership, mut a: ui_authority.Authority, window: u64, d: Decl) {
+    for old in m.live {
+        if d.has_routes && m.index.find(m.ids, ui.Id { bits: old.owner.key }) is .Some(i) {
+            if m.nodes[i].wanted && role_tag(d, i) == old.action && m.nodes[i].editor == old.editor {
+                if old.blocked && a.right(old.owner.key) is .Some(r) && r.target.owner == old.owner {
+                    m.nodes[i].blocked = true
+                }
+                m.nodes[i].kept = true
+                m.nodes[i].was_parent = old.parent
+                continue
+            }
+        }
+        retire_local(mut a, window, old.owner)
+    }
+    m.live.clear()
+}
+
+/// Build parents first, then bind correctly typed child lifetimes. A capacity
+/// miss leaves the control unroutable rather than borrowing another address.
+pub fn Membership.sync(mut m: Membership, mut a: ui_authority.Authority, window: u64, d: Decl, fields: [FieldBinding]) {
+    // Even a failed mount leaves a node and id in the previous projection.
+    if !d.has_routes && m.nodes.len() == 0 && m.shortcuts.len() == 0 { return }
+    prune_shortcuts(mut m, mut a, window, d)
+    mark_paths(mut m, d, fields)
+    prune(mut m, mut a, window, d)
+    for i in 0..m.nodes.len() {
+        let node = m.nodes[i]
+        if !node.wanted { continue }
+        let p = d.parent[i]
+        let parent: Option<ui_authority.Owner> = if p == ui.NO_NODE { .None } else { m.nodes[p.to_u64()].owner }
+        if p != ui.NO_NODE && parent is .None { continue }
+        let at = ui_authority.Mount { window, parent }
+        let key = d.id[i].bits
+        let action = role_tag(d, i)
+        let owner = match a.right(key) {
+            .Some(r) => {
+                if r.target.window != window || r.target.action != action { continue }
+                // Reparenting rebinds the lifetime: inherited eligibility follows
+                // the new ancestry and the move rotates every old subtree target.
+                if node.kept && node.was_parent == parent { r.target.owner }
+                else if a.move_owner(r.target.owner, at) { r.target.owner }
+                else {
+                    let _ = a.retire(r.target.owner)
+                    let .Some(fresh) = a.attach(key, at, action) else { continue }
+                    fresh
+                }
+            }
+            .None => {
+                let .Some(fresh) = a.attach(key, at, action) else { continue }
+                fresh
+            }
+        }
+        let _ = a.set_enabled(owner, !node.disabled && !node.blocked)
+        m.nodes[i].owner = .Some(owner)
+        if action != SCOPE_ACTION && a.right(key) is .Some(right) && right.enabled {
+            m.nodes[i].target = .Some(right.target)
+        }
+        m.nodes[i].live_at = m.live.len().to_u32()
+        m.live.push(Managed { owner, action, editor: node.editor, disabled: node.disabled, blocked: node.blocked, parent })
+    }
+    sync_keys(mut m, mut a, window, d)
+}
+
+/// Only the projection pass pairs a hit with its own declaration. It reuses
+/// these targets on Paint; dispatch still re-reads live authority on every hit.
+@budget(max_heap_allocs: 0)
+pub fn Membership.projected(m: Membership, hit: Hit) -> Option<ui_authority.Target> {
+    let i = hit.node.to_u64()
+    if i >= m.nodes.len() { return .None }
+    let t = m.nodes[i].target?
+    if t.owner.key != hit.id.bits { return .None }
+    .Some(t)
+}
+
+/// Use the same scratch index twice: retire missing shortcuts first,
+/// then keep the node index for command lookups until the next draw.
+fn prune_shortcuts(mut m: Membership, mut a: ui_authority.Authority, window: u64, d: Decl) {
+    if m.shortcuts.len() == 0 { return }
+    m.ids.clear()
+    for k in d.keys { m.ids.push(k.id) }
+    if m.ids.len() > 0 { m.index.fill(m.ids) }
+    for old in m.shortcuts {
+        if m.ids.len() == 0 || m.index.find(m.ids, ui.Id { bits: old.key }) is .None {
+            retire_local(mut a, window, old)
+        }
+    }
+    m.shortcuts.clear()
+}
+
+/// Shortcut lifetimes are scoped by the declaring group and the chord, not
+/// the index of their message. Reordering other bindings cannot change them.
+fn sync_keys(mut m: Membership, mut a: ui_authority.Authority, window: u64, d: Decl) {
+    for k in d.keys {
+        let parent = Option<ui_authority.Owner>.None
+        if !k.scope.is_none() {
+            let .Some(i) = m.index.find(m.ids, k.scope) else { continue }
+            parent = m.nodes[i].owner
+            if parent is .None { continue }
+        }
+        if a.right(k.id.bits) is .Some(right) {
+            if right.target.window == window && right.target.action == SHORTCUT_ACTION {
+                m.shortcuts.push(right.target.owner)
+            }
+        } else if a.attach(k.id.bits, ui_authority.Mount { window, parent }, SHORTCUT_ACTION) is .Some(owner) {
+            m.shortcuts.push(owner)
+        }
+    }
+}
+
+/// Commands are applied to exactly the current incarnation. A command's
+/// disable survives later declarations until explicitly lifted.
+pub fn Window.authorize<Msg>(mut w: Window<Msg>, change: ui.AuthorityChange) -> bool {
+    let id = match change {
+        .Enable { id, .. } => id
+        .Retire(id) => id
+        .Revoke(id) => id
+    }
+    let .Some(right) = w.authority.right(id.bits) else { return false }
+    if right.target.window != w.routing.window { return false }
+    let owner = right.target.owner
+    let applied = match change {
+        .Enable { enabled, .. } => {
+            let allowed = enabled
+            if w.members.ids.len() > 0 && w.members.index.find(w.members.ids, id) is .Some(i) {
+                let at = w.members.nodes[i].live_at
+                if at != NO_SLOT && w.members.live[at.to_u64()].owner == owner {
+                    w.members.live[at.to_u64()].blocked = !enabled
+                    if w.members.live[at.to_u64()].disabled { allowed = false }
+                }
+            }
+            w.authority.set_enabled(owner, allowed)
+        }
+        .Retire(_) => w.authority.retire(owner)
+        .Revoke(_) => w.authority.revoke(owner)
+    }
+    if applied {
+        w.staged = false
+        let _ = w.release_unmounted()
+        w.pending = w.pending.join(.Rebuild(.Msg))
+    }
+    applied
+}
+
+/// Whether `id` is fully covered by an active modal backdrop (`style.overlay` container with
+/// finite positive alpha and non-empty clipped bounds) strictly in front of it. Offscreen rows
+/// inside a scroll view with no covering backdrop return `false`.
+@budget(max_heap_allocs: 0)
+priv fn focus_occluded(d: Decl, s: Shown, id: ui.Id) -> bool {
+    if d.len() == 0 || d.len() != s.exiting_from.to_u64() { return false }
+    let .Some(node) = d.find(id) else { return false }
+    let i = node.to_u64()
+    if i >= s.id.len() || s.id[i] != id { return false }
+    let area = s.presented[i]
+    if !std.f32.is_finite(area.w) || !std.f32.is_finite(area.h) || !(area.w > 0.0 && area.h > 0.0) {
+        return false
+    }
+    let clip = s.clip[i]
+    let test_area = if is_no_clip(clip) {
+        area
+    } else {
+        let vis = clip_to(clip, area)
+        if vis.w > 0.0 && vis.h > 0.0 { vis } else { clip }
+    }
+    if !(test_area.w > 0.0 && test_area.h > 0.0) { return false }
+    let own_overlay = s.style[i].overlay
+    let i_end = d.end[i].to_u64()
+    for k: u64 in 0..d.len() {
+        if k >= s.id.len() || s.id[k] != d.id[k] { continue }
+        if !d.style_of(k).overlay || !is_container(d.kind[k]) || !d.style_of(k).blocks_input { continue }
+        let k_end = d.end[k].to_u64()
+        if (i >= k && i < k_end) || (i < k && k < i_end) { continue }
+        if own_overlay && k <= i { continue }
+        if !std.f32.is_finite(s.alpha[k]) || !(s.alpha[k] > 0.0) { continue }
+        let cover = clip_to(s.clip[k], s.presented[k])
+        if cover.w > 0.0 && cover.h > 0.0 && clip_to(cover, test_area) == test_area {
+            return true
+        }
+    }
+    false
+}
+
+/// Remove capture, hover and focus synchronously when authority or the displayed
+/// route invalidates them, without reading `w.slab.shown` (safe while a new
+/// `Decl` is being built before layout/commit). Returns `true` iff any focus,
+/// caret, selection, or IME state was cleared.
+@budget(max_heap_allocs: 0)
+pub fn Window.release_unmounted<Msg>(mut w: Window<Msg>) -> bool {
+    let changed = false
+    if w.eph.grip is .Some(held) && ui_authority.admit(w.authority, held) is .None {
+        if w.eph.press_to(ui.Id.none()) { changed = true }
+    }
+    if !w.eph.hover.is_none() && w.control(w.eph.hover) is .None {
+        if w.eph.hover_to(ui.Id.none()) { changed = true }
+    }
+    let id = w.eph.focus
+    if id.is_none() { return changed }
+    // A swap invalidates dispatch epochs without ending a surviving editor.
+    let lost = ui_authority.lookup(w.latch.routes(), id.bits) is .Some(p)
+        && ui_authority.admit(w.authority, p) is .None
+        && !(p.stamp.rev <= w.image_boundary && w.eph.focus_owner == .Some(p.target.owner))
+    // Offscreen controls have no displayed route; read the live lifetime.
+    let live = w.authority.right(id.bits)
+    let retired = !(live is .Some(r) && r.enabled)
+    let replaced = live is .Some(r) && w.eph.focus_owner is .Some(o)
+        && o.key == id.bits && o != r.target.owner
+    if lost || retired || replaced {
+        let _ = w.eph.focus_to(ui.Id.none())
+        w.eph.caret = .None
+        w.eph.selection = .None
+        w.eph.focus_owner = .None
+        return true
+    }
+    if live is .Some(r) { w.eph.focus_owner = .Some(r.target.owner) }
+    changed
+}
+
+/// Clears focus, caret, selection, and any active IME preedit when the focused
+/// node is fully covered by an active modal backdrop in the committed, matching
+/// `(w.slab.v.decl, w.slab.shown)` pair. Must only be called after `commit`.
+/// Returns `true` iff focus/caret/IME state was cleared.
+@budget(max_heap_allocs: 0)
+pub fn Window.release_occluded<Msg>(mut w: Window<Msg>) -> bool {
+    let id = w.eph.focus
+    if id.is_none() { return false }
+    if !focus_occluded(w.slab.v.decl, w.slab.shown, id) { return false }
+    let _ = w.eph.focus_to(ui.Id.none())
+    w.eph.caret = .None
+    w.eph.selection = .None
+    w.eph.focus_owner = .None
+    true
+}
+
+/// Remove capture, hover and focus synchronously (unmounted/retired or occluded
+/// by an active modal backdrop). Prefer `release_unmounted` before `commit` and
+/// `release_occluded` right after `commit`.
+@budget(max_heap_allocs: 0)
+pub fn Window.release_stale<Msg>(mut w: Window<Msg>) {
+    let _ = w.release_unmounted()
+    let _ = w.release_occluded()
+}
+
+
+/// Fold explicit command disables into the declaration once. Hit, focus and
+/// semantic readers then observe the same disabled ancestry.
+pub fn Membership.apply_blocks(m: Membership, mut d: Decl) {
+    let old = d.marks.len()
+    let disabled = Mark { node: 0, flags: DISABLED, value_at: 0, value_len: 0 }
+    for node in m.nodes {
+        d.owner_gen.push(if node.owner is .Some(o) { o.gen } else { 0 })
+        if !node.blocked || node.disabled || node.owner is .None { continue }
+        if node.mark == NO_SLOT { d.marks.push(disabled) }
+        else {
+            let k = node.mark.to_u64()
+            d.marks[k].flags |= DISABLED
+        }
+    }
+    // Merge new marks into the sorted column from the back, moving each
+    // existing mark at most once, even if every control is blocked.
+    let src = old
+    let dst = d.marks.len()
+    for offset in 0..m.nodes.len() {
+        if dst == src { break }
+        let i = m.nodes.len() - offset - 1
+        let node = m.nodes[i]
+        if !node.blocked || node.disabled || node.owner is .None || node.mark != NO_SLOT { continue }
+        while src > 0 && d.marks[src - 1].node.to_u64() > i {
+            src -= 1
+            dst -= 1
+            d.marks[dst] = d.marks[src]
+        }
+        dst -= 1
+        d.marks[dst] = Mark { node: i.to_u32(), ..disabled }
+    }
+}

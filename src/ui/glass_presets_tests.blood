@@ -1,0 +1,395 @@
+/// Tests for named Glass Studio presets (#1671): add/rename/delete past 6 presets, cap safety,
+/// migration from legacy `glass-custom-1..6.tsv`, delete-all persistence without re-import,
+/// fail-closed reads, UTF-8 name sanitization, demo no-write, Settings chip projection, and ABI.
+namespace switchblade
+
+priv fn glass_abi_codes() -> Vec<AbiCode> {
+    [
+        AbiCode { name: "SWITCHBLADE_MENU_GLASS_CHANGED", code: MENU_GLASS_CHANGED },
+        AbiCode { name: "SWITCHBLADE_MENU_GLASS_SAVE", code: MENU_GLASS_SAVE },
+        AbiCode { name: "SWITCHBLADE_MENU_GLASS_COPY", code: MENU_GLASS_COPY },
+        AbiCode { name: "SWITCHBLADE_MENU_GLASS_PRESET", code: MENU_GLASS_PRESET },
+        AbiCode { name: "SWITCHBLADE_MENU_GLASS_NEW", code: MENU_GLASS_NEW },
+        AbiCode { name: "SWITCHBLADE_MENU_GLASS_RENAME", code: MENU_GLASS_RENAME },
+        AbiCode { name: "SWITCHBLADE_MENU_GLASS_DELETE", code: MENU_GLASS_DELETE },
+    ]
+}
+
+test "new glass preset menu codes and cross-platform FFI stubs match the ABI" {
+    let ev = ui.HostEvent { kind: 9u32, ..host_event_zero() }
+    assert host_menu_event(ui.HostEvent { a: MENU_GLASS_NEW, ..ev }) == HostMenuEvent.GlassNew
+    assert host_menu_event(ui.HostEvent { a: MENU_GLASS_RENAME, ..ev }) == HostMenuEvent.GlassRename
+    assert host_menu_event(ui.HostEvent { a: MENU_GLASS_DELETE, ..ev }) == HostMenuEvent.GlassDelete
+    provide { std.sys.Host } {
+        let abi: str = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_abi.h")?
+        let host: str = std.sys.Fs.read_text("libs/switchblade_host/host.blood")?
+        let lin: str = std.sys.Fs.read_text("libs/gui2/linux/os_linux.c")?
+        let win: str = std.sys.Fs.read_text("libs/switchblade_host/win/panel_win.c")?
+        let web: str = std.sys.Fs.read_text("tools/web/main.blood")?
+        for sym in ["switchblade_mac_set_glass_presets", "switchblade_mac_read_glass_preset_name"] {
+            assert abi.contains(" ${sym}(") && host.contains("\"${sym}\"")
+            assert lin.contains(" ${sym}(") && win.contains(" ${sym}(")
+        }
+        assert web.contains("fn read_glass_preset_name(")
+    }
+}
+
+test "preset name sanitization strips controls, trims whitespace, and caps UTF-8 scalars at 40" {
+    assert glass_sanitize_preset_name("   \t\r\n  ") == ""
+    assert glass_sanitize_preset_name("  Warm\tNight\nGlass\r ") == "Warm Night Glass"
+    assert glass_sanitize_preset_name("A\x00B\x07C\x7fD") == "ABCD"
+    assert glass_sanitize_preset_name("  Café\u{2028}Noir  ") == "Café Noir"
+
+    // 45 multi-byte characters (2 bytes each) must cap cleanly at 40 scalars (80 bytes).
+    let raw = std.bytes.Bytes.new()
+    for _ in 0..45 { raw.push_str("é") }
+    let capped = glass_sanitize_preset_name(raw.to_str() ?? "")
+    assert capped.len() == 80
+    let count: u64 = 0
+    for _ in capped.chars() { count += 1 }
+    assert count == GLASS_PRESET_NAME_MAX_CHARS
+
+    // A space landing right at the 40th scalar is not left trailing.
+    let spaced = "123456789012345678901234567890123456789 word"
+    assert glass_sanitize_preset_name(spaced) == "123456789012345678901234567890123456789"
+}
+
+test "saving 8+ named presets never overwrites earlier ones and allocates stable IDs >= 16" {
+    let slots = GlassSlots.new()
+    let ids: Vec<u64> = []
+    for n: u64 in 1..9 {
+        let cfg = GlassConfig { preset: GlassPreset.Custom, fill_alpha: 0.08 * n.to_f32(), fill_r: (10 + n).to_u8() }
+        let name = if n == 7 { "   " } else { "Studio $n" }
+        let (id, tagged) = GlassSlots.add_preset(mut slots, name, cfg) ?? (0, GlassConfig {})
+        assert id == GLASS_SAVED_ID_BASE + n - 1
+        assert tagged.preset == GlassPreset.Saved { id: id.to_u16() }
+        ids.push(id)
+    }
+    assert slots.presets.len() == 8
+    // Blank 7th preset gets the first unused default name ("Custom 1").
+    assert slots.preset_name(GlassPreset.Saved { id: ids[6].to_u16() }) == "Custom 1"
+    // Every earlier preset retains its exact values and name.
+    for i: u64 in 0..8 {
+        let g = GlassSlots.select(slots, ids[i]) ?? GlassConfig {}
+        assert g.fill_r == (11 + i).to_u8()
+    }
+
+    // chips() and step() include all 5 built-ins followed by all 8 saved presets in order.
+    let chips = GlassSlots.chips(slots)
+    assert chips.len() == GLASS_BUILTIN_COUNT + 8
+    assert chips[0].id == 10 && chips[1].id == 1 && chips[4].id == 11
+    for i: u64 in 0..8 { assert chips[GLASS_BUILTIN_COUNT + i].id == ids[i] }
+
+    let cur = GlassConfig.for_preset_in(GlassPreset.Solid, Theme.Dark)
+    for i: u64 in 0..8 {
+        cur = GlassSlots.step(slots, cur, true)
+        assert cur.preset == GlassPreset.Saved { id: ids[i].to_u16() }
+    }
+    assert GlassSlots.step(slots, cur, true).preset is GlassPreset.Mist
+    assert GlassSlots.step(slots, GlassConfig.for_preset_in(GlassPreset.Mist, Theme.Dark), false).preset == GlassPreset.Saved { id: ids[7].to_u16() }
+
+    // Settings inline chip cap keeps the row bounded and still exposes an active preset past index 10.
+    let vis = glass_visible_chips(chips, ids[7])
+    assert vis.len() == GLASS_CHIP_VISIBLE_MAX
+    assert vis[vis.len() - 1].id == ids[7]
+
+    // Editing a saved preset (slider clears preset to Custom) updates only editing_id on Save.
+    slots.editing_id = ids[2]
+    let tweaked = GlassConfig { preset: GlassPreset.Custom, fill_alpha: 0.77, fill_r: 99 }
+    let (upd_id, upd_g) = GlassSlots.save_current(mut slots, tweaked) ?? (0, GlassConfig {})
+    assert upd_id == ids[2] && upd_g.preset == GlassPreset.Saved { id: ids[2].to_u16() }
+    assert (GlassSlots.select(slots, ids[2]) ?? GlassConfig {}).fill_r == 99
+    assert (GlassSlots.select(slots, ids[0]) ?? GlassConfig {}).fill_r == 11
+    assert slots.presets.len() == 8
+
+    // New Preset while editing a saved preset creates a 9th without modifying the edited preset.
+    let (id9, _) = GlassSlots.add_preset(mut slots, "Fresh", GlassConfig { preset: GlassPreset.Custom, fill_r: 55 }) ?? (0, GlassConfig {})
+    assert id9 == GLASS_SAVED_ID_BASE + 8 && slots.presets.len() == 9
+    assert (GlassSlots.select(slots, ids[2]) ?? GlassConfig {}).fill_r == 99
+
+    // IDs wrap cleanly past GLASS_SAVED_ID_MAX without colliding with existing presets.
+    slots.next_id = GLASS_SAVED_ID_MAX
+    let (id_max, _) = GlassSlots.add_preset(mut slots, "Top", GlassConfig {}) ?? (0, GlassConfig {})
+    assert id_max == GLASS_SAVED_ID_MAX
+    let (id_wrap, _) = GlassSlots.add_preset(mut slots, "Wrap", GlassConfig {}) ?? (0, GlassConfig {})
+    assert id_wrap == GLASS_SAVED_ID_BASE + 9
+    assert (GlassConfig.to_knobs(GlassConfig { preset: GlassPreset.Saved { id: id_max.to_u16() } }).preset_id & GLASS_KNOBS_PRESET_MASK) == GLASS_SAVED_ID_MAX.to_u32()
+    assert GlassConfig.from_knobs(GlassConfig.to_knobs(GlassConfig { preset: GlassPreset.Saved { id: id_max.to_u16() } })).preset == GlassPreset.Saved { id: id_max.to_u16() }
+}
+
+test "preset cap refuses a 65th preset without overwriting any existing preset" {
+    let slots = GlassSlots.new()
+    for n: u64 in 0..GLASS_MAX_SAVED_PRESETS {
+        let cfg = GlassConfig { preset: GlassPreset.Custom, fill_r: (n + 1).to_u8() }
+        assert GlassSlots.add_preset(mut slots, "P$n", cfg) is .Some
+    }
+    assert slots.presets.len() == GLASS_MAX_SAVED_PRESETS
+    slots.editing_id = 0
+    assert GlassSlots.add_preset(mut slots, "Overflow", GlassConfig { fill_r: 250 }) is .None
+    assert GlassSlots.save_current(mut slots, GlassConfig { preset: GlassPreset.Custom, fill_r: 250 }) is .None
+    assert slots.presets[0].config.fill_r == 1
+    assert slots.presets[GLASS_MAX_SAVED_PRESETS - 1].config.fill_r == GLASS_MAX_SAVED_PRESETS.to_u8()
+    // Updating an existing saved preset still works when full.
+    let first_id = slots.presets[0].id
+    assert GlassSlots.update_preset(mut slots, first_id, GlassConfig { fill_r: 200 }) is .Some
+    assert slots.presets[0].config.fill_r == 200
+}
+
+test "legacy Custom 1..6 migrate with active Custom 3, support rename/delete, and stay gone after delete-all" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-glass-mig-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+
+            // Seed legacy Custom 1..6 and make Custom 3 (ID 6) active in glass.tsv.
+            for n: u64 in 1..7 {
+                let cfg = GlassConfig {
+                    preset: GlassPreset.Saved { id: (GLASS_CUSTOM_ID_BASE + n - 1).to_u16() },
+                    fill_alpha: 0.1 * n.to_f32(),
+                    fill_r: (20 + n).to_u8(),
+                    native_style: if n == 3 { NativeGlassStyle.Clear } else { NativeGlassStyle.Regular },
+                }
+                assert host_write_config_text(home, "glass-custom-$n.tsv", GlassConfig.encode_tsv(cfg))
+                if n == 3 {
+                    assert host_write_config_text(home, "glass.tsv", GlassConfig.encode_tsv(cfg))
+                }
+            }
+
+            let loaded = load_glass_slots(home, false)
+            assert !loaded.presets_read_failed && loaded.migrated_legacy && !loaded.has_presets_file
+            assert loaded.presets.len() == 6
+            for n: u64 in 1..7 {
+                assert loaded.presets[n - 1].id == GLASS_CUSTOM_ID_BASE + n - 1
+                assert loaded.presets[n - 1].name == "Custom $n"
+                assert loaded.presets[n - 1].config.fill_r == (20 + n).to_u8()
+            }
+            let active = load_glass_config(home, 0, mut loaded, false)
+            assert active.preset == GlassPreset.Saved { id: 6 }
+            assert active.native_style is NativeGlassStyle.Clear
+            assert loaded.preset_name(active.preset) == "Custom 3"
+            assert loaded.next_default_name() == "Custom 7"
+
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.panel.glass_slots = loaded
+            st.panel.glass_slots.editing_id = 6
+            st.panel.glass = active
+
+            // Save a 7th named preset without overwriting Custom 1..6; verify 0600 file mode.
+            st.panel.glass = GlassConfig { preset: GlassPreset.Custom, fill_r: 77, backdrop: GlassBackdrop.Acrylic }
+            app_glass_new_preset(mut st, host, "  Late\tNight  ", 10)
+            assert st.panel.glass_slots.presets.len() == 7
+            let p7_id = st.panel.glass_slots.presets[6].id
+            assert p7_id == 16 && st.panel.glass_slots.presets[6].name == "Late Night"
+            assert st.panel.glass.preset == GlassPreset.Saved { id: 16 }
+            let p_path = host_config_path(home, GLASS_PRESETS_FILE)
+            if !std.os.windows() { assert (std.sys.Fs.lstat(p_path)?.mode & 511u16) == 384u16 }
+
+            // Rename Custom 3 -> "Amber Smoke" and confirm it persists across reload.
+            app_glass_rename_preset(mut st, host, 6, "Amber Smoke", 20)
+            assert st.panel.glass_slots.preset_name(GlassPreset.Saved { id: 6 }) == "Amber Smoke"
+
+            // Delete a non-active preset (Custom 1, ID 4): active preset stays Late Night (16).
+            app_glass_delete_preset(mut st, host, 4, 30)
+            assert st.panel.glass.preset == GlassPreset.Saved { id: 16 }
+            assert !st.panel.glass_slots.has_id(4) && st.panel.glass_slots.presets.len() == 6
+
+            // Delete the active preset (Late Night, ID 16): cleanly falls back to Dusk.
+            app_glass_delete_preset(mut st, host, 16, 40)
+            assert st.panel.glass.preset is GlassPreset.Dusk
+            assert st.panel.glass_slots.editing_id == 0
+            assert st.panel.glass_slots.presets.len() == 5
+
+            // Reset (selecting Dusk) leaves remaining saved presets intact.
+            app_apply_glass_preset(mut st, host, GlassConfig.for_preset_in(GlassPreset.Dusk, Theme.Dark))
+            assert st.panel.glass_slots.presets.len() == 5
+
+            // Reload and confirm rename, deletions, and Dusk active preset persisted.
+            let mid = load_glass_slots(home, false)
+            assert !mid.presets_read_failed && mid.has_presets_file && !mid.migrated_legacy
+            assert mid.presets.len() == 5 && !mid.has_id(4) && !mid.has_id(16)
+            assert mid.preset_name(GlassPreset.Saved { id: 6 }) == "Amber Smoke"
+            assert load_glass_config(home, 0, mut mid, false).preset is GlassPreset.Dusk
+
+            // Delete all remaining presets while legacy glass-custom-1..6.tsv still exist on disk.
+            for id: u64 in 5..10 {
+                app_glass_delete_preset(mut st, host, id, 50 + id)
+            }
+            assert st.panel.glass_slots.presets.is_empty()
+            let after_all = load_glass_slots(home, false)
+            assert !after_all.presets_read_failed && after_all.has_presets_file && !after_all.migrated_legacy
+            assert after_all.presets.is_empty()
+        }
+    }
+}
+
+test "corrupt glass-presets.tsv fails closed and demo mode never writes to disk" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-glass-safe-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            let p_path = host_config_path(home, GLASS_PRESETS_FILE)
+
+            // Demo/headless launcher mutates in memory only and never creates glass-presets.tsv or glass.tsv.
+            let host = HostHandle { raw: 0 }
+            let demo_st = test_launcher(ViewMode.Root, true)
+            demo_st.home = home.clone()
+            app_glass_new_preset(mut demo_st, host, "Demo Only", 10)
+            assert demo_st.panel.glass_slots.presets.len() == 1
+            let did = demo_st.panel.glass_slots.presets[0].id
+            app_glass_rename_preset(mut demo_st, host, did, "Demo Renamed", 20)
+            app_glass_delete_preset(mut demo_st, host, did, 30)
+            assert !std.sys.Fs.exists(p_path)?
+            assert !std.sys.Fs.exists(host_config_path(home, "glass.tsv"))?
+
+            // Corrupt header, unknown version, and malformed row all fail closed without overwriting.
+            for raw: str in ["", "GLASS_PRESETS_V99\t16\n", "GLASS_PRESETS_V1\t16\npreset\t16\tBad\n", "GLASS_PRESETS_V1\t16\npreset\t1\tDusk\tregular\tauto\t0\t0\t0\t0\t0\t0\t0\t8\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\n"] {
+                std.sys.Fs.write(p_path, std.bytes.of_str(raw))?
+                let slots = load_glass_slots(home, false)
+                assert slots.presets_read_failed && slots.has_presets_file
+                assert !save_glass_presets(home, slots)
+                assert GlassSlots.add_preset(mut slots, "Nope", GlassConfig {}) is .None
+                assert std.sys.Fs.read_text(p_path)? == raw
+            }
+
+            // Duplicate IDs also fail closed.
+            let good = GlassSlots.new()
+            let _ = GlassSlots.add_preset(mut good, "One", GlassConfig {})
+            let enc = GlassSlots.encode_tsv(good)
+            let lines = std.text.split(enc, "\n")
+            let dup = "${lines[0]}\n${lines[1]}\n${lines[1]}\n"
+            assert GlassSlots.decode_tsv(dup) is .None
+        }
+    }
+}
+
+test "switching built-in glass presets preserves the chosen Windows backdrop" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-glass-bd-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.platform = Platform.Windows
+            st.panel.glass = GlassConfig.for_preset_in(GlassPreset.Dusk, Theme.Dark)
+            st.panel.glass.backdrop = GlassBackdrop.Mica
+
+            // Settings row step, direct preset apply (chip/menu), and bracket shortcut all keep Mica.
+            app_settings_step_glass(mut st, host, true)
+            assert st.panel.glass.preset is GlassPreset.Obsidian && st.panel.glass.backdrop is GlassBackdrop.Mica
+
+            let mist = GlassSlots.select(st.panel.glass_slots, glass_preset_id(GlassPreset.Mist)) ?? GlassConfig {}
+            app_apply_glass_preset(mut st, host, mist)
+            assert st.panel.glass.preset is GlassPreset.Mist && st.panel.glass.backdrop is GlassBackdrop.Mica
+
+            app_handle_key(mut st, mut vs, host, ']', MOD_CMD, 100)
+            assert st.panel.glass.backdrop is GlassBackdrop.Mica
+
+            // Persisted glass.tsv also retains Mica across reload.
+            let slots = load_glass_slots(home, false)
+            assert load_glass_config(home, 0, mut slots, false).backdrop is GlassBackdrop.Mica
+
+            // Deleting the active saved preset falls back to Dusk while keeping its backdrop.
+            st.panel.glass.backdrop = GlassBackdrop.Acrylic
+            app_glass_new_preset(mut st, host, "Win Custom", 200)
+            let sid = st.panel.glass_slots.presets[0].id
+            app_glass_delete_preset(mut st, host, sid, 210)
+            assert st.panel.glass.preset is GlassPreset.Dusk && st.panel.glass.backdrop is GlassBackdrop.Acrylic
+        }
+    }
+}
+
+test "deleting an edited Glass Studio preset after a slider move returns to Dusk across reload (#1899)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-glass-del-edit")?
+            let home = resolve_store_home("/fixture", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.platform = Platform.MacOS
+
+            st.panel.glass = GlassConfig { preset: GlassPreset.Custom, fill_r: 200, fill_g: 20, fill_b: 30 }
+            app_glass_new_preset(mut st, host, "Crimson", 10)
+            let id_a = st.panel.glass_slots.presets[0].id
+
+            st.panel.glass = GlassConfig { preset: GlassPreset.Custom, fill_r: 20, fill_g: 120, fill_b: 210 }
+            app_glass_new_preset(mut st, host, "Cerulean", 20)
+            let id_b = st.panel.glass_slots.presets[1].id
+
+            // Select Crimson, then mimic a slider move (clears preset to Custom, keeps editing_id).
+            let crimson = GlassSlots.select(st.panel.glass_slots, id_a) ?? GlassConfig {}
+            app_apply_glass_preset(mut st, host, crimson)
+            assert st.panel.glass_slots.editing_id == id_a
+            st.panel.glass = GlassConfig { preset: GlassPreset.Custom, shadow_opacity: 0.85, ..st.panel.glass }
+
+            // Deleting an unrelated preset leaves the edited glass and editing_id intact.
+            app_handle_glass_menu(mut st, host, HostMenuEvent.GlassDelete, id_b.to_i32(), 30)
+            assert st.panel.glass_slots.presets.len() == 1
+            assert st.panel.glass.preset is GlassPreset.Custom
+            assert st.panel.glass.fill_r == 200
+            assert st.panel.glass_slots.editing_id == id_a
+
+            // Deleting the preset currently being edited switches back to Dusk and rewrites glass.tsv.
+            app_handle_glass_menu(mut st, host, HostMenuEvent.GlassDelete, id_a.to_i32(), 40)
+            let dusk = GlassConfig.for_preset_in(GlassPreset.Dusk, st.panel.glass_slots.theme)
+            assert st.panel.glass_slots.presets.is_empty()
+            assert st.panel.glass_slots.editing_id == 0
+            assert st.panel.glass.preset is GlassPreset.Dusk
+            assert st.panel.glass.fill_r == dusk.fill_r
+
+            let reloaded_slots = load_glass_slots(home, false)
+            let reloaded = load_glass_config(home, 0, mut reloaded_slots, false)
+            assert reloaded_slots.presets.is_empty()
+            assert reloaded.preset is GlassPreset.Dusk
+            assert reloaded.fill_r == dusk.fill_r && reloaded.fill_g == dusk.fill_g && reloaded.fill_b == dusk.fill_b
+        }
+    }
+}
+
+test "live glass.preset switch and reset clear editing_id so deleting an old preset keeps edits (#2144)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+
+        app_glass_new_preset(mut st, host, "Amber", 10)
+        let amber_id = st.panel.glass_slots.presets[0].id
+        assert st.panel.glass_slots.editing_id == amber_id
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("glass.preset", "\"mist\""), 20))
+        assert st.panel.glass.preset is GlassPreset.Mist
+        assert st.panel.glass_slots.editing_id == 0
+
+        // Simulate tweaking a slider after switching to Mist, then delete the inactive saved preset.
+        st.panel.glass = GlassConfig { preset: GlassPreset.Custom, shadow_opacity: 0.72, ..st.panel.glass }
+        app_handle_glass_menu(mut st, host, HostMenuEvent.GlassDelete, amber_id.to_i32(), 30)
+        assert st.panel.glass_slots.presets.is_empty()
+        assert st.panel.glass.preset is GlassPreset.Custom
+        assert st.panel.glass.shadow_opacity == 0.72
+        assert st.panel.glass_slots.editing_id == 0
+
+        // Resetting glass.preset from a saved preset also clears editing_id.
+        app_glass_new_preset(mut st, host, "Slate", 40)
+        let slate_id = st.panel.glass_slots.presets[0].id
+        assert st.panel.glass_slots.editing_id == slate_id
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"config.reset\",\"key\":\"glass.preset\"}", 50))
+        assert st.panel.glass.preset is GlassPreset.Dusk
+        assert st.panel.glass_slots.editing_id == 0
+    }
+}

@@ -1,0 +1,396 @@
+/// Warm-cached macOS Application CatalogIndex: Info.plist alternate names & keywords,
+/// realpath + CFBundleIdentifier deduplication, colliding-title disambiguation, and live running state.
+namespace switchblade
+
+pub struct AppRecord {
+    pub uri_key: str
+    pub path: str
+    pub canon_path: str
+    pub parent_dir: str
+    pub dir_display: str
+    pub bundle_id: str
+    pub title: str
+    pub title_lower: str
+    pub ws_mask: u64
+    pub char_mask: u64
+    pub bigram_mask: u64
+    pub alts: Vec<str>
+    pub alts_lower: Vec<str>
+    pub alts_ws: Vec<u64>
+    pub kws_lower: Vec<str>
+    pub kws_ws: Vec<u64>
+    pub pinyin: Vec<PinyinKey>
+    pub root_prio: u8
+    pub has_icon: bool
+    pub is_running: bool
+    pub mtime_s: i64
+    /// True when the Windows scanner verified an APPEXECLINK alias for a packaged AppsFolder app.
+    pub can_run_as_admin: bool = false
+}
+
+pub struct CatalogIndex {
+    pub apps: Vec<AppRecord>
+}
+
+priv const FINDER_PATH: str = "/System/Library/CoreServices/Finder.app"
+priv const FINDER_APPS_DIR: str = "/System/Library/CoreServices/Finder.app/Contents/Applications"
+
+/// Root application directories whose names are obvious, so rows carry no redundant parent label.
+priv fn path_dir_is_system_apps(dir: str) -> bool {
+    if dir == "/Applications"
+        || dir == "/System/Applications"
+        || dir == "/System/Library/CoreServices"
+        || dir == FINDER_APPS_DIR
+        || dir == "/usr/share/applications"
+        || dir == "/usr/local/share/applications" {
+        return true
+    }
+    let trimmed = trim_trailing_slash(dir)
+    if trimmed.len() == 0 { return false }
+    let low = std.text.lower(trimmed).replace("/", "\\")
+    if low == "apps" || low == "start menu" || low == "start menu\\programs" { return true }
+    if low.ends_with("\\microsoft\\windows\\start menu") || low.ends_with("\\microsoft\\windows\\start menu\\programs") {
+        return true
+    }
+    if is_win_drive_prefix(low) {
+        let rest = low[2..low.len()]
+        if rest == "\\windows" || rest == "\\windows\\system32" { return true }
+    }
+    false
+}
+
+pub fn CatalogIndex.new() -> CatalogIndex {
+    CatalogIndex { apps: [] }
+}
+
+priv struct CatAppInput { path: str, canon_path: str, parent_dir: str, bundle_id: str, title: str, alts_pipe: str, kws_space: str }
+
+priv fn cat_make_app(input: CatAppInput, root_prio: u8, has_icon: bool, is_running: bool, mtime_s: i64, home: str) -> AppRecord {
+    let title_lower = idx_lower(input.title)
+    let (cm, bm) = ascii_masks(title_lower)
+    let ws = compute_word_starts_for(input.title, title_lower)
+    let alts: Vec<str> = []
+    let alts_lower: Vec<str> = []
+    let alts_ws: Vec<u64> = []
+    if input.alts_pipe.len() > 0 {
+        for part in std.text.split(input.alts_pipe, "|") {
+            let p = std.text.trim(part)
+            if p.len() > 0 {
+                let ps = p.clone()
+                let pl = idx_lower(ps)
+                let pws = compute_word_starts_for(ps, pl)
+                alts.push(ps)
+                alts_lower.push(pl)
+                alts_ws.push(pws)
+            }
+        }
+    }
+    let kws_lower: Vec<str> = []
+    let kws_ws: Vec<u64> = []
+    if input.kws_space.len() > 0 {
+        for kw in split_query_terms(input.kws_space) {
+            if kw.len() > 0 { kws_lower.push(kw.clone()); kws_ws.push(compute_word_starts(kw)) }
+        }
+    }
+    let pinyin: Vec<PinyinKey> = []
+    if pinyin_has_cjk(input.title) {
+        if pinyin_build_key(input.title, false) is .Some(pk) { pinyin.push(pk) }
+    }
+    for alt in alts {
+        if pinyin_has_cjk(alt) {
+            if pinyin_build_key(alt, true) is .Some(pk) { pinyin.push(pk) }
+        }
+    }
+    let dir_display = if path_dir_is_system_apps(input.parent_dir) {
+        ""
+    } else {
+        format_dir_display(input.parent_dir, home)
+    }
+    AppRecord {
+        uri_key: "app:${input.path}",
+        path: input.path.clone(),
+        canon_path: input.canon_path.clone(),
+        parent_dir: input.parent_dir.clone(),
+        dir_display,
+        bundle_id: input.bundle_id.clone(),
+        title: input.title.clone(),
+        title_lower,
+        ws_mask: ws,
+        char_mask: cm,
+        bigram_mask: bm,
+        alts,
+        alts_lower,
+        alts_ws,
+        kws_lower,
+        kws_ws,
+        pinyin,
+        root_prio,
+        has_icon,
+        is_running,
+        mtime_s,
+    }
+}
+
+priv fn cat_app_beats(cand: AppRecord, cur: AppRecord) -> bool {
+    // A copy with the same bundle ID also inherits Finder's running flag.
+    if cand.bundle_id == "com.apple.finder" && (cand.path == FINDER_PATH || cur.path == FINDER_PATH) {
+        return cand.path == FINDER_PATH
+    }
+    if cand.is_running != cur.is_running { cand.is_running }
+    else if cand.has_icon != cur.has_icon { cand.has_icon }
+    else if cand.root_prio != cur.root_prio { cand.root_prio > cur.root_prio }
+    else if cand.mtime_s != cur.mtime_s { cand.mtime_s > cur.mtime_s }
+    else { cand.title.len() < cur.title.len() }
+}
+
+priv fn cat_finalize_dedupe(raw_apps: Vec<AppRecord>, home: str) -> CatalogIndex {
+    let deduped: Vec<AppRecord> = []
+    for a in raw_apps {
+        if a.bundle_id.len() == 0 {
+            deduped.push(a.clone())
+        } else {
+            let found: Option<u64> = for i: u64 in 0..deduped.len() {
+                if deduped[i].bundle_id == a.bundle_id { break Option<u64>.Some(i) }
+            } else {
+                Option<u64>.None
+            }
+            if found is .Some(idx) {
+                if cat_app_beats(a, deduped[idx]) { deduped[idx] = a.clone() }
+            } else {
+                deduped.push(a.clone())
+            }
+        }
+    }
+    let counts: Map<str, u64> = Map.new()
+    for a in deduped {
+        let prev = counts.get(a.title_lower) ?? 0
+        counts.insert(a.title_lower.clone(), prev + 1)
+    }
+    for i: u64 in 0..deduped.len() {
+        if (counts.get(deduped[i].title_lower) ?? 0) > 1 {
+            deduped[i].dir_display = format_dir_display(deduped[i].parent_dir, home)
+        }
+    }
+    CatalogIndex { apps: deduped }
+}
+
+/// Parse TSV emitted by blood_mac_scan_apps into a deduplicated, title-disambiguated CatalogIndex.
+pub fn CatalogIndex.parse_tsv(raw: str, home: str) -> CatalogIndex {
+    let raw_apps: Vec<AppRecord> = []
+    for line in std.text.split(raw, "\n") {
+        if line.len() == 0 { continue }
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols.len() >= 11 {
+            let prio = (std.num.parse_u64(cols[7]) ?? 1).to_u8()
+            let has_icon = cols[8] == "1"
+            let is_running = cols[9] == "1"
+            let mtime_s = std.num.parse_i64(cols[10]) ?? 0
+            let app = cat_make_app(CatAppInput { path: cols[0].clone(), canon_path: cols[1].clone(), parent_dir: cols[2].clone(), bundle_id: cols[3].clone(), title: cols[4].clone(), alts_pipe: cols[5].clone(), kws_space: cols[6].clone() }, prio, has_icon, is_running, mtime_s, home)
+            if cols.len() >= 12 && cols[11] == "1" && is_win_appsfolder_runas_spec(app.path) {
+                app.can_run_as_admin = true
+            }
+            raw_apps.push(app)
+        }
+    }
+    cat_finalize_dedupe(raw_apps, home)
+}
+
+priv fn cat_is_desktop_entry_path(path: str) -> bool {
+    path.ends_with(".desktop") && !is_win_drive_prefix(path) && !is_win_unc_path(path) && !is_win_apps_folder_path(path)
+}
+
+priv fn cat_running_path_key(path: str) -> str {
+    if !cat_is_desktop_entry_path(path) && (std.os.windows() || is_win_drive_prefix(path) || is_win_unc_path(path)) {
+        std.text.lower(path).replace("\\", "/")
+    } else {
+        path.clone()
+    }
+}
+
+/// Refresh live is_running flags with one parse and constant-time membership checks.
+/// Linux `.desktop` IDs are case-sensitive per Desktop Entry Spec 1.5; Windows/macOS IDs stay folded.
+pub fn CatalogIndex.refresh_running(mut cat: CatalogIndex, raw_running: str) {
+    let run_paths: Map<str, bool> = Map.new()
+    let run_ids: Map<str, bool> = Map.new()
+    let run_ids_lower: Map<str, bool> = Map.new()
+    for line in std.text.split(raw_running, "\n") {
+        if line.len() == 0 { continue }
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols.len() >= 2 {
+            if cols[0].len() > 0 { run_paths.insert(cat_running_path_key(cols[0]), true) }
+            if cols[1].len() > 0 {
+                run_ids.insert(cols[1].clone(), true)
+                run_ids_lower.insert(std.text.lower(cols[1]), true)
+            }
+        }
+    }
+    for a in mut cat.apps {
+        let id_hit = if a.bundle_id.len() == 0 || std.text.contains(a.title, "fix-") {
+            false
+        } else if cat_is_desktop_entry_path(a.path) || cat_is_desktop_entry_path(a.canon_path) {
+            run_ids.contains(a.bundle_id)
+        } else {
+            run_ids_lower.contains(std.text.lower(a.bundle_id))
+        }
+        a.is_running = run_paths.contains(cat_running_path_key(a.canon_path)) || id_hit
+    }
+}
+
+/// Case-folded app name with any trailing platform launcher extension dropped, for catalog lookups.
+priv fn cat_app_key(name: str) -> str {
+    let low = idx_lower(std.text.trim(name))
+    if low.ends_with(".appref-ms") {
+        low[0..(low.len() - 10)].clone()
+    } else if low.ends_with(".desktop") {
+        low[0..(low.len() - 8)].clone()
+    } else if low.ends_with(".app") || low.ends_with(".lnk") || low.ends_with(".exe")
+        || low.ends_with(".url") || low.ends_with(".msc") || low.ends_with(".cpl") {
+        low[0..(low.len() - 4)].clone()
+    } else {
+        low
+    }
+}
+
+/// Final path component of `path` (the whole string when it has no `/` or `\`).
+priv fn cat_path_base(path: str) -> str {
+    let cut: u64 = loop (i: u64 = path.len()) {
+        if i == 0 { break 0 }
+        if is_path_sep(path.byte(i - 1)) { break i }
+        continue(i - 1)
+    }
+    path[cut..path.len()].clone()
+}
+
+/// Last reverse-DNS component of a bundle id, desktop id, or Windows executable path, lowercased
+/// (`org.gnome.Epiphany` → `epiphany`, `C:\...\chrome.exe` → `chrome`).
+priv fn cat_bundle_tail(bundle_id: str) -> str {
+    let key = cat_app_key(cat_path_base(bundle_id))
+    let cut: u64 = loop (i: u64 = key.len()) {
+        if i == 0 { break 0 }
+        if key.byte(i - 1) == '.' { break i }
+        continue(i - 1)
+    }
+    key[cut..key.len()].clone()
+}
+
+/// True when `key` is a whole run of words in `title` (`chrome` in `google chrome`).
+priv fn cat_title_has_words(title: str, key: str) -> bool {
+    title.starts_with("$key ") || title.ends_with(" $key") || std.text.contains(title, " $key ")
+}
+
+/// Resolve an app the user named (`Chrome`, `Safari`, `firefox.desktop`, a bundle id or path) to
+/// the scanned app's path: exact path, then bundle id or file name, then exact title, then the one
+/// app whose last bundle-id part, Info.plist/desktop alternate name or title words match. A name
+/// several apps share (Linux's `Web Browser` GenericName) resolves to nothing. Empty when no match.
+pub fn CatalogIndex.resolve_app(cat: CatalogIndex, name: str) -> str {
+    let raw = std.text.trim(name)
+    let key = cat_app_key(raw)
+    if key.len() == 0 { return "" }
+    for a in cat.apps {
+        if a.path == raw || a.canon_path == raw { return a.path.clone() }
+    }
+    for a in cat.apps {
+        if (a.bundle_id.len() > 0 && cat_app_key(a.bundle_id) == key) || cat_app_key(cat_path_base(a.path)) == key { return a.path.clone() }
+    }
+    for a in cat.apps {
+        if a.title_lower == key { return a.path.clone() }
+    }
+    for how in [CatAppMatch.BundleTail, CatAppMatch.Alt, CatAppMatch.TitleWords] {
+        let hits = cat_app_hits(cat, key, how)
+        if hits.len() == 1 { return hits[0].clone() }
+        if hits.len() > 1 { return "" }
+    }
+    ""
+}
+
+/// How [[cat_app_hits]] compares an app to a lowercased name.
+@derive(Copy)
+pub enum CatAppMatch { BundleTail, Alt, TitleWords }
+
+/// The paths of every app matching `key` by `how`, in scan order.
+priv fn cat_app_hits(cat: CatalogIndex, key: str, how: CatAppMatch) -> Vec<str> {
+    let hits: Vec<str> = []
+    for a in cat.apps {
+        let matched = match how {
+            CatAppMatch.BundleTail => a.bundle_id.len() > 0 && cat_bundle_tail(a.bundle_id) == key,
+            CatAppMatch.Alt => loop (i: u64 = 0) {
+                if i >= a.alts_lower.len() { break false }
+                if a.alts_lower[i] == key { break true }
+                continue(i + 1)
+            },
+            CatAppMatch.TitleWords => cat_title_has_words(a.title_lower, key),
+        }
+        if matched { hits.push(a.path.clone()) }
+    }
+    hits
+}
+
+/// Synthetic macOS app catalog for --demo and --headless-render proofs (zero personal data).
+pub fn CatalogIndex.demo() -> CatalogIndex {
+    let home = "/Users/demo"
+    let raw_apps: Vec<AppRecord> = [
+        cat_make_app(CatAppInput { path: "/Applications/OpenCode.app", canon_path: "/Applications/OpenCode.app", parent_dir: "/Applications", bundle_id: "ai.opencode.desktop", title: "OpenCode", alts_pipe: "", kws_space: "editor ai code" }, 1, true, true, 1795600000, home),
+        cat_make_app(CatAppInput { path: "/Applications/Safari.app", canon_path: "/System/Cryptexes/App/System/Applications/Safari.app", parent_dir: "/Applications", bundle_id: "com.apple.Safari", title: "Safari", alts_pipe: "", kws_space: "browser web" }, 3, true, true, 1795500000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/System Settings.app", canon_path: "/System/Applications/System Settings.app", parent_dir: "/System/Applications", bundle_id: "com.apple.systempreferences", title: "System Settings", alts_pipe: "System Preferences|Preferences|Settings", kws_space: "preferences" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/Applications/Ghostty.app", canon_path: "/Applications/Ghostty.app", parent_dir: "/Applications", bundle_id: "com.mitchellh.ghostty", title: "Ghostty", alts_pipe: "", kws_space: "terminal shell" }, 3, true, true, 1795550000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Utilities/Terminal.app", canon_path: "/System/Applications/Utilities/Terminal.app", parent_dir: "/System/Applications/Utilities", bundle_id: "com.apple.Terminal", title: "Terminal", alts_pipe: "", kws_space: "shell console" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Utilities/Activity Monitor.app", canon_path: "/System/Applications/Utilities/Activity Monitor.app", parent_dir: "/System/Applications/Utilities", bundle_id: "com.apple.ActivityMonitor", title: "Activity Monitor", alts_pipe: "", kws_space: "cpu memory" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Notes.app", canon_path: "/System/Applications/Notes.app", parent_dir: "/System/Applications", bundle_id: "com.apple.Notes", title: "Notes", alts_pipe: "", kws_space: "" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Calendar.app", canon_path: "/System/Applications/Calendar.app", parent_dir: "/System/Applications", bundle_id: "com.apple.iCal", title: "Calendar", alts_pipe: "", kws_space: "schedule events" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Calculator.app", canon_path: "/System/Applications/Calculator.app", parent_dir: "/System/Applications", bundle_id: "com.apple.calculator", title: "Calculator", alts_pipe: "", kws_space: "math numbers" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/Applications/Slack.app", canon_path: "/Applications/Slack.app", parent_dir: "/Applications", bundle_id: "com.tinyspeck.slackmacgap", title: "Slack", alts_pipe: "", kws_space: "chat team" }, 3, true, true, 1795520000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/App Store.app", canon_path: "/System/Applications/App Store.app", parent_dir: "/System/Applications", bundle_id: "com.apple.AppStore", title: "App Store", alts_pipe: "", kws_space: "" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Clock.app", canon_path: "/System/Applications/Clock.app", parent_dir: "/System/Applications", bundle_id: "com.apple.clock", title: "Clock", alts_pipe: "", kws_space: "timer alarm" }, 2, true, false, 1795400000, home),
+    ]
+    cat_finalize_dedupe(raw_apps, home)
+}
+
+priv const WIN_DEMO_EDGE_KEY: str = "app:C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+priv const WIN_DEMO_TERMINAL_KEY: str = "app:shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+
+/// Platform-native demo catalog: adds Finder on macOS and maps macOS-only entries to Windows
+/// AppsFolder IDs and system executables (paired with `OverrideStore.demo_for`). Never enumerates installed apps.
+pub fn CatalogIndex.demo_for(platform: Platform) -> CatalogIndex {
+    let cat = CatalogIndex.demo()
+    if platform.is_macos() {
+        cat.apps.push(cat_make_app(CatAppInput { path: FINDER_PATH.clone(), canon_path: FINDER_PATH.clone(), parent_dir: "/System/Library/CoreServices", bundle_id: "com.apple.finder", title: "Finder", alts_pipe: "", kws_space: "" }, 1, true, true, 1795400000, "/Users/demo"))
+    }
+    if !platform.is_windows() { return cat }
+    for i: u64 in 0..cat.apps.len() {
+        let app = cat.apps[i]
+        let (name, id, aliases): (str, str, str) = match app.bundle_id {
+            "com.apple.Safari" => ("Microsoft Edge", "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", "Edge|Browser")
+            "com.mitchellh.ghostty" => ("Windows PowerShell", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "PowerShell|Shell")
+            "com.apple.systempreferences" => ("Settings", "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel", "System Settings|Preferences")
+            "com.apple.Terminal" => ("Windows Terminal", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Terminal|Console")
+            "com.apple.ActivityMonitor" => ("Task Manager", "C:\\Windows\\System32\\Taskmgr.exe", "Activity Monitor|Processes")
+            "com.apple.Notes" => ("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Notes")
+            "com.apple.iCal" => ("File Explorer", "C:\\Windows\\explorer.exe", "Explorer|Files")
+            "com.apple.calculator" => ("Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Calc")
+            "com.apple.AppStore" => ("Microsoft Store", "Microsoft.WindowsStore_8wekyb3d8bbwe!App", "Store")
+            "com.apple.clock" => ("Clock", "Microsoft.WindowsAlarms_8wekyb3d8bbwe!App", "Alarms|Timers")
+            _ => continue
+        }
+        let path = if id.contains("!") { "shell:AppsFolder\\$id" } else { id.clone() }
+        let mapped = cat_make_app(CatAppInput { path: path.clone(), canon_path: path.clone(), parent_dir: "Apps", bundle_id: id.clone(), title: name.clone(), alts_pipe: aliases.clone(), kws_space: "" }, app.root_prio, true, app.is_running, app.mtime_s, "")
+        if id == "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App" { mapped.can_run_as_admin = true }
+        cat.apps[i] = mapped
+    }
+    cat
+}
+
+/// Strictly synthetic macOS system catalog for `--synthetic-catalog` (zero `/Applications` or `/Users` paths).
+pub fn CatalogIndex.synthetic() -> CatalogIndex {
+    let home = "/System"
+    let raw_apps: Vec<AppRecord> = [
+        cat_make_app(CatAppInput { path: "/System/Applications/Notes.app", canon_path: "/System/Applications/Notes.app", parent_dir: "/System/Applications", bundle_id: "com.apple.Notes", title: "Notes", alts_pipe: "", kws_space: "memo write" }, 2, true, true, 1795550000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Utilities/Terminal.app", canon_path: "/System/Applications/Utilities/Terminal.app", parent_dir: "/System/Applications/Utilities", bundle_id: "com.apple.Terminal", title: "Terminal", alts_pipe: "", kws_space: "shell console" }, 2, true, true, 1795540000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/System Settings.app", canon_path: "/System/Applications/System Settings.app", parent_dir: "/System/Applications", bundle_id: "com.apple.systempreferences", title: "System Settings", alts_pipe: "System Preferences|Preferences|Settings", kws_space: "preferences" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Utilities/Activity Monitor.app", canon_path: "/System/Applications/Utilities/Activity Monitor.app", parent_dir: "/System/Applications/Utilities", bundle_id: "com.apple.ActivityMonitor", title: "Activity Monitor", alts_pipe: "", kws_space: "cpu memory" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Calendar.app", canon_path: "/System/Applications/Calendar.app", parent_dir: "/System/Applications", bundle_id: "com.apple.iCal", title: "Calendar", alts_pipe: "", kws_space: "schedule events" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Calculator.app", canon_path: "/System/Applications/Calculator.app", parent_dir: "/System/Applications", bundle_id: "com.apple.calculator", title: "Calculator", alts_pipe: "", kws_space: "math numbers" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Clock.app", canon_path: "/System/Applications/Clock.app", parent_dir: "/System/Applications", bundle_id: "com.apple.clock", title: "Clock", alts_pipe: "", kws_space: "timer alarm" }, 2, true, false, 1795400000, home),
+        cat_make_app(CatAppInput { path: "/System/Applications/Preview.app", canon_path: "/System/Applications/Preview.app", parent_dir: "/System/Applications", bundle_id: "com.apple.Preview", title: "Preview", alts_pipe: "", kws_space: "pdf images" }, 2, true, false, 1795400000, home),
+    ]
+    cat_finalize_dedupe(raw_apps, home)
+}

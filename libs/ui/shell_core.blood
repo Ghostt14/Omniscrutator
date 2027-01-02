@@ -1,0 +1,385 @@
+/// The part of an in-process shell that has no host: the frame state a window carries, the flags
+/// and sidebar width its present sends, and the one `HostEvent` decoder both native shells share.
+/// `WindowShell` adds the unified `WindowHost` service and capability mask on top of this core.
+namespace ui
+
+pub const EV_TICK: u32 = 1u32
+pub const EV_RESIZE: u32 = 2u32
+pub const EV_MOVE: u32 = 3u32
+pub const EV_DOWN: u32 = 4u32
+pub const EV_UP: u32 = 5u32
+pub const EV_SCROLL: u32 = 6u32
+pub const EV_KEY: u32 = 7u32
+pub const EV_TEXT: u32 = 8u32
+pub const EV_MENU: u32 = 9u32
+pub const EV_QUIT: u32 = 10u32
+pub const EV_HOTKEY: u32 = 11u32
+pub const EV_BLUR: u32 = 12u32
+pub const EV_FOCUS: u32 = 13u32
+pub const EV_MODS: u32 = 14u32
+/// Active IME preedit updated: `mods` = UTF-8 byte length (`0` = cleared), `a..b` = cursor byte range.
+pub const EV_PREEDIT: u32 = 15u32
+/// Committed text: `mods` = `COMMIT_COMPOSED` when active preedit preceded it, `a` = UTF-8 byte length, `b` = first scalar.
+pub const EV_COMMIT: u32 = 16u32
+/// Native accessibility action: `mods` = `A11Y_ACT_*`, `(a, b)` = low/high 32-bit halves of `ui.Id`.
+pub const EV_A11Y_ACTION: u32 = 17u32
+/// `EV_COMMIT` `mods` bit set when active marked/preedit text preceded the commit.
+pub const COMMIT_COMPOSED: u32 = 1u32
+
+pub const A11Y_ACT_PRESS: u32 = 1u32
+pub const A11Y_ACT_FOCUS: u32 = 2u32
+pub const A11Y_ACT_VOICE: u32 = 3u32
+
+/// Wire key codes carried in `HostEvent.a` (matching `UI_KEY_*` in `libs/ui/ui_host_abi.h`).
+/// Arrows (`0xF700..0xF703`) and navigation/editing keys (`0xF728..0xF72D`) keep `HostEvent` unchanged.
+pub const HOST_KEY_TAB: i32 = 9
+pub const HOST_KEY_ENTER: i32 = 13
+pub const HOST_KEY_ESCAPE: i32 = 27
+pub const HOST_KEY_SPACE: i32 = 32
+pub const HOST_KEY_BACKSPACE: i32 = 127
+pub const HOST_KEY_UP: i32 = 63232
+pub const HOST_KEY_DOWN: i32 = 63233
+pub const HOST_KEY_LEFT: i32 = 63234
+pub const HOST_KEY_RIGHT: i32 = 63235
+pub const HOST_KEY_DELETE: i32 = 63272
+pub const HOST_KEY_HOME: i32 = 63273
+pub const HOST_KEY_END: i32 = 63275
+pub const HOST_KEY_PAGE_UP: i32 = 63276
+pub const HOST_KEY_PAGE_DOWN: i32 = 63277
+
+/// Reconstructs the 64-bit `ui.Id` packed into `EV_A11Y_ACTION`'s `(a, b)` low/high 32-bit halves.
+@budget(max_heap_allocs: 0)
+pub fn a11y_event_id(ev: ui.HostEvent) -> ui.Id {
+    let lo = ev.a.to_u32().to_u64()
+    let hi = ev.b.to_u32().to_u64()
+    ui.Id { bits: lo | (hi << 32) }
+}
+
+/// Copies `s` into an owned `Bytes` buffer for native host FFI calls.
+pub fn shell_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    b.push_str(s)
+    b
+}
+
+@budget(max_heap_allocs: 0)
+pub fn shell_flag(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+pub struct ShellCore {
+    priv handle: u64
+    theme: ui.Theme
+    fb: ui.FrameBuffers
+    gpu: RenderQueue
+    sidebar_w: f32
+    /// Number of frames encoded; not a receipt from the display.
+    presented: u64
+    /// Sticky until consumed by the host, even if frames are coalesced.
+    cancel_ime: bool = false
+    /// Committed IME cursor snapshot from the latest encoded frame.
+    ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
+    ime_dirty: bool = false
+    a11y_updates: u64
+    last_kind: ui.slab.FrameKind
+    /// Flags passed to the most recent `WindowHost.present_frame` submission.
+    last_present_flags: u64 = 0u64
+    /// A full-screen toggle the window asked for, sent with the next flush.
+    fullscreen: bool
+}
+
+/// Constructs a headless `ShellCore` (`handle == 0`). Live non-zero handles are only minted
+/// inside `namespace ui` by `WindowShell.open` from `WindowHost.open`.
+pub fn ShellCore.new(handle: u64, theme: ui.Theme) -> ui.ShellCore requires handle == 0u64 {
+    ui.ShellCore {
+        handle: 0u64
+        gpu: RenderQueue.new(1)
+        theme
+        fb: ui.FrameBuffers.new()
+        sidebar_w: 0.0
+        presented: 0u64
+        a11y_updates: 0u64
+        last_kind: ui.slab.FrameKind.Idle
+        fullscreen: false
+    }
+}
+
+/// Whether this core holds a live non-zero native host handle.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.is_open(c: ui.ShellCore) -> bool { c.handle != 0u64 }
+
+/// Read-only view of the opaque generation-tagged host handle (`0` when headless or closed).
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.host_handle(c: ui.ShellCore) -> u64 { c.handle }
+
+/// Grow for a new high-water mark before entering the zero-allocation encoder.
+pub fn ShellCore.encode(mut c: ui.ShellCore, decl: ui.slab.Decl, shown: ui.slab.Shown, kind: ui.slab.FrameKind) {
+    c.cancel_ime = c.cancel_ime || shown.cancel_ime
+    if c.ime_cursor != shown.ime_cursor {
+        c.ime_cursor = shown.ime_cursor
+        c.ime_dirty = true
+    }
+    c.fb.ensure_for(decl, shown)
+    ui.encode_gpu(decl, shown, c.theme, mut c.fb)
+    c.plan_frame()
+    c.presented = c.presented + 1u64
+    c.last_kind = kind
+}
+
+/// The frame's a11y tree, counted only when it changed.
+pub fn ShellCore.note_access(mut c: ui.ShellCore, a: ui.slab.Access) {
+    if !a.update.is_empty() { c.a11y_updates = c.a11y_updates + 1u64 }
+}
+
+/// Defers a full-screen toggle to the early part of the next flush, where the host call runs.
+pub fn ShellCore.toggle_fullscreen(mut c: ui.ShellCore) { c.fullscreen = !c.fullscreen }
+
+/// The two numbers every `present` sends: `flags` is bit 0 while anything animates (the host ticks
+/// only then) with bits 1..2 the frame kind, and `sidebar_w_milli` is the sidebar width in 1/256 pt.
+@derive(Copy)
+pub struct PresentArgs {
+    flags: u64
+    sidebar_w_milli: u64
+}
+
+pub fn ShellCore.present_args(c: ui.ShellCore, kind: ui.slab.FrameKind, active: bool) -> ui.PresentArgs {
+    let kind_bits: u64 = match kind {
+        ui.slab.FrameKind.Paint => 2u64
+        ui.slab.FrameKind.Relayout => 4u64
+        ui.slab.FrameKind.Rebuild { cause: _ } => 6u64
+        ui.slab.FrameKind.Idle => 0u64
+    }
+    let sw = ui.nonneg_f32(c.sidebar_w)
+    let sidebar_w_milli: u64 = if sw >= 1048576.0 { 268435456u64 } else { (sw * 256.0).to_u64() }
+    ui.PresentArgs { flags: ui.shell_flag(active) | kind_bits, sidebar_w_milli }
+}
+
+/// This event as the input a frame takes, if it maps directly. `shell_mac.m`, `shell_linux.c`,
+/// and `shell_win.c` send one wire, so one decoder reads all three hosts.
+pub fn HostEvent.input(ev: ui.HostEvent, pointer_x: f32, pointer_y: f32) -> Option<ui.slab.Input> {
+    if ev.kind == ui.EV_TICK {
+        Option<ui.slab.Input>.Some { value: ui.slab.Input.Tick { now_ns: ev.t_ns } }
+    } else if ev.kind == ui.EV_RESIZE {
+        Option<ui.slab.Input>.Some { value: ui.slab.Input.Resize { width: ev.a.to_f32() / 16.0, height: ev.b.to_f32() / 16.0 } }
+    } else if ev.kind == ui.EV_MOVE {
+        Option<ui.slab.Input>.Some { value: ui.slab.Input.Move { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
+    } else if ev.kind == ui.EV_DOWN {
+        Option<ui.slab.Input>.Some { value: ui.slab.Input.Down { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
+    } else if ev.kind == ui.EV_UP {
+        Option<ui.slab.Input>.Some { value: ui.slab.Input.Up { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
+    } else if ev.kind == ui.EV_SCROLL {
+        Option<ui.slab.Input>.Some { value: ui.slab.Input.Wheel { x: pointer_x, y: pointer_y, dy: ev.b.to_f32() / 16.0, dx: ev.a.to_f32() / 16.0 } }
+    } else if ev.kind == ui.EV_KEY && ev.a > 0 {
+        Option<ui.slab.Input>.Some { value: ui.slab.Input.Key { key: ui.mac_key(ev.a), mods: ui.mac_mods(ev.mods) } }
+    } else if ev.kind == ui.EV_TEXT && ev.b > 0 {
+        Option<ui.slab.Input>.Some { value: ui.slab.Input.Key { key: ui.mac_key(ev.b), mods: ui.mac_mods(ev.mods) } }
+    } else if ev.kind == ui.EV_HOTKEY {
+        Option<ui.slab.Input>.Some { value: ui.slab.Input.Key { key: ui.slab.KeyIn.Hotkey { id: ev.a.to_u32() } } }
+    } else if ev.kind == ui.EV_BLUR {
+        Option<ui.slab.Input>.Some { value: ui.slab.Input.Cancel }
+    } else if ev.kind == ui.EV_A11Y_ACTION {
+        let id = ui.a11y_event_id(ev)
+        match ev.mods {
+            ui.A11Y_ACT_PRESS => .Some(ui.slab.Input.Activate { id })
+            ui.A11Y_ACT_FOCUS => .Some(ui.slab.Input.Focus { id })
+            ui.A11Y_ACT_VOICE => .Some(ui.slab.Input.Voice { id })
+            _ => .None
+        }
+    } else {
+        Option<ui.slab.Input>.None
+    }
+}
+
+/// Maps an IME preedit/commit host event carrying its UTF-8 payload into the input a declarative
+/// field routes. A zero-length preedit clears the composition; commit keeps the whole scalar run.
+pub fn HostEvent.ime_input(ev: ui.HostEvent, move text: str) -> Option<ui.slab.Input> {
+    if ev.kind == ui.EV_PREEDIT {
+        if ev.mods == 0u32 || text.len == 0 {
+            Option<ui.slab.Input>.Some { value: ui.slab.Input.Preedit { text: "", cursor_start: 0u32, cursor_end: 0u32 } }
+        } else {
+            let a = if ev.a < 0 { 0u32 } else { ev.a.to_u32() }
+            let b = if ev.b < 0 { 0u32 } else { ev.b.to_u32() }
+            Option<ui.slab.Input>.Some { value: ui.slab.Input.Preedit { text: move text, cursor_start: a, cursor_end: b } }
+        }
+    } else if ev.kind == ui.EV_COMMIT {
+        Option<ui.slab.Input>.Some {
+            value: ui.slab.Input.Commit { text: move text, composed: (ev.mods & ui.COMMIT_COMPOSED) != 0u32 }
+        }
+    } else {
+        Option<ui.slab.Input>.None
+    }
+}
+
+/// Decodes a host event into window input, reading the window's active preedit or draining its
+/// committed IME text when the event is `EV_PREEDIT` or `EV_COMMIT`.
+pub fn WindowShell.event_input(sh: ui.WindowShell, ev: ui.HostEvent, pointer_x: f32, pointer_y: f32) -> Option<ui.slab.Input> needs { ui.WindowHost } {
+    if ev.kind == ui.EV_PREEDIT || ev.kind == ui.EV_COMMIT {
+        let text = ui.field_ime_text(sh.core.handle, ev)
+        ev.ime_input(move text)
+    } else {
+        ev.input(pointer_x, pointer_y)
+    }
+}
+
+/// Reads UTF-8 text from the native system pasteboard when supported and non-empty.
+pub fn WindowShell.clipboard_read(sh: ui.WindowShell) -> Option<str> needs { ui.WindowHost } {
+    ui.slab.host_clipboard_read(sh.core.handle)
+}
+
+/// Writes UTF-8 `text` to the native system pasteboard when supported.
+pub fn WindowShell.clipboard_write(sh: ui.WindowShell, text: str) -> bool needs { ui.WindowHost } {
+    ui.slab.host_clipboard_write(sh.core.handle, text)
+}
+
+/// Routes one polled `HostEvent` into `w.input` (including `EV_PREEDIT`, `EV_COMMIT`, and
+/// `WindowHost` clipboard sync on `Cmd+C/X/V`); returns `false` on `EV_QUIT` or `w.quit`.
+pub fn WindowShell.route_event<A: ui.slab.App<Msg>, Msg: std.Clone>(
+    sh: ui.WindowShell,
+    ev: ui.HostEvent,
+    mut w: ui.slab.Window<Msg>,
+    mut app: A,
+) -> bool needs { ui.WindowHost } {
+    if ev.kind == ui.EV_QUIT { return false }
+    if ev.t_ns > w.now_ns {
+        if w.now_ns == 0u64 { w.rebase_clock(ev.t_ns) }
+        if ev.kind != ui.EV_TICK {
+            w.input(mut app, ui.slab.Input.Tick { now_ns: ev.t_ns })
+            if w.quit { return false }
+        }
+    }
+    ui.slab.sync_field_clipboard_in(mut w, sh.core.handle, ev)
+    if sh.event_input(ev, w.eph.pointer_x, w.eph.pointer_y) is Option.Some { value: input } {
+        w.input(mut app, input)
+    }
+    ui.slab.sync_field_clipboard_out(mut w, sh.core.handle)
+    !w.quit
+}
+
+/// Polls `sh.poll_window` and routes every returned event (including `EV_PREEDIT`, `EV_COMMIT`,
+/// and `WindowHost` clipboard chords) into `w.input`; returns `false` when the window should close.
+pub fn WindowShell.poll_inputs<A: ui.slab.App<Msg>, Msg: std.Clone>(
+    mut sh: ui.WindowShell,
+    wait_ms: u64,
+    mut ev: [ui.HostEvent],
+    mut w: ui.slab.Window<Msg>,
+    mut app: A,
+    text: ui.slab.OutlineText,
+) -> bool needs { ui.WindowHost } {
+    let n = sh.poll_window(wait_ms, mut ev, mut w, text)
+    let open = !w.quit
+    for i: u64 in 0..n {
+        if !sh.route_event(ev[i], mut w, mut app) { open = false }
+    }
+    open
+}
+
+/// The key a host names by `code`: Tab 9, Enter 13, Escape 27, Backspace 127, Space 32, the
+/// arrow keys 0xF700..0xF703 and navigation/editing keys 0xF728..0xF72D (Delete, Home, End,
+/// PageUp, PageDown — macOS, Linux, and Windows map to the same wire codes), and any other code
+/// the character itself.
+pub fn mac_key(code: i32) -> ui.slab.KeyIn {
+    match code {
+        9 => ui.slab.KeyIn.Tab, 13 => ui.slab.KeyIn.Enter, 27 => ui.slab.KeyIn.Escape,
+        127 => ui.slab.KeyIn.Backspace, 32 => ui.slab.KeyIn.Space,
+        63232 => ui.slab.KeyIn.Up, 63233 => ui.slab.KeyIn.Down,
+        63234 => ui.slab.KeyIn.Left, 63235 => ui.slab.KeyIn.Right,
+        63272 => ui.slab.KeyIn.Delete, 63273 => ui.slab.KeyIn.Home,
+        63275 => ui.slab.KeyIn.End, 63276 => ui.slab.KeyIn.PageUp,
+        63277 => ui.slab.KeyIn.PageDown,
+        _ => ui.slab.KeyIn.Char { ch: code.to_u32() }
+    }
+}
+
+/// `HostEvent.mods`: bit 0 Cmd, 1 Shift, 2 Option, 3 Ctrl. Linux and Windows map Ctrl to Cmd
+/// and Super/Win to Ctrl, so one binding table serves all three hosts.
+pub fn mac_mods(bits: u32) -> ui.slab.Mods {
+    ui.slab.Mods { cmd: (bits & 1u32) != 0u32, shift: (bits & 2u32) != 0u32, opt: (bits & 4u32) != 0u32, ctrl: (bits & 8u32) != 0u32 }
+}
+
+/// `mac_mods` backwards: the `HostEvent.mods` bits of `m`.
+pub fn mac_mod_bits(m: ui.slab.Mods) -> u32 {
+    (if m.cmd { 1u32 } else { 0u32 }) | (if m.shift { 2u32 } else { 0u32 }) | (if m.opt { 4u32 } else { 0u32 }) | (if m.ctrl { 8u32 } else { 0u32 })
+}
+
+/// Zero-allocation native icon atlas eviction over UTF-8 byte slice (`CAP_ICONS`; empty evicts all).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.evict_icon_bytes(mut sh: ui.WindowShell, key: [u8]) -> bool needs { ui.WindowHost } {
+    sh.core.handle != 0u64 && sh.caps.has(ui.CAP_ICONS) && ui.WindowHost.evict_icon(sh.core.handle, key) > 0u64
+}
+
+/// Evicts native icon atlas entries matching `key` (`CAP_ICONS`; empty evicts all).
+pub fn WindowShell.evict_icon(mut sh: ui.WindowShell, key: str) -> bool needs { ui.WindowHost } {
+    if sh.core.handle == 0u64 || !sh.caps.has(ui.CAP_ICONS) { return false }
+    let kb = ui.shell_bytes(key)
+    sh.evict_icon_bytes(kb.view_of())
+}
+
+/// Performs generic trackpad haptic feedback (`CAP_HAPTICS`).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.haptic(sh: ui.WindowShell, kind: u32) -> bool needs { ui.WindowHost } {
+    sh.core.handle != 0u64 && sh.caps.has(ui.CAP_HAPTICS) && ui.WindowHost.haptic(sh.core.handle, kind.to_u64()) == 1u64
+}
+
+/// Hides or restores the window in screen sharing & recordings (`CAP_SCREEN_SHARE_PRIV`).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.set_screen_share_private(mut sh: ui.WindowShell, hidden: bool) -> bool needs { ui.WindowHost } {
+    sh.core.handle != 0u64 && sh.caps.has(ui.CAP_SCREEN_SHARE_PRIV)
+        && ui.WindowHost.set_screen_share_private(sh.core.handle, ui.shell_flag(hidden)) == 1u64
+}
+
+/// Shows or hides the app's Dock icon (`CAP_DOCK_ICON`).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.set_dock_icon_visible(mut sh: ui.WindowShell, visible: bool) -> bool needs { ui.WindowHost } {
+    sh.core.handle != 0u64 && sh.caps.has(ui.CAP_DOCK_ICON)
+        && ui.WindowHost.set_dock_icon_visible(sh.core.handle, ui.shell_flag(visible)) == 1u64
+}
+
+/// Whether a visible floating panel currently holds key focus (`CAP_PANEL_ORIGIN`).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.panel_has_key_focus(sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    sh.core.handle != 0u64 && sh.caps.has(ui.CAP_PANEL_ORIGIN) && ui.WindowHost.panel_has_key_focus(sh.core.handle) == 1u64
+}
+
+/// Reads the window's screen origin `(x, y)` in logical points (`CAP_PANEL_ORIGIN`).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.panel_origin(sh: ui.WindowShell) -> Option<(f32, f32)> needs { ui.WindowHost } {
+    if sh.core.handle == 0u64 || !sh.caps.has(ui.CAP_PANEL_ORIGIN) { return .None }
+    let xy: [f32; 2] = [0.0, 0.0]
+    if ui.WindowHost.panel_origin(sh.core.handle, mut xy) == 1u64 { .Some((xy[0u64], xy[1u64])) }
+    else { .None }
+}
+
+/// Moves the window's screen origin to `(x, y)` when intersecting a display (`CAP_PANEL_ORIGIN`).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.set_panel_origin(mut sh: ui.WindowShell, x: f32, y: f32) -> bool needs { ui.WindowHost } {
+    sh.core.handle != 0u64 && sh.caps.has(ui.CAP_PANEL_ORIGIN) && ui.WindowHost.set_panel_origin(sh.core.handle, x, y) == 1u64
+}
+
+/// Hides the window and yields/transfers activation to `target_pid` (`CAP_HIDE_TO_APP`).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.hide_to_app(mut sh: ui.WindowShell, target_pid: i32) -> bool needs { ui.WindowHost } {
+    sh.core.handle != 0u64 && sh.caps.has(ui.CAP_HIDE_TO_APP) && ui.WindowHost.hide_to_app(sh.core.handle, target_pid) == 1u64
+}
+
+/// Frontmost external app PID captured at launch (`CAP_HIDE_TO_APP`; `0` when unsupported/headless).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.launch_prev_pid(sh: ui.WindowShell) -> i32 needs { ui.WindowHost } {
+    if sh.core.handle == 0u64 || !sh.caps.has(ui.CAP_HIDE_TO_APP) { 0 } else {
+        ui.WindowHost.launch_prev_pid(sh.core.handle)
+    }
+}
+
+/// Queues an async shader recompile from spliced source (`CAP_SHADER_RELOAD`).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.reload_shaders(mut sh: ui.WindowShell, msl: [u8]) -> bool needs { ui.WindowHost } {
+    sh.core.handle != 0u64 && sh.caps.has(ui.CAP_SHADER_RELOAD) && msl.len > 0u64
+        && ui.WindowHost.reload_shaders(sh.core.handle, msl) == 1u64
+}
+
+/// Reads decoded shader reload status and copies the latest diagnostic into `msg_out` (`CAP_SHADER_RELOAD`).
+@budget(max_heap_allocs: 0)
+pub fn WindowShell.shader_reload_status(sh: ui.WindowShell, mut msg_out: [u8]) -> ui.ShaderReloadStatus needs { ui.WindowHost } {
+    if sh.core.handle == 0u64 || !sh.caps.has(ui.CAP_SHADER_RELOAD) {
+        ui.ShaderReloadStatus.unpack(0u64)
+    } else {
+        ui.ShaderReloadStatus.unpack(ui.WindowHost.shader_reload_status(sh.core.handle, mut msg_out))
+    }
+}

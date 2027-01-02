@@ -1,0 +1,429 @@
+/// Dragging Root favorites: a press that stays a click, reordering both ways, joining Pinned at any
+/// slot and from no pins, letting go outside, Escape and typing, the clamp and the slot's hysteresis,
+/// edge scrolling, Reduce Motion, and Move Up and Down with their saved order.
+namespace switchblade
+
+priv const PD_X: f32 = 200.0
+priv const PD_FRAME_NS: u64 = 8_333_333
+
+priv fn pd_state(pins: u64) -> LauncherState {
+    let st = ma_demo_state()
+    st.headless = true
+    st.visible = true
+    st.platform = .MacOS
+    let apps: Vec<str> = []
+    for r in st.rows { if r.kind is DisplayRowKind.App { apps.push(r.uri_key.clone()) } }
+    st.overrides.pins = []
+    st.overrides.pin_keys = Map.new()
+    for i: u64 in 0..pins { let _ = OverrideStore.toggle_pin(mut st.overrides, apps[i]) }
+    st.rows = ma_root_rows(st)
+    st
+}
+
+priv fn pd_event(kind: u32, y: f32) -> ui.HostEvent {
+    ui.HostEvent { kind, a: (PD_X * 16.0).to_i32(), b: (y * 16.0).round().to_i32(), ..host_event_zero() }
+}
+
+priv fn pd_render(mut vs: LauncherViewState, st: LauncherState, t: u64) {
+    provide { TextMeasure.Fixed } {
+        render_launcher(mut vs, st, FrameOptions { mode: st.mode, headless: false, reduced_motion: st.panel.reduced_motion }, MOTION_NOW_S, t)
+    }
+}
+
+/// Press row `from` in its middle, then move by `dy` in 3 pt steps, a frame apart. Returns the time.
+priv fn pd_drag(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, from: u64, dy: f32, t0: u64) -> u64 needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let y = root_viewport(st).row_y(st.scroll_y, from) + ROOT_ROW_H * 0.5
+    app_dispatch_event(mut st, mut vs, host, pd_event(4, y), t0)
+    let n = (dy.abs() / 3.0).ceil().to_u64()
+    let t = t0
+    for i: u64 in 0..n {
+        t += PD_FRAME_NS
+        app_dispatch_event(mut st, mut vs, host, pd_event(3, y + dy * (i + 1).to_f32() / n.to_f32()), t)
+        pd_render(mut vs, st, t)
+    }
+    t + PD_FRAME_NS
+}
+
+priv fn pd_drop(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, t: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let up = pd_event(5, vs.pin_drag.ptr_y)
+    app_dispatch_event(mut st, mut vs, host, up, t)
+}
+
+priv fn pd_keys(st: LauncherState, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i: u64 in 0..n { out.push(st.rows[i].uri_key.clone()) }
+    out
+}
+
+/// The keys `k` in the order `at`.
+priv fn pd_pick(k: Vec<str>, at: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in at { out.push(k[i].clone()) }
+    out
+}
+
+priv fn pd_offered(st: LauncherState, kind: RowActionKind) -> bool {
+    st.overlay.actions.all_items.any(|a: RowAction| -> bool { a.kind == kind })
+}
+
+/// Render until everything rests. False when it never does.
+priv fn pd_settle(mut vs: LauncherViewState, st: LauncherState, t0: u64) -> bool {
+    for i: u64 in 0..240 {
+        pd_render(mut vs, st, t0 + i * PD_FRAME_NS)
+        if !vs.any_active { return true }
+    }
+    false
+}
+
+test "a press under the threshold is a click on release and a longer pull is not" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = pd_state(3)
+        let vs = LauncherViewState.new()
+        let y = root_viewport(st).row_y(0.0, 1) + 12.0
+        app_dispatch_event(mut st, mut vs, host, pd_event(4, y), 100)
+        assert vs.pin_drag.phase is PinDragPhase.Pressed && st.selected == 0 && st.visible
+        app_dispatch_event(mut st, mut vs, host, pd_event(3, y + 4.0), 200)
+        assert vs.pin_drag.phase is PinDragPhase.Pressed
+        app_dispatch_event(mut st, mut vs, host, pd_event(5, y + 4.0), 300)
+        assert vs.pin_drag.phase is PinDragPhase.Idle && !st.visible
+
+        let far = pd_state(3)
+        let fvs = LauncherViewState.new()
+        app_dispatch_event(mut far, mut fvs, host, pd_event(4, y), 100)
+        app_dispatch_event(mut far, mut fvs, host, pd_event(3, y + 5.0), 200)
+        assert fvs.pin_drag.dragging() && far.selected == 1
+        app_dispatch_event(mut far, mut fvs, host, pd_event(5, y + 5.0), 300)
+        assert far.visible && far.overrides.pins == st.overrides.pins
+
+        // Off the row sideways, the release is no click.
+        let off = pd_state(3)
+        let ovs = LauncherViewState.new()
+        app_dispatch_event(mut off, mut ovs, host, pd_event(4, y), 100)
+        app_dispatch_event(mut off, mut ovs, host, ui.HostEvent { a: -160, ..pd_event(3, y) }, 200)
+        app_dispatch_event(mut off, mut ovs, host, ui.HostEvent { a: -160, ..pd_event(5, y) }, 300)
+        assert off.visible && ovs.pin_drag.phase is PinDragPhase.Idle
+    }
+}
+
+test "a favorite reorders up and down, keeps the selection and settles without an overshoot" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = pd_state(4)
+        let vs = LauncherViewState.new()
+        let k = pd_keys(st, 4)
+        let t = pd_drag(mut st, mut vs, host, 0, 2.0 * ROOT_ROW_H, 1_000_000_000)
+        assert vs.pin_drag.armed && vs.pin_drag.slot == 2
+        pd_drop(mut st, mut vs, host, t)
+        assert st.overrides.pins == pd_pick(k, [1, 2, 0, 3]) && pd_keys(st, 4) == st.overrides.pins
+        assert st.selected == 2 && vs.row_flip.held && st.overlay.toast.len() == 0
+        assert pd_settle(mut vs, st, t)
+
+        let t2 = pd_drag(mut st, mut vs, host, 3, -3.0 * ROOT_ROW_H, t + 2_000_000_000)
+        assert vs.pin_drag.slot == 0
+        pd_drop(mut st, mut vs, host, t2)
+        assert st.overrides.pins == pd_pick(k, [3, 1, 2, 0]) && st.selected == 0
+        let prev: f32 = 1.0
+        for i: u64 in 0..60 {
+            let f = vs.row_flip.factor(t2 + i * PD_FRAME_NS)
+            assert f.is_finite() && f >= 0.0 && f <= prev
+            prev = f
+        }
+        assert pd_settle(mut vs, st, t2)
+    }
+}
+
+test "the slot changes past a midpoint and holds on the line" {
+    let st = pd_state(4)
+    let lv = root_viewport(st)
+    let d = PinDrag { phase: PinDragPhase.Pressed, from: 0, press_y: lv.row_y(0.0, 0), ptr_y: lv.row_y(0.0, 0) }
+    d.begin(lv, st.rows, 0.0, RootRowFlip {}, true, 0)
+    let mid = lv.row_y(0.0, 0) + ROOT_ROW_H * 0.5
+    d.ptr_y = mid + 1.0
+    assert !d.step(lv, 1_000_000) && d.slot == 0
+    d.ptr_y = mid + 5.0
+    assert d.step(lv, 2_000_000) && d.slot == 1
+    for i: u64 in 0..20 {
+        d.ptr_y = mid + if i % 2 == 0 { -2.0 } else { 2.0 }
+        assert !d.step(lv, 3_000_000 + i) && d.slot == 1
+    }
+    d.ptr_y = mid - 5.0
+    assert d.step(lv, 4_000_000) && d.slot == 0
+    // Every row the card passes ends exactly one row over, and turns back without a jump.
+    let before = d.rows[1].at(5_000_000)
+    d.ptr_y = mid + 5.0
+    let _ = d.step(lv, 5_000_000)
+    assert (d.rows[1].at(5_000_000) - before).abs() < 0.01
+    assert (d.rows[1].at(2_000_000_000) + ROOT_ROW_H).abs() < 0.01 && d.rows[2].at(2_000_000_000) == 0.0
+}
+
+test "a suggestion joins Pinned at the front, in the middle and at the end" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for want: u64 in 0..4 {
+            let st = pd_state(3)
+            let vs = LauncherViewState.new()
+            let pins = st.overrides.pins.clone()
+            let lv = root_viewport(st)
+            let key = st.rows[4].uri_key.clone()
+            let title = st.rows[4].title.clone()
+            let slot_y = lv.row_top(0) + want.to_f32() * ROOT_ROW_H
+            let t = pd_drag(mut st, mut vs, host, 4, slot_y - lv.row_top(4), 1_000_000_000)
+            assert vs.pin_drag.armed && vs.pin_drag.slot == want
+            pd_drop(mut st, mut vs, host, t)
+            assert st.overrides.pins.len() == 4 && st.overrides.pins[want] == key
+            assert pd_keys(st, 4) == st.overrides.pins && st.selected == want
+            assert st.overlay.toast == "Pinned $title"
+            let rest: Vec<str> = []
+            for p in st.overrides.pins { if p != key { rest.push(p.clone()) } }
+            assert rest == pins && pd_settle(mut vs, st, t)
+        }
+    }
+}
+
+test "the first favorite opens Pinned over the list, from the first row and from further down" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for from: u64 in 0..3 {
+            let st = pd_state(0)
+            let vs = LauncherViewState.new()
+            let key = st.rows[from].uri_key.clone()
+            let lv = root_viewport(st)
+            let t = pd_drag(mut st, mut vs, host, from, lv.row_top(0) - lv.row_top(from) - 14.0, 1_000_000_000)
+            assert vs.pin_drag.armed && vs.pin_drag.slot == 0
+            assert vs.pin_drag.header.at(t + 1_000_000_000) == 1.0
+            pd_drop(mut st, mut vs, host, t)
+            assert st.overrides.pins == [key.clone()] && st.rows[0].uri_key == key && st.selected == 0
+            assert root_viewport(st).sections.len() == 2 && pd_settle(mut vs, st, t)
+        }
+    }
+}
+
+test "the parted rows rest exactly where the drop puts them" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for pins: u64 in 0..3 {
+            let st = pd_state(pins)
+            let vs = LauncherViewState.new()
+            let lv = root_viewport(st)
+            let from = pins + 1
+            let t = pd_drag(mut st, mut vs, host, from, lv.row_top(0) - lv.row_top(from), 1_000_000_000)
+            let settled = vs.pin_drag.snapshot(lv, t + 2_000_000_000)
+            pd_drop(mut st, mut vs, host, t)
+            let after = root_viewport(st)
+            for i: u64 in 1..st.rows.len() { assert flip_find(settled.rows, st.rows[i].uri_key) == .Some(after.row_y(st.scroll_y, i)) }
+            for s: u64 in 0..after.sections.len() { assert flip_find(settled.sections, after.sections[s].title) == .Some(after.header_y(st.scroll_y, s)) }
+        }
+    }
+}
+
+test "letting go below Pinned, Escape, typing, a lost focus and a new press change nothing" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = pd_state(3)
+        let vs = LauncherViewState.new()
+        let pins = st.overrides.pins.clone()
+        let t = pd_drag(mut st, mut vs, host, 5, ROOT_ROW_H, 1_000_000_000)
+        assert vs.pin_drag.dragging() && !vs.pin_drag.armed
+        pd_drop(mut st, mut vs, host, t)
+        assert st.visible && st.overrides.pins == pins && vs.row_flip.held && st.overlay.toast.len() == 0
+        assert pd_settle(mut vs, st, t)
+
+        // Into Pinned and back out again.
+        t = pd_drag(mut st, mut vs, host, 5, -4.0 * ROOT_ROW_H, 5_000_000_000)
+        assert vs.pin_drag.armed
+        app_dispatch_event(mut st, mut vs, host, pd_event(3, vs.pin_drag.press_y), t)
+        assert !vs.pin_drag.armed
+        pd_drop(mut st, mut vs, host, t + PD_FRAME_NS)
+        assert st.overrides.pins == pins && pd_settle(mut vs, st, t)
+
+        t = pd_drag(mut st, mut vs, host, 0, 2.0 * ROOT_ROW_H, 9_000_000_000)
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, a: KEY_ESCAPE.to_i32(), ..host_event_zero() }, t)
+        assert st.visible && !vs.pin_drag.dragging() && vs.row_flip.held && st.overrides.pins == pins
+        pd_drop(mut st, mut vs, host, t + PD_FRAME_NS)
+        assert st.visible && st.overrides.pins == pins && pd_settle(mut vs, st, t)
+
+        t = pd_drag(mut st, mut vs, host, 0, 2.0 * ROOT_ROW_H, 13_000_000_000)
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 12, ..host_event_zero() }, t)
+        assert !vs.pin_drag.dragging() && st.overrides.pins == pins
+
+        st.visible = true
+        t = pd_drag(mut st, mut vs, host, 0, 2.0 * ROOT_ROW_H, 17_000_000_000)
+        app_dispatch_event(mut st, mut vs, host, pd_event(4, 200.0), t)
+        assert !vs.pin_drag.dragging() && st.overrides.pins == pins
+
+        st = pd_state(3)
+        t = pd_drag(mut st, mut vs, host, 0, 2.0 * ROOT_ROW_H, 21_000_000_000)
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 8, b: 's', ..host_event_zero() }, t)
+        assert st.query == "s" && !vs.pin_drag.dragging() && st.overrides.pins == pins
+        pd_drop(mut st, mut vs, host, t + PD_FRAME_NS)
+        assert st.query == "s" && st.overrides.pins == pins
+    }
+}
+
+test "a favorite never leaves Pinned and its card stretches only so far" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for dir: u64 in 0..2 {
+            let st = pd_state(3)
+            let vs = LauncherViewState.new()
+            let lv = root_viewport(st)
+            let t = pd_drag(mut st, mut vs, host, 1, if dir == 0 { 900.0 } else { -900.0 }, 1_000_000_000)
+            let end = if dir == 0 { lv.row_y(0.0, 2) } else { lv.row_y(0.0, 0) }
+            let past = (vs.pin_drag.card_y(lv, t) - end) * if dir == 0 { 1.0 } else { -1.0 }
+            assert past > 4.0 && past <= PIN_DRAG_BAND_PT
+            assert vs.pin_drag.pinned && vs.pin_drag.slot == (if dir == 0 { 2u64 } else { 0u64 })
+            pd_drop(mut st, mut vs, host, t)
+            assert st.overrides.pins.len() == 3 && st.selected == (if dir == 0 { 2u64 } else { 0u64 })
+        }
+    }
+    assert drag_band(0.0) == 0.0 && drag_band(-5.0) == 0.0 && drag_band(1000000.0) <= PIN_DRAG_BAND_PT
+    assert drag_band(0.0 / 0.0) == 0.0
+}
+
+test "holding a favorite at the edge scrolls Pinned, and stops at its last row" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = pd_state(12)
+        let vs = LauncherViewState.new()
+        assert root_pin_run(st.rows) == .Some(12)
+        let first = st.rows[0].uri_key.clone()
+        let t = pd_drag(mut st, mut vs, host, 0, 340.0, 1_000_000_000)
+        for i: u64 in 0..360 {
+            let was = vs.pin_drag.scroll
+            pd_render(mut vs, st, t + i * PD_FRAME_NS)
+            assert vs.pin_drag.scroll >= was && vs.pin_drag.scroll - was < 8.0
+        }
+        assert !vs.any_active && vs.pin_drag.scroll == vs.pin_drag.scroll_max && vs.pin_drag.scroll > 0.0
+        assert vs.pin_drag.slot == 11
+        pd_drop(mut st, mut vs, host, t + 361 * PD_FRAME_NS)
+        assert st.overrides.pins[11] == first && st.selected == 11 && st.scroll_y > 0.0
+        // Picking up the bottom row where it rests doesn't start scrolling.
+        let _ = pd_settle(mut vs, st, t + 400 * PD_FRAME_NS)
+        let y = root_viewport(st).row_y(st.scroll_y, 11) + 20.0
+        app_dispatch_event(mut st, mut vs, host, pd_event(4, y), t + 900 * PD_FRAME_NS)
+        app_dispatch_event(mut st, mut vs, host, pd_event(3, y - 6.0), t + 901 * PD_FRAME_NS)
+        assert vs.pin_drag.edge_speed(root_viewport(st)) == 0.0
+    }
+}
+
+test "Reduce Motion parts, lands and cancels at once" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = pd_state(3)
+        st.panel.reduced_motion = true
+        let vs = LauncherViewState.new()
+        let t = pd_drag(mut st, mut vs, host, 0, ROOT_ROW_H, 1_000_000_000)
+        assert vs.pin_drag.slot == 1 && vs.pin_drag.rows[1].at(t) == -ROOT_ROW_H && vs.pin_drag.lift.at(t) == 1.0
+        assert !vs.any_active
+        pd_drop(mut st, mut vs, host, t)
+        assert !vs.row_flip.active && st.selected == 1
+        t = pd_drag(mut st, mut vs, host, 0, ROOT_ROW_H, 3_000_000_000)
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, a: KEY_ESCAPE.to_i32(), ..host_event_zero() }, t)
+        assert !vs.row_flip.active && st.visible
+    }
+}
+
+test "a list that changes under a held favorite lets it go" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = pd_state(3)
+        let vs = LauncherViewState.new()
+        let t = pd_drag(mut st, mut vs, host, 0, ROOT_ROW_H, 1_000_000_000)
+        let _ = st.rows.pop()?
+        pd_render(mut vs, st, t)
+        assert !vs.pin_drag.dragging()
+        pd_drop(mut st, mut vs, host, t)
+        assert st.visible && st.rows[0].uri_key == st.overrides.pins[0]
+    }
+}
+
+test "only rows that can be pinned drag, and only on resting Root" {
+    let st = pd_state(2)
+    assert root_row_drags(st, 0) && root_row_drags(st, 2) && !root_row_drags(st, st.rows.len())
+    let calc = st.rows[2].clone()
+    calc.kind = DisplayRowKind.Calc
+    st.rows[2] = calc
+    assert !root_row_drags(st, 2) && root_row_drags(st, 0)
+    st.query = "a"
+    assert !root_row_drags(st, 0)
+    st.query = ""
+    st.overrides.labs_focused_search = true
+    assert focused_compact(st) && !root_row_drags(st, 0) && !root_row_drags(st, 3) && !root_pin_selected(st)
+    st.panel.labs_root_expanded = true
+    assert !focused_compact(st) && root_row_drags(st, 0) && root_row_drags(st, 3)
+    // A pin below an unpinned row leaves no Pinned section to reorder.
+    let last = st.rows.len() - 1
+    st.rows[last].is_pinned = true
+    assert root_pin_run(st.rows) is .None && !root_row_drags(st, 0)
+}
+
+test "Move Up and Move Down follow the selection, stop at the ends, and save" {
+    provide { std.sys.Host, AppTest } { provide { switchblade_host.DesktopHost, Store.Live } {
+        let tmp = "${std.sys.temp_dir()}/sb-pin-move-${std.sys.Process.pid()}"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home("/Users/demo", tmp)
+        let host = HostHandle { raw: 0 }
+        let st = pd_state(3)
+        st.home = home.clone()
+        st.demo = false
+        // A favorite Root can't show keeps its place in the file.
+        st.overrides.pins.insert(1, "app:/Missing.app")?
+        st.overrides = OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides))
+        st.rows = ma_root_rows(st)
+        let k = pd_keys(st, 3)
+        let vs = LauncherViewState.new()
+        let down = ui.HostEvent { kind: 7, a: KEY_DOWN.to_i32(), mods: MOD_CMD | MOD_SHIFT, ..host_event_zero() }
+        let up = ui.HostEvent { a: KEY_UP.to_i32(), ..down }
+        st.selected = 0
+        app_dispatch_event(mut st, mut vs, host, up, 1000)
+        assert st.selected == 0 && pd_keys(st, 3) == k
+        app_dispatch_event(mut st, mut vs, host, down, 2000)
+        assert st.selected == 1 && pd_keys(st, 3) == pd_pick(k, [1, 0, 2])
+        assert st.overrides.pins[0] == "app:/Missing.app" && st.overrides.pins[1] == k[1] && st.overrides.pins[2] == k[0]
+        assert load_override_store(home).pins == st.overrides.pins
+        app_dispatch_event(mut st, mut vs, host, down, 3000)
+        app_dispatch_event(mut st, mut vs, host, down, 4000)
+        assert st.selected == 2 && pd_keys(st, 3) == pd_pick(k, [1, 2, 0])
+        assert load_override_store(home).pins == st.overrides.pins
+
+        // ⌘K offers only the moves that go somewhere, and runs them.
+        app_open_actions(mut st, host)
+        assert pd_offered(st, .MoveFavoriteUp) && !pd_offered(st, .MoveFavoriteDown)
+        app_dispatch_event(mut st, mut vs, host, up, 5000)
+        assert !st.overlay.actions.open && st.selected == 1 && pd_keys(st, 3) == pd_pick(k, [1, 0, 2])
+        app_open_actions(mut st, host)
+        assert pd_offered(st, .MoveFavoriteUp) && pd_offered(st, .MoveFavoriteDown)
+        ActionsMenuState.close(mut st.overlay.actions)
+        st.selected = 0
+        app_open_actions(mut st, host)
+        assert !pd_offered(st, .MoveFavoriteUp) && pd_offered(st, .MoveFavoriteDown)
+        ActionsMenuState.close(mut st.overlay.actions)
+        st.selected = 4
+        app_open_actions(mut st, host)
+        assert !pd_offered(st, .MoveFavoriteUp) && !pd_offered(st, .MoveFavoriteDown)
+        ActionsMenuState.close(mut st.overlay.actions)
+        let pins = st.overrides.pins.clone()
+        app_dispatch_event(mut st, mut vs, host, up, 6000)
+        assert st.overrides.pins == pins && st.selected == 0
+    } }
+}
+
+test "place_pin puts a key after another, first, or nowhere" {
+    let o = OverrideStore.new()
+    for k in ["a", "b", "c"] { let _ = OverrideStore.toggle_pin(mut o, k) }
+    assert OverrideStore.place_pin(mut o, "c", "a") && o.pins == ["a", "c", "b"]
+    assert OverrideStore.place_pin(mut o, "b", "") && o.pins == ["b", "a", "c"]
+    assert OverrideStore.place_pin(mut o, "d", "b") && o.pins == ["b", "d", "a", "c"]
+    for i: u64 in 0..4 { assert OverrideStore.pin_index(o, o.pins[i]) == .Some(i) }
+    assert !OverrideStore.place_pin(mut o, "d", "b") && !OverrideStore.place_pin(mut o, "d", "d")
+    assert !OverrideStore.place_pin(mut o, "", "") && !OverrideStore.place_pin(mut o, "a", "zz")
+    assert OverrideStore.decode_tsv(OverrideStore.encode_tsv(o)).pins == o.pins
+}
+
+test "the pin_drag motion trace passes its invariants" {
+    let .Some(tr) = motion_trace_scenario("pin_drag") else { assert false; return () }
+    assert tr.report.first_issue == ""
+    assert motion_report_passes(tr.report)
+}

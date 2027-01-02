@@ -1,0 +1,406 @@
+/// Pure-Blood 120 Hz motion profiler & invariant checker: frame geometry, shear and clip
+/// measurement over the emitted Metal draw buffers (QuadInst, IconRun, TextRun, text), and the
+/// `--motion-trace` report. The scenarios it steps are `motion_scenarios.blood`.
+namespace switchblade
+
+priv const MOTION_MAX_FRAMES: u64 = 60
+priv const MOTION_T0_NS: u64 = 10000000000
+priv const MOTION_NOW_S: i64 = 1700000000
+
+/// Quad kinds the audit inspects: a plain rounded rect and a Liquid Glass pill.
+priv const QUAD_RECT: u32 = 0
+priv const QUAD_PILL: u32 = 3
+
+/// Summary metrics and invariant counts for one 120 Hz motion scenario.
+pub struct MotionReport {
+    pub name: str
+    pub frames: u64
+    pub settle_ms: f32
+    pub max_shear_x_pt: f32
+    pub max_shear_y_pt: f32
+    pub max_drift_x_pt: f32
+    pub max_step_pt: f32
+    pub reversals: u64
+    pub clip_violations: u64
+    pub exit_pop_alpha: f32
+    pub settled: bool
+    pub max_alpha_step: f32 = 0.0
+    pub discontinuities: u64 = 0
+    pub first_issue: str = ""
+}
+
+pub fn MotionReport.issue(mut r: MotionReport, frame: u64, name: str, detail: str) {
+    if r.discontinuities == 0 { r.first_issue = "Frame $frame · $name · $detail" }
+    r.discontinuities += 1
+}
+
+/// Per-frame snapshot emitted by a 120 Hz motion trace.
+@derive(Copy)
+pub struct MotionFrameSample {
+    pub frame: u64
+    pub t_ms: f32
+    pub primary_y: f32
+    pub shear_x_pt: f32
+    pub shear_y_pt: f32
+    pub drift_x_pt: f32
+    pub content_alpha: f32
+    pub clip_violations: u64
+    pub active: bool
+    pub discontinuities: u64 = 0
+}
+
+/// Full result of stepping a scenario at 120 Hz: summary report plus per-frame samples.
+pub struct MotionTrace {
+    pub report: MotionReport
+    pub samples: Vec<MotionFrameSample>
+}
+
+/// Extracted rects of the ⌘K popover elements on one rendered frame.
+priv struct PopFrameGeom {
+    has_shell: bool
+    shell: ui.Rect
+    has_pill: bool
+    pill: ui.Rect
+    has_row0_icon: bool
+    row0_icon: ui.Rect
+    has_row0_title: bool
+    row0_title: ui.Rect
+    row0_title_a8: u8
+    has_keycap: bool
+    keycap: ui.Rect
+    has_search_text: bool
+    search_text: ui.Rect
+    has_caret: bool
+    caret: ui.Rect
+}
+
+priv fn ma_rect4(v: simd<f32, 4>) -> ui.Rect { uh_rect_from_simd(v) }
+
+priv fn ma_shear_x(a: ui.Rect, b: ui.Rect, a_rest: ui.Rect, b_rest: ui.Rect) -> f32 {
+    ((a.x - b.x) - (a_rest.x - b_rest.x)).abs()
+}
+
+priv fn ma_shear_y(a: ui.Rect, b: ui.Rect, a_rest: ui.Rect, b_rest: ui.Rect) -> f32 {
+    ((a.y - b.y) - (a_rest.y - b_rest.y)).abs()
+}
+
+priv fn ma_rect_violates_clip(r: ui.Rect, c: ui.Rect) -> bool {
+    if c.w <= 0.0 || c.h <= 0.0 {
+        false
+    } else {
+        r.x < c.x - 0.5 || r.y < c.y - 0.5 || r.x + r.w > c.x + c.w + 0.5 || r.y + r.h > c.y + c.h + 0.5
+    }
+}
+
+priv fn ma_slice_eq(frame_text: str, off: u32, len: u32, want: str) -> bool {
+    let start = off.to_u64()
+    let end = start + len.to_u64()
+    if end > frame_text.len() || len.to_u64() != want.len() {
+        false
+    } else {
+        frame_text[start..end] == want
+    }
+}
+
+@derive(Eq, Copy)
+pub enum MaRunScope {
+    Any,
+    Popover,
+}
+
+priv fn ma_find_text(vs: LauncherViewState, frame_text: str, want: str, scope: MaRunScope) -> Option<ui.TextRun> {
+    let pop_only = scope is MaRunScope.Popover
+    for i: u64 in 0..vs.buffers.runs.len() {
+        let tr = vs.buffers.runs[i]
+        let is_ov = (tr.align & RUN_OV) != 0
+        let c = ma_rect4(tr.clip)
+        let is_sub = c.w > 0.0 && c.w < PANEL_W - 1.0
+        if (!pop_only || (is_ov && is_sub)) && ma_slice_eq(frame_text, tr.byte_off, tr.byte_len, want) {
+            return .Some(tr)
+        }
+    }
+    Option<ui.TextRun>.None
+}
+
+priv fn ma_find_icon(vs: LauncherViewState, frame_text: str, want: str, scope: MaRunScope) -> Option<ui.IconRun> {
+    let pop_only = scope is MaRunScope.Popover
+    for i: u64 in 0..vs.icons.len() {
+        let ic = vs.icons[i]
+        let is_ov = (ic.kind & RUN_OV) != 0
+        let c = ma_rect4(ic.clip)
+        let is_sub = c.w > 0.0 && c.w < PANEL_W - 1.0
+        if (!pop_only || (is_ov && is_sub)) && ma_slice_eq(frame_text, ic.byte_off, ic.byte_len, want) {
+            return .Some(ic)
+        }
+    }
+    Option<ui.IconRun>.None
+}
+
+priv fn ma_find_sel_pill(vs: LauncherViewState) -> Option<ui.QuadInst> {
+    for i: u64 in 0..vs.buffers.quads.len() {
+        let q = vs.buffers.quads[i]
+        let r = ma_rect4(q.rect)
+        if q.kind == QUAD_PILL && (r.x - ROW_PILL_X).abs() < 0.5 && ((r.h - ROW_H).abs() < 0.5 || (r.h - ROOT_ROW_H).abs() < 0.5) {
+            return .Some(q)
+        }
+    }
+    Option<ui.QuadInst>.None
+}
+
+pub struct PopRowHint { pub title: str, pub symbol: str, pub key: str }
+
+priv fn ma_extract_pop_geom(vs: LauncherViewState, frame_text: str, row0: PopRowHint) -> PopFrameGeom {
+    let g = PopFrameGeom {
+        has_shell: false,
+        shell: ui.Rect.zero(),
+        has_pill: false,
+        pill: ui.Rect.zero(),
+        has_row0_icon: false,
+        row0_icon: ui.Rect.zero(),
+        has_row0_title: false,
+        row0_title: ui.Rect.zero(),
+        row0_title_a8: 0,
+        has_keycap: false,
+        keycap: ui.Rect.zero(),
+        has_search_text: false,
+        search_text: ui.Rect.zero(),
+        has_caret: false,
+        caret: ui.Rect.zero(),
+    }
+    for i: u64 in 0..vs.buffers.quads.len() {
+        let q = vs.buffers.quads[i]
+        if q.flags == LAYER_OV || q.flags == LAYER_OV_FROST {
+            let r = ma_rect4(q.rect)
+            let c = ma_rect4(q.clip)
+            let is_sub = c.w > 0.0 && c.w < PANEL_W - 1.0
+            if !is_sub && q.kind == QUAD_RECT && r.w > 200.0 && r.h > 60.0 {
+                g.has_shell = true
+                g.shell = r
+            } else if is_sub && r.w > 200.0 && r.h >= 24.0 && r.h <= 40.0 && !g.has_pill {
+                g.has_pill = true
+                g.pill = r
+            } else if is_sub && r.w >= 1.0 && r.w <= 2.5 && r.h >= 12.0 && r.h <= 18.0 {
+                g.has_caret = true
+                g.caret = r
+            }
+        }
+    }
+    if ma_find_icon(vs, frame_text, row0.symbol, MaRunScope.Popover) is .Some(ic) {
+        g.has_row0_icon = true
+        g.row0_icon = ma_rect4(ic.rect)
+    }
+    if ma_find_text(vs, frame_text, row0.title, MaRunScope.Popover) is .Some(tr) {
+        g.has_row0_title = true
+        g.row0_title = ma_rect4(tr.rect)
+        g.row0_title_a8 = tr.rgba[3]
+    }
+    if row0.key.len() > 0 {
+        if ma_find_text(vs, frame_text, row0.key, MaRunScope.Popover) is .Some(tr) {
+            g.has_keycap = true
+            g.keycap = ma_rect4(tr.rect)
+        }
+    }
+    if ma_find_text(vs, frame_text, ACTIONS_SEARCH_PLACEHOLDER, MaRunScope.Popover) is .Some(tr) {
+        g.has_search_text = true
+        g.search_text = ma_rect4(tr.rect)
+    }
+    g
+}
+
+priv fn ma_pop_clip_violations(vs: LauncherViewState) -> u64 {
+    let count: u64 = 0
+    for i: u64 in 0..vs.buffers.quads.len() {
+        let q = vs.buffers.quads[i]
+        let c = ma_rect4(q.clip)
+        if (q.flags == LAYER_OV || q.flags == LAYER_OV_FROST) && c.w > 0.0 && c.w < PANEL_W - 1.0 {
+            if ma_rect_violates_clip(ma_rect4(q.rect), c) { count = count + 1 }
+        }
+    }
+    for i: u64 in 0..vs.icons.len() {
+        let ic = vs.icons[i]
+        let c = ma_rect4(ic.clip)
+        if (ic.kind & RUN_OV) != 0 && c.w > 0.0 && c.w < PANEL_W - 1.0 {
+            if ma_rect_violates_clip(ma_rect4(ic.rect), c) { count = count + 1 }
+        }
+    }
+    for i: u64 in 0..vs.buffers.runs.len() {
+        let tr = vs.buffers.runs[i]
+        let c = ma_rect4(tr.clip)
+        if (tr.align & RUN_OV) != 0 && c.w > 0.0 && c.w < PANEL_W - 1.0 {
+            if ma_rect_violates_clip(ma_rect4(tr.rect), c) { count = count + 1 }
+        }
+    }
+    count
+}
+
+priv fn ma_pop_frame_metrics(g: PopFrameGeom, rest: PopFrameGeom) -> (f32, f32, f32) {
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let dx: f32 = 0.0
+    if g.has_shell && g.has_row0_title && rest.has_shell && rest.has_row0_title {
+        sx = std.num.max(sx, ma_shear_x(g.shell, g.row0_title, rest.shell, rest.row0_title))
+        sy = std.num.max(sy, ma_shear_y(g.shell, g.row0_title, rest.shell, rest.row0_title))
+    }
+    if g.has_pill && g.has_row0_title && rest.has_pill && rest.has_row0_title {
+        sx = std.num.max(sx, ma_shear_x(g.pill, g.row0_title, rest.pill, rest.row0_title))
+        sy = std.num.max(sy, ma_shear_y(g.pill, g.row0_title, rest.pill, rest.row0_title))
+    }
+    if g.has_row0_icon && g.has_row0_title && rest.has_row0_icon && rest.has_row0_title {
+        sx = std.num.max(sx, ma_shear_x(g.row0_icon, g.row0_title, rest.row0_icon, rest.row0_title))
+        sy = std.num.max(sy, ma_shear_y(g.row0_icon, g.row0_title, rest.row0_icon, rest.row0_title))
+    }
+    if g.has_caret && g.has_search_text && rest.has_caret && rest.has_search_text {
+        sx = std.num.max(sx, ma_shear_x(g.caret, g.search_text, rest.caret, rest.search_text))
+        sy = std.num.max(sy, ma_shear_y(g.caret, g.search_text, rest.caret, rest.search_text))
+    }
+    if g.has_keycap && g.has_row0_title && rest.has_keycap && rest.has_row0_title {
+        sx = std.num.max(sx, ma_shear_x(g.keycap, g.row0_title, rest.keycap, rest.row0_title))
+        sy = std.num.max(sy, ma_shear_y(g.keycap, g.row0_title, rest.keycap, rest.row0_title))
+    }
+    if g.has_row0_title && rest.has_row0_title {
+        dx = std.num.max(dx, (g.row0_title.x - rest.row0_title.x).abs())
+    }
+    if g.has_search_text && rest.has_search_text {
+        dx = std.num.max(dx, (g.search_text.x - rest.search_text.x).abs())
+    }
+    if g.has_keycap && rest.has_keycap {
+        dx = std.num.max(dx, (g.keycap.x - rest.keycap.x).abs())
+    }
+    (sx, sy, dx)
+}
+
+/// Check every motion invariant on a scenario report. A mode switch must also snap: one frame, no
+/// step. A pin glide must really glide: more than 100 ms of frames, and a moved row.
+priv fn motion_report_passes(r: MotionReport) -> bool {
+    let exit_ok = if r.name == "popover_close" { r.exit_pop_alpha <= 0.08 } else { true }
+    let snap_ok = if r.name == "mode_switch" { r.frames == 1 && r.max_step_pt <= 0.01 } else { true }
+    let glide_ok = if r.name == "pin_reorder" || r.name == "pin_drag" { r.frames > 12 && r.max_step_pt > 0.5 } else { true }
+    r.settled
+        && snap_ok
+        && glide_ok
+        && r.discontinuities == 0
+        && r.max_shear_x_pt <= 0.01
+        && r.max_shear_y_pt <= 0.01
+        && r.max_drift_x_pt <= 0.01
+        && r.reversals == 0
+        && r.clip_violations == 0
+        && exit_ok
+}
+
+priv fn ma_fmt_f32(v: f32, decimals: u64) -> str {
+    let neg = v < 0.0
+    let scale: f32 = if decimals == 1 { 10.0 } else if decimals == 2 { 100.0 } else { 1000.0 }
+    let mod_u: u64 = if decimals == 1 { 10 } else if decimals == 2 { 100 } else { 1000 }
+    let scaled = (v.abs() * scale + 0.5).floor().to_u64()
+    let whole = scaled / mod_u
+    let frac = scaled % mod_u
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    if decimals == 1 {
+        "$sign$whole.$frac"
+    } else if decimals == 2 {
+        let p = if frac < 10 { "0" } else { "" }
+        "$sign$whole.$p$frac"
+    } else {
+        let p = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+        "$sign$whole.$p$frac"
+    }
+}
+
+priv fn ma_pad_l(s: str, width: u64) -> str {
+    let out = ""
+    if s.len() < width {
+        for _ in 0..(width - s.len()) { out.push(" ") }
+    }
+    out.push(s)
+    out
+}
+
+priv fn ma_pad_r(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn ma_print(msg: str) needs { std.os.Libc } {
+    let _ = std.os.print("$msg\n") ?? ()
+}
+
+priv fn ma_print_samples(tr: MotionTrace) needs { std.os.Libc } {
+    let rn = tr.report.name
+    ma_print("")
+    ma_print("  frames [$rn]:")
+    ma_print("  frame    t_ms   prim_y  shear_x  shear_y  drift_x   alpha  clip  active")
+    for s in tr.samples {
+        let f_s = s.frame
+        let c_s = s.clip_violations
+        let fcol = ma_pad_l("$f_s", 5)
+        let tcol = ma_pad_l(ma_fmt_f32(s.t_ms, 1), 7)
+        let ycol = ma_pad_l(ma_fmt_f32(s.primary_y, 2), 8)
+        let sxcol = ma_pad_l(ma_fmt_f32(s.shear_x_pt, 3), 8)
+        let sycol = ma_pad_l(ma_fmt_f32(s.shear_y_pt, 3), 8)
+        let dxcol = ma_pad_l(ma_fmt_f32(s.drift_x_pt, 3), 8)
+        let acol = ma_pad_l(ma_fmt_f32(s.content_alpha, 3), 7)
+        let ccol = ma_pad_l("$c_s", 5)
+        let act = if s.active { "yes" } else { "no" }
+        let note = if s.discontinuities > 0 { "  ${s.discontinuities} discontinuities" } else { "" }
+        ma_print("  $fcol $tcol $ycol $sxcol $sycol $dxcol $acol $ccol  $act$note")
+    }
+}
+
+/// CLI entry point for --motion-trace [all|popover_open|popover_close|mode_switch|scroll_down|pin_reorder|pin_drag|storage_scan].
+priv fn run_motion_trace(target: str) -> u8 needs { std.os.Libc } {
+    let names: Vec<str> = if target.len() == 0 || target == "all" {
+        ["popover_open", "popover_close", "mode_switch", "scroll_down", "pin_reorder", "pin_drag", "storage_scan"]
+    } else {
+        [target.clone()]
+    }
+    let show_all_frames = target.len() > 0 && target != "all"
+    let traces: Vec<MotionTrace> = []
+    let all_ok = true
+    for name in names {
+        match motion_trace_scenario(name) {
+            .Some(tr) => {
+                if !motion_report_passes(tr.report) { all_ok = false }
+                traces.push(tr)
+            }
+            .None => {
+                ma_print("switchblade --motion-trace: unknown scenario '$name' (expected all|popover_open|popover_close|mode_switch|scroll_down|pin_reorder|pin_drag|storage_scan)")
+                all_ok = false
+            }
+        }
+    }
+    if traces.len() > 0 {
+        ma_print("switchblade 120 Hz motion audit (real render_launcher -> Metal QuadInst/IconRun/TextRun)")
+        ma_print("  scenario       frames  settle_ms  shear_x  shear_y  drift_x  max_step  rev  clip  exit_a  status")
+        ma_print("  -------------  ------  ---------  -------  -------  -------  --------  ---  ----  ------  ------")
+        for tr in traces {
+            let r = tr.report
+            let ok = motion_report_passes(r)
+            let rf = r.frames
+            let rr = r.reversals
+            let rc = r.clip_violations
+            let n_col = ma_pad_r(r.name, 13)
+            let f_col = ma_pad_l("$rf", 6)
+            let ms_col = ma_pad_l(ma_fmt_f32(r.settle_ms, 1), 9)
+            let sx_col = ma_pad_l(ma_fmt_f32(r.max_shear_x_pt, 3), 7)
+            let sy_col = ma_pad_l(ma_fmt_f32(r.max_shear_y_pt, 3), 7)
+            let dx_col = ma_pad_l(ma_fmt_f32(r.max_drift_x_pt, 3), 7)
+            let st_col = ma_pad_l(ma_fmt_f32(r.max_step_pt, 3), 8)
+            let rv_col = ma_pad_l("$rr", 3)
+            let cl_col = ma_pad_l("$rc", 4)
+            let ex_col = ma_pad_l(if r.name == "popover_close" { ma_fmt_f32(r.exit_pop_alpha, 3) } else { "-" }, 6)
+            let st_lbl = if ok { "PASS" } else { "FAIL" }
+            ma_print("  $n_col  $f_col  $ms_col  $sx_col  $sy_col  $dx_col  $st_col  $rv_col  $cl_col  $ex_col  $st_lbl")
+            if r.name == "storage_scan" {
+                if r.first_issue.len() > 0 { ma_print("    ${r.first_issue}") }
+                ma_print("    Largest opacity step: ${ma_fmt_f32(r.max_alpha_step, 3)}   Discontinuities: ${r.discontinuities}")
+            }
+        }
+        for tr in traces {
+            if show_all_frames || !motion_report_passes(tr.report) {
+                ma_print_samples(tr)
+            }
+        }
+    }
+    if all_ok { 0 } else { 1 }
+}

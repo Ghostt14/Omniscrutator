@@ -1,0 +1,555 @@
+/// Deterministic in-memory `Http` layers (`Http.None`, `Http.Sim`) and end-to-end simulation tests
+/// exercising the real `*_net` state machines, `HttpRouter`, and `app_http_on_ready` without FFI.
+namespace switchblade
+
+/// One outbound request recorded by `Http.Sim`.
+pub struct HttpSimRequest {
+    pub req_id: u64
+    pub method: str
+    pub url: str
+    pub flags: u64
+    pub body_len: u64
+    pub cancelled: bool = false
+}
+
+priv struct HttpSimQueued {
+    event: HttpEvent
+    allow_cancelled: bool = false
+}
+
+priv struct HttpSimState {
+    requests: Vec<HttpSimRequest> = []
+    cancelled: Vec<u64> = []
+    queue: Vec<HttpSimQueued> = []
+    reject_sends: bool = false
+}
+
+/// Stateful control handle paired with `Http.Sim` for inspecting outbound requests and queuing
+/// deterministic responses, streaming frames, and faults.
+pub shareable service HttpSimControl {
+    fn record_send(req_id: u64, method: str, url: str, flags: u64, body_len: u64) -> bool
+    fn record_cancel(req_id: u64) -> bool
+    fn push_event(event: HttpEvent, allow_cancelled: bool)
+    fn drain_events() -> Vec<HttpEvent>
+    fn requests() -> Vec<HttpSimRequest>
+    fn set_reject_sends(reject: bool)
+    fn cancelled_ids() -> Vec<u64>
+    fn reset()
+}
+
+priv fn sim_http_has_id(ids: Vec<u64>, target: u64) -> bool {
+    for id in ids {
+        if id == target { return true }
+    }
+    false
+}
+
+priv fn sim_http_clone_event(ev: HttpEvent) -> HttpEvent {
+    let body = std.bytes.Bytes.with_capacity(ev.body.len())
+    if ev.body.len() > 0 { body.push_bytes(ev.body.view_of()) }
+    HttpEvent {
+        kind: ev.kind,
+        rflags: ev.rflags,
+        status: ev.status,
+        req_id: ev.req_id,
+        meta: ev.meta.clone(),
+        body,
+    }
+}
+
+/// Fresh per-`provide` mutex-backed store for `HttpSimControl`.
+pub layer HttpSimStore(): HttpSimControl {
+    let state: std.sync.Shared<std.sync.Mutex<HttpSimState>> =
+        std.sync.Shared.new_mutex<HttpSimState>(HttpSimState {})
+
+    fn record_send(req_id: u64, method: str, url: str, flags: u64, body_len: u64) -> bool {
+        let accepted = false
+        std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState =>
+            if !st.reject_sends {
+                st.requests.push(HttpSimRequest {
+                    req_id,
+                    method: method.clone(),
+                    url: url.clone(),
+                    flags,
+                    body_len,
+                    cancelled: false,
+                })
+                accepted = true
+            }
+        })
+        accepted
+    }
+
+    fn record_cancel(req_id: u64) -> bool {
+        std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState =>
+            if !sim_http_has_id(st.cancelled, req_id) {
+                st.cancelled.push(req_id)
+            }
+            for i in 0..st.requests.len() {
+                if st.requests[i].req_id == req_id {
+                    st.requests[i].cancelled = true
+                }
+            }
+        })
+        true
+    }
+
+    fn push_event(event: HttpEvent, allow_cancelled: bool) {
+        std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState =>
+            st.queue.push(HttpSimQueued { event: sim_http_clone_event(event), allow_cancelled })
+        })
+    }
+
+    fn drain_events() -> Vec<HttpEvent> {
+        let out: Vec<HttpEvent> = []
+        std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState =>
+            let queued = std.mem.take(mut st.queue)
+            for i in 0..queued.len() {
+                let item = queued[i]
+                if item.allow_cancelled || !sim_http_has_id(st.cancelled, item.event.req_id) {
+                    out.push(sim_http_clone_event(item.event))
+                }
+            }
+        })
+        out
+    }
+
+    fn requests() -> Vec<HttpSimRequest> {
+        let out: Vec<HttpSimRequest> = []
+        std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState =>
+            for i in 0..st.requests.len() {
+                let r = st.requests[i]
+                out.push(HttpSimRequest {
+                    req_id: r.req_id,
+                    method: r.method.clone(),
+                    url: r.url.clone(),
+                    flags: r.flags,
+                    body_len: r.body_len,
+                    cancelled: r.cancelled,
+                })
+            }
+        })
+        out
+    }
+
+    fn set_reject_sends(reject: bool) {
+        std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState =>
+            st.reject_sends = reject
+        })
+    }
+
+    fn cancelled_ids() -> Vec<u64> {
+        let out: Vec<u64> = []
+        std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState =>
+            out = st.cancelled.clone()
+        })
+        out
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState =>
+            st = HttpSimState {}
+        })
+    }
+}
+
+/// Deterministic `Http` layer backed by `HttpSimControl`. Validates `req_id != 0` and
+/// `http_encode_spec(spec)`, accepts `HostHandle { raw: 0 }`, and suppresses events for cancelled
+/// request IDs unless queued with `allow_cancelled: true`.
+pub layer Http.Sim: Http needs { HttpSimControl } {
+    fn send(host: HostHandle, req_id: u64, spec: HttpSpec, body: [u8]) -> bool {
+        let _ = host
+        if req_id == 0 { return false }
+        if !(http_encode_spec(spec) is .Some) { return false }
+        HttpSimControl.record_send(req_id, spec.method, spec.url, spec.flags, body.len())
+    }
+
+    fn cancel(host: HostHandle, req_id: u64) -> bool {
+        let _ = host
+        if req_id == 0 { return false }
+        HttpSimControl.record_cancel(req_id)
+    }
+
+    fn drain(host: HostHandle) -> Vec<HttpEvent> {
+        let _ = host
+        HttpSimControl.drain_events()
+    }
+}
+
+priv fn sim_http_resp(req_id: u64, status: u16, body_str: str, rflags: u8) -> HttpEvent {
+    let body = std.bytes.Bytes.with_capacity(body_str.len())
+    if body_str.len() > 0 { body.push_str(body_str) }
+    HttpEvent { kind: HttpEventKind.Response, rflags, status, req_id, meta: "", body }
+}
+
+priv fn sim_http_err(req_id: u64, reason: str) -> HttpEvent {
+    HttpEvent { kind: HttpEventKind.Error, req_id, meta: reason.clone() }
+}
+
+priv fn sim_http_url_for(req_id: u64) -> str needs { HttpSimControl } {
+    let reqs = HttpSimControl.requests()
+    for i in 0..reqs.len() {
+        if reqs[i].req_id == req_id { return reqs[i].url.clone() }
+    }
+    ""
+}
+
+priv fn sim_http_find_owner_id(http: HttpRouter, want: HttpOwner) -> u64 {
+    for i in 0..http.active.len() {
+        if http.active[i].owner == want { return http.active[i].req_id }
+    }
+    0
+}
+
+priv fn sim_http_metno_json() -> str {
+    "{\"properties\":{\"timeseries\":[{\"time\":\"2026-12-21T12:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":12.5,\"relative_humidity\":55.0,\"wind_speed\":3.0,\"wind_from_direction\":180.0}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"clearsky_day\"},\"details\":{\"precipitation_amount\":0.0}}}}]}}"
+}
+
+priv fn sim_http_stock_json() -> str {
+    "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"AMZN\",\"shortName\":\"Amazon.com, Inc.\",\"currency\":\"USD\",\"exchangeName\":\"NMS\",\"regularMarketPrice\":262.47,\"chartPreviousClose\":258.35},\"indicators\":{\"quote\":[{\"close\":[258.4,262.47]}]}}],\"error\":null}}"
+}
+
+priv fn sim_http_next_rng(mut rng: u64) -> u64 {
+    rng = rng ^ (rng << 13u64)
+    rng = rng ^ (rng >> 7u64)
+    rng = rng ^ (rng << 17u64)
+    rng
+}
+
+priv fn sim_http_assert_router_invariants(http: HttpRouter) {
+    // At most one slot each: Weather, WeatherSuggest, RatesFiat, RatesCrypto, Stock, Translate.
+    assert http.active.len() <= 6
+    for i in 0..http.active.len() {
+        let id = http.active[i].req_id
+        assert id != 0
+        for j in (i + 1)..http.active.len() {
+            assert http.active[j].req_id != id
+        }
+    }
+}
+
+priv fn sim_http_valid_body_for(http: HttpRouter, owner: HttpOwner) -> str {
+    match owner {
+        HttpOwner.Weather { .. } => match http.wx.phase {
+            WxPhase.GeoPrimary => "{\"results\":[{\"latitude\":30.2672,\"longitude\":-97.7431,\"name\":\"Austin\",\"admin1\":\"Texas\",\"country\":\"United States\"}]}"
+            WxPhase.GeoFallback => "[{\"lat\":\"30.2672\",\"lon\":\"-97.7431\",\"display_name\":\"Austin, Texas\"}]"
+            WxPhase.IpPrimary | WxPhase.IpFallback => "{\"success\":true,\"latitude\":30.2672,\"longitude\":-97.7431,\"city\":\"Austin\",\"region\":\"Texas\"}"
+            WxPhase.ForecastOm => "{\"current\":{\"temperature_2m\":20.0}}"
+            WxPhase.ForecastMetno => sim_http_metno_json()
+            WxPhase.Idle => "{}"
+        }
+        HttpOwner.WeatherSuggest { .. } => "{\"results\":[{\"name\":\"Tokyo\",\"admin1\":\"Tokyo\",\"country\":\"Japan\",\"country_code\":\"JP\",\"latitude\":35.6762,\"longitude\":139.6503}]}"
+        HttpOwner.RatesFiatPrimary => "{\"result\":\"success\",\"time_last_update_unix\":1797000000,\"rates\":{\"EUR\":0.8}}"
+        HttpOwner.RatesFiatFallback => "{\"date\":\"2026-12-12\",\"rates\":{\"EUR\":0.5}}"
+        HttpOwner.RatesCryptoPrimary => "{\"data\":{\"rates\":{\"BTC\":\"0.00001\"}}}"
+        HttpOwner.RatesCryptoFallback => "{\"bitcoin\":{\"usd\":95000}}"
+        HttpOwner.Stock { .. } => sim_http_stock_json()
+        HttpOwner.Translate { .. } => "[[[\"Hola\",\"Hello\",null,null,10]],null,\"en\"]"
+        _ => "{}"
+    }
+}
+
+priv fn sim_http_fault_event(http: HttpRouter, pending: HttpPending, pick: u64) -> HttpEvent {
+    let rid = pending.req_id
+    match pick % 10u64 {
+        0 => HttpEvent { kind: HttpEventKind.Headers, status: 200, req_id: rid, meta: "content-type=application/json\n" }
+        1 => {
+            let b = std.bytes.Bytes.from_vec(std.bytes.of_str("{\"partial\":"))
+            HttpEvent { kind: HttpEventKind.Chunk, status: 200, req_id: rid, body: b }
+        }
+        2 => sim_http_resp(rid, 429, "rate limited", 0)
+        3 => sim_http_resp(rid, 500, "{}", 0)
+        4 => sim_http_resp(rid, 404, "", 0)
+        5 => sim_http_resp(rid, 200, sim_http_valid_body_for(http, pending.owner), HTTP_RFLAG_TRUNCATED)
+        6 => sim_http_resp(rid, 200, "{bad json", 0)
+        7 => {
+            let raw: [u8; 4] = [0xff, 0xfe, 0xc3, 0x28]
+            let b = std.bytes.Bytes.with_capacity(4)
+            b.push_bytes(raw)
+            HttpEvent { kind: HttpEventKind.Response, status: 200, req_id: rid, body: b }
+        }
+        8 => sim_http_resp(rid, 200, sim_http_valid_body_for(http, pending.owner), 0)
+        _ => sim_http_err(rid, "timeout")
+    }
+}
+
+test "http sim drives weather, suggest, rates, stocks, and translate end to end on null host" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Weather, true)
+        let vs = LauncherViewState.new()
+        let empty: Vec<u8> = []
+
+        // Http.Sim rejects req_id == 0 and malformed specs before recording.
+        assert !host_http_send(host, 0, HttpSpec { url: "https://example.com/" }, empty.view_of())
+        assert !host_http_send(host, 99, HttpSpec { url: "ftp://example.com/" }, empty.view_of())
+        assert !host_http_cancel(host, 0)
+        assert HttpSimControl.requests().len() == 0
+
+        // Weather: start Paris, supersede with Austin (cancels Paris), then geocode -> OM 500 -> MET 200.
+        assert WeatherState.begin_request(mut st.weather, "Paris", 1_000)
+        assert weather_net_request(mut st.live.http, host, "Paris", 0, 1_000, 0)
+        let paris_id = st.live.http.wx.req_id
+        assert paris_id != 0
+        assert WeatherState.begin_request(mut st.weather, "Austin", 1_001)
+        assert weather_net_request(mut st.live.http, host, "Austin", 0, 1_001, 0)
+        let austin_geo_id = st.live.http.wx.req_id
+        assert austin_geo_id != paris_id
+        assert sim_http_has_id(HttpSimControl.cancelled_ids(), paris_id)
+        assert std.text.starts_with(sim_http_url_for(austin_geo_id), "https://geocoding-api.open-meteo.com/v1/search?name=Austin&count=1")
+
+        // Cancelled event is suppressed by default; an explicit late/stale event is drained and ignored.
+        let paris_geo = "{\"results\":[{\"latitude\":48.85,\"longitude\":2.35,\"name\":\"Paris\",\"country\":\"France\"}]}"
+        HttpSimControl.push_event(sim_http_resp(paris_id, 200, paris_geo, 0), false)
+        assert host_http_drain(host).len() == 0
+        HttpSimControl.push_event(sim_http_resp(paris_id, 200, paris_geo, 0), true)
+        app_http_on_ready(mut st, mut vs, host, 2_000)
+        assert st.live.http.wx.req_id == austin_geo_id && st.live.http.wx.phase == WxPhase.GeoPrimary
+
+        let austin_geo = "{\"results\":[{\"latitude\":30.2672,\"longitude\":-97.7431,\"name\":\"Austin\",\"admin1\":\"Texas\",\"country\":\"United States\"}]}"
+        HttpSimControl.push_event(sim_http_resp(austin_geo_id, 200, austin_geo, 0), false)
+        app_http_on_ready(mut st, mut vs, host, 3_000)
+        let om_id = st.live.http.wx.req_id
+        assert om_id != 0 && std.text.starts_with(sim_http_url_for(om_id), "https://api.open-meteo.com/v1/forecast?")
+
+        HttpSimControl.push_event(sim_http_resp(om_id, 500, "{}", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 4_000)
+        let met_id = st.live.http.wx.req_id
+        assert met_id != 0 && std.text.starts_with(sim_http_url_for(met_id), "https://api.met.no/weatherapi/locationforecast/2.0/compact?")
+
+        HttpSimControl.push_event(sim_http_resp(met_id, 200, sim_http_metno_json(), 0), false)
+        app_http_on_ready(mut st, mut vs, host, 5_000)
+        assert st.weather.status is WeatherStatus.Ready && !st.weather.pending
+        assert st.weather.location_label == "Austin, Texas" && st.weather.temp_x10 == 125
+        assert !st.live.http.wx.active && st.live.http.active.len() == 0
+
+        // WeatherSuggest: cancel-on-null-host is recorded and a matching reply populates st.suggest.
+        assert weather_suggest_net_request(mut st.live.http, host, "Par")
+        let sg_old = st.live.http.wx_suggest.req_id
+        weather_suggest_net_cancel(mut st.live.http, host)
+        assert sim_http_has_id(HttpSimControl.cancelled_ids(), sg_old)
+
+        st.query = "Tok"
+        st.suggest.query = "Tok"
+        st.suggest.status = WeatherSuggestStatus.Loading
+        assert weather_suggest_net_request(mut st.live.http, host, "Tok")
+        let sg_id = st.live.http.wx_suggest.req_id
+        assert std.text.starts_with(sim_http_url_for(sg_id), "https://geocoding-api.open-meteo.com/v1/search?name=Tok&count=6")
+        let sg_body = "{\"results\":[{\"name\":\"Tokyo\",\"admin1\":\"Tokyo\",\"country\":\"Japan\",\"country_code\":\"JP\",\"latitude\":35.6762,\"longitude\":139.6503}]}"
+        HttpSimControl.push_event(sim_http_resp(sg_id, 200, sg_body, 0), false)
+        app_http_on_ready(mut st, mut vs, host, 6_000)
+        assert st.suggest.status is WeatherSuggestStatus.Ready
+        assert st.suggest.items.len() == 1 && st.suggest.items[0].name == "Tokyo"
+        assert !st.live.http.wx_suggest.active && st.live.http.active.len() == 0
+
+        // Rates: fiat primary 500 -> Frankfurter fallback 200.
+        assert rates_net_request_at(mut st.live.http, mut st.live.rates, host, RATES_REQ_FIAT, 10_000)
+        st.live.rates.fiat_in_flight = true
+        let fiat1 = sim_http_find_owner_id(st.live.http, HttpOwner.RatesFiatPrimary)
+        assert fiat1 != 0 && sim_http_url_for(fiat1) == "https://open.er-api.com/v6/latest/USD"
+        HttpSimControl.push_event(sim_http_resp(fiat1, 500, "{}", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 11_000)
+        let fiat2 = sim_http_find_owner_id(st.live.http, HttpOwner.RatesFiatFallback)
+        assert fiat2 != 0 && sim_http_url_for(fiat2) == "https://api.frankfurter.app/latest?from=USD"
+        HttpSimControl.push_event(sim_http_resp(fiat2, 200, "{\"date\":\"2026-12-12\",\"rates\":{\"EUR\":0.5}}", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 12_000)
+        assert !st.live.rates.fiat_in_flight
+        assert st.live.rates.table.fiat_day == days_from_civil(2026, 12, 12)
+        assert (st.live.rates.table.fiat_usd_per[1] - 2.0).abs() < 0.0001
+        assert st.live.http.active.len() == 0
+
+        // Stocks: query1 503 -> query2 fallback 200.
+        st.live.stocks.active_symbol = "AMZN"
+        st.live.stocks.range = StockRange.D1
+        assert stock_net_request(mut st.live.http, host, "amzn", 0)
+        let sk1 = st.live.http.stock.req_id
+        assert std.text.starts_with(sim_http_url_for(sk1), "https://query1.finance.yahoo.com/v8/finance/chart/AMZN?")
+        HttpSimControl.push_event(sim_http_resp(sk1, 503, "", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 13_000)
+        let sk2 = st.live.http.stock.req_id
+        assert sk2 != 0 && std.text.starts_with(sim_http_url_for(sk2), "https://query2.finance.yahoo.com/v8/finance/chart/AMZN?")
+        HttpSimControl.push_event(sim_http_resp(sk2, 200, sim_http_stock_json(), 0), false)
+        app_http_on_ready(mut st, mut vs, host, 14_000)
+        assert st.live.stocks.quote.status is StockStatus.Ready
+        assert st.live.stocks.quote.symbol == "AMZN" && st.live.stocks.quote.price_cents == 26247
+        assert !st.live.http.stock.active && st.live.http.active.len() == 0
+
+        // Translate: Google Translate 200 updates TranslatorState.
+        st.live.translator = TranslatorState { status: TrStatus.Translating, engine: TrEngine.Google, seq: 11 }
+        st.live.translator.pending = TrRequest { text: "Hello", src: TR_LANG_DETECT, dst: 2 }
+        assert translate_net_request(mut st.live.http, host, 11, "Hello", "auto", "es")
+        let tr_id = st.live.http.tr.req_id
+        assert std.text.starts_with(sim_http_url_for(tr_id), "https://translate.googleapis.com/translate_a/single?")
+        HttpSimControl.push_event(sim_http_resp(tr_id, 200, "[[[\"Hola\",\"Hello\",null,null,10]],null,\"en\"]", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 15_000)
+        assert st.live.translator.status == TrStatus.Ready
+        assert st.live.translator.result == "Hola" && st.live.translator.detected == "en"
+        assert !st.live.http.tr.active && st.live.http.active.len() == 0
+    } }
+}
+
+test "http sim seeded fault injection keeps HttpRouter bounded and drains cleanly" {
+    let seeds: [u64; 3] = [1u64, 42u64, 20_261_225u64]
+    let cities: [str; 5] = ["Austin", "Tokyo", "Oslo", "São Paulo", ""]
+    let queries: [str; 4] = ["Tok", "Aus", "Par", "Rey"]
+    let syms: [str; 4] = ["AAPL", "AMZN", "MSFT", "^GSPC"]
+    let texts: [str; 4] = ["Hello", "café", "東京", ""]
+
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 0 }
+        for seed in seeds {
+            HttpSimControl.reset()
+            let st = test_launcher(ViewMode.Weather, true)
+            let vs = LauncherViewState.new()
+            let rng = seed ^ 0x9e37_79b9_7f4a_7c15u64
+            let now_ns: u64 = 1_000_000_000
+            let tr_seq: u64 = 1
+            let last_seen_id: u64 = 0
+
+            for step in 0u64..120u64 {
+                now_ns = now_ns + 500_000_000
+                let now_s: i64 = 1_797_000_000 + step.to_i64()
+                let op = (sim_http_next_rng(mut rng) >> 16u64) % 12u64
+                match op {
+                    0 => {
+                        let city = cities[(sim_http_next_rng(mut rng) >> 16u64) % cities.len()]
+                        let flags = (sim_http_next_rng(mut rng) >> 16u64) % 4u64
+                        if weather_net_request(mut st.live.http, host, city, flags, now_s, 0) {
+                            st.weather.pending = true
+                            last_seen_id = st.live.http.wx.req_id
+                        }
+                    }
+                    1 => {
+                        let q = queries[(sim_http_next_rng(mut rng) >> 16u64) % queries.len()]
+                        if weather_suggest_net_request(mut st.live.http, host, q) {
+                            st.query = q.clone()
+                            st.suggest.query = q.clone()
+                            st.suggest.status = WeatherSuggestStatus.Loading
+                            last_seen_id = st.live.http.wx_suggest.req_id
+                        }
+                    }
+                    2 => {
+                        let which = (sim_http_next_rng(mut rng) >> 16u64) % 3u64
+                        if which == 0 || which == 2 {
+                            if rates_net_request_at(mut st.live.http, mut st.live.rates, host, RATES_REQ_FIAT, now_ns) {
+                                st.live.rates.fiat_in_flight = true
+                            }
+                        }
+                        if which == 1 || which == 2 {
+                            if rates_net_request_at(mut st.live.http, mut st.live.rates, host, RATES_REQ_CRYPTO, now_ns) {
+                                st.live.rates.crypto_in_flight = true
+                            }
+                        }
+                    }
+                    3 => {
+                        let sym = syms[(sim_http_next_rng(mut rng) >> 16u64) % syms.len()]
+                        let rc = (sim_http_next_rng(mut rng) >> 16u64) % 6u64
+                        if stock_net_request(mut st.live.http, host, sym, rc) {
+                            st.live.stocks.active_symbol = sym.clone()
+                            last_seen_id = st.live.http.stock.req_id
+                        }
+                    }
+                    4 => {
+                        let txt = texts[(sim_http_next_rng(mut rng) >> 16u64) % texts.len()]
+                        tr_seq = tr_seq + 1
+                        if translate_net_request(mut st.live.http, host, tr_seq, txt, "auto", "es") {
+                            st.live.translator.status = TrStatus.Translating
+                            st.live.translator.engine = TrEngine.Google
+                            st.live.translator.seq = tr_seq
+                            st.live.translator.pending = TrRequest { text: txt.clone(), src: TR_LANG_DETECT, dst: 2 }
+                            last_seen_id = st.live.http.tr.req_id
+                        }
+                    }
+                    5 => {
+                        let reject = ((sim_http_next_rng(mut rng) >> 16u64) % 2u64) == 0
+                        HttpSimControl.set_reject_sends(reject)
+                    }
+                    6 => {
+                        match (sim_http_next_rng(mut rng) >> 16u64) % 3u64 {
+                            0 => weather_suggest_net_cancel(mut st.live.http, host)
+                            1 => stock_net_cancel(mut st.live.http, host)
+                            _ => translate_net_cancel(mut st.live.http, host)
+                        }
+                    }
+                    7 | 8 | 9 => {
+                        let n = st.live.http.active.len()
+                        if n > 0 {
+                            let idx = (sim_http_next_rng(mut rng) >> 16u64) % n
+                            let pending = st.live.http.active[idx]
+                            let pick = sim_http_next_rng(mut rng) >> 16u64
+                            let ev = sim_http_fault_event(st.live.http, pending, pick)
+                            HttpSimControl.push_event(ev, false)
+                            // Occasionally duplicate the same frame back to back.
+                            if ((sim_http_next_rng(mut rng) >> 16u64) % 4u64) == 0 {
+                                HttpSimControl.push_event(ev, true)
+                            }
+                            last_seen_id = pending.req_id
+                        }
+                        if op == 9 {
+                            app_http_on_ready(mut st, mut vs, host, now_ns)
+                        }
+                    }
+                    10 => {
+                        // Inject stale, zero, or unknown request IDs (including already-cancelled ones).
+                        let stale_id = match (sim_http_next_rng(mut rng) >> 16u64) % 3u64 {
+                            0 => 0u64
+                            1 => 999_999u64
+                            _ => last_seen_id
+                        }
+                        HttpSimControl.push_event(sim_http_resp(stale_id, 200, "{}", 0), true)
+                    }
+                    _ => app_http_on_ready(mut st, mut vs, host, now_ns)
+                }
+                sim_http_assert_router_invariants(st.live.http)
+            }
+
+            // Drain every remaining in-flight request (including fallback hops) with terminal errors.
+            HttpSimControl.set_reject_sends(false)
+            app_http_on_ready(mut st, mut vs, host, now_ns + 1)
+            for round in 0u64..8u64 {
+                if st.live.http.active.len() == 0 { break () }
+                let ids: Vec<u64> = []
+                for i in 0..st.live.http.active.len() {
+                    ids.push(st.live.http.active[i].req_id)
+                }
+                for rid in ids {
+                    HttpSimControl.push_event(sim_http_err(rid, "sim_drain"), false)
+                }
+                app_http_on_ready(mut st, mut vs, host, now_ns + 10 + round)
+                sim_http_assert_router_invariants(st.live.http)
+            }
+
+            assert st.live.http.active.len() == 0
+            assert !st.live.http.wx.active && st.live.http.wx.req_id == 0 && st.live.http.wx.phase == WxPhase.Idle
+            assert !st.live.http.wx_suggest.active && st.live.http.wx_suggest.req_id == 0
+            assert !st.live.http.stock.active && st.live.http.stock.req_id == 0
+            assert !st.live.http.tr.active && st.live.http.tr.req_id == 0
+            assert !st.live.rates.fiat_in_flight && !st.live.rates.crypto_in_flight
+            assert st.live.http.fiat_started_ns == 0 && st.live.http.crypto_started_ns == 0
+        }
+    } }
+}
+
+test "Http.None refuses all calls and Http.Live rejects null host and zero req_id" {
+    let null_host = HostHandle { raw: 0 }
+    let fake_host = HostHandle { raw: 1 }
+    let empty: Vec<u8> = []
+    let spec = HttpSpec { url: "https://example.com/" }
+
+    provide { Http.None } {
+        assert !host_http_send(null_host, 1, spec, empty.view_of())
+        assert !host_http_send(fake_host, 1, spec, empty.view_of())
+        assert !host_http_cancel(null_host, 1)
+        assert !host_http_cancel(fake_host, 1)
+        assert host_http_drain(null_host).len() == 0
+        assert host_http_drain(fake_host).len() == 0
+    }
+
+    provide { switchblade_host.DesktopHost, Http.Live } {
+        assert !host_http_send(null_host, 1, spec, empty.view_of())
+        assert !host_http_send(fake_host, 0, spec, empty.view_of())
+        assert !host_http_cancel(null_host, 1)
+        assert !host_http_cancel(fake_host, 0)
+        assert host_http_drain(null_host).len() == 0
+    }
+}

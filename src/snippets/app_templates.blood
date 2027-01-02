@@ -1,0 +1,298 @@
+/// App-layer lifecycle, key/text/pointer handling, and submission for named template field prompts.
+namespace switchblade
+
+/// True while the named-field form replaces the active view and owns keyboard and pointer input.
+@budget(max_heap_allocs: 0)
+priv fn template_form_open(st: LauncherState) -> bool {
+    st.overlay.tpl_form.open
+}
+
+/// Drop an open template form without pasting, copying, opening, or recording usage.
+priv fn app_template_form_reset(mut st: LauncherState) {
+    if st.overlay.tpl_form.open {
+        st.overlay.tpl_form = TemplateFormState {}
+        if st.overlay.confirm_script is .Some { let _ = app_clear_system_confirm(mut st) }
+    }
+}
+
+priv fn app_template_form_close(mut st: LauncherState) {
+    st.overlay.tpl_form = TemplateFormState {}
+    st.dirty = true
+}
+
+/// A command or a deferred config reload can replace the item while its form is open.
+priv fn app_template_still_current(st: LauncherState) -> bool {
+    match st.overlay.tpl_form.target {
+        TemplateTarget.None => true
+        TemplateTarget.Snippet { usage_key, name, content, .. } => {
+            for s in st.catalog.snippets.items {
+                if s.name == name && s.content == content && snippet_key(s) == usage_key { break true }
+            } else { false }
+        }
+        TemplateTarget.Quicklink { ql, .. } => {
+            for link in st.catalog.quicklinks { if same_quicklink(link, ql) { break true } } else { false }
+        }
+        TemplateTarget.Script { sc, .. } => {
+            match ScriptCatalog.find_path(st.catalog.scripts, sc.path) {
+                .Some(cur) => cur.title == sc.title && cur.args == sc.args && cur.needs_confirmation == sc.needs_confirmation
+                .None => false
+            }
+        }
+    }
+}
+
+priv fn app_refresh_catalog_targets(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !app_template_still_current(st) {
+        app_template_form_close(mut st)
+        app_set_toast(mut st, "Template changed. Open it again.", now_ns)
+    }
+    if st.input.active_arg is .Some(StagedRootArg.Quicklink { ql }) {
+        let i = ql.id.raw.to_u64()
+        if i >= st.catalog.quicklinks.len() || !same_quicklink(st.catalog.quicklinks[i], ql) {
+            app_clear_staged_root_args(mut st)
+        }
+    }
+    if st.mode is ViewMode.Root {
+        ActionsMenuState.close(mut st.overlay.actions)
+        app_rebuild_rows(mut st, host)
+    }
+}
+
+/// True when snippet `id` exists and contains at least one named `{argument ...}` field.
+priv fn app_snippet_has_args(st: LauncherState, id: SnippetId) -> bool {
+    match SnippetStore.index_of(st.catalog.snippets, id) {
+        .Some(i) => tpl_has_args(st.catalog.snippets.items[i].content)
+        .None => false
+    }
+}
+
+/// Open the named-field form for snippet `id` when its body uses `{argument ...}`; returns false
+/// when the snippet has none so callers can expand immediately.
+priv fn app_try_open_snippet_template(mut st: LauncherState, host: HostHandle, id: SnippetId, copy_only: bool, learn_query: str) -> bool needs { Clipboard } {
+    let i = SnippetStore.index_of(st.catalog.snippets, id) ?? return false
+    let s = st.catalog.snippets.items[i].clone()
+    if !tpl_has_args(s.content) { return false }
+    let spec = tpl_collect_fields(s.content)
+    if spec.fields.len() == 0 { return false }
+    app_snippets_refresh_clip(mut st, host)
+    ActionsMenuState.close(mut st.overlay.actions)
+    TemplateFormState.open_snippet(mut st.overlay.tpl_form, s, copy_only, learn_query, move spec)
+    st.dirty = true
+    true
+}
+
+/// Open the named-field form for Quicklink `ql` with `query` pre-bound for any `{query}` token.
+priv fn app_open_quicklink_template(mut st: LauncherState, ql: Quicklink, query: str, copy_only: bool) {
+    let spec = tpl_collect_fields(ql.url)
+    if spec.fields.len() == 0 && !quicklink_takes_query(ql) { return () }
+    ActionsMenuState.close(mut st.overlay.actions)
+    TemplateFormState.open_quicklink(mut st.overlay.tpl_form, ql, query, copy_only, move spec)
+    st.dirty = true
+}
+
+/// Open the 1-3 field argument form for Script Command `sc`.
+priv fn app_open_script_form(mut st: LauncherState, sc: ScriptCmd, stdin_text: str, mode: ScriptMode, reply: ScriptReply) {
+    if sc.args.len() == 0 { return () }
+    ActionsMenuState.close(mut st.overlay.actions)
+    TemplateFormState.open_script(mut st.overlay.tpl_form, sc, stdin_text, mode, reply)
+    st.dirty = true
+}
+
+/// Tab entry for a Script Command: open the form for multi-arg, optional, or password scripts,
+/// else stage the inline single-argument chip on Root.
+priv fn app_stage_or_prompt_script(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, sc: ScriptCmd) needs { AppServices, std.sys.Clock } {
+    if script_uses_arg_form(sc) {
+        let stdin_text = app_resolve_script_stdin(st, host, sc.input)
+        let reply = if sc.mode is ScriptMode.Paste { ScriptReply.Paste } else { ScriptReply.Default }
+        app_open_script_form(mut st, sc, stdin_text, sc.mode, reply)
+    } else {
+        app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Script { sc: sc.clone() })
+    }
+}
+
+/// Tab entry for a Quicklink: prompt named fields immediately when there is no `{query}`, else
+/// stage the inline `{query}` chip first (and prompt named fields once `{query}` is submitted).
+priv fn app_stage_or_prompt_quicklink(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ql: Quicklink) needs { AppServices, std.sys.Clock } {
+    if quicklink_has_args(ql) && !quicklink_takes_query(ql) {
+        app_open_quicklink_template(mut st, ql, "", false)
+    } else {
+        app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Quicklink { ql: ql.clone() })
+    }
+}
+
+/// Intercept Root `OpenUrl` / `CopyUrl` when the row's Quicklink has named `{argument ...}` fields.
+/// Returns true when handled (either by opening the form or asking for a missing staged query).
+priv fn app_try_open_root_quicklink_template(mut st: LauncherState, row_idx: u64, copy_only: bool, now_ns: u64) -> bool {
+    let qid = st.rows[row_idx].quicklink_id
+    if qid.raw.to_u64() >= st.catalog.quicklinks.len() { return false }
+    let ql = quicklink_at(st.catalog.quicklinks, qid)
+    if !quicklink_has_args(ql) && !(copy_only && st.rows[row_idx].quicklink_takes_arg) { return false }
+    if root_has_staged_ql(st) {
+        if std.text.trim(st.query).len() == 0 {
+            app_set_toast(mut st, "Type a search query first", now_ns)
+            return true
+        }
+        app_open_quicklink_template(mut st, ql, st.query.clone(), copy_only)
+        return true
+    }
+    let prefill: str = if quicklink_takes_query(ql) {
+        let is_fb = row_is_quicklink_fallback(st.rows[row_idx])
+        match match_quicklink_prefix(st.catalog.quicklinks, st.query) {
+            .Some(m) => if m.id == ql.id { m.arg.clone() } else if is_fb { std.text.trim(st.query).clone() } else { "" }
+            .None => if is_fb { std.text.trim(st.query).clone() } else { "" }
+        }
+    } else {
+        ""
+    }
+    app_open_quicklink_template(mut st, ql, prefill, copy_only)
+    true
+}
+
+priv fn app_template_form_submit(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !app_template_still_current(st) {
+        app_template_form_close(mut st)
+        return app_set_toast(mut st, "Template changed. Open it again.", now_ns)
+    }
+    if TemplateFormState.first_missing(st.overlay.tpl_form) is .Some(idx) {
+        let label = st.overlay.tpl_form.fields[idx].name.clone()
+        st.overlay.tpl_form.active = idx
+        st.overlay.tpl_form.note = "Enter $label"
+        st.dirty = true
+        return ()
+    }
+    let target = st.overlay.tpl_form.target.clone()
+    if target is TemplateTarget.Script { sc, .. } && sc.needs_confirmation && !app_is_script_confirm_armed(st, sc.path, now_ns) {
+        let _ = app_try_arm_script_confirm(mut st, sc, now_ns)
+        return ()
+    }
+    let fields = st.overlay.tpl_form.fields.clone()
+    let values = TemplateFormState.values(st.overlay.tpl_form)
+    app_template_form_close(mut st)
+    match target {
+        TemplateTarget.Snippet { usage_key, name, content, copy_only, learn_query, .. } => {
+            UsageStore.record_launch(mut st.catalog.usage, usage_key, learn_query, now_epoch_s())
+            save_usage_store(st.home, st.catalog.usage)
+            let ctx = app_snippet_live_ctx(mut st, host)
+            let clip_truncated = snippet_uses_clipboard(content) && st.catalog.snippet_clip_truncated
+            let exp = snippet_expand_with_args(content, ctx, fields, values)
+            if exp.text.len() == 0 {
+                app_set_toast(mut st, "$name is empty", now_ns)
+            } else if copy_only {
+                app_copy_to_clipboard(mut st, host, exp.text, snippet_clip_toast("Copied $name", clip_truncated), now_ns)
+            } else {
+                app_paste_back_snippet(mut st, host, exp, name, clip_truncated, now_ns)
+            }
+        }
+        TemplateTarget.Quicklink { ql, query, copy_only } => {
+            let url = quicklink_url_with_args(ql, tpl_quicklink_query(ql, query, values), fields, values)
+            if !quicklink_expanded_allowed(ql.url, url) {
+                app_set_toast(mut st, QUICKLINK_INVALID_TARGET_ERR, now_ns)
+                return ()
+            }
+            if copy_only {
+                app_copy_to_clipboard(mut st, host, url, "Copied URL", now_ns)
+                host_haptic(host, HapticKind.Alignment)
+            } else {
+                let was_staged = root_has_staged_ql(st)
+                let learn_q = if was_staged { "" } else { st.query.clone() }
+                UsageStore.record_launch(mut st.catalog.usage, quicklink_key(ql), learn_q, now_epoch_s())
+                app_clear_staged_root_args(mut st)
+                if st.is_live() {
+                    save_usage_store(st.home, st.catalog.usage)
+                    app_hide(mut st, host)
+                    app_open_quicklink_url(mut st, mut vs, host, url, ql, now_ns)
+                } else {
+                    if was_staged && st.mode is ViewMode.Root {
+                        app_set_query_plain(mut st, "")
+                        app_refresh_results(mut st, mut vs, host)
+                    }
+                    app_set_toast(mut st, quicklink_opened_toast(ql), now_ns)
+                }
+            }
+        }
+        TemplateTarget.Script { sc, stdin_text, mode, reply } => {
+            let argv = script_build_argv(sc, values)
+            app_launch_script_req(mut st, mut vs, host, sc, argv, stdin_text, mode, reply is ScriptReply.Paste, reply is ScriptReply.Copy, now_ns)
+        }
+        TemplateTarget.None => ()
+    }
+}
+
+/// Key handling while the template form is open (`⌘Q` still quits). Returns true when consumed.
+priv fn app_template_form_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !template_form_open(st) || (m.cmd && key == 'q') { return false }
+    if key == KEY_ESCAPE {
+        if !app_clear_system_confirm(mut st) { app_template_form_close(mut st) }
+    } else if key == KEY_RETURN {
+        if !m.repeat { app_template_form_submit(mut st, mut vs, host, now_ns) }
+    } else if key == KEY_TAB || key == KEY_UP || key == KEY_DOWN {
+        TemplateFormState.step_field(mut st.overlay.tpl_form, if key == KEY_TAB { m.shift } else { key == KEY_UP })
+        st.dirty = true
+    } else if key == KEY_BACKSPACE {
+        let _ = app_clear_system_confirm(mut st)
+        TemplateFormState.backspace(mut st.overlay.tpl_form, m, st.platform)
+        st.dirty = true
+    } else if key == KEY_DELETE {
+        let _ = app_clear_system_confirm(mut st)
+        TemplateFormState.delete_forward(mut st.overlay.tpl_form, m, st.platform)
+        st.dirty = true
+    } else if (key == KEY_HOME || key == KEY_END) && !m.cmd && !m.alt && !m.ctrl {
+        TemplateFormState.move_line_edge(mut st.overlay.tpl_form, key == KEY_END, m)
+        st.dirty = true
+    } else if key == KEY_LEFT || key == KEY_RIGHT {
+        TemplateFormState.move_cursor(mut st.overlay.tpl_form, key == KEY_RIGHT, m, st.platform)
+        st.dirty = true
+    } else if m.cmd && key == 'a' {
+        TemplateFormState.select_all(mut st.overlay.tpl_form)
+        st.dirty = true
+    } else if m.only_cmd() && key == 'x' {
+        let txt = TemplateFormState.cut_selection(mut st.overlay.tpl_form)
+        if txt.len() > 0 {
+            let _ = app_clear_system_confirm(mut st)
+            app_copy_to_clipboard(mut st, host, txt, "Cut", now_ns)
+            st.dirty = true
+        }
+    } else if m.cmd && key == 'c' {
+        let txt = TemplateFormState.selected_text(st.overlay.tpl_form)
+        if txt.len() > 0 { app_copy_to_clipboard(mut st, host, txt, "Copied", now_ns) }
+    } else if m.cmd && key == 'v' {
+        let pasted = host_read_paste_line(host)
+        if pasted.len() > 0 {
+            let _ = app_clear_system_confirm(mut st)
+            TemplateFormState.insert_text(mut st.overlay.tpl_form, pasted)
+            st.dirty = true
+        }
+    }
+    true
+}
+
+/// Typed characters while the template form is open. Returns true when consumed.
+priv fn app_template_form_text(mut st: LauncherState, ch: i32) -> bool {
+    if !template_form_open(st) { return false }
+    if ch >= ' ' {
+        let _ = app_clear_system_confirm(mut st)
+        TemplateFormState.insert_text(mut st.overlay.tpl_form, std.text.from_scalar(ch.to_u32()))
+        st.dirty = true
+    }
+    true
+}
+
+/// Pointer clicks while the template form is open. Returns true when consumed.
+priv fn app_template_form_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !template_form_open(st) { return false }
+    let hint = hit_test_footer_hint(vs, px, py) ?? ""
+    if hit_test_mode_back(px, py) || hint == "Cancel" {
+        let _ = app_clear_system_confirm(mut st)
+        app_template_form_close(mut st)
+    } else if hint == "Next Field" {
+        TemplateFormState.step_field(mut st.overlay.tpl_form, false)
+        st.dirty = true
+    } else if hint == TemplateFormState.primary_label(st.overlay.tpl_form) {
+        app_template_form_submit(mut st, mut vs, host, now_ns)
+    } else if hit_test_tpl_field(st.overlay.tpl_form.fields.len(), px, py) is .Some(i) {
+        let focused = st.overlay.tpl_form.active == i
+        tpl_field_place_caret(mut st.overlay.tpl_form, i, focused, px)
+        st.dirty = true
+    }
+    true
+}

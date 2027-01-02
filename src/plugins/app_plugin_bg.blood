@@ -1,0 +1,293 @@
+/// Detached runner for `mode = "no-view"` WASM plugin commands launched while a `ViewMode.Plugin`
+/// instance is open or suspended. Keeps `st.live.plugin` intact across background hotkeys and
+/// closes each background instance as soon as its HTTP, yield, and timer work finishes.
+namespace switchblade
+
+priv const PLUGIN_BG_MAX: u64 = 4
+
+/// True when `st.live.plugin` holds an active, suspended, or displayed view plugin that a
+/// background `no-view` command must not close or overwrite.
+@budget(max_heap_allocs: 0)
+priv fn plugin_has_open_view(st: LauncherState) -> bool {
+    !st.live.plugin.no_view
+        && (st.live.plugin.inst is .Some || (st.mode is ViewMode.Plugin && st.live.plugin.slug.len() > 0))
+}
+
+priv fn plugin_bg_close_entry(mut st: LauncherState, host: HostHandle, mut entry: PluginBgEntry) needs { Http, Store } {
+    plugin_cancel_req_map(mut st.live.http, host, mut entry.req_map)
+    entry.instance_id = 0
+    entry.yield_pending = false
+    entry.next_timer_ms = .None
+    let taken = std.mem.replace(mut entry.inst, Option<plugin.host.PluginInstance>.None)
+    if taken is .Some(inst) {
+        plugin_flush_logs(st.home, entry.slug, inst)
+        inst.close()
+    }
+}
+
+priv fn plugin_bg_is_idle(entry: PluginBgEntry) -> bool {
+    let in_flight: u64 = match entry.inst {
+        .Some(inst) => inst.in_flight_count()
+        .None => 0
+    }
+    in_flight == 0 && !entry.yield_pending && entry.next_timer_ms is .None
+}
+
+priv fn plugin_bg_push(mut st: LauncherState, host: HostHandle, move entry: PluginBgEntry) needs { Http, Store } {
+    if st.live.plugin_root.bg_plugins.len() >= PLUGIN_BG_MAX {
+        let old = std.mem.replace(mut st.live.plugin_root.bg_plugins, [])
+        let kept: Vec<PluginBgEntry> = Vec.with_capacity<PluginBgEntry>(PLUGIN_BG_MAX)
+        let drop_n = old.len() - (PLUGIN_BG_MAX - 1)
+        for i: u64 in 0..old.len() {
+            let item = std.mem.replace(mut old[i], PluginBgEntry {})
+            if i < drop_n {
+                plugin_bg_close_entry(mut st, host, mut item)
+            } else {
+                kept.push(move item)
+            }
+        }
+        st.live.plugin_root.bg_plugins = move kept
+    }
+    st.live.plugin_root.bg_plugins.push(move entry)
+}
+
+/// Spawn and run a `no-view` plugin command without touching the active or suspended view plugin.
+priv fn app_plugin_bg_spawn(
+    mut st: LauncherState,
+    host: HostHandle,
+    meta: PluginLaunchMeta,
+    wasm_bytes: [u8],
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let grants = meta.grants.clone()
+    let kv = if grants.store { plugin_load_kv(plugin_kv_path(st.home, meta.slug)) } else { plugin.host.PluginKv.new() }
+    let secrets = if grants.secrets { plugin_load_kv(plugin_secrets_path(st.home, meta.slug)) } else { plugin.host.PluginKv.new() }
+    let sel: Option<str> = if grants.selection {
+        let s = match meta.selection_override {
+            .Some(explicit) => explicit.clone()
+            .None => app_script_selection(st)
+        }
+        if s.len() > 0 { .Some(s) } else { .None }
+    } else {
+        .None
+    }
+    let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+    let turn = plugin_root_make_turn(st, host, grants, now_ns)
+    let init_ctx = plugin.InitContext {
+        trigger: .Command { name: meta.command.clone(), arg: meta.arg.clone() },
+        plugin: plugin.Info { slug: meta.slug.clone(), version: meta.version.clone() },
+        selection: sel,
+        env: plugin_abi_env(st),
+        now_ms: turn.now_ms,
+        mono_ms: turn.mono_ms,
+        last_trap: .None,
+    }
+    let cfg = plugin.host.Config {}
+    match plugin.host.PluginInstance.spawn(wasm_bytes, grants, cfg, kv, secrets, init_ctx, turn) {
+        .Ok((inst, outcome)) => {
+            let ctx = PluginRootEffectContext {
+                slug: meta.slug.clone(),
+                title: meta.title.clone(),
+                instance_id,
+                grants: grants.clone(),
+            }
+            let req_map: Vec<(u64, u64)> = []
+            let (ok, want_hide, want_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, outcome, now_ns, 0)
+            let next_timer_ms = inst.next_timer_ms()
+            let entry = PluginBgEntry {
+                slug: meta.slug.clone(),
+                title: meta.title.clone(),
+                command: meta.command.clone(),
+                grants,
+                inst: .Some(move inst),
+                instance_id,
+                req_map: move req_map,
+                yield_pending: want_yield,
+                next_timer_ms,
+            }
+            if !ok || plugin_bg_is_idle(entry) {
+                plugin_bg_close_entry(mut st, host, mut entry)
+            } else {
+                plugin_bg_push(mut st, host, move entry)
+            }
+            if want_hide && st.visible {
+                app_hide(mut st, host)
+            }
+        }
+        .Err(trap) => {
+            plugin_root_toast(mut st, host, meta.title, meta.slug, trap.reason, now_ns)
+        }
+    }
+}
+
+/// Deliver one event to a detached background `no-view` entry. Returns `(keep, want_hide)`.
+priv fn app_plugin_bg_step(
+    mut st: LauncherState,
+    host: HostHandle,
+    mut entry: PluginBgEntry,
+    event: plugin.Event,
+    now_ns: u64,
+) -> (bool, bool) needs { AppServices, std.sys.Clock } {
+    let taken = std.mem.replace(mut entry.inst, Option<plugin.host.PluginInstance>.None)
+    let .Some(inst) = taken else { return (false, false) }
+    let req_map = std.mem.replace(mut entry.req_map, [])
+    let turn = plugin_root_make_turn(st, host, entry.grants, now_ns)
+    let ctx = PluginRootEffectContext {
+        slug: entry.slug.clone(),
+        title: entry.title.clone(),
+        instance_id: entry.instance_id,
+        grants: entry.grants.clone(),
+    }
+    match inst.send_event(event, turn) {
+        .Ok(out) => {
+            let (ok, want_hide, want_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
+            entry.next_timer_ms = inst.next_timer_ms()
+            entry.yield_pending = entry.yield_pending || want_yield
+            entry.req_map = move req_map
+            entry.inst = .Some(move inst)
+            if !ok || plugin_bg_is_idle(entry) {
+                plugin_bg_close_entry(mut st, host, mut entry)
+                (false, want_hide)
+            } else {
+                (true, want_hide)
+            }
+        }
+        .Err(trap) => {
+            let title = entry.title.clone()
+            let slug = entry.slug.clone()
+            entry.req_map = move req_map
+            entry.inst = .Some(move inst)
+            plugin_bg_close_entry(mut st, host, mut entry)
+            plugin_root_toast(mut st, host, title, slug, trap.reason, now_ns)
+            (false, false)
+        }
+    }
+}
+
+/// Route an `HttpEvent` to a matching detached background `no-view` plugin, returning true if matched.
+priv fn app_plugin_bg_on_http(
+    mut st: LauncherState,
+    host: HostHandle,
+    instance_id: u64,
+    plugin_req_id: u64,
+    ev: HttpEvent,
+    now_ns: u64,
+) -> bool needs { AppServices, std.sys.Clock } {
+    let found_idx: Option<u64> = .None
+    for i: u64 in 0..st.live.plugin_root.bg_plugins.len() {
+        if st.live.plugin_root.bg_plugins[i].instance_id == instance_id {
+            found_idx = .Some(i)
+            break ()
+        }
+    }
+    let .Some(idx) = found_idx else { return false }
+    let old = std.mem.replace(mut st.live.plugin_root.bg_plugins, [])
+    let target = PluginBgEntry {}
+    let rest: Vec<PluginBgEntry> = Vec.with_capacity<PluginBgEntry>(old.len())
+    for i: u64 in 0..old.len() {
+        let item = std.mem.replace(mut old[i], PluginBgEntry {})
+        if i == idx {
+            target = move item
+        } else {
+            rest.push(move item)
+        }
+    }
+    st.live.plugin_root.bg_plugins = move rest
+    let is_terminal = !(ev.kind is HttpEventKind.Headers || ev.kind is HttpEventKind.Chunk)
+    if is_terminal {
+        let _ = plugin_remove_req(mut target.req_map, plugin_req_id)
+    }
+    let msg = plugin_http_event_to_abi(plugin_req_id, ev)
+    let (keep, want_hide) = app_plugin_bg_step(mut st, host, mut target, msg, now_ns)
+    if keep {
+        st.live.plugin_root.bg_plugins.push(move target)
+    }
+    if want_hide && st.visible {
+        app_hide(mut st, host)
+    }
+    true
+}
+
+/// Drain pending yields and due timers for detached background `no-view` plugins.
+priv fn app_plugin_bg_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.plugin_root.bg_plugins.is_empty() { return () }
+    let old = std.mem.replace(mut st.live.plugin_root.bg_plugins, [])
+    let kept: Vec<PluginBgEntry> = []
+    let any_hide = false
+    let mono_ms = now_ns / 1_000_000
+    for i: u64 in 0..old.len() {
+        let entry = std.mem.replace(mut old[i], PluginBgEntry {})
+        let alive = entry.inst is .Some
+        if alive && entry.yield_pending {
+            entry.yield_pending = false
+            let (keep, hide) = app_plugin_bg_step(mut st, host, mut entry, .Continue, now_ns)
+            alive = keep
+            if hide { any_hide = true }
+        }
+        if alive && entry.next_timer_ms is .Some(next_ms) && mono_ms >= next_ms {
+            let now_ms: i64 = now_epoch_ms()
+            let fired: u64 = 0
+            while alive && fired < plugin.host.MAX_ACTIVE_TIMERS {
+                let .Some(due_ms) = entry.next_timer_ms else { break () }
+                if mono_ms < due_ms { break () }
+                let (popped, next) = plugin_pop_due_timer(mut entry.inst, mono_ms)
+                entry.next_timer_ms = next
+                let .Some((id, dt_ms)) = popped else { break () }
+                fired += 1
+                let (keep, hide) = app_plugin_bg_step(mut st, host, mut entry, .Tick { id, now_ms, mono_ms, dt_ms }, now_ns)
+                alive = keep
+                if hide { any_hide = true }
+            }
+        }
+        if alive {
+            if plugin_bg_is_idle(entry) {
+                plugin_bg_close_entry(mut st, host, mut entry)
+            } else {
+                kept.push(move entry)
+            }
+        }
+    }
+    let spawned = std.mem.replace(mut st.live.plugin_root.bg_plugins, [])
+    for i: u64 in 0..spawned.len() {
+        kept.push(std.mem.replace(mut spawned[i], PluginBgEntry {}))
+    }
+    st.live.plugin_root.bg_plugins = move kept
+    if any_hide && st.visible {
+        app_hide(mut st, host)
+    }
+}
+
+/// Earliest wakeup delay in milliseconds for detached background `no-view` plugins, or `.None`.
+@budget(max_heap_allocs: 0)
+priv fn plugin_bg_next_wait_ms(st: LauncherState, now_ns: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let mono_ms = now_ns / 1_000_000
+    for i: u64 in 0..st.live.plugin_root.bg_plugins.len() {
+        let e = st.live.plugin_root.bg_plugins[i]
+        if e.inst is .None { continue }
+        if e.yield_pending { return .Some(1) }
+        if e.next_timer_ms is .Some(deadline_ms) {
+            let w = if mono_ms >= deadline_ms { 1 } else { deadline_ms - mono_ms }
+            best = plugin_min_wait_ms(best, .Some(w))
+        }
+    }
+    best
+}
+
+/// Close and zero detached background `no-view` plugins whose pack or command was disabled.
+priv fn app_plugin_bg_prune(mut st: LauncherState, host: HostHandle) needs { Http, Store } {
+    if st.live.plugin_root.bg_plugins.is_empty() { return () }
+    let old = std.mem.replace(mut st.live.plugin_root.bg_plugins, [])
+    let kept: Vec<PluginBgEntry> = []
+    for i: u64 in 0..old.len() {
+        let entry = std.mem.replace(mut old[i], PluginBgEntry {})
+        let pack_key = ext_pack_key(entry.slug)
+        let cmd_key = if entry.command.len() > 0 { "$pack_key/${entry.command}" } else { pack_key }
+        if OverrideStore.ext_allows(st.overrides, cmd_key) {
+            kept.push(move entry)
+        } else {
+            plugin_bg_close_entry(mut st, host, mut entry)
+        }
+    }
+    st.live.plugin_root.bg_plugins = move kept
+}

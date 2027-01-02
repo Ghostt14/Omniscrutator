@@ -1,0 +1,777 @@
+/// Unit and integration tests for Tier 0 Extensions: `switchblade.toml` (`schema = 1`) and legacy Knife
+/// `manifest.toml` parsing, structured diagnostics, RFC-3986 / direct-argv / AppleScript expansion,
+/// multi-root precedence, `legacy_ids` store migration, `O_NOFOLLOW` symlink/permission safety,
+/// bundled starter packs, Root ranking, `sensitive = true` frecency shielding, and `⇥` staging.
+namespace switchblade
+
+priv fn ext_test_rows(reg: ExtRegistry, query: str) -> Vec<DisplayRow> {
+    let ctx = RootQueryContext {
+        now_s: 1700000000,
+        limit: 24,
+        exts: reg.items.clone(),
+    }
+    build_root_rows(
+        CatalogIndex.new(),
+        SearchIndex.from_entries([]),
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        UsageStore.new(),
+        OverrideStore.new(),
+        query,
+        SearchScope.Root,
+        ctx,
+    )
+}
+
+test "parse_ext_manifest parses full schema = 1 switchblade.toml with capabilities, multi-line argv, and arguments" {
+    let toml = """
+schema = 1
+slug = "hex"
+title = "Hex"
+subtitle = "Voice dictation & meeting transcripts"
+app = "anomaly.hex"
+icon = "waveform"
+tint = "amber"
+legacy_ids = ["ext:hex-voice"]
+
+[capabilities]
+exec = true
+network = false
+clipboard_write = true
+sensitive = false
+
+[provider]
+socket = "~/Library/Application Support/hex/switchblade.sock"
+
+[[widgets]]
+name = "recording"
+title = "Hex Recording"
+
+[[commands]]
+name = "record-meeting"
+title = "Record Meeting"
+subtitle = "Start recording mic + system audio"
+icon = "record.circle"
+tint = "red"
+keyword = "rec"
+keywords = [
+  "meeting",
+  "transcribe",
+  "audio",
+]
+mode = "compact"
+argv = ["hex", "meetings", "record", "--title", "{title}"]
+
+[[commands.arguments]]
+name = "title"
+placeholder = "Meeting title (optional)"
+optional = true
+"""
+    let res = parse_ext_manifest(toml, true)
+    assert res.ok
+    assert res.diagnostics.len() == 0
+    let m = res.manifest
+    assert m.schema == 1
+    assert m.slug == "hex" && m.title == "Hex" && m.app == "anomaly.hex"
+    assert m.tint == ExtTint.Amber
+    assert m.caps.exec && m.caps.clipboard_write && !m.caps.network && !m.caps.sensitive
+    assert m.legacy_ids.len() == 1 && m.legacy_ids[0] == "ext:hex-voice"
+    assert m.commands.len() == 1
+    let c = m.commands[0]
+    assert c.name == "record-meeting" && c.title == "Record Meeting"
+    assert c.tint == Option<ExtTint>.Some(ExtTint.Red)
+    assert c.keyword == "rec" && c.keywords.len() == 3
+    assert c.mode == ScriptMode.Compact
+    assert c.argv.len() == 5 && c.argv[4] == "{title}"
+    assert c.args.len() == 1 && c.args[0].name == "title" && c.args[0].optional
+}
+
+test "parse_ext_manifest supports legacy Knife manifest.toml syntax seamlessly" {
+    let knife_toml = """
+[extension]
+id = "linear-quick"
+name = "Linear Quick"
+description = "Jump to Linear issues"
+bundle_id = "com.linear"
+tint = "purple"
+
+[[commands]]
+id = "open-issue"
+title = "Open Linear Issue"
+alias = "lin"
+open = "https://linear.app/issue/{arg}"
+argument = "Issue key (e.g. ENG-42)"
+"""
+    let res = parse_ext_manifest(knife_toml, true)
+    assert res.ok
+    assert res.manifest.slug == "linear-quick"
+    assert res.manifest.title == "Linear Quick"
+    assert res.manifest.app == "com.linear"
+    assert res.manifest.tint == ExtTint.Purple
+    assert res.manifest.commands.len() == 1
+    let c = res.manifest.commands[0]
+    assert c.name == "open-issue" && c.keyword == "lin"
+    assert c.url == "https://linear.app/issue/{arg}"
+    assert c.args.len() == 1 && !c.args[0].optional && c.args[0].placeholder == "Issue key (e.g. ENG-42)"
+}
+
+test "strict mode rejects unknown keys while live discovery mode warns and loads" {
+    let src = """
+schema = 1
+slug = "custom-pack"
+title = "Custom Pack"
+future_field = "hello"
+
+[[commands]]
+name = "ping"
+title = "Ping"
+extra_hint = true
+url = "https://example.com"
+"""
+    let strict_res = parse_ext_manifest(src, true)
+    assert !strict_res.ok
+    assert strict_res.diagnostics.len() == 2
+    assert strict_res.diagnostics[0].code == "ext.manifest.unknown_key"
+    assert strict_res.diagnostics[0].line == 4
+
+    let live_res = parse_ext_manifest(src, false)
+    assert live_res.ok
+    assert live_res.diagnostics.len() == 2
+    assert live_res.diagnostics[0].severity == ExtDiagSeverity.Warning
+    assert live_res.manifest.commands.len() == 1
+}
+
+test "validator rejects shell interpolation, /bin/sh -c argv, unsafe URL schemes, and malformed schemas" {
+    let sh_key = """
+schema = 1
+slug = "bad-sh"
+title = "Bad Shell"
+[[commands]]
+name = "pwn"
+title = "Pwn"
+shell = "rm -rf /"
+"""
+    let r1 = parse_ext_manifest(sh_key, false)
+    assert !r1.ok
+    assert r1.diagnostics[0].code == "ext.manifest.forbidden_shell"
+
+    let sh_argv = """
+schema = 1
+slug = "bad-argv"
+title = "Bad Argv"
+[[commands]]
+name = "pwn"
+title = "Pwn"
+argv = ["/bin/sh", "-c", "echo hi"]
+"""
+    let r2 = parse_ext_manifest(sh_argv, false)
+    assert !r2.ok
+    assert r2.diagnostics[0].code == "ext.manifest.forbidden_shell"
+
+    let bad_url = """
+schema = 1
+slug = "bad-url"
+title = "Bad URL"
+[[commands]]
+name = "local"
+title = "Local File"
+url = "file:///etc/passwd"
+"""
+    let r3 = parse_ext_manifest(bad_url, true)
+    assert !r3.ok
+    assert r3.diagnostics[0].code == "ext.manifest.unsafe_url"
+
+    assert ext_url_allowed("cleanshot://capture-area")
+    assert ext_url_allowed("hex://settings/meetings")
+    assert ext_url_allowed("https://github.com/anomalyco/switchblade")
+    assert !ext_url_allowed("javascript:alert(1)")
+    assert !ext_url_allowed("file:///Users")
+    assert !ext_url_allowed("smb://fileserver/share")
+}
+
+test "placeholder expansion RFC-3986 encodes URLs, preserves discrete argv elements, and elides optional empty flags" {
+    let ctx = ExtSubstContext {
+        arg: "Sync & Q4 100% #1; $(whoami)",
+        arg_name: "title",
+        selection: "a/b c",
+        clipboard: "clip+val",
+    }
+    let u = ext_expand_url("https://example.com/q?t={title}&s={selection}&c={clipboard}", ctx)
+    assert u == "https://example.com/q?t=Sync%20%26%20Q4%20100%25%20%231%3B%20%24%28whoami%29&s=a%2Fb%20c&c=clip%2Bval"
+
+    let argv_tmpl: Vec<str> = ["hex", "meetings", "record", "--title", "{title}"]
+    let argv_filled = ext_expand_argv(argv_tmpl, ctx, true)
+    assert argv_filled.len() == 5
+    assert argv_filled[4] == "Sync & Q4 100% #1; $(whoami)"
+
+    let empty_ctx = ExtSubstContext { arg: "", arg_name: "title" }
+    let argv_elided = ext_expand_argv(argv_tmpl, empty_ctx, true)
+    assert argv_elided.len() == 3
+    assert argv_elided[0] == "hex" && argv_elided[1] == "meetings" && argv_elided[2] == "record"
+
+    let osa = ext_expand_applescript("display notification \"{title}\" with title \"Hex\"", ExtSubstContext { arg: "Say \"hi\" \\ now", arg_name: "title" })
+    assert osa == "display notification \"Say \\\"hi\\\" \\\\ now\" with title \"Hex\""
+}
+
+test "documented arg = shorthand declares the argument that {arg} templates prompt for and expand" {
+    let documented = """
+schema = 1
+slug = "demo-pack"
+title = "Demo Pack"
+icon = "puzzlepiece.extension.fill"
+tint = "accent"
+
+[[commands]]
+name = "open-site"
+title = "Open Demo Site"
+icon = "globe"
+tint = "blue"
+url = "https://example.com/?q={arg}"
+arg = "Search query"
+"""
+    let parsed = parse_ext_manifest(documented, true)
+    assert parsed.ok && parsed.diagnostics.len() == 0
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut reg, mut seen, parsed.manifest, ExtSourceKind.UserExt, "/extensions/demo-pack/switchblade.toml", "", "")
+    assert reg.items.len() == 1
+    let cmd = reg.items[0]
+    assert cmd.has_arg && !cmd.arg_optional
+    assert cmd.arg_name == "arg" && cmd.arg_placeholder == "Search query"
+    let arg_name = cmd.arg_name.clone()
+    let exec = cmd.exec
+    let expanded = match exec {
+        ExtExec.Url { template } => ext_expand_url(template, ExtSubstContext { arg: "swift concurrency", arg_name: arg_name })
+        _ => ""
+    }
+    assert expanded == "https://example.com/?q=swift%20concurrency"
+
+    // Without the declaration the same template never prompts on ↵ and expands {arg} to "".
+    let undeclared = """
+schema = 1
+slug = "demo-pack"
+
+[[commands]]
+name = "open-site"
+title = "Open Demo Site"
+url = "https://example.com/?q={arg}"
+"""
+    let parsed_undeclared = parse_ext_manifest(undeclared, true)
+    assert parsed_undeclared.ok
+    let reg2 = ExtRegistry.new()
+    let seen2: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut reg2, mut seen2, parsed_undeclared.manifest, ExtSourceKind.UserExt, "/extensions/demo-pack/switchblade.toml", "", "")
+    assert reg2.items.len() == 1 && !reg2.items[0].has_arg
+}
+
+test "all 5 compiled-in bundled packs validate strictly and populate ExtRegistry.demo()" {
+    let packs = bundled_ext_packs()
+    assert packs.len() == 5
+    for bp in packs.clone() {
+        let p = parse_ext_manifest(bp.toml, true)
+        assert p.ok
+        assert p.diagnostics.len() == 0
+    }
+    // The live CLI gate resolves cli_bin/fallback_cli_bin against argv[0], so keep them in lockstep.
+    for bp in packs.clone() {
+        if bp.slug == "speedtest" {
+            assert bp.cli_bin == "/usr/bin/networkQuality" && bp.fallback_cli_bin == "speedtest"
+        }
+    }
+    let demo = ExtRegistry.demo()
+    assert demo.packs.len() == 5
+    assert demo.items.len() == 18
+    assert ExtRegistry.find_uri(demo, "ext:hex/record-meeting") is .Some
+    assert ExtRegistry.find_uri(demo, "ext:cleanshot/capture-area") is .Some
+    assert ExtRegistry.find_uri(demo, "ext:spotify/play-pause") is .Some
+    assert !demo.items.any(|c: ExtCmd| -> bool { c.uri_key.starts_with("ext:homebrew/") })
+    assert ExtRegistry.find_uri(demo, "ext:speedtest/run") is .Some
+    if ExtRegistry.find_uri(demo, "ext:speedtest/run") is .Some(speed_run) {
+        assert speed_run.mode == ScriptMode.Silent
+        assert speed_run.keyword_lower == "speedtest"
+        match speed_run.exec {
+            ExtExec.Argv { argv } => assert argv.len() == 2 && argv[0] == "/usr/bin/networkQuality" && argv[1] == "-c"
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    let tmpl: Vec<str> = ["tool", "find", "{term}"]
+    let expanded = ext_expand_argv(tmpl, ExtSubstContext { arg: "one two", arg_name: "term" }, false)
+    assert expanded.len() == 3 && expanded[2] == "one two"
+    assert !ext_app_bundle_slug_allowed("homebrew", "com.evil.brew")
+    assert !ext_app_bundle_slug_allowed("speedtest", "com.evil.speed")
+    assert ext_app_bundle_slug_allowed("speedtest", "com.ookla.speedtest-macos")
+    if ExtRegistry.find_uri(demo, "ext:deadbolt/lock") is .Some(db_lock) {
+        assert db_lock.sensitive
+        assert db_lock.tint == ExtTint.Teal
+        let db_pack = ext_pack_at(demo, db_lock.pack_id)
+        assert db_pack.slug == "deadbolt"
+        assert db_pack.title == "Deadbolt"
+        assert db_pack.title_lower == "deadbolt"
+        assert db_pack.manifest_path == "bundled:deadbolt"
+        assert db_pack.source == ExtSourceKind.Demo
+    } else {
+        assert false
+    }
+    for item in demo.items {
+        let p = ext_pack_at(demo, item.pack_id)
+        assert item.uri_key.starts_with("ext:${p.slug}/")
+        assert item.pack_title == p.title && item.pack_title_lower == p.title_lower
+    }
+}
+
+test "higher-precedence pack shadows lower-precedence pack by slug, reserves first-party bundle slugs, and migrates legacy_ids" {
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    let custom_hex = parse_ext_manifest("""
+schema = 1
+slug = "hex"
+title = "Hex Custom"
+legacy_ids = ["ext:hex-voice"]
+[[commands]]
+name = "record-meeting"
+title = "Custom Record Meeting"
+legacy_ids = ["script:record-meeting.sh"]
+argv = ["hex", "meetings", "record"]
+""", true)
+    assert custom_hex.ok
+    assert ExtRegistry.register_manifest(mut reg, mut seen, custom_hex.manifest, ExtSourceKind.UserExt, "/u/hex/switchblade.toml", "anomaly.hex", "/Applications/Hex.app")
+
+    let bundled_hex = parse_ext_manifest(HEX_BUNDLED_TOML, true)
+    assert !ExtRegistry.register_manifest(mut reg, mut seen, bundled_hex.manifest, ExtSourceKind.Bundled, "bundled:hex", "anomaly.hex", "/Applications/Hex.app")
+    assert reg.packs.len() == 1 && reg.items.len() == 1
+    assert reg.items[0].title == "Custom Record Meeting"
+
+    assert ext_app_bundle_slug_allowed("deadbolt", "anomaly.deadbolt")
+    assert ext_app_bundle_slug_allowed("deadbolt", "com.kitlangton.deadbolt")
+    assert !ext_app_bundle_slug_allowed("deadbolt", "com.evil.phish")
+    assert !ext_app_bundle_slug_allowed("hex", "com.random.app")
+
+    let pairs = ExtRegistry.legacy_migrations(reg)
+    assert pairs.len() >= 2
+    let ov = OverrideStore.new()
+    let _ = OverrideStore.toggle_pin(mut ov, "script:record-meeting.sh")
+    OverrideStore.set_alias(mut ov, "rm", "ext:hex-voice/record-meeting")
+    OverrideStore.set_hotkey(mut ov, "script:record-meeting.sh", 15, MOD_CMD | MOD_SHIFT, "⌘⇧R")
+    assert OverrideStore.migrate_legacy_keys(mut ov, pairs)
+    assert OverrideStore.is_pinned(ov, "ext:hex/record-meeting")
+    assert !OverrideStore.is_pinned(ov, "script:record-meeting.sh")
+    assert OverrideStore.alias_match_tier(ov, "ext:hex/record-meeting", "rm") == 2
+    assert OverrideStore.get_hotkey(ov, "ext:hex/record-meeting") is .Some
+
+    let us = UsageStore.new()
+    UsageStore.record_launch(mut us, "script:record-meeting.sh", "rec", 1700000000)
+    assert UsageStore.migrate_legacy_keys(mut us, pairs)
+    assert UsageStore.frecency_cb(us, "ext:hex/record-meeting", 1700000010) > 0
+    assert UsageStore.query_affinity_eff(us, "ext:hex/record-meeting", "rec", 1700000010) > 0.5
+}
+
+test "Root keeps symbol-only providers, staged argument copy and authored subtitles" {
+    let demo = ExtRegistry.demo()
+    for key in ["ext:speedtest/run", "ext:hex/record-meeting"] {
+        if ExtRegistry.find_uri(demo, key) is .Some(cmd) {
+            let row = row_from_ext(cmd, RowBuildFlags {}, RankReceipt {})
+            assert row.kind_label == cmd.pack_title && root_row_show_kind_label(row, true)
+            assert root_row_show_kind_label(row, false)
+        } else { assert false }
+    }
+    if ExtRegistry.find_uri(demo, "ext:hex/record-meeting") is .Some(cmd) {
+        cmd.app_path = "/Applications/Hex.app"
+        let staged = ext_staged_row(cmd, "Planning", false)
+        assert staged.kind_label == "Hex" && !root_row_show_kind_label(staged, false)
+        assert staged.subtitle == "Record microphone and system audio"
+        cmd.subtitle = "Save in Hex for the team"
+        assert ext_staged_row(cmd, "", false).subtitle == cmd.subtitle
+        cmd.subtitle = ""
+        assert row_from_ext(cmd, RowBuildFlags {}, RankReceipt {}).subtitle == ""
+    } else { assert false }
+}
+
+test "Root finds app-backed commands by provider and aligns pinned shortcuts with and without quick launch" {
+    let demo = ExtRegistry.demo()
+    for i: u64 in 0..demo.items.len() {
+        if demo.items[i].uri_key == "ext:cleanshot/capture-area" {
+            demo.items[i].app_path = "/Applications/CleanShot X.app"
+        }
+    }
+    let st = test_launcher(ViewMode.Root, true)
+    let rows = ext_test_rows(demo, "cleanshot area")
+    assert rows.len() > 0 && rows[0].uri_key == "ext:cleanshot/capture-area"
+    assert rows[0].subtitle == "Snap a rectangular region" && !root_row_show_kind_label(rows[0], true)
+    st.rows = [DisplayRow { is_pinned: true, ..rows[0].clone() }]
+    OverrideStore.set_hotkey(mut st.overrides, st.rows[0].uri_key, 21, MOD_CMD | MOD_SHIFT, "⌘⇧4")
+    OverrideStore.set_alias(mut st.overrides, "snap", st.rows[0].uri_key)
+    provide { TextMeasure.Proportional } {
+        for held in [false, true] {
+            let vs = LauncherViewState.new()
+            LauncherViewState.settle_motion(mut vs)
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Root, headless: true, cmd_held: held, hide_row_types: false }, 1764590400, 1_000_000_000)
+            assert vt_find_run(vs, "CleanShot X") is .None
+            let right = PANEL_W - SPINE_X - (if held { mini_keycaps_w("⌘1") + 10.0 } else { 0.0 })
+            assert vt_find_run(vs, "4") is .Some(cap) && vt_rect(cap.rect).right() == right
+            let snap = build_ui_snapshot(st, vs)
+            assert snap.audit_warnings.len() == 0
+            assert snap.elements.any(|e: UiElement| -> bool {
+                e.ref_id == "row:0" && e.value == "snap" && e.subtitle == "CleanShot X · Snap a rectangular region"
+            })
+            assert app_hit_mode_row(st, right - 1.0, root_viewport(st).row_y(0.0, 0) + ROW_H * 0.5) == Option<u64>.Some(0)
+        }
+    }
+}
+
+test "Root search ranks extensions, stages optional & required arguments on Tab, shields sensitive frecency, and O_NOFOLLOW rejects symlinks" {
+    let demo = ExtRegistry.demo()
+    let rec_rows = ext_test_rows(demo, "rec")
+    assert rec_rows.len() > 0
+    assert rec_rows[0].uri_key == "ext:hex/record-meeting"
+    assert rec_rows[0].kind is DisplayRowKind.Extension
+    assert rec_rows[0].kind_label == "Hex"
+    assert rec_rows[0].ext_takes_arg && rec_rows[0].ext_arg_optional
+
+    let cs_rows = ext_test_rows(demo, "cleanshot area")
+    assert cs_rows.len() > 0 && cs_rows[0].uri_key == "ext:cleanshot/capture-area"
+
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.clipboard = ClipboardHistory.demo(1000)
+            st.catalog.exts = demo.clone()
+            st.query = "rec"
+            st.rows = rec_rows
+            assert app_root_tab_target(st) == RootTabTarget.ExtEnterArg { id: 1 }
+
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1000)
+            assert !root_has_staged_ext(st)
+            assert st.overlay.toast == "Ran Record Meeting"
+            assert UsageStore.has_item(st.catalog.usage, "ext:hex/record-meeting")
+
+            st.query = "rec"
+            app_refresh_results(mut st, mut vs, host)
+            app_handle_tab(mut st, mut vs, host, false, 2000)
+            assert root_has_staged_ext(st)
+            assert root_list_shape(st) == RootListShape.Flat
+            assert st.rows.len() == 1 && st.rows[0].title == "Record Meeting — Meeting title (optional)"
+
+            // Regression: hiding the panel clears a staged extension argument chip too.
+            app_hide(mut st, host)
+            assert st.input.active_arg is .None
+
+            st.query = "rec"
+            app_refresh_results(mut st, mut vs, host)
+            app_handle_tab(mut st, mut vs, host, false, 2100)
+            assert root_has_staged_ext(st)
+
+            app_set_query_plain(mut st, "Architecture Sync")
+            app_refresh_results(mut st, mut vs, host)
+            assert app_root_tab_target(st) == RootTabTarget.ExtSubmit
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 3000)
+            assert !root_has_staged_ext(st)
+            assert st.overlay.toast == "Ran Record Meeting"
+
+            st.query = "dblock"
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() > 0 && st.rows[0].uri_key == "ext:deadbolt/lock"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 4000)
+            assert st.overlay.toast == "Ran Lock Vault"
+            assert !UsageStore.has_item(st.catalog.usage, "ext:deadbolt/lock")
+
+            let pid = std.sys.Process.pid()
+            let dir = "${std.sys.temp_dir()}/sb-ext-test-$pid"
+            std.sys.Fs.make_dir_all(dir)?
+            let real_p = "$dir/switchblade.toml"
+            let link_p = "$dir/link.toml"
+            let sample = "schema = 1\nslug = \"t\"\ntitle = \"T\"\n[[commands]]\nname = \"c\"\ntitle = \"C\"\nurl = \"https://example.com\"\n"
+            provide { switchblade_host.DesktopHost, Store.Live } { let _ = host_write_private_path(real_p, sample) }
+            provide { switchblade_host.DesktopHost, Extensions.Live, Shell.Live } {
+                assert host_ext_read_manifest(real_p) == sample
+                if !std.os.windows() {
+                    run_process("/bin/ln", ["-sf", real_p.clone(), link_p.clone()])
+                    assert host_ext_read_manifest(link_p) == ""
+                }
+                if Platform.detect().is_macos() {
+                    let exe_p = "$dir/tool.sh"
+                    provide { switchblade_host.DesktopHost, Store.Live } { let _ = host_write_private_path(exe_p, "#!/bin/sh\nexit 0\n") }
+                    run_process("/bin/chmod", ["0755", exe_p.clone()])
+                    assert host_ext_has_exec(exe_p, "")
+                    run_process("/bin/chmod", ["0775", exe_p.clone()])
+                    assert !host_ext_has_exec(exe_p, "")
+                    run_process("/bin/chmod", ["0777", exe_p.clone()])
+                    assert !host_ext_has_exec(exe_p, "")
+                }
+            }
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+test "ExtRegistry.load honors extensions > providers.d > AppBundle > Bundled precedence and renders app-badged icons" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let pid = std.sys.Process.pid()
+            let root = "${std.sys.temp_dir()}/sb-ext-roots-$pid"
+            let user_ext = "$root/config/extensions/alpha/switchblade.toml"
+            let pd_alpha = "$root/config/providers.d/alpha.toml"
+            let pd_beta = "$root/config/providers.d/beta.toml"
+            let fake_app_dir = "$root/FakeApp.app"
+            let fake_app_toml = "$fake_app_dir/Contents/Resources/switchblade.toml"
+            provide { switchblade_host.DesktopHost, Store.Live } {
+                let _ = host_write_private_path(
+                    user_ext,
+                    "schema = 1\nslug = \"alpha\"\ntitle = \"Alpha User\"\n[[commands]]\nname = \"go\"\ntitle = \"User Go\"\nurl = \"https://example.com/user\"\n",
+                )
+                let _ = host_write_private_path(
+                    pd_alpha,
+                    "schema = 1\nslug = \"alpha\"\ntitle = \"Alpha DropIn\"\n[[commands]]\nname = \"go\"\ntitle = \"DropIn Go\"\nurl = \"https://example.com/pd\"\n",
+                )
+                let _ = host_write_private_path(
+                    pd_beta,
+                    "schema = 1\nslug = \"beta\"\ntitle = \"Beta DropIn\"\n[[commands]]\nname = \"open\"\ntitle = \"Beta Open\"\nurl = \"cleanshot://capture-area\"\n",
+                )
+                let _ = host_write_private_path(
+                    fake_app_toml,
+                    "schema = 1\nslug = \"gamma\"\ntitle = \"Gamma App\"\napp = \"com.example.gamma\"\nicon = \"star\"\ntint = \"blue\"\n[[commands]]\nname = \"jump\"\ntitle = \"Gamma Jump\"\nurl = \"gamma://jump\"\n",
+                )
+            }
+            let cat_tsv = "$fake_app_dir\t$fake_app_dir\t$root\tcom.example.gamma\tGamma\t\t\t5\t1\t0\t1700000000\n"
+            let cat = CatalogIndex.parse_tsv(cat_tsv, root)
+            let store_home = resolve_store_home(root, root)
+            let reg = provide { switchblade_host.DesktopHost, Extensions.Live } { ExtRegistry.load(store_home, cat) }
+
+            if ExtRegistry.find_uri(reg, "ext:alpha/go") is .Some(a_cmd) {
+                assert a_cmd.title == "User Go"
+                let a_pack = ext_pack_at(reg, a_cmd.pack_id)
+                assert a_pack.source == ExtSourceKind.UserExt
+                assert a_pack.manifest_path == user_ext
+            } else {
+                assert false
+            }
+            if ExtRegistry.find_uri(reg, "ext:beta/open") is .Some(b_cmd) {
+                assert b_cmd.title == "Beta Open"
+                let b_pack = ext_pack_at(reg, b_cmd.pack_id)
+                assert b_pack.source == ExtSourceKind.ProvidersD
+                assert b_pack.manifest_path == pd_beta
+            } else {
+                assert false
+            }
+            // Windows installs apps as shortcuts or Store entries, not .app bundles.
+            if std.os.windows() {
+                assert ExtRegistry.find_uri(reg, "ext:gamma/jump") is .None
+            }
+            let bundles = if std.os.windows() { provide { switchblade_host.DesktopHost, Extensions.Live } { ExtRegistry.load_for(store_home, cat, Platform.MacOS) } } else { reg }
+            if ExtRegistry.find_uri(bundles, "ext:gamma/jump") is .Some(g_cmd) {
+                assert g_cmd.title == "Gamma Jump"
+                let g_pack = ext_pack_at(bundles, g_cmd.pack_id)
+                assert g_pack.source == ExtSourceKind.AppBundle
+                assert g_pack.app_bundle_id == "com.example.gamma"
+                assert g_pack.app_path == fake_app_dir
+                assert g_cmd.app_path == fake_app_dir
+
+                let row = row_from_ext(g_cmd, RowBuildFlags {}, RankReceipt {})
+                let vs = LauncherViewState.new()
+                let slot = ui.Rect { x: SPINE_X - 2.0, y: LIST_TOP + 5.0, w: 26.0, h: 26.0 }
+                let want_badge = ext_sub_badge_rect(slot)
+                let clip = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+                view_emit_row_icon(mut vs, row, test_launcher(ViewMode.Root, true), slot, true, clip, LAYER_BASE)
+                assert vs.icons.len() == 2
+                assert vs.icons[0].kind == ICON_FILE_PATH
+                assert vs.icons[1].kind == (ICON_SF_SYMBOL | RUN_OV)
+                assert vs.buffers.quads.len() == 1
+                assert (vs.buffers.quads[0].flags & LAYER_OV) != 0
+                let qb = std.simd.f32x4.to_array(vs.buffers.quads[0].rect)
+                let ib = std.simd.f32x4.to_array(vs.icons[1].rect)
+                assert qb[0] == want_badge.x && qb[1] == want_badge.y && qb[2] == want_badge.w && qb[3] == want_badge.h
+                assert ib[0] == want_badge.x + 2.5 && ib[1] == want_badge.y + 2.5 && ib[2] == 7.0 && ib[3] == 7.0
+            } else {
+                assert false
+            }
+
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+test "CLI-gated bundled packs stay hidden when their CLI is missing and Speedtest falls back to speedtest when networkQuality is absent" {
+    assert ext_resolve_bundled_cli("hex", "", ExtCliChoice.None) == ""
+    assert ext_resolve_bundled_cli("hex", "", ExtCliChoice.Primary) == "hex"
+    assert ext_resolve_bundled_cli("networkQuality", "speedtest", ExtCliChoice.Primary) == "networkQuality"
+    assert ext_resolve_bundled_cli("networkQuality", "speedtest", ExtCliChoice.Fallback) == "speedtest"
+    assert ext_resolve_bundled_cli("networkQuality", "speedtest", ExtCliChoice.None) == ""
+
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let reg = ExtRegistry.new()
+            let seen: Map<str, bool> = Map.new()
+            let missing_hex = BundledExtPack {
+                slug: "hex",
+                alt_bundle_ids: [],
+                cli_bin: "sb-missing-hex-cli-9f8e7d",
+                macos_only: false,
+                toml: HEX_BUNDLED_TOML,
+            }
+            provide { switchblade_host.DesktopHost, Extensions.Live } { assert !ext_try_register_bundled_pack(mut reg, mut seen, CatalogIndex.new(), missing_hex, false) }
+            assert reg.packs.len() == 0
+            assert ExtRegistry.find_uri(reg, "ext:hex/record-meeting") is .None
+
+            let missing_speed = BundledExtPack {
+                slug: "speedtest",
+                alt_bundle_ids: [],
+                cli_bin: "sb-missing-nq-9f8e7d",
+                fallback_cli_bin: "sb-missing-st-9f8e7d",
+                macos_only: false,
+                toml: SPEEDTEST_BUNDLED_TOML,
+            }
+            provide { switchblade_host.DesktopHost, Extensions.Live } { assert !ext_try_register_bundled_pack(mut reg, mut seen, CatalogIndex.new(), missing_speed, false) }
+            assert ExtRegistry.find_uri(reg, "ext:speedtest/run") is .None
+
+            let pid = std.sys.Process.pid()
+            let dir = "${std.sys.temp_dir()}/sb-bundled-cli-$pid"
+            std.sys.Fs.make_dir_all(dir)?
+            let fake = if std.os.windows() { "$dir/fake-speedtest.cmd" } else { "$dir/fake-speedtest" }
+            if std.os.windows() {
+                std.sys.Fs.write(fake, std.bytes.of_str("@exit /b 0\r\n"))?
+            } else {
+                provide { switchblade_host.DesktopHost, Store.Live } { let _ = host_write_private_path(fake, "#!/bin/sh\nexit 0\n") }
+                provide { switchblade_host.DesktopHost, Shell.Live } { run_process("/bin/chmod", ["0755", fake.clone()]) }
+            }
+
+            let fallback_toml = "schema = 1\nslug = \"speedtest\"\ntitle = \"Speedtest\"\n[capabilities]\nexec = true\n[[commands]]\nname = \"run\"\ntitle = \"Run Speedtest\"\nargv = [\"sb-missing-nq-9f8e7d\", \"-M\", \"30\"]\n"
+            let fallback_pack = BundledExtPack {
+                slug: "speedtest",
+                alt_bundle_ids: [],
+                cli_bin: "sb-missing-nq-9f8e7d",
+                fallback_cli_bin: fake.clone(),
+                macos_only: false,
+                toml: fallback_toml,
+            }
+            let mac_only = BundledExtPack { macos_only: true, ..fallback_pack.clone() }
+            provide { switchblade_host.DesktopHost, Extensions.Live } {
+                assert !ext_try_register_bundled_pack(mut reg, mut seen, CatalogIndex.new(), mac_only, true)
+                assert ext_try_register_bundled_pack(mut reg, mut seen, CatalogIndex.new(), fallback_pack, false)
+            }
+            assert reg.packs.len() == 1
+            if ExtRegistry.find_uri(reg, "ext:speedtest/run") is .Some(run_cmd) {
+                match run_cmd.exec {
+                    ExtExec.Argv { argv } => {
+                        // The fallback binary runs bare: networkQuality's -M cap is not passed to it.
+                        assert argv.len() == 1 && argv[0] == fake
+                    }
+                    _ => assert false
+                }
+            } else {
+                assert false
+            }
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+
+test "Speedtest uses machine output and one host deadline with delivery slack" {
+    provide { std.sys.Host } {
+        let internal = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_internal.h")?
+        assert internal.contains("#define GUI2_SUBTASK_EXIT_TIMED_OUT ${EXT_EXIT_TIMED_OUT}\n")
+        let ext_m = std.sys.Fs.read_text("libs/switchblade_host/mac/ext_mac.m")?
+        assert ext_m.contains("#define EXT_NET_TIMEOUT_S   ${SPEEDTEST_TIMEOUT_S}.0\n")
+        assert ext_m.contains("EXT_GIF_TIMEOUT_S : ext_timeout_for_exe(exe_path);") && ext_m.contains("progress, budget, &code)")
+        let parsed = parse_ext_manifest(SPEEDTEST_BUNDLED_TOML, true)
+        assert parsed.ok && parsed.manifest.commands.len() == 1
+        let argv = parsed.manifest.commands[0].argv.clone()
+        assert argv.len() == 2 && argv[0] == "/usr/bin/networkQuality" && argv[1] == "-c"
+        assert SPEEDTEST_TIMEOUT_S == 120 && SPEEDTEST_DELIVERY_S > SPEEDTEST_TIMEOUT_S
+    }
+}
+
+test "ext_argv_invokes_shell_c catches combined flags and env wrappers" {
+    assert ext_argv_invokes_shell_c(["sh", "-ec", "echo {arg}"])
+    assert ext_argv_invokes_shell_c(["/bin/bash", "-xc", "echo {arg}"])
+    assert ext_argv_invokes_shell_c(["/usr/bin/env", "sh", "-c", "echo {arg}"])
+    assert ext_argv_invokes_shell_c(["env", "FOO=1", "bash", "-lc", "echo {arg}"])
+    assert ext_argv_invokes_shell_c(["env", "-S", "sh -c echo"])
+    assert !ext_argv_invokes_shell_c(["/usr/bin/networkQuality", "-c"])
+    assert !ext_argv_invokes_shell_c(["sh", "/path/script.sh", "--", "-c"])
+}
+
+test "parse_ext_manifest rejects duplicate keys, duplicate tables, and aliased duplicate targets" {
+    let dup_url = """
+schema = 1
+slug = "demo-pack"
+title = "Demo Pack"
+[[commands]]
+name = "docs"
+title = "Open Docs"
+url = "https://example.org/docs"
+url = "https://example.org/news"
+"""
+    let r_url = parse_ext_manifest(dup_url, true)
+    assert !r_url.ok
+    assert r_url.manifest.commands[0].url == "https://example.org/docs"
+    let has_dup_url = for d in r_url.diagnostics {
+        if d.code == "ext.manifest.duplicate_key" && d.line == 8 { break true }
+    } else { false }
+    assert has_dup_url
+    assert !parse_ext_manifest(dup_url, false).ok
+
+    let single_url = """
+schema = 1
+slug = "demo-pack"
+title = "Demo Pack"
+[[commands]]
+name = "docs"
+title = "Open Docs"
+url = "https://example.org/docs"
+"""
+    let r_ok = parse_ext_manifest(single_url, true)
+    assert r_ok.ok && r_ok.manifest.commands[0].url == "https://example.org/docs"
+
+    let dup_root = "schema = 1\nslug = \"a\"\nslug = \"b\"\n[[commands]]\nname = \"go\"\ntitle = \"Go\"\nurl = \"https://example.org\"\n"
+    assert !parse_ext_manifest(dup_root, true).ok
+
+    let dup_table = "schema = 1\nslug = \"a\"\n[capabilities]\nnetwork = true\n[capabilities]\nexec = true\n[[commands]]\nname = \"go\"\ntitle = \"Go\"\nurl = \"https://example.org\"\n"
+    let r_tbl = parse_ext_manifest(dup_table, true)
+    assert !r_tbl.ok
+    let has_dup_tbl = for d in r_tbl.diagnostics {
+        if d.code == "ext.manifest.duplicate_table" { break true }
+    } else { false }
+    assert has_dup_tbl
+
+    let alias_url = "schema = 1\nslug = \"a\"\n[[commands]]\nname = \"go\"\ntitle = \"Go\"\nurl = \"https://example.org/a\"\nopen = \"https://example.org/b\"\n"
+    let r_alias = parse_ext_manifest(alias_url, true)
+    assert !r_alias.ok
+    let has_multi = for d in r_alias.diagnostics {
+        if d.code == "ext.manifest.multiple_targets" { break true }
+    } else { false }
+    assert has_multi
+
+    let alias_argv = "schema = 1\nslug = \"a\"\n[[commands]]\nname = \"go\"\ntitle = \"Go\"\nargv = [\"/bin/echo\", \"a\"]\ncommand = [\"/bin/echo\", \"b\"]\n"
+    assert !parse_ext_manifest(alias_argv, true).ok
+
+    // Separate [[commands]] tables may each define their own `url`.
+    let two_cmds = "schema = 1\nslug = \"a\"\n[[commands]]\nname = \"one\"\ntitle = \"One\"\nurl = \"https://example.org/1\"\n[[commands]]\nname = \"two\"\ntitle = \"Two\"\nurl = \"https://example.org/2\"\n"
+    assert parse_ext_manifest(two_cmds, true).ok
+}
+
+test "manifest TOML decodes unicode escapes in single-line and multiline basic strings" {
+    let head = "schema = 1\nslug = \"cafe\"\n[[commands]]\nname = \"menu\"\ntitle = "
+    let tail = "\nurl = \"https://example.org/menu\"\n"
+    for title in ["\"Caf\\u00E9 Menu\"", "\"\"\"Caf\\u00E9 Menu\"\"\"", "\"Café Menu\"", "\"Caf\\U000000e9 Menu\""] {
+        let r = parse_ext_manifest("$head$title$tail", true)
+        assert r.ok && r.diagnostics.len() == 0 && r.manifest.commands[0].title == "Café Menu"
+    }
+    let emoji_s = parse_ext_manifest("$head\"Hi \\U0001F600\"$tail", true)
+    assert emoji_s.ok && emoji_s.manifest.commands[0].title == "Hi 😀"
+    let emoji_m = parse_ext_manifest("$head\"\"\"Hi \\U0001F600\"\"\"$tail", true)
+    assert emoji_m.ok && emoji_m.manifest.commands[0].title == "Hi 😀"
+    let lit = parse_ext_manifest("$head'Caf\\u00E9'$tail", true)
+    assert lit.ok && lit.manifest.commands[0].title == "Caf\\u00E9"
+    for bad in ["\"\\uD800\"", "\"\\uDFFF\"", "\"\\U0000D800\"", "\"\\U00110000\"", "\"\\u00E\"", "\"\\u00GZ\"", "\"\"\"\\uD800\"\"\"", "\"\"\"\\U00110000\"\"\"", "\"\"\"\\u12\"\"\""] {
+        let r = parse_ext_manifest("$head$bad$tail", true)
+        assert !r.ok
+        let has_syntax = for d in r.diagnostics { if d.code == "ext.manifest.syntax" { break true } } else { false }
+        assert has_syntax
+    }
+}

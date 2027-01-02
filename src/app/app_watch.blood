@@ -1,0 +1,217 @@
+/// Live filesystem & application watcher controller: zero-idle-CPU background updates with
+/// seamless selection preservation when the panel is open.
+namespace switchblade
+
+/// Choose the updated Root selection index after a background catalog or file update arrives.
+/// When on row 0 without Actions open, keep row 0 so a newly installed top hit is ready for Enter.
+/// Otherwise track the selected row by keep_uri; returns (next_selected, should_close_actions).
+priv fn watch_restore_root_selection(rows: Vec<DisplayRow>, prev_sel: u64, keep_uri: str, actions_open: bool) -> (u64, bool) {
+    let n = rows.len()
+    if n == 0 {
+        return (0, actions_open)
+    }
+    if prev_sel == 0 && !actions_open {
+        return (0, false)
+    }
+    if keep_uri.len() > 0 {
+        for i: u64 in 0..n {
+            if rows[i].uri_key == keep_uri {
+                return (i, false)
+            }
+        }
+    }
+    let clamped = if prev_sel < n { prev_sel } else { n - 1 }
+    (clamped, actions_open)
+}
+
+priv fn app_watch_roots(st: LauncherState) -> Vec<str> {
+    if st.rt.synthetic_catalog || !st.is_live() { return [] }
+    let sys_drive = if st.platform.is_windows() { win_system_drive_letter(st.rt.win_env) } else { 0 }
+    effective_watch_roots_with_sys(st_user_home(st), st.rt.custom_roots, st.overrides.file_include_folders, st.platform, sys_drive)
+}
+
+priv fn app_watch_start(mut st: LauncherState, host: HostHandle) needs { Apps } {
+    if st.rt.synthetic_catalog || st.rt.watching { return () }
+    st.rt.watching = host_watch_start_for(host, st.home, st_user_home(st), app_watch_roots(st))
+}
+
+priv fn app_watch_stop(mut st: LauncherState, host: HostHandle) needs { Apps } {
+    if !st.rt.watching { return () }
+    host_watch_stop(host)
+    st.rt.watching = false
+}
+
+/// Restart the live filesystem watcher only when it is already active (never in demo/onboarding).
+priv fn app_watch_restart(mut st: LauncherState, host: HostHandle) needs { Apps } {
+    if !st.rt.watching || st.rt.synthetic_catalog || !st.is_live() { return () }
+    app_watch_stop(mut st, host)
+    app_watch_start(mut st, host)
+}
+
+/// Mark the file index stale and refresh watched roots after `file_include_folders` changes.
+priv fn app_on_include_folders_changed(mut st: LauncherState, host: HostHandle) needs { Apps } {
+    st.rt.idx_stale = true
+    app_watch_restart(mut st, host)
+}
+
+/// Rebuild Root rows after a live watch mutation without resetting query text or cursor.
+priv fn app_refresh_root_after_watch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, prev_sel: u64, keep_uri: str) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Root) { return () }
+    // A held favorite springs home when its list survives the update, and is let go when it doesn't.
+    app_pin_drag_cancel(mut st, mut vs, std.sys.Clock.now())
+    vs.file_drag = .None
+    let was_visible = root_row_visible(st, prev_sel)
+    let keys = if vs.row_flip.held { root_flip_keys(st.rows) } else { [] }
+    app_rebuild_rows(mut st, host)
+    if vs.row_flip.active && (keys.len() == 0 || keys != root_flip_keys(st.rows)) { vs.row_flip = RootRowFlip {} }
+    let (next_sel, close_acts) = watch_restore_root_selection(st.rows, prev_sel, keep_uri, st.overlay.actions.open)
+    st.selected = next_sel
+    if close_acts { ActionsMenuState.close(mut st.overlay.actions) }
+    st.scroll_y = root_scroll_after_refresh(st, prev_sel, st.selected, was_visible)
+    st.dirty = true
+}
+
+/// Update dots in place: a launch should not move the row under the pointer or Return key.
+priv fn app_sync_running_rows(mut st: LauncherState) {
+    for i: u64 in 0..st.rows.len() {
+        if !(st.rows[i].kind is DisplayRowKind.App) { continue }
+        let ai = st.rows[i].app_idx.to_u64()
+        if ai >= st.catalog.cat.apps.len() { continue }
+        let running = st.catalog.cat.apps[ai].is_running
+        if st.rows[i].is_running != running {
+            st.rows[i].is_running = running
+            st.dirty = true
+        }
+    }
+}
+
+/// NSWorkspace has already replaced the cached snapshot. No catalog scan or per-row host calls.
+priv fn app_on_running_apps_changed(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if st.rt.synthetic_catalog { return () }
+    host_refresh_running_apps(mut st.catalog.cat)
+    app_refresh_running_rows(mut st, mut vs, host)
+}
+
+priv fn app_refresh_running_rows(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !st.visible || !(st.mode is ViewMode.Root) { return () }
+    // A "quit" or "hide" query changes membership, not just the dot.
+    if st.input.active_arg is .None && parse_app_lifecycle_query(st.query) is .Some {
+        let sel = st.selected
+        let keep = if sel < st.rows.len() { st.rows[sel].uri_key.clone() } else { "" }
+        app_refresh_root_after_watch(mut st, mut vs, host, sel, keep)
+    } else {
+        app_sync_running_rows(mut st)
+    }
+}
+
+/// Handle MENU_APPS_READY: swap the background-scanned application catalog live.
+priv fn app_on_apps_ready(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.rt.synthetic_catalog { return () }
+    if host_watch_drain_apps(host, st_user_home(st)) is .Some(fresh_cat) {
+        let prev_sel = st.selected
+        let keep_uri = if st.mode is ViewMode.Root && st.selected < st.rows.len() { st.rows[st.selected].uri_key.clone() } else { "" }
+        let selected_key = settings_hotkey_selection(st)
+        st.catalog.cat = fresh_cat
+        host_refresh_running_apps(mut st.catalog.cat)
+        app_reload_extensions(mut st, host)
+        app_refresh_hotkey_apps(mut st, host)
+        if st.mode is ViewMode.Settings {
+            settings_restore_hotkey_selection(mut st, selected_key)
+            st.dirty = true
+        }
+        if st.rt.apps_reload_toast {
+            st.rt.apps_reload_toast = false
+            app_set_toast(mut st, "Reloaded ${st.catalog.cat.apps.len()} apps", now_ns)
+            st.dirty = true
+        }
+        if st.visible && st.mode is ViewMode.Root {
+            app_refresh_root_after_watch(mut st, mut vs, host, prev_sel, keep_uri)
+        }
+    }
+}
+
+/// Leave the native watcher's bounded delta buffer intact during a full scan. On
+/// overflow it sends another F. Drain it against the replacement before publishing rows.
+priv fn app_on_files_changed(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.rt.idx_scanning { return () }
+    let raw = host_watch_drain_files(host)
+    if app_apply_file_changes(mut st, raw) {
+        app_refresh_file_rows(mut st, mut vs, host)
+    } else if raw.len() > 0 && st.visible && st.mode is ViewMode.Root {
+        // An in-place save keeps the index entry unchanged while the watcher evicts its cached
+        // thumbnail; redraw so a visible row picks up the replacement image.
+        st.dirty = true
+    }
+}
+
+priv fn app_apply_file_changes(mut st: LauncherState, raw: str) -> bool needs { std.sys.Fs } {
+    if raw.len() == 0 { return false }
+    let home = st_user_home(st)
+    let filter = FileIgnoreFilter.from_overrides(st.overrides, st.platform)
+    let roots = effective_delta_roots(home, st.rt.custom_roots, st.overrides.file_include_folders, st.platform, st.rt.win_env, filter)
+    let (changed, full) = if filter.is_empty() {
+        SearchIndex.apply_delta_tsv(mut st.idx, raw, home, roots, INDEX_MAX_DEPTH)
+    } else {
+        SearchIndex.apply_delta_tsv_filtered(mut st.idx, raw, home, roots, INDEX_MAX_DEPTH, filter)
+    }
+    if full { st.rt.idx_stale = true }
+    changed
+}
+
+priv fn app_refresh_file_rows(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !st.visible || !(st.mode is ViewMode.Root) { return () }
+    let prev = st.selected
+    let keep = if prev < st.rows.len() { st.rows[prev].uri_key.clone() } else { "" }
+    app_refresh_root_after_watch(mut st, mut vs, host, prev, keep)
+}
+
+priv fn app_file_scan_due(st: LauncherState) -> bool {
+    st.rt.idx_stale && !st.rt.idx_scanning && st.visible && !st.panel.pending_summon_refresh && !st.should_quit && st.is_live() && !(st.mode is ViewMode.Onboarding)
+}
+
+/// A single scoped worker owns the new index. The main thread keeps its old
+/// snapshot and pumps normal input, animation and control events until handoff.
+/// The scope also keeps dev reload and shutdown from unloading a running worker.
+priv fn app_run_file_scan(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) needs { AppServices, std.os.Libc, DarwinIoPolicy, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let home = st_user_home(st)
+    let roots = st.rt.custom_roots.clone()
+    if st.platform.is_windows() && st.is_live() { st.rt.win_env = WinEnv.from_env() }
+    let win_env = st.rt.win_env.clone()
+    let xdg_env = XdgDirsEnv { config_home: st.rt.xdg_config_home.clone(), desktop_dir: st.rt.xdg_desktop_dir.clone(), download_dir: st.rt.xdg_download_dir.clone(), documents_dir: st.rt.xdg_documents_dir.clone() }
+    let file_filter = FileIgnoreFilter.from_overrides(st.overrides, st.platform)
+    let include_folders = st.overrides.file_include_folders.clone()
+    let started = std.sys.Clock.now()
+    st.rt.idx_stale = false
+    st.rt.idx_scanning = true
+    let feedback = std.mem.replace(mut st.rt.reindex_feedback, .None)
+    let done = std.sync.WaitFlag.new()
+    let result = scope {
+        let job = fork {
+            let next = provide { std.sys.SystemFs } { index_files_soa_live(home, roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES, win_env, file_filter, include_folders, xdg_env) }
+            done.notify_all()
+            next
+        }
+        while !done.is_set() && !st.should_quit {
+            let wait = std.num.min<u64>(app_next_wait_ms(st, vs), 8)
+            app_pump_frame(host, mut st, mut vs, wait, mut events, mut clip)
+        }
+        std.tasks.Task.join(move job)
+    }
+    std.sync.WaitFlag.close(move done)
+    st.rt.idx_scanning = false
+    if st.should_quit { return () }
+    match result {
+        .Ok(next) => {
+            let publish = std.sys.Clock.now()
+            st.idx = next
+            let _ = app_apply_file_changes(mut st, host_watch_drain_files(host))
+            app_refresh_file_rows(mut st, mut vs, host)
+            let now = std.sys.Clock.now()
+            host_log(mut st.logs, "switchblade: file refresh worker ${(publish - started) / 1000}us, publish ${(now - publish) / 1000}us")
+            if feedback is .Some(generation) && st.overlay.feedback.generation == generation && st.visible {
+                app_set_toast(mut st, "Reindexed apps & ${format_u64_commas(SearchIndex.len(st.idx))} files", now)
+            }
+        }
+        .Err => host_log(mut st.logs, "switchblade: file refresh failed")
+    }
+}

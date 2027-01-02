@@ -1,0 +1,343 @@
+/// WebAssembly guest runtime and host-backed service layers for ABI v1.
+///
+/// Plugin authors do not depend on this package directly: `scripts/build-plugin.sh`
+/// generates a thin entry package that provides `plugin.wasm.Live` (including
+/// `std.sys.Random`, `std.sys.Clock`, and `std.Log`) around the plugin's functions.
+namespace plugin.wasm
+
+priv const ERRNO_EIO: i32 = 5
+priv const ERRNO_ENOSYS: i32 = 38
+priv const NS_PER_MS_U64: u64 = 1_000_000
+priv const NS_PER_MS_I64: i64 = 1_000_000
+
+/// Raw host-import ABI provided by the WebAssembly runtime.
+pub shareable extern service HostAbi {
+    fn input_read(mut destination: [u8]) -> u32 = "plugin_input_read"
+    fn output_write(source: [u8]) = "plugin_output_write"
+    fn host_call(opcode: u32, request: [u8]) -> u32 = "plugin_host_call"
+    fn host_reply(mut destination: [u8]) -> u32 = "plugin_host_reply"
+}
+
+priv fn io_error(detail: str) -> plugin.Error {
+    plugin.Error { kind: .Io, detail: detail.clone() }
+}
+
+priv fn unexpected_reply(expected: str) -> plugin.Error {
+    io_error("unexpected host reply (expected $expected)")
+}
+
+/// Read up to `length` bytes from the host's current input buffer.
+pub fn read_input(length: u32) -> Vec<u8> needs { HostAbi } {
+    if length == 0 {
+        return []
+    }
+    let want: u64 = std.num.min(length.to_u64(), plugin.MAX_PAYLOAD_BYTES)
+    let out: Vec<u8> = Vec.zeroed_u8(want)
+    let written: u64 = HostAbi.input_read(mut out).to_u64()
+    if written < want {
+        out.truncate(written)
+    }
+    out
+}
+
+/// Read and decode the `InitContext` payload passed to `plugin_init`.
+pub fn read_init_context(length: u32) -> Result<plugin.InitContext, str> needs { HostAbi } {
+    if length.to_u64() > plugin.MAX_PAYLOAD_BYTES {
+        return .Err("init context exceeds maximum payload size")
+    }
+    plugin.decode_init_context(read_input(length))
+}
+
+/// Read and decode the `Event` payload passed to `plugin_update`.
+pub fn read_event(length: u32) -> Result<plugin.Event, str> needs { HostAbi } {
+    if length.to_u64() > plugin.MAX_PAYLOAD_BYTES {
+        return .Err("event exceeds maximum payload size")
+    }
+    plugin.decode_event(read_input(length))
+}
+
+/// Encode `view` as CBOR and write it to the host's output buffer.
+pub fn write_view(view: plugin.View) needs { HostAbi } {
+    let encoded = plugin.encode_view(view)
+    HostAbi.output_write(encoded)
+}
+
+/// Write a UTF-8 error message to the host's output buffer.
+pub fn write_error(message: str) needs { HostAbi } {
+    let bytes = std.bytes.of_str(message)
+    HostAbi.output_write(bytes)
+}
+
+/// Encode and execute a `HostCall`, returning the decoded `HostReply`.
+pub fn call(request: plugin.HostCall) -> plugin.HostReply needs { HostAbi } {
+    let opcode = plugin.host_call_op(request)
+    let payload = plugin.encode_host_call(request)
+    let reply_len = HostAbi.host_call(opcode, payload)
+    if reply_len == 0 {
+        return .Err(io_error("empty host reply"))
+    }
+    if reply_len.to_u64() > plugin.MAX_PAYLOAD_BYTES {
+        return .Err(io_error("host reply exceeds maximum payload size"))
+    }
+    let want: u64 = reply_len.to_u64()
+    let buf: Vec<u8> = Vec.zeroed_u8(want)
+    let written: u64 = HostAbi.host_reply(mut buf).to_u64()
+    if written < want {
+        buf.truncate(written)
+    }
+    match plugin.decode_host_reply(buf) {
+        .Ok(reply) => reply,
+        .Err(reason) => .Err(io_error("invalid host reply: $reason")),
+    }
+}
+
+priv fn expect_ok(reply: plugin.HostReply) fails { plugin.Error } {
+    match reply {
+        .Ok => (),
+        .Err(err) => fail err.clone(),
+        _ => fail unexpected_reply("Ok"),
+    }
+}
+
+priv fn expect_req(reply: plugin.HostReply) -> plugin.ReqId fails { plugin.Error } {
+    match reply {
+        .Req(id) => id,
+        .Err(err) => fail err.clone(),
+        _ => fail unexpected_reply("Req"),
+    }
+}
+
+priv fn expect_timer(reply: plugin.HostReply) -> plugin.TimerId fails { plugin.Error } {
+    match reply {
+        .Timer(id) => id,
+        .Err(err) => fail err.clone(),
+        _ => fail unexpected_reply("Timer"),
+    }
+}
+
+priv fn unwrap_rev(reply: plugin.HostReply) -> u64 fails { plugin.Error } {
+    match reply {
+        .Rev(rev) => rev,
+        .Err(err) => fail err.clone(),
+        _ => fail unexpected_reply("Rev"),
+    }
+}
+
+priv fn map_log_level(level: std.log.Level) -> plugin.LogLevel {
+    match level {
+        .Trace => .Debug,
+        .Debug => .Debug,
+        .Info => .Info,
+        .Warn => .Warn,
+        .Error => .Error,
+    }
+}
+
+/// Host-backed `std.sys.Random` layer, chunking requests above `MAX_RANDOM_BYTES`.
+pub layer HostRandom: std.sys.Random needs { HostAbi } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        let max_chunk: u64 = plugin.MAX_RANDOM_BYTES.to_u64()
+        let remaining: u64 = n
+        while remaining > 0 {
+            let take: u64 = std.num.min(remaining, max_chunk)
+            match call(.RandomBytes { count: take.to_u32() }) {
+                .Bytes(chunk) => {
+                    if chunk.len() < take {
+                        fail std.os.Errno { code: ERRNO_EIO }
+                    }
+                    for i in 0..take {
+                        out.push(chunk[i])
+                    }
+                }
+                _ => fail std.os.Errno { code: ERRNO_EIO },
+            }
+            remaining -= take
+        }
+        out
+    }
+}
+
+/// Host-backed `std.sys.Clock` layer (millisecond precision from the host turn clock).
+pub layer HostClock: std.sys.Clock needs { HostAbi } {
+    fn now() -> u64 {
+        match call(.ClockNow) {
+            .Clock { mono_ms, .. } => mono_ms * NS_PER_MS_U64,
+            _ => 0,
+        }
+    }
+    fn wall() -> std.time.Timestamp {
+        match call(.ClockNow) {
+            .Clock { now_ms, .. } => std.time.Timestamp { ns: now_ms * NS_PER_MS_I64 },
+            _ => std.time.Timestamp { ns: 0 },
+        }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Other { code: ERRNO_ENOSYS }, path: "tz" }
+    }
+    fn sleep(_d: std.time.Duration) {
+        // Plugin turns are non-blocking; schedule delayed work with `plugin.Timer`.
+    }
+}
+
+/// Host-backed `std.Log` layer forwarding events to `switchblade ext logs <slug>`.
+pub layer HostLog: std.Log needs { HostAbi } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool {
+        true
+    }
+    fn emit(
+        level: std.log.Level,
+        target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        _fields: [std.log.Field],
+    ) {
+        let message = if target.is_empty() { msg.clone() } else { "[$target] $msg" }
+        let _ = call(.LogWrite { level: map_log_level(level), message })
+    }
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// Host-backed `plugin.Http` layer.
+pub layer HostHttp: plugin.Http needs { HostAbi } {
+    fn send(request: plugin.HttpRequest) -> plugin.ReqId fails { plugin.Error } {
+        expect_req(call(.HttpSend(request.clone())))?
+    }
+    fn cancel(id: plugin.ReqId) {
+        let _ = call(.HttpCancel(id))
+    }
+}
+
+/// Host-backed `plugin.Clipboard` layer.
+pub layer HostClipboard: plugin.Clipboard needs { HostAbi } {
+    fn read(max_bytes: u32) -> plugin.Clip fails { plugin.Error } {
+        match call(.ClipRead { max_bytes }) {
+            .Clip(clip) => clip,
+            .Err(err) => fail err,
+            _ => fail unexpected_reply("Clip"),
+        }
+    }
+    fn write(clip: plugin.Clip, ttl_ms: u32) fails { plugin.Error } {
+        expect_ok(call(.ClipWrite { clip: clip.clone(), ttl_ms }))?
+    }
+    fn paste_clip(clip: plugin.Clip, hide: bool) -> plugin.ReqId fails { plugin.Error } {
+        expect_req(call(.ClipPaste { clip: clip.clone(), hide }))?
+    }
+}
+
+/// Host-backed `plugin.Store` layer.
+pub layer HostStore: plugin.Store needs { HostAbi } {
+    fn get(key: str) -> Option<Vec<u8>> fails { plugin.Error } {
+        match call(.StoreGet { key: key.clone() }) {
+            .OptBytes(value) => value,
+            .Err(err) => fail err,
+            _ => fail unexpected_reply("OptBytes"),
+        }
+    }
+    fn commit(ops: Vec<plugin.StoreOp>, expect_rev: Option<u64>) -> u64 fails { plugin.Error } {
+        unwrap_rev(call(.StoreCommit { ops: ops.clone(), expect_rev }))?
+    }
+    fn scan(prefix: str, after: str, limit: u32) -> Vec<plugin.StoreEntry> fails { plugin.Error } {
+        match call(.StoreScan { prefix: prefix.clone(), after: after.clone(), limit }) {
+            .Entries(entries) => entries,
+            .Err(err) => fail err,
+            _ => fail unexpected_reply("Entries"),
+        }
+    }
+    fn clear_prefix(prefix: str) -> u64 fails { plugin.Error } {
+        unwrap_rev(call(.StoreClearPrefix { prefix: prefix.clone() }))?
+    }
+    fn usage() -> (u64, u64) fails { plugin.Error } {
+        match call(.StoreUsage) {
+            .Usage { used, limit } => (used, limit),
+            .Err(err) => fail err,
+            _ => fail unexpected_reply("Usage"),
+        }
+    }
+}
+
+/// Host-backed `plugin.Secrets` layer.
+pub layer HostSecrets: plugin.Secrets needs { HostAbi } {
+    fn get(key: str) -> Option<str> fails { plugin.Error } {
+        match call(.SecretGet { key: key.clone() }) {
+            .OptText(value) => value,
+            .Err(err) => fail err,
+            _ => fail unexpected_reply("OptText"),
+        }
+    }
+    fn set(key: str, value: str) fails { plugin.Error } {
+        expect_ok(call(.SecretSet { key: key.clone(), value: value.clone() }))?
+    }
+    fn delete(key: str) fails { plugin.Error } {
+        expect_ok(call(.SecretDelete { key: key.clone() }))?
+    }
+}
+
+/// Host-backed `plugin.Notify` layer.
+pub layer HostNotify: plugin.Notify needs { HostAbi } {
+    fn toast(message: str) {
+        let _ = call(.NotifyToast { message: message.clone() })
+    }
+}
+
+/// Host-backed `plugin.Shell` layer.
+pub layer HostShell: plugin.Shell needs { HostAbi } {
+    fn open(url: str) fails { plugin.Error } {
+        expect_ok(call(.ShellOpenUrl { url: url.clone() }))?
+    }
+    fn close() {
+        let _ = call(.ShellClosePanel)
+    }
+}
+
+/// Host-backed `plugin.Timer` layer.
+pub layer HostTimer: plugin.Timer needs { HostAbi } {
+    fn after(ms: u32) -> plugin.TimerId fails { plugin.Error } {
+        expect_timer(call(.TimerAfter { ms }))?
+    }
+    fn every(ms: u32) -> plugin.TimerId fails { plugin.Error } {
+        expect_timer(call(.TimerEvery { ms }))?
+    }
+    fn cancel(id: plugin.TimerId) {
+        let _ = call(.TimerCancel(id))
+    }
+}
+
+/// Host-backed `plugin.Budget` layer.
+pub layer HostBudget: plugin.Budget needs { HostAbi } {
+    fn remaining() -> u64 {
+        match call(.BudgetRemaining) {
+            .Fuel(fuel) => fuel,
+            _ => 0,
+        }
+    }
+    fn yield_now() {
+        let _ = call(.BudgetYield)
+    }
+}
+
+/// Complete set of host-backed layers provided to a plugin turn.
+pub layer Live = {
+    HostRandom,
+    HostClock,
+    HostLog,
+    HostHttp,
+    HostClipboard,
+    HostStore,
+    HostSecrets,
+    HostNotify,
+    HostShell,
+    HostTimer,
+    HostBudget,
+}

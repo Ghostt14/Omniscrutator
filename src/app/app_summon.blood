@@ -1,0 +1,291 @@
+/// Summon lifecycle and post-summon refresh fingerprinting extracted from app_actions.blood.
+namespace switchblade
+
+/// Stage cached state before `app_present`; refresh after frame 0 in `app_post_summon_refresh`.
+priv fn app_summon(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_summon_into(mut st, mut vs, host, .None, now_ns)
+}
+
+/// Summon directly into `target` without restoring the grace-period mode first.
+priv fn app_summon_mode(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, target: ViewMode, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_summon_into(mut st, mut vs, host, .Some(target), now_ns)
+}
+
+priv fn app_summon_into(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, target: Option<ViewMode>, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let was_visible = st.visible
+    app_clear_root_back(mut st)
+    st.rt.tz_offset_s = host_tz_offset_s()
+    app_refresh_reduced_motion(mut st)
+    st.release_cmd()
+    st.live.strip_sel = Option<u64>.None
+    let reset = st.panel.reset_to_root_on_show || st.panel.opened_via_hotkey
+    st.panel.opened_via_hotkey = false
+    let resume = match target {
+        .Some(m) => m
+        .None => summon_resume_mode(st.mode, reset, st.panel.last_hidden_ns, std.sys.Clock.now())
+    }
+    if st.is_live() {
+        st.live.translator.pending_open_seq = 0
+        st.live.translator.pending_open_direct = false
+        st.live.plugin.pending_launch = .None
+        st.input.context_sel = ""
+    }
+    st.panel.blur_deferred = false
+    st.panel.session_seq = st.panel.session_seq + 1
+    st.visible = true
+    st.panel.pending_show = true
+    st.panel.pending_summon_refresh = st.is_live()
+    st.panel.perm_refresh_due_ns = 0
+    if (target is .Some) || (resume is ViewMode.Root) {
+        if st.mode is ViewMode.Storage && !(resume is ViewMode.Storage) && st.storage.request != 0 && !st.storage.cleanup.moving {
+            app_storage_detach(mut st)
+            st.mode = ViewMode.Root
+        }
+        app_enter_mode(mut st, mut vs, host, resume)
+        if target is .Some { app_clear_root_back(mut st) }
+    } else {
+        if resume is ViewMode.Storage && st.storage.request != 0 {
+            app_storage_read(mut st, mut vs, host, now_ns)
+        }
+        if resume is ViewMode.Clipboard || resume is ViewMode.Widgets {
+            let _ = app_clip_prune_expired(mut st, now_epoch_s())
+        }
+        if resume is ViewMode.MenuItems { app_menu_items_resume(mut st, host, now_epoch_s()) }
+        if resume is ViewMode.Windows && st.is_live() && !st.live.windows.cmd_tab_hold {
+            app_windows_resume(mut st, host, now_epoch_s())
+        }
+        if resume is ViewMode.Tabs && st.is_live() {
+            app_tabs_resume(mut st, host, now_epoch_s())
+        }
+        app_clear_toast(mut st)
+        if resume is ViewMode.Scratchpad && !was_visible {
+            app_scratchpad_on_enter(mut st, now_ns)
+        }
+        st.input.query_sel_all = !(resume is ViewMode.Scratchpad) && st.query.len() > 0
+        app_sync_query_metrics(mut st, host)
+        if resume is ViewMode.Plugin { app_plugin_resume(mut st, host, now_ns) }
+        st.dirty = true
+    }
+    st.panel.reset_to_root_on_show = false
+    LauncherViewState.settle_motion(mut vs)
+    if !was_visible { app_plugin_hooks_on_show(mut st, host, now_ns) }
+}
+
+priv const SUMMON_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+priv const SUMMON_FNV_PRIME: u64 = 0x0000_0100_0000_01b3
+
+@budget(max_heap_allocs: 0)
+priv fn summon_hash_u64(h0: u64, v: u64) -> u64 {
+    let h = h0
+    for shift: u64 in 0..8 {
+        let b = (v >> (shift * 8)) & 0xff
+        h = (h ^ b).wrapping_mul(SUMMON_FNV_PRIME)
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn summon_hash_str(h0: u64, s: str) -> u64 {
+    let h = summon_hash_u64(h0, s.len())
+    for i: u64 in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(SUMMON_FNV_PRIME)
+    }
+    h
+}
+
+/// Non-allocating 64-bit FNV-1a digest over persisted quicklink fields in order.
+@budget(max_heap_allocs: 0)
+priv fn summon_quicklinks_hash(links: Vec<Quicklink>) -> u64 {
+    let h = summon_hash_u64(SUMMON_FNV_OFFSET, links.len())
+    for i: u64 in 0..links.len() {
+        h = summon_hash_str(h, links[i].keyword)
+        h = summon_hash_str(h, links[i].name)
+        h = summon_hash_str(h, links[i].url)
+        h = summon_hash_str(h, links[i].symbol)
+        h = summon_hash_str(h, links[i].app)
+        h = summon_hash_str(h, links[i].label)
+    }
+    h
+}
+
+/// Non-allocating 64-bit FNV-1a digest over persisted snippet fields in order.
+@budget(max_heap_allocs: 0)
+priv fn summon_snippets_hash(store: SnippetStore) -> u64 {
+    let h = summon_hash_u64(SUMMON_FNV_OFFSET, store.items.len())
+    for i: u64 in 0..store.items.len() {
+        h = summon_hash_str(h, store.items[i].keyword)
+        h = summon_hash_str(h, store.items[i].name)
+        h = summon_hash_str(h, store.items[i].symbol)
+        h = summon_hash_str(h, store.items[i].content)
+    }
+    h
+}
+
+priv fn summon_push_lp(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_str("${s.len()}:")
+    buf.push_str(s)
+}
+
+/// Snapshot of live external state refreshed after summon frame 0 so steady-state summons skip a second encode.
+@derive(Eq)
+pub struct SummonFingerprint {
+    pub clip_len: u64
+    pub clip_next_id: u32
+    pub clip_top_id: u32
+    pub clip_top_copied_s: i64
+    pub snippet_clip: str
+    pub running_apps: Vec<bool>
+    pub audio_sig: str
+    pub bt_sig: str
+    pub quicklinks_hash: u64
+    pub snippets_hash: u64
+    pub exts_sig: str
+    pub ax_trusted: bool
+    pub perm_bits: u64
+    pub spotlight_cmd_space: bool
+}
+
+pub fn SummonFingerprint.capture(st: LauncherState) -> SummonFingerprint {
+    let cn = st.clipboard.items.len()
+    let running_apps: Vec<bool> = Vec.with_capacity(st.catalog.cat.apps.len())
+    for a in st.catalog.cat.apps { running_apps.push(a.is_running) }
+    let abuf = std.bytes.Bytes.with_capacity(256)
+    abuf.push_str("${st.live.audio.volume_pct}:${st.live.audio.muted}:${st.live.audio.has_volume}:${st.live.audio.error}")
+    for d in st.live.audio.devices {
+        abuf.push_str("|${d.id.raw}:${d.direction is AudioDirection.Output}:${d.is_default}:${d.dup_ordinal}:")
+        summon_push_lp(mut abuf, d.name)
+        summon_push_lp(mut abuf, audio_transport_wire(d.transport))
+        summon_push_lp(mut abuf, d.uid_hash)
+    }
+    let bbuf = std.bytes.Bytes.with_capacity(256)
+    bbuf.push_str("${st.live.bt.status is BluetoothStatus.Ready}:${st.live.bt.devices.len()}")
+    for d in st.live.bt.devices {
+        bbuf.push_str("|${d.addr48}:${d.connected}:${d.battery ?? 0}:${d.battery_left ?? 0}:${d.battery_right ?? 0}:${d.battery_case ?? 0}")
+    }
+    let ebuf = std.bytes.Bytes.with_capacity(512)
+    for e in st.catalog.exts.items {
+        summon_push_lp(mut ebuf, e.uri_key)
+        summon_push_lp(mut ebuf, e.pack_title)
+        ebuf.push_byte(0)
+        summon_push_lp(mut ebuf, e.title)
+        summon_push_lp(mut ebuf, e.subtitle)
+        summon_push_lp(mut ebuf, e.keyword_lower)
+        summon_push_lp(mut ebuf, e.symbol)
+    }
+    SummonFingerprint {
+        clip_len: cn,
+        clip_next_id: st.clipboard.next_id,
+        clip_top_id: if cn > 0 { st.clipboard.items[0].id.raw } else { 0 },
+        clip_top_copied_s: if cn > 0 { st.clipboard.items[0].copied_at_s } else { 0 },
+        snippet_clip: st.catalog.snippet_clip.clone(),
+        running_apps,
+        audio_sig: bytes_into_str(abuf),
+        bt_sig: bytes_into_str(bbuf),
+        quicklinks_hash: summon_quicklinks_hash(st.catalog.quicklinks),
+        snippets_hash: summon_snippets_hash(st.catalog.snippets),
+        exts_sig: bytes_into_str(ebuf),
+        ax_trusted: st.panel.ax_trusted,
+        perm_bits: st.panel.perm_bits,
+        spotlight_cmd_space: st.panel.spotlight_owns_cmd_space,
+    }
+}
+
+/// Wait past the 55 ms macOS summon lift (plus runloop and compositor headroom) before running
+/// synchronous TCC and login-item checks when reopening on Settings.
+priv const SUMMON_PERM_REFRESH_DELAY_NS: u64 = 120_000_000
+
+/// True when the current visible Settings session has a deferred permission refresh queued.
+@budget(max_heap_allocs: 0)
+priv fn app_settings_perm_refresh_pending(st: LauncherState) -> bool {
+    st.visible && st.mode is ViewMode.Settings && st.panel.perm_refresh_due_ns > 0 && st.panel.perm_refresh_seq == st.panel.session_seq
+}
+
+/// Arm one deferred Settings permission refresh for the current session without pushing an
+/// already-queued deadline later.
+@budget(max_heap_allocs: 0)
+priv fn app_defer_settings_permissions(mut st: LauncherState, now_ns: u64) {
+    if app_settings_perm_refresh_pending(st) { return () }
+    st.panel.perm_refresh_due_ns = std.num.max(now_ns, 1) + SUMMON_PERM_REFRESH_DELAY_NS
+    st.panel.perm_refresh_seq = st.panel.session_seq
+}
+
+/// Refresh permissions now unless a deferred Settings refresh is already queued for this summon.
+priv fn app_refresh_settings_permissions(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if app_settings_perm_refresh_pending(st) { return () }
+    app_refresh_permissions(mut st, host, now_ns)
+}
+
+/// Handle `Focus` while in Settings: coalesce into the pending summon refresh so reopening never
+/// runs synchronous permission checks during the opening lift or twice in one frame.
+priv fn app_on_settings_focus(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    if app_settings_perm_refresh_pending(st) || st.panel.pending_summon_refresh {
+        if st.platform.is_macos() && st.is_live() { app_defer_settings_permissions(mut st, now_ns) }
+        return ()
+    }
+    app_refresh_permissions(mut st, host, now_ns)
+    st.dirty = true
+}
+
+/// Run a queued post-summon Settings permission refresh once the opening lift has settled.
+priv fn app_settings_perm_refresh_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    if st.panel.perm_refresh_due_ns == 0 { return () }
+    if !app_settings_perm_refresh_pending(st) {
+        st.panel.perm_refresh_due_ns = 0
+        return ()
+    }
+    if st.panel.pending_show || now_ns < st.panel.perm_refresh_due_ns { return () }
+    st.panel.perm_refresh_due_ns = 0
+    let prev_ax = st.panel.ax_trusted
+    let prev_bits = st.panel.perm_bits
+    let prev_sp = st.panel.spotlight_owns_cmd_space
+    let prev_login = st.panel.login_item_enabled
+    app_refresh_permissions(mut st, host, now_ns)
+    if st.panel.ax_trusted != prev_ax || st.panel.perm_bits != prev_bits
+        || st.panel.spotlight_owns_cmd_space != prev_sp || st.panel.login_item_enabled != prev_login {
+        st.dirty = true
+    }
+}
+
+/// Refresh live sources on the next host turn. The filesystem walk has its
+/// own worker; changes to the file index never trigger this second encode.
+priv fn app_post_summon_refresh(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, mut clip_buf: [u8], now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let _ = vs
+    let was_dirty = st.dirty
+    let before = SummonFingerprint.capture(st)
+    st.live.last_clip_poll_ns = now_ns
+    app_poll_clipboard(mut st, host, mut clip_buf)
+    if st.mode is ViewMode.Snippets { app_snippets_refresh_clip(mut st, host) }
+    host_refresh_running_apps(mut st.catalog.cat)
+    app_prefetch_live_widgets(mut st, host)
+    if st.platform.is_macos() && !(st.mode is ViewMode.Audio) {
+        app_audio_reload_passive(mut st)
+    } else {
+        app_audio_reload(mut st)
+    }
+    let selected_key = settings_hotkey_selection(st)
+    let prev_theme = st.panel.custom_theme
+    app_reload_user_config(mut st, host)
+    let theme_changed = st.panel.custom_theme != prev_theme
+    app_reload_extensions(mut st, host)
+    settings_restore_hotkey_selection(mut st, selected_key)
+    let bm_changed = app_bookmarks_refresh(mut st)
+    let ssh_changed = app_ssh_hosts_refresh(mut st)
+    let proj_changed = app_projects_refresh(mut st)
+    if st.mode is ViewMode.Settings {
+        if st.platform.is_macos() && st.is_live() {
+            app_defer_settings_permissions(mut st, now_ns)
+        } else {
+            app_refresh_permissions(mut st, host, now_ns)
+        }
+    }
+    if SummonFingerprint.capture(st) != before {
+        app_refresh_catalog_targets(mut st, host, now_ns)
+        if !(st.mode is ViewMode.Root) { app_rebuild_rows(mut st, host) }
+    } else if (bm_changed || ssh_changed || proj_changed) && st.mode is ViewMode.Root && std.text.trim(st.query).len() >= 2 {
+        app_rebuild_rows(mut st, host)
+    } else if theme_changed {
+        st.dirty = true
+    } else {
+        st.dirty = was_dirty
+    }
+}

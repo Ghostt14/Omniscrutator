@@ -1,0 +1,544 @@
+/// Unit tests for the Windows file-action plumbing: path and AppsFolder validation, the internal
+/// action sentinels, and the no-op/refusal paths that never launch Explorer, an editor, or a
+/// terminal during a test run.
+namespace switchblade
+
+test "Windows path validation accepts drive, UNC, and verbatim paths but rejects relative names" {
+    assert windows_path_absolute("C:\\Users\\demo\\notes.txt")
+    assert windows_path_absolute("c:/Users/demo/notes.txt")
+    assert windows_path_absolute("\\\\server\\share\\notes.txt")
+    assert windows_path_absolute("//server/share/notes.txt")
+    assert windows_path_absolute("\\\\?\\C:\\Users\\demo\\notes.txt")
+    assert !windows_path_absolute("")
+    assert !windows_path_absolute("C:notes.txt")
+    assert !windows_path_absolute("notes.txt")
+    assert !windows_path_absolute("articles\\notes.txt")
+    assert !windows_path_absolute("\\Windows\\System32\\cmd.exe")
+    assert !windows_path_absolute("/Windows/System32/cmd.exe")
+    assert !windows_path_absolute("\\\\srv")
+    assert !windows_path_absolute("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    assert !windows_path_absolute("https://example.com/")
+}
+
+test "AppsFolder specs require one packaged app id and reject traversal, URLs, and junk ids" {
+    assert windows_store_app_spec_ok("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    assert windows_store_app_spec_ok("  SHELL:appsfolder\\Demo.Package_123!App  ")
+    assert windows_store_app_spec_ok("shell:AppsFolder\\Publisher.App-x_8wekyb3d8bbwe!App.Exe")
+    assert windows_store_app_spec_ok("shell:AppsFolder\\Microsoft_WindowsCalculator!App")
+    assert !windows_store_app_spec_ok("")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\..\\..\\Windows\\System32\\cmd.exe")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Microsoft.WindowsCalculator")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Microsoft!App")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App!Extra")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App With Space")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App:run")
+    assert !windows_store_app_spec_ok("https://example.com/")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Demo!App_Id")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Demo_pkg!")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Demo_!App")
+}
+
+test "Windows file actions short-circuit empty input and the action sentinels are not paths" {
+    assert WIN_FILE_ACTION_REVEAL == "switchblade:reveal"
+    assert WIN_FILE_ACTION_EDIT == "switchblade:edit"
+    assert WIN_FILE_ACTION_TERMINAL == "switchblade:terminal"
+    assert WIN_FILE_ACTION_REVEAL != WIN_FILE_ACTION_EDIT
+    assert WIN_FILE_ACTION_EDIT != WIN_FILE_ACTION_TERMINAL
+    assert !windows_path_absolute(WIN_FILE_ACTION_REVEAL)
+    assert !windows_path_absolute(WIN_FILE_ACTION_EDIT)
+    assert !windows_path_absolute(WIN_FILE_ACTION_TERMINAL)
+    assert !windows_store_app_spec_ok(WIN_FILE_ACTION_REVEAL)
+
+    // These never reach DesktopHost: empty input fails first, so no Explorer/editor/terminal runs.
+    provide { std.sys.Host, switchblade_host.DesktopHost, Apps.Live, Shell.Demo } {
+        assert !host_open_file_with("", WIN_FILE_ACTION_REVEAL)
+        assert !host_open_file_with("C:\\Users\\demo\\notes.txt", "")
+        assert !host_open_file_with("", "C:\\Apps\\browser.exe")
+        assert !host_open_file_with("https://example.com/", "")
+        assert !open_path_ok("", false)
+        assert !open_path_ok("", true)
+        assert !open_in_terminal("")
+        assert !editor_or_terminal_path_ok("")
+        assert editor_or_terminal_path_ok("notes.txt") == !std.os.windows()
+    }
+}
+
+priv fn run_term_script_case_env(script: str, arg1: str, path_env: str, term_env: str, extra_env: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, "PATH=$path_env")
+    std.sys.arg(mut cmd, "TERMINAL=$term_env")
+    std.sys.arg(mut cmd, "ARGV0=/tmp/sb.AppImage")
+    for kv in extra_env { std.sys.arg(mut cmd, kv) }
+    std.sys.arg(mut cmd, "/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "_")
+    std.sys.arg(mut cmd, arg1)
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    shell_run_status_ok(cmd) ?? false
+}
+
+priv fn run_term_script_case(script: str, work: str, path_env: str, term_env: str) -> bool needs { std.sys.Process } {
+    run_term_script_case_env(script, work, path_env, term_env, [])
+}
+
+priv fn wait_term_script_log(logp: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    for _ in 0..40 {
+        if std.sys.Fs.exists(logp) ?? false {
+            let s = std.sys.Fs.read_text(logp) ?? ""
+            let _ = std.sys.Fs.remove(logp) ?? ()
+            return s
+        }
+        let sl = std.sys.command("/bin/sleep")
+        std.sys.arg(mut sl, "0.05")
+        let _ = shell_run_status_ok(sl) ?? false
+    }
+    ""
+}
+
+test "Linux Open in Terminal script splits TERMINAL args, falls back, and rejects missing terminals" {
+    if std.os.windows() { return }
+    let script = linux_open_in_terminal_script()
+    assert script.contains("set -f")
+    assert script.contains("unset ARGV0")
+    assert !script.contains("eval ")
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.os.temp_dir("/tmp", "sb_open_term")?
+        let bin = "$tmp/bin"
+        let empty_bin = "$tmp/empty"
+        let work = "$tmp/work"
+        let logp = "$tmp/log"
+        let pwn = "$tmp/pwn"
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.make_dir_all(empty_bin)?
+        std.sys.Fs.make_dir_all(work)?
+        let d = "$"
+        let stub = "#!/bin/sh\nprintf '%s' \"${d}{0##*/}\" > '$logp.tmp'\nfor a in \"${d}@\"; do printf '|%s' \"${d}a\" >> '$logp.tmp'; done\nprintf '|ARGV0=%s' \"${d}{ARGV0-}\" >> '$logp.tmp'\n/bin/mv '$logp.tmp' '$logp'\n"
+        std.sys.Fs.write("$bin/myterm", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/foot", std.bytes.of_str(stub))?
+        let chmod_cmd = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod_cmd, "0755")
+        std.sys.arg(mut chmod_cmd, "$bin/myterm")
+        std.sys.arg(mut chmod_cmd, "$bin/foot")
+        let _ = std.sys.Process.run_status(chmod_cmd)?
+        let ln_cmd = std.sys.command("/bin/ln")
+        std.sys.arg(mut ln_cmd, "-s")
+        std.sys.arg(mut ln_cmd, "/usr/bin/nohup")
+        std.sys.arg(mut ln_cmd, "$bin/nohup")
+        let _ = std.sys.Process.run_status(ln_cmd)?
+
+        // 1. TERMINAL with arguments passes each token and strips ARGV0.
+        assert run_term_script_case(script, work, bin, "myterm --single-instance --class demo")
+        assert wait_term_script_log(logp) == "myterm|--single-instance|--class|demo|ARGV0="
+
+        // 2. Invalid TERMINAL (with shell metacharacters) does not execute them and falls back to foot on Wayland.
+        assert run_term_script_case_env(script, work, bin, "/nonexistent/term; /usr/bin/touch $pwn", ["WAYLAND_DISPLAY=wayland-0"])
+        assert wait_term_script_log(logp) == "foot|ARGV0="
+        assert !(std.sys.Fs.exists(pwn) ?? false)
+
+        // 3. Shell builtin TERMINAL is rejected and falls back to foot on Wayland.
+        assert run_term_script_case_env(script, work, bin, "cd", ["WAYLAND_DISPLAY=wayland-0"])
+        assert wait_term_script_log(logp) == "foot|ARGV0="
+
+        // 4. No terminal available returns failure (exit 1) instead of silently succeeding.
+        assert !run_term_script_case(script, work, empty_bin, "/nonexistent/term")
+
+        // 5. Ptyxis-only PATH opens a new window in the target folder (#1056).
+        let pbin = "$tmp/pbin"
+        std.sys.Fs.make_dir_all(pbin)?
+        std.sys.Fs.write("$pbin/ptyxis", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$pbin/nohup", std.bytes.of_str("#!/bin/sh\nexec \"${d}@\"\n"))?
+        assert shell_exec_ok("/bin/chmod", ["0755", "$pbin/ptyxis", "$pbin/nohup"])
+        assert run_term_script_case(script, work, pbin, "")
+        let plog = wait_term_script_log(logp)
+        assert plog.starts_with("ptyxis|--new-window|--working-directory=") && plog.ends_with("/work|ARGV0=")
+        // Explicit flags on TERMINAL=ptyxis are kept without forcing --new-window.
+        assert run_term_script_case(script, work, pbin, "ptyxis --tab")
+        assert wait_term_script_log(logp) == "ptyxis|--tab|ARGV0="
+
+        // 6. Xfce, MATE, Terminator, and x-terminal-emulator work when alone on PATH (#1271).
+        let ed_script = linux_open_in_editor_script()
+        let ed_target = "$tmp/note.txt"
+        std.sys.Fs.write(ed_target, std.bytes.of_str(""))?
+        for (tname, flag) in [
+            ("xfce4-terminal", "-x"),
+            ("mate-terminal", "-x"),
+            ("terminator", "-x"),
+            ("x-terminal-emulator", "-e"),
+        ] {
+            let sbin = "$tmp/sbin_$tname"
+            std.sys.Fs.make_dir_all(sbin)?
+            std.sys.Fs.write("$sbin/$tname", std.bytes.of_str(stub))?
+            std.sys.Fs.write("$sbin/nohup", std.bytes.of_str("#!/bin/sh\nexec \"${d}@\"\n"))?
+            assert shell_exec_ok("/bin/chmod", ["0755", "$sbin/$tname", "$sbin/nohup"])
+            assert run_term_script_case(script, work, sbin, "")
+            assert wait_term_script_log(logp) == "$tname|ARGV0="
+            let ecmd = std.sys.command("/usr/bin/env")
+            std.sys.arg(mut ecmd, "-i")
+            std.sys.arg(mut ecmd, "PATH=$sbin")
+            std.sys.arg(mut ecmd, "EDITOR=nvim")
+            std.sys.arg(mut ecmd, "/bin/sh")
+            std.sys.arg(mut ecmd, "-c")
+            std.sys.arg(mut ecmd, ed_script)
+            std.sys.arg(mut ecmd, "_")
+            std.sys.arg(mut ecmd, ed_target)
+            std.sys.timeout(mut ecmd, 3_000_000_000)
+            assert shell_run_status_ok(ecmd) ?? false
+            assert wait_term_script_log(logp) == "$tname|$flag|nvim|$ed_target|ARGV0="
+            assert std.text.contains(ssh_linux_term_launch_script(), tname)
+        }
+
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "Linux open_in_editor script passes -x for xfce4-terminal and no flag for foot (#874)" {
+    if std.os.windows() { return }
+    let script = linux_open_in_editor_script()
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.os.temp_dir("/tmp", "sb_open_ed")?
+        let bin = "$tmp/bin"
+        let logp = "$tmp/log"
+        let target = "$tmp/quicklinks.tsv"
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.write(target, std.bytes.of_str(""))?
+        let d = "$"
+        let stub = "#!/bin/sh\nprintf '%s' \"${d}{0##*/}\" > '$logp.tmp'\nfor a in \"${d}@\"; do printf '|%s' \"${d}a\" >> '$logp.tmp'; done\n/bin/mv '$logp.tmp' '$logp'\n"
+        std.sys.Fs.write("$bin/xfce4-terminal", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/mate-terminal", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/terminator", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/ptyxis", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/foot", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/nohup", std.bytes.of_str("#!/bin/sh\nexec \"${d}@\"\n"))?
+        assert shell_exec_ok("/bin/chmod", ["0755", "$bin/xfce4-terminal", "$bin/mate-terminal", "$bin/terminator", "$bin/ptyxis", "$bin/foot", "$bin/nohup"])
+
+        for (term, want) in [
+            ("xfce4-terminal", "xfce4-terminal|-x|nvim|$target"),
+            ("xfce4-terminal --disable-server", "xfce4-terminal|--disable-server|-x|nvim|$target"),
+            ("mate-terminal", "mate-terminal|-x|nvim|$target"),
+            ("terminator", "terminator|-x|nvim|$target"),
+            ("ptyxis", "ptyxis|--|nvim|$target"),
+            ("foot", "foot|nvim|$target"),
+        ] {
+            let cmd = std.sys.command("/usr/bin/env")
+            std.sys.arg(mut cmd, "-i")
+            std.sys.arg(mut cmd, "PATH=$bin")
+            std.sys.arg(mut cmd, "TERMINAL=$term")
+            std.sys.arg(mut cmd, "EDITOR=nvim")
+            std.sys.arg(mut cmd, "/bin/sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, script)
+            std.sys.arg(mut cmd, "_")
+            std.sys.arg(mut cmd, target)
+            std.sys.timeout(mut cmd, 3_000_000_000)
+            assert shell_run_status_ok(cmd) ?? false
+            assert wait_term_script_log(logp) == want
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "Linux terminal scripts skip Wayland-only foot on X11 and keep it on Wayland (#1455)" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.os.temp_dir("/tmp", "sb_foot_x11")?
+        let bin = "$tmp/bin"
+        let work = "$tmp/work"
+        let note = "$tmp/note.txt"
+        let logp = "$tmp/log"
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.write(note, std.bytes.of_str(""))?
+        let d = "$"
+        let stub = "#!/bin/sh\nprintf '%s' \"${d}{0##*/}\" > '$logp.tmp'\n/bin/mv '$logp.tmp' '$logp'\n"
+        std.sys.Fs.write("$bin/foot", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/xterm", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/opencode", std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        std.sys.Fs.write("$bin/ssh", std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        std.sys.Fs.write("$bin/nohup", std.bytes.of_str("#!/bin/sh\nexec \"${d}@\"\n"))?
+        assert shell_exec_ok("/bin/chmod", ["0755", "$bin/foot", "$bin/xterm", "$bin/opencode", "$bin/ssh", "$bin/nohup"])
+
+        let cases: Vec<(str, str)> = [
+            (linux_open_in_terminal_script(), work),
+            (linux_open_in_editor_script(), note),
+            (ssh_linux_term_launch_script(), "devbox"),
+        ]
+        for (sc, arg1) in cases {
+            assert run_term_script_case_env(sc, arg1, bin, "", ["DISPLAY=:99", "EDITOR=nvim", "HOME=$tmp"])
+            assert wait_term_script_log(logp) == "xterm"
+            assert run_term_script_case_env(sc, arg1, bin, "", ["DISPLAY=:99", "XDG_SESSION_TYPE=x11", "EDITOR=nvim", "HOME=$tmp"])
+            assert wait_term_script_log(logp) == "xterm"
+            assert run_term_script_case_env(sc, arg1, bin, "", ["WAYLAND_DISPLAY=wayland-0", "EDITOR=nvim", "HOME=$tmp"])
+            assert wait_term_script_log(logp) == "foot"
+            assert run_term_script_case_env(sc, arg1, bin, "", ["XDG_SESSION_TYPE=wayland", "EDITOR=nvim", "HOME=$tmp"])
+            assert wait_term_script_log(logp) == "foot"
+            // Explicit TERMINAL=foot stays honored.
+            assert run_term_script_case_env(sc, arg1, bin, "foot", ["DISPLAY=:99", "EDITOR=nvim", "HOME=$tmp"])
+            assert wait_term_script_log(logp) == "foot"
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "custom --root resolves to a fully qualified path before indexing" {
+    provide { std.sys.Host } {
+        let cwd_root = host_resolve_custom_root(".")
+        assert cwd_root.len() > 0
+        if std.os.windows() {
+            assert windows_path_absolute(cwd_root)
+            let drive_root = host_resolve_custom_root("\\")
+            assert windows_path_absolute(drive_root)
+        } else {
+            assert cwd_root == "."
+        }
+        assert host_resolve_custom_root("") == ""
+        assert host_resolve_custom_root("missing-root-for-switchblade-test").len() > 0
+    }
+}
+
+test "path_basename and Copy Name handle POSIX and Windows file, folder, and direct-path rows" {
+    assert path_basename("", Platform.MacOS) == ""
+    assert path_basename("/", Platform.MacOS) == "/"
+    assert path_basename("///", Platform.Linux) == "/"
+    assert path_basename("/Users/demo/Documents/report.pdf", Platform.MacOS) == "report.pdf"
+    assert path_basename("/Users/demo/Projects/", Platform.Linux) == "Projects"
+    assert path_basename("/fixtures/North\\South.txt", Platform.MacOS) == "North\\South.txt"
+    assert path_basename("/fixtures/North\\South.txt", Platform.Linux) == "North\\South.txt"
+    assert path_basename("/fixtures/trailing\\", Platform.MacOS) == "trailing\\"
+    assert path_basename("/fixtures/trailing\\/", Platform.Linux) == "trailing\\"
+    assert path_basename("North\\South.txt", Platform.MacOS) == "North\\South.txt"
+    assert path_basename("C:\\", Platform.MacOS) == "C:\\"
+    assert path_basename("C:/", Platform.MacOS) == "C:"
+    assert path_basename("plain.md", Platform.MacOS) == "plain.md"
+
+    assert path_basename("", Platform.Windows) == ""
+    assert path_basename("/", Platform.Windows) == "/"
+    assert path_basename("///", Platform.Windows) == "/"
+    assert path_basename("C:\\", Platform.Windows) == "C:\\"
+    assert path_basename("C:/", Platform.Windows) == "C:/"
+    assert path_basename("C:\\Users\\demo\\Documents\\report.pdf", Platform.Windows) == "report.pdf"
+    assert path_basename("C:\\Users\\demo\\Projects\\", Platform.Windows) == "Projects"
+    assert path_basename("C:\\Users\\demo/Documents\\notes.txt", Platform.Windows) == "notes.txt"
+    assert path_basename("plain.md", Platform.Windows) == "plain.md"
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        let posix_dir = IndexDir { path: "/Users/demo/Documents", lower: "/users/demo/documents", disp: "~/Documents" }
+        let win_dir = IndexDir { path: "C:\\Users\\demo\\Documents", lower: "c:\\users\\demo\\documents", disp: "Documents" }
+        let app_dir = IndexDir { path: "/Applications", lower: "/applications", disp: "/Applications" }
+        let e_file = new_entry_prelowered("report.pdf", "report.pdf", posix_dir, false, 1)
+        let e_win = new_entry_prelowered("budget.xlsx", "budget.xlsx", win_dir, false, 1)
+        let e_dir = new_entry_prelowered("Projects", "projects", win_dir, true, 1)
+        let e_app = new_entry_prelowered("Safari.app", "safari.app", app_dir, true, 1)
+        let e_bs = new_entry_prelowered("North\\South.txt", "north\\south.txt", posix_dir, false, 1)
+        let e_trail = new_entry_prelowered("trailing\\", "trailing\\", posix_dir, false, 1)
+        st.idx = SearchIndex.from_entries([e_file, e_win, e_dir, e_app, e_bs, e_trail])
+        let rc = RankReceipt {}
+        let r_file = row_from_entry_rc(idx_materialize(st.idx, 0), EntryId { raw: 0 }, "f:0", false, rc)
+        r_file.title = "report"
+        let r_win = row_from_entry_rc(idx_materialize(st.idx, 1), EntryId { raw: 1 }, "f:1", false, rc)
+        let r_dir = row_from_entry_rc(idx_materialize(st.idx, 2), EntryId { raw: 2 }, "f:2", false, rc)
+        let r_app = row_from_entry_rc(idx_materialize(st.idx, 3), EntryId { raw: 3 }, "f:3", false, rc)
+        let r_direct = win_direct_path_row(DirectPathHit { path: "C:\\Windows\\", kind: DirectPathKind.Dir })
+        let r_bs = row_from_entry_rc(idx_materialize(st.idx, 4), EntryId { raw: 4 }, "f:4", false, rc)
+        let r_trail = row_from_entry_rc(idx_materialize(st.idx, 5), EntryId { raw: 5 }, "f:5", false, rc)
+        st.rows = [r_file, r_win, r_dir, r_app, r_direct, r_bs, r_trail]
+
+        st.platform = Platform.MacOS
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyName, 100)
+        assert st.overlay.toast == "Copied report.pdf"
+        app_exec_root_action(mut st, mut vs, host, 3, RowActionKind.CopyName, 400)
+        assert st.overlay.toast == "Copied Safari"
+        assert root_copy_name_value(st, 5) == "North\\South.txt"
+        app_exec_root_action(mut st, mut vs, host, 5, RowActionKind.CopyName, 600)
+        assert st.overlay.toast == "Copied North\\South.txt"
+        app_exec_root_action(mut st, mut vs, host, 6, RowActionKind.CopyName, 700)
+        assert st.overlay.toast == "Copied trailing\\"
+
+        st.platform = Platform.Linux
+        assert root_copy_name_value(st, 5) == "North\\South.txt"
+        app_exec_root_action(mut st, mut vs, host, 5, RowActionKind.CopyName, 800)
+        assert st.overlay.toast == "Copied North\\South.txt"
+
+        st.platform = Platform.Windows
+        app_exec_root_action(mut st, mut vs, host, 1, RowActionKind.CopyName, 200)
+        assert st.overlay.toast == "Copied budget.xlsx"
+        app_exec_root_action(mut st, mut vs, host, 2, RowActionKind.CopyName, 300)
+        assert st.overlay.toast == "Copied Projects"
+        app_exec_root_action(mut st, mut vs, host, 4, RowActionKind.CopyName, 500)
+        assert st.overlay.toast == "Copied Windows"
+    }
+}
+
+test "Paste File pastes the entry path as a file, falls back to copy or AX primer, and reports failure" {
+    let host = HostHandle { raw: 0 }
+    let dir = IndexDir { path: "/Users/demo/Documents", lower: "/users/demo/documents", disp: "~/Documents" }
+    let e_file = new_entry_prelowered("report.pdf", "report.pdf", dir, false, 1)
+    let e_dir = new_entry_prelowered("Projects", "projects", dir, true, 1)
+    let rc = RankReceipt {}
+
+    provide { std.sys.Host, AppTest } {
+        let vs = LauncherViewState.new()
+        let demo = test_launcher(ViewMode.Root, true)
+        demo.idx = SearchIndex.from_entries([e_file.clone(), e_dir.clone()])
+        demo.rows = [row_from_entry_rc(idx_materialize(demo.idx, 0), EntryId { raw: 0 }, "f:0", false, rc)]
+        app_exec_root_action(mut demo, mut vs, host, 0, RowActionKind.PasteFile, 100)
+        assert demo.overlay.toast == "Pasted report.pdf"
+    }
+
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim } {
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.idx = SearchIndex.from_entries([e_file.clone(), e_dir.clone()])
+        st.rows = [
+            row_from_entry_rc(idx_materialize(st.idx, 0), EntryId { raw: 0 }, "f:0", false, rc),
+            row_from_entry_rc(idx_materialize(st.idx, 1), EntryId { raw: 1 }, "f:1", false, rc),
+        ]
+        st.visible = true
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteFile, 200)
+        assert !st.visible
+        st.visible = true
+        app_exec_root_action(mut st, mut vs, host, 1, RowActionKind.PasteFile, 250)
+        assert !st.visible
+        let ws = ClipboardSimControl.writes()
+        assert ws.len() == 2 && ws[0].tag == "paste_file" && ws[0].value == "/Users/demo/Documents/report.pdf"
+        assert ws[1].tag == "paste_file" && ws[1].value == "/Users/demo/Documents/Projects"
+
+        st.visible = true
+        ClipboardSimControl.set_reject_pastes(true)
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteFile, 300)
+        assert st.visible && st.overlay.toast == "Copied report.pdf"
+        assert ClipboardSimControl.writes()[2].tag == "file"
+
+        ClipboardSimControl.set_reject_writes(true)
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteFile, 400)
+        assert st.visible && st.overlay.toast == "Couldn't paste report.pdf"
+
+        provide { Input.Untrusted } {
+            ClipboardSimControl.set_reject_writes(true)
+            st.overlay.card = PanelCard.None
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteFile, 500)
+            assert st.overlay.card is PanelCard.None && st.overlay.toast == "Couldn't paste report.pdf"
+
+            ClipboardSimControl.set_reject_writes(false)
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteFile, 600)
+            assert st.overlay.card is PanelCard.AxPrimer { .. }
+        }
+    } }
+}
+
+test "a disallowed quicklink URL reports failure without a launch" {
+    provide { std.sys.Host, AppTest } {
+        assert open_url_with_app("javascript:alert(1)", .None) is OpenUrlWithAppOutcome.Failed
+        assert open_url_with_app("file:///C:/Windows/System32/cmd.exe", .None) is OpenUrlWithAppOutcome.Failed
+    }
+}
+
+test "Windows Open In lists desktop handler targets and packaged AppsFolder specs" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host, switchblade_host.DesktopHost, std.os.Libc, Apps.Live } {
+        let tmp = std.os.temp_dir("/tmp", "sb_file_action_open_with")?
+        let sample = "$tmp/sample.txt"
+        std.sys.Fs.write(sample, std.bytes.of_str("hello\n"))?
+        let apps = host_apps_for_file(sample)
+        assert apps.len() >= 1
+        for app in apps {
+            assert app.name.len() > 0 && app.app_path.len() > 0
+            if windows_store_app_spec_ok(app.app_path) {
+                // Store/UWP handlers are carried as a canonical, validated app id, never as a
+                // raw ApplicationFrameHost.exe or WindowsApps path.
+                assert std.text.starts_with(std.text.lower(app.app_path), "shell:appsfolder\\")
+            } else {
+                assert windows_path_absolute(app.app_path)
+                assert std.sys.Fs.exists(app.app_path) ?? false
+                assert !std.text.ends_with(std.text.lower(app.app_path), "applicationframehost.exe")
+            }
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "Windows Open In validates packaged targets for images without launching them" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host, switchblade_host.DesktopHost, std.os.Libc, Apps.Live } {
+        let tmp = std.os.temp_dir("/tmp", "sb_file_action_open_with_images")?
+        let sample = "$tmp/sample.png"
+        // Extension-only fixture: the association lookup never reads or launches the file.
+        std.sys.Fs.write(sample, std.bytes.of_str("png"))?
+        let apps = host_apps_for_file(sample)
+        for app in apps {
+            if windows_store_app_spec_ok(app.app_path) {
+                assert std.text.starts_with(std.text.lower(app.app_path), "shell:appsfolder\\")
+                assert !std.text.contains(std.text.lower(app.app_path), "applicationframehost")
+            } else {
+                assert windows_path_absolute(app.app_path)
+                assert std.sys.Fs.exists(app.app_path) ?? false
+            }
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "Windows Open In rejects stale, fake, and malformed app targets without launching" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host, switchblade_host.DesktopHost, std.os.Libc, Apps.Live } {
+        let tmp = std.os.temp_dir("/tmp", "sb_file_action_open_with_reject")?
+        let sample = "$tmp/sample.txt"
+        std.sys.Fs.write(sample, std.bytes.of_str("hello\n"))?
+        // A package family that does not resolve, a traversal attempt disguised as an app id,
+        // a missing executable, and a relative executable all fail closed before the shell.
+        assert !host_open_file_with(sample, "shell:AppsFolder\\Switchblade.Test_0000000000000!App")
+        assert !host_open_file_with(sample, "shell:AppsFolder\\..\\..\\Windows\\System32\\cmd.exe")
+        assert !host_open_file_with(sample, "C:\\nonexistent-switchblade\\evil.exe")
+        assert !host_open_file_with(sample, "relative\\evil.exe")
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "POSIX path_join_child and Search Files keep the slash after a folder ending in backslash (#578)" {
+    assert path_join_child_on("", "report.txt", false) == "report.txt"
+    assert path_join_child_on("/", "report.txt", false) == "/report.txt"
+    assert path_join_child_on("/fixtures/North/", "report.txt", false) == "/fixtures/North/report.txt"
+    assert path_join_child_on("/fixtures/North\\", "report.txt", false) == "/fixtures/North\\/report.txt"
+    assert path_join_child_on("C:\\", "report.txt", false) == "C:\\/report.txt"
+    assert path_join_child_on("C:\\", "report.txt", true) == "C:\\report.txt"
+    assert path_join_child_on("C:\\Users\\demo\\", "report.txt", true) == "C:\\Users\\demo\\report.txt"
+    assert path_join_child_on("C:\\Users\\demo", "report.txt", true) == "C:\\Users\\demo/report.txt"
+
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let root = idxt_fixture_root("join-trailing-bs")
+        defer { let _ = std.sys.Fs.remove_tree(root) ?? () }
+        let dir = "$root/North\\"
+        let child = "$dir/report.txt"
+        let nested = "$dir/sub/deep.txt"
+        let control = "$root/South/report.txt"
+        idxt_write_files([child.clone(), nested.clone(), control.clone()])
+
+        let idx = index_files_soa(root, [root.clone()], 7, 40000)
+        assert idxt_has(idx, dir)
+        assert idxt_has(idx, child)
+        assert idxt_has(idx, nested)
+        assert idxt_has(idx, control)
+
+        let ctx = RootQueryContext { now_s: 1000, platform: Platform.MacOS, limit: 10 }
+        let rows = build_root_rows(CatalogIndex.new(), idx, [], [], [], [], [], [], UsageStore.new(), OverrideStore.new(), "report", SearchScope.Files, ctx)
+        assert rows.len() == 2
+        let saw_child = false
+        for r in rows {
+            if r.uri_key == "file:$child" {
+                assert r.copy_text == child
+                saw_child = true
+            }
+        }
+        assert saw_child
+
+        // Path bigram mask must include `\/` and `/r` so a path query across the boundary matches.
+        let path_rows = build_root_rows(CatalogIndex.new(), idx, [], [], [], [], [], [], UsageStore.new(), OverrideStore.new(), "north\\/report", SearchScope.Files, ctx)
+        assert path_rows.len() == 1 && path_rows[0].uri_key == "file:$child"
+    }
+}

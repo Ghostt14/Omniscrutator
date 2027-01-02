@@ -1,0 +1,418 @@
+/// Audio and Screen OCR actions: re-reading CoreAudio, switching the default output or input, volume
+/// and mute from the Audio view and Root commands, and the region capture → Vision → clipboard round
+/// trip. Demo, headless and test runs never touch CoreAudio or `screencapture`.
+namespace switchblade
+
+/// The Audio view's ⌘K actions; Set as Default appears while a device row is selected.
+priv fn build_audio_actions(a: AudioState, overrides: OverrideStore, sel: u64, query: str) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if sel < a.filtered.len() {
+        let di = a.filtered[sel]
+        let d = a.devices[di]
+        let title = if d.direction is AudioDirection.Input { "Set as Default Input" } else { "Set as Default Output" }
+        out.push(act_make(RowActionKind.AudioSetDefault, title, "checkmark.circle", "↵"))
+        if audio_paired_device_index(a.devices, di) is .Some {
+            out.push(act_make(RowActionKind.AudioSetBoth, "Set as Default Output & Input", "arrow.left.arrow.right", "⇧↵"))
+        }
+        let pinned = audio_pinned_key(a.devices, di, overrides.pins) is .Some
+        out.push(act_make(RowActionKind.ToggleFavorite, if pinned { "Unpin from Favorites" } else { "Add to Favorites" }, if pinned { "pin.slash" } else { "pin" }, ""))
+        if audio_is_uid_hash(d.uid_hash) {
+            let ignored = AudioState.is_ignored(a, d)
+            let spec = if ignored {
+                ActionSpec { title: "Unignore Device", symbol: "eye", shortcut: "", keywords: "restore show unhide ignored audio device" }
+            } else {
+                ActionSpec { title: "Ignore Device", symbol: "eye.slash", shortcut: "", keywords: "hide ignore skip audio device" }
+            }
+            out.push(act_make_kw(RowActionKind.AudioToggleIgnore, spec))
+        }
+    }
+    let g_vol = out.len()
+    out.push(act_make(RowActionKind.AudioToggleMute, if a.muted { "Unmute" } else { "Mute" }, if a.muted { "speaker.wave.2" } else { "speaker.slash" }, "⌘M"))
+    let has_filter = query.len() > 0
+    out.push(act_make(RowActionKind.AudioVolumeUp, "Volume Up", "speaker.plus", if has_filter { "⌘→" } else { "→" }))
+    out.push(act_make(RowActionKind.AudioVolumeDown, "Volume Down", "speaker.minus", if has_filter { "⌘←" } else { "←" }))
+    act_mark_group(mut out, g_vol)
+    let g_bt = out.len()
+    out.push(act_make(RowActionKind.AudioOpenBluetooth, "Bluetooth Devices", "dot.radiowaves.left.and.right", "⌘B"))
+    act_mark_group(mut out, g_bt)
+    let g_view = out.len()
+    if a.show_ignored || AudioState.ignored_device_count(a) > 0 {
+        let title = if a.show_ignored { "Hide Ignored Devices" } else { "Show Ignored Devices" }
+        let symbol = if a.show_ignored { "eye.slash" } else { "eye" }
+        out.push(act_make_kw(RowActionKind.AudioToggleShowIgnored, ActionSpec { title, symbol, shortcut: "", keywords: "ignored hidden restore show hide audio devices" }))
+    }
+    out.push(act_make(RowActionKind.AudioRefresh, "Refresh Devices", "arrow.clockwise", "⌘R"))
+    act_mark_group(mut out, g_view)
+    out
+}
+
+/// Follow the highlighted device across hot-plug and volume snapshots, even when the
+/// active filter changes row numbers. Legacy snapshots have no stable UID.
+priv fn app_audio_selection(st: LauncherState) -> Option<AudioDevice> {
+    if !(st.mode is ViewMode.Audio) || st.selected >= st.live.audio.filtered.len() { return .None }
+    let idx = st.live.audio.filtered[st.selected]
+    st.live.audio.devices.get_cloned(idx)
+}
+
+priv fn app_audio_restore_selection(mut st: LauncherState, keep: Option<AudioDevice>) {
+    if !(st.mode is ViewMode.Audio) { return () }
+    ActionsMenuState.close(mut st.overlay.actions)
+    st.selected = 0
+    if keep is .Some(old) {
+        for row in 0..st.live.audio.filtered.len() {
+            let cur = st.live.audio.devices[st.live.audio.filtered[row]]
+            if cur.direction != old.direction { continue }
+            let same = if old.uid_hash.len() > 0 {
+                cur.uid_hash == old.uid_hash
+            } else {
+                cur.uid_hash.len() == 0 && cur.id.raw == old.id.raw && cur.name == old.name && cur.transport == old.transport
+            }
+            if same { st.selected = row; break }
+        }
+    }
+    let lv = audio_viewport(st.live.audio, st.query)
+    st.scroll_y = if st.live.audio.filtered.len() == 0 { 0.0 } else { lv.reveal(st.scroll_y, st.selected) }
+}
+
+/// Enter the Audio view with ignored devices hidden by default, then refresh the device snapshot.
+priv fn app_audio_enter(mut st: LauncherState) needs { Devices, std.sys.Clock } {
+    st.live.audio.show_ignored = false
+    app_audio_reload(mut st)
+}
+
+/// Re-read the host audio snapshot into `st.live.audio` and refilter it by the Audio query. Demo and
+/// headless runs keep the demo desk; an empty live read means the background probe has not finished
+/// yet, so any prior snapshot (or unloaded state) stays intact until `MENU_AUDIO_READY`.
+priv fn app_audio_reload(mut st: LauncherState) needs { Devices, std.sys.Clock } {
+    app_audio_reload_inner(mut st, false)
+}
+
+/// Request a nonblocking background audio refresh and keep any cached snapshot's existing
+/// `fetched_ns` age until `MENU_AUDIO_READY` delivers a fresh probe.
+priv fn app_audio_reload_passive(mut st: LauncherState) needs { Devices, std.sys.Clock } {
+    app_audio_reload_inner(mut st, true)
+}
+
+priv fn app_audio_reload_inner(mut st: LauncherState, passive: bool) needs { Devices, std.sys.Clock } {
+    let keep = app_audio_selection(st)
+    if !st.is_live() {
+        if !st.live.audio.loaded && st.live.audio.devices.len() == 0 {
+            let ignored = st.live.audio.ignored.clone()
+            let show_ignored = st.live.audio.show_ignored
+            st.live.audio = AudioState.demo()
+            st.live.audio.ignored = ignored
+            st.live.audio.show_ignored = show_ignored
+        }
+    } else {
+        let raw = if passive { host_audio_read_passive() } else { host_audio_read() }
+        if raw.len() == 0 { return () }
+        AudioState.parse_tsv(mut st.live.audio, raw)
+        if !passive { st.live.audio.fetched_ns = std.sys.Clock.now() }
+    }
+    AudioState.rebuild_filtered(mut st.live.audio, if st.mode is ViewMode.Audio { st.query } else { "" })
+    app_sync_audio_cmds(mut st)
+    app_audio_restore_selection(mut st, keep)
+    st.dirty = true
+}
+
+/// Apply a completed background audio snapshot posted via `MENU_AUDIO_READY`.
+priv fn app_audio_on_ready(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() { return () }
+    let raw = host_audio_read()
+    if raw.len() == 0 { return () }
+    let keep = app_audio_selection(st)
+    AudioState.parse_tsv(mut st.live.audio, raw)
+    st.live.audio.fetched_ns = std.sys.Clock.now()
+    AudioState.rebuild_filtered(mut st.live.audio, if st.mode is ViewMode.Audio { st.query } else { "" })
+    app_sync_audio_cmds(mut st)
+    app_audio_restore_selection(mut st, keep)
+    if st.mode is ViewMode.Root {
+        let keep_uri = root_selected_uri(st)
+        app_refresh_root_selection(mut st, host, keep_uri)
+    } else if st.mode is ViewMode.Widgets {
+        app_sync_live_widgets(mut st, now_epoch_s())
+    }
+    st.dirty = true
+}
+
+/// Force Touch detent haptic when volume lands on or crosses 0%, 50%, or 100%; silent between detents.
+@budget(max_heap_allocs: 0)
+priv fn audio_volume_detent_haptic(prev_pct: u32, next_pct: u32) -> Option<HapticKind> {
+    let prev = std.num.min(prev_pct, 100)
+    let next = std.num.min(next_pct, 100)
+    if prev == next {
+        .None
+    } else if next == 0 || next == 100 {
+        .Some(HapticKind.LevelChange)
+    } else if next == 50 || (prev < 50 && next > 50) || (prev > 50 && next < 50) {
+        .Some(HapticKind.Alignment)
+    } else {
+        .None
+    }
+}
+
+/// Pressing seeks once. Only horizontal movement takes over the thumb from the spring.
+/// Remember the requested position separately from the device's (possibly quantized) readback.
+@derive(Copy)
+pub struct AudioScrub {
+    pub fraction: f32
+    pub dragging: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audio_scrub_pct(f: f32) -> u32 { (f * 100.0).round().to_u32() }
+
+priv fn app_audio_scrub(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, released: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let prev = vs.audio_scrub ?? return ()
+    // macOS sends (-1, -1) on pointer exit, not an actual drag to the left edge.
+    if !released && px == -1.0 && py == -1.0 { return () }
+    vs.ptr_x = px
+    vs.ptr_y = py
+    vs.ptr_in = hit_test_rect(ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), 0.0, px, py)
+    let f = audio_volume_fraction(px)
+    if !released && f == prev.fraction { return () }
+    let pct = audio_scrub_pct(f)
+    if st.live.audio.has_volume && pct != audio_scrub_pct(prev.fraction) {
+        app_audio_set_volume(mut st, host, pct, now_ns)
+    }
+    if released {
+        // A click keeps its glide. A drag ends on the readback even for a batched Move + Up.
+        vs.hover_sig = view_hover_sig(vs, px, py, vs.ptr_in)
+        vs.audio_scrub = .None
+        if prev.dragging || f != prev.fraction { view_reset_audio_volume(mut vs) }
+    } else {
+        vs.audio_scrub = .Some(AudioScrub { fraction: f, dragging: true })
+    }
+    st.dirty = true
+}
+
+priv fn audio_unavailable_toast(a: AudioState, fallback: str) -> str {
+    if a.error.len() > 0 { a.error.clone() } else { fallback.clone() }
+}
+
+/// Set the default output's volume to `pct` and toast the level it reads back at.
+priv fn app_audio_set_volume(mut st: LauncherState, host: HostHandle, pct: u32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.audio.error.len() > 0 {
+        let msg = st.live.audio.error.clone()
+        app_set_toast(mut st, msg, now_ns)
+        return ()
+    }
+    if !st.live.audio.has_volume {
+        app_set_toast(mut st, "This output has no volume control", now_ns)
+        return ()
+    }
+    let prev = st.live.audio.volume_pct
+    if pct != prev || (st.live.audio.muted && pct > 0) {
+        if !st.is_live() {
+            AudioState.set_volume_local(mut st.live.audio, pct)
+        } else {
+            if !host_audio_set_volume(pct) {
+                app_audio_reload(mut st)
+                let msg = audio_unavailable_toast(st.live.audio, "Couldn't change volume")
+                app_set_toast(mut st, msg, now_ns)
+                return ()
+            }
+            if audio_volume_detent_haptic(prev, pct) is .Some(hk) {
+                host_haptic(host, hk)
+            }
+            app_audio_reload(mut st)
+        }
+    } else if st.is_live() && !st.live.audio.loaded {
+        app_set_toast(mut st, "Couldn't change volume", now_ns)
+        return ()
+    }
+    app_set_toast(mut st, "Volume ${AudioState.volume_label(st.live.audio)}", now_ns)
+}
+
+priv fn app_audio_step_volume(mut st: LauncherState, host: HostHandle, delta: i64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_audio_set_volume(mut st, host, audio_volume_step(st.live.audio.volume_pct, delta), now_ns)
+}
+
+priv fn app_audio_toggle_mute(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.audio.error.len() > 0 {
+        let msg = st.live.audio.error.clone()
+        app_set_toast(mut st, msg, now_ns)
+        if st.mode is ViewMode.Audio { host_announce(host, st.overlay.toast) }
+        return ()
+    }
+    let want = !st.live.audio.muted
+    if !st.is_live() {
+        st.live.audio.muted = want
+    } else {
+        if !host_audio_set_mute(want) {
+            app_audio_reload(mut st)
+            let msg = audio_unavailable_toast(st.live.audio, "Couldn't change mute")
+            app_set_toast(mut st, msg, now_ns)
+            if st.mode is ViewMode.Audio { host_announce(host, st.overlay.toast) }
+            return ()
+        }
+        host_haptic(host, HapticKind.LevelChange)
+        app_audio_reload(mut st)
+    }
+    app_set_toast(mut st, if st.live.audio.muted { "Muted" } else { "Unmuted" }, now_ns)
+    if st.mode is ViewMode.Audio { host_announce(host, st.overlay.toast) }
+}
+
+/// Make Audio list row `row` the default device of its direction and toast `Output: <name>`.
+priv fn app_audio_switch(mut st: LauncherState, host: HostHandle, row: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if row < st.live.audio.filtered.len() {
+        let di = st.live.audio.filtered[row]
+        let id = st.live.audio.devices[di].id
+        let dir = st.live.audio.devices[di].direction
+        let name = audio_device_display_label(st.live.audio.devices, di)
+        let ok = if !st.is_live() {
+            AudioState.set_default_local(mut st.live.audio, di)
+            app_sync_audio_cmds(mut st)
+            true
+        } else {
+            let done = host_audio_set_default(id, dir)
+            if done { host_haptic(host, HapticKind.Alignment) }
+            app_audio_reload(mut st)
+            done
+        }
+        let outcome = if ok { AudioSwitchOutcome.Switched } else { AudioSwitchOutcome.Failed }
+        app_audio_notify(mut st, host, audio_switch_toast(outcome, dir, name), now_ns)
+    }
+}
+
+/// Ignore or restore the selected audio device by its stable UID hash without changing the active
+/// system output or input device.
+priv fn app_audio_toggle_ignore(mut st: LauncherState, now_ns: u64) needs { Store } {
+    if st.selected >= st.live.audio.filtered.len() { return () }
+    let di = st.live.audio.filtered[st.selected]
+    let d = st.live.audio.devices[di].clone()
+    if !audio_is_uid_hash(d.uid_hash) { return () }
+    let name = audio_device_display_label(st.live.audio.devices, di)
+    let prev_sel = st.selected
+    let next = st.live.audio.ignored.clone()
+    let now_ignored = AudioIgnoredStore.toggle(mut next, d.uid_hash)
+    if !app_commit_audio_ignored(mut st, move next) {
+        app_set_toast(mut st, "Couldn't save. Check audio-ignored.tsv.", now_ns)
+        return ()
+    }
+    if !now_ignored && AudioState.ignored_device_count(st.live.audio) == 0 {
+        st.live.audio.show_ignored = false
+    }
+    AudioState.rebuild_filtered(mut st.live.audio, if st.mode is ViewMode.Audio { st.query } else { "" })
+    app_sync_audio_cmds(mut st)
+    if st.live.audio.show_ignored || !now_ignored {
+        app_audio_restore_selection(mut st, .Some(d.clone()))
+    } else if st.mode is ViewMode.Audio {
+        ActionsMenuState.close(mut st.overlay.actions)
+        let n = st.live.audio.filtered.len()
+        st.selected = if n == 0 { 0 } else { std.num.min(prev_sel, n - 1) }
+        let lv = audio_viewport(st.live.audio, st.query)
+        st.scroll_y = if n == 0 { 0.0 } else { lv.reveal(st.scroll_y, st.selected) }
+    }
+    let msg = if now_ignored {
+        if d.is_default { "Ignored $name (still active)" } else { "Ignored $name" }
+    } else {
+        "Restored $name"
+    }
+    app_set_toast(mut st, msg, now_ns)
+    st.dirty = true
+}
+
+/// Toggle whether ignored audio devices are visible inside the Audio view.
+priv fn app_audio_toggle_show_ignored(mut st: LauncherState, now_ns: u64) {
+    let keep = app_audio_selection(st)
+    st.live.audio.show_ignored = !st.live.audio.show_ignored
+    AudioState.rebuild_filtered(mut st.live.audio, if st.mode is ViewMode.Audio { st.query } else { "" })
+    app_audio_restore_selection(mut st, keep)
+    app_set_toast(mut st, if st.live.audio.show_ignored { "Showing ignored devices" } else { "Hiding ignored devices" }, now_ns)
+    st.dirty = true
+}
+
+/// Run an Audio ⌘K action.
+priv fn app_exec_audio_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, act_kind: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match act_kind {
+        RowActionKind.AudioSetDefault => {
+            let row = st.selected
+            app_audio_switch(mut st, host, row, now_ns)
+        }
+        RowActionKind.AudioSetBoth => if st.selected < st.live.audio.filtered.len() {
+            let di = st.live.audio.filtered[st.selected]
+            let target = audio_device_target_at(st.live.audio.devices, di)
+            app_audio_switch_both_target(mut st, host, target, now_ns)
+        }
+        RowActionKind.ToggleFavorite => if st.selected < st.live.audio.filtered.len() {
+            let di = st.live.audio.filtered[st.selected]
+            let name = audio_device_display_label(st.live.audio.devices, di)
+            let slug = audio_device_cmd_slug(audio_device_target_at(st.live.audio.devices, di))
+            let key = audio_pinned_key(st.live.audio.devices, di, st.overrides.pins) ?? slug
+            let now_pin = OverrideStore.toggle_pin(mut st.overrides, key)
+            save_override_store(st.home, st.overrides)
+            app_set_toast(mut st, if now_pin { "Pinned $name" } else { "Unpinned $name" }, now_ns)
+            st.dirty = true
+        }
+        RowActionKind.AudioToggleIgnore => app_audio_toggle_ignore(mut st, now_ns)
+        RowActionKind.AudioToggleShowIgnored => app_audio_toggle_show_ignored(mut st, now_ns)
+        RowActionKind.AudioToggleMute => app_audio_toggle_mute(mut st, host, now_ns)
+        RowActionKind.AudioVolumeUp => app_audio_step_volume(mut st, host, AUDIO_KEY_STEP, now_ns)
+        RowActionKind.AudioVolumeDown => app_audio_step_volume(mut st, host, -AUDIO_KEY_STEP, now_ns)
+        RowActionKind.AudioOpenBluetooth => app_enter_mode(mut st, mut vs, host, ViewMode.Bluetooth)
+        RowActionKind.AudioRefresh => {
+            app_audio_reload(mut st)
+            let msg = audio_unavailable_toast(st.live.audio, "Refreshed audio devices")
+            app_set_toast(mut st, msg, now_ns)
+        }
+        _ => ()
+    }
+}
+
+/// Root's Toggle Mute, Volume Up and Volume Down commands: act in place and refresh the Audio row's
+/// live subtitle.
+priv fn app_run_audio_command(mut st: LauncherState, host: HostHandle, act: SystemAction, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_audio_reload(mut st)
+    match act {
+        SystemAction.AudioToggleMute => app_audio_toggle_mute(mut st, host, now_ns)
+        SystemAction.AudioVolumeUp => app_audio_step_volume(mut st, host, AUDIO_CMD_STEP, now_ns)
+        SystemAction.AudioVolumeDown => app_audio_step_volume(mut st, host, -AUDIO_CMD_STEP, now_ns)
+        _ => ()
+    }
+    if st.mode is ViewMode.Root {
+        let keep_uri = root_selected_uri(st)
+        app_refresh_root_selection(mut st, host, keep_uri)
+    } else { app_sync_live_widgets(mut st, now_epoch_s()) }
+}
+
+/// Hide Switchblade and start the interactive region capture; demo and headless runs only toast.
+priv fn app_start_screen_ocr(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        app_set_toast(mut st, "Screen OCR ready", now_ns)
+    } else {
+        st.panel.reset_to_root_on_show = true
+        app_hide(mut st, host)
+        if !host_screen_ocr(host) {
+            st.visible = true
+            app_show_panel(mut st, host)
+            app_set_toast(mut st, "Screen OCR is already running", now_ns)
+        }
+    }
+}
+
+/// The capture finished: copy recognized text (recording it into history while recording is on) and
+/// show Switchblade with what happened. A cancelled capture stays silent and hidden.
+priv fn app_finish_screen_ocr(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, raw: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match screen_ocr_parse(raw) {
+        ScreenOcrResult.Cancelled => ()
+        ScreenOcrResult.Failed { reason } => {
+            if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            let msg = if reason.len() > 0 { reason } else { "Screen capture or text recognition failed" }
+            app_set_toast(mut st, msg, now_ns)
+        }
+        ScreenOcrResult.Empty => {
+            if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            app_set_toast(mut st, "No text found in selection", now_ns)
+        }
+        ScreenOcrResult.Copied { text } => {
+            let copied = host_write_clipboard(host, text)
+            if copied && st.clipboard.recording {
+                let keep = app_selected_clip_id(st)
+                if ClipboardHistory.record(mut st.clipboard, text, now_epoch_s()) { app_after_clip_recorded(mut st, keep) }
+            }
+            if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            app_set_toast(mut st, if copied { screen_ocr_toast(text) } else { "Couldn’t copy to clipboard" }, now_ns)
+        }
+    }
+}

@@ -1,0 +1,201 @@
+/// Confetti, but blood: the closed-form motion of every particle the Confetti command fires (airborne drops,
+/// pools stuck to the glass, streaks that run) and the per-frame constants its shaders read.
+/// `confetti_pose_at` is the Blood twin of `cf_pose` in `confetti_shaders.metal`, so the sim math is
+/// unit-tested without a window. The Flood itself is built in `confetti_flood.blood`.
+namespace switchblade
+
+/// Fixed seed for demo, headless proofs and tests, so every capture draws the same flood.
+priv const CONFETTI_DEMO_SEED: u64 = 0x5357_424c_434e_4654
+/// How finely `confetti_settle_ms` looks for the last visible instant (about one 60 Hz frame).
+priv const CONFETTI_SETTLE_STEP_MS: u32 = 20
+/// Before its life ends a particle thins out over this long (or 60% of a shorter life), leaving its stain,
+/// which dries away last.
+priv const CONFETTI_THIN_S: f32 = 0.9
+/// A draining streak's tail starts after its head this far into its life.
+priv const CONFETTI_DRAIN_FROM: f32 = 0.45
+
+/// Theme colors the blood draws with (linear Display-P3), read from semantic tokens by `view_confetti_palette`.
+@derive(Copy)
+pub struct ConfettiPalette {
+    pub arterial_peak: ui.Color
+    pub arterial_rest: ui.Color
+    /// Headless proof backdrop; the live overlay is transparent.
+    pub backdrop: ui.Color
+    pub spec_strength: f32
+    pub dark_theme: bool
+}
+
+@derive(Copy)
+pub struct ConfettiOptions {
+    pub reduced_motion: bool = false
+    pub palette: ConfettiPalette
+}
+
+/// One particle at one instant: its head and tail (the same point for a pool), their radii, and how thick
+/// its fluid and its stain are.
+@derive(Copy)
+pub struct ConfettiPose {
+    pub x: f32
+    pub y: f32
+    pub tail_x: f32
+    pub tail_y: f32
+    pub vx: f32
+    pub vy: f32
+    pub radius_pt: f32
+    pub tail_radius_pt: f32
+    pub amp: f32
+    pub film: f32
+    pub active: bool
+}
+
+/// A nonzero seed from the monotonic clock, so two fires never flood the same way.
+@budget(max_heap_allocs: 0)
+priv fn confetti_seed_from_ns(now_ns: u64) -> u64 {
+    let mixed = std.rand.splitmix_mix(now_ns ^ CONFETTI_DEMO_SEED)
+    if mixed == 0 { CONFETTI_DEMO_SEED } else { mixed }
+}
+
+/// Per-frame constants for a flood over `viewport_w` x `viewport_h` points, `elapsed_ms` in. `proof` asks the
+/// host to draw that one frozen frame onto the headless target instead of opening the overlay.
+@budget(max_heap_allocs: 0)
+priv fn confetti_uniforms(viewport_w: f32, viewport_h: f32, elapsed_ms: u32, proof: bool, options: ConfettiOptions) -> switchblade_host.ConfettiUniforms {
+    let reduced = options.reduced_motion
+    let pal = options.palette
+    let flags: u32 = (if reduced { switchblade_host.CONFETTI_FLAG_REDUCED } else { 0 })
+        | (if proof { switchblade_host.CONFETTI_FLAG_HEADLESS_PROOF } else { 0 })
+        | (if pal.dark_theme { switchblade_host.CONFETTI_FLAG_DARK_BG } else { 0 })
+    let total_ms = if reduced { switchblade_host.CONFETTI_REDUCED_LIFETIME_MS } else { switchblade_host.CONFETTI_LIFETIME_MS }
+    switchblade_host.ConfettiUniforms {
+        viewport_w
+        viewport_h
+        elapsed_s: elapsed_ms.to_f32() / 1000.0
+        // Gravity scales with the screen, so a throw crosses the same share of a small or a large display.
+        gravity: switchblade_host.CONFETTI_GRAVITY_PT_S2 * viewport_h / switchblade_host.CONFETTI_REFERENCE_H_PT
+        drag: switchblade_host.CONFETTI_DRAG_PER_S
+        total_s: total_ms.to_f32() / 1000.0
+        scale: 2.0
+        spec_strength: pal.spec_strength
+        bg_r: pal.backdrop.r
+        bg_g: pal.backdrop.g
+        bg_b: pal.backdrop.b
+        flags
+        rest_r: pal.arterial_rest.r
+        rest_g: pal.arterial_rest.g
+        rest_b: pal.arterial_rest.b
+        field_du: 0.0
+        peak_r: pal.arterial_peak.r
+        peak_g: pal.arterial_peak.g
+        peak_b: pal.arterial_peak.b
+        field_dv: 0.0
+    }
+}
+
+/// Hermite 0..1 ramp of `x` between `lo` and `hi` (Metal's `smoothstep`).
+@budget(max_heap_allocs: 0)
+priv fn confetti_smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = std.num.clamp((x - lo) / (hi - lo), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Where a drop launched from (`x0`, `y0`) at (`vx`, `vy`) is `t` seconds on, and how it moves: gravity with
+/// linear air drag in closed form (no stepping, so any frame can be drawn on its own).
+@budget(max_heap_allocs: 0)
+priv fn confetti_flight(x0: f32, y0: f32, vx: f32, vy: f32, t: f32, u: switchblade_host.ConfettiUniforms) -> (f32, f32, f32, f32) {
+    if u.drag > 0.001 {
+        let d = std.f32.exp(-u.drag * t)
+        let e = (1.0 - d) / u.drag
+        (x0 + vx * e, y0 + vy * e + (u.gravity / u.drag) * (t - e), vx * d, vy * d + u.gravity * e)
+    } else {
+        (x0 + vx * t, y0 + vy * t + 0.5 * u.gravity * t * t, vx, vy + u.gravity * t)
+    }
+}
+
+/// How far along its extent a streak's head is, `s` (0..1) through its travel: a drip sticks and slips as it
+/// runs out, a pour falls ever faster.
+@budget(max_heap_allocs: 0)
+priv fn confetti_streak_ease(kind_seed: u32, s: f32) -> f32 {
+    if (kind_seed & switchblade_host.CONFETTI_PF_DRIP) != 0 {
+        let beats = 6.2831853 * (2.0 + ((kind_seed >> 8) & 1).to_f32())
+        let w = s - 0.5 * std.f32.sin(beats * s) / beats
+        1.0 - (1.0 - w) * (1.0 - w)
+    } else {
+        s * s
+    }
+}
+
+/// Where particle `p` is `t_ms` after the fire. Mirrors `cf_pose` in `confetti_shaders.metal`.
+@budget(max_heap_allocs: 0)
+priv fn confetti_pose_at(p: switchblade_host.ConfettiParticle, u: switchblade_host.ConfettiUniforms, t_ms: u32) -> ConfettiPose {
+    let tau = t_ms.to_f32() / 1000.0 - p.delay_s
+    if tau < 0.0 || tau >= p.life_s {
+        return ConfettiPose { x: p.x0, y: p.y0, tail_x: p.x0, tail_y: p.y0, vx: 0.0, vy: 0.0, radius_pt: 0.0, tail_radius_pt: 0.0, amp: 0.0, film: 0.0, active: false }
+    }
+    let kind = p.kind_seed & switchblade_host.CONFETTI_KIND_MASK
+    let reduced = (u.flags & switchblade_host.CONFETTI_FLAG_REDUCED) != 0
+    let life = std.num.max(p.life_s, 0.001)
+    let still = reduced || (p.kind_seed & switchblade_host.CONFETTI_PF_HARD_END) != 0
+    let window = std.num.min(CONFETTI_THIN_S, 0.6 * life)
+    let thin = if still { 0.0 } else { confetti_smoothstep(life - window, life - 0.3 * window, tau) }
+    let dry = if still { 0.0 } else { confetti_smoothstep(life - 0.5 * window, life, tau) }
+    // Nothing fades in: a particle arrives at full thickness, so whatever a drop turns into as it hits the
+    // glass takes over on the very frame the drop ends.
+    let amp = p.amp * (1.0 - thin)
+    let film = p.film * (1.0 - dry)
+    let span = std.num.max(p.span_s, 0.001)
+    if kind == switchblade_host.CONFETTI_KIND_DROP {
+        let (x, y, vx, vy) = confetti_flight(p.x0, p.y0, p.vx, p.vy, tau, u)
+        let r = p.radius_pt
+        let speed = std.f32.sqrt(vx * vx + vy * vy)
+        let streak = std.num.min(speed * p.span_s, switchblade_host.CONFETTI_DROP_STREAK_MAX * r)
+        let (dx, dy): (f32, f32) = if speed >= 1.0 { (vx / speed, vy / speed) } else { (0.0, 1.0) }
+        let taper = 1.0 - 0.75 * std.num.clamp(streak / (4.0 * r), 0.0, 1.0)
+        return ConfettiPose { x, y, tail_x: x - dx * streak, tail_y: y - dy * streak, vx, vy, radius_pt: r, tail_radius_pt: r * taper, amp, film, active: true }
+    }
+    if kind == switchblade_host.CONFETTI_KIND_POOL {
+        let s = std.num.min(tau / span, 1.0) - 1.0
+        let pop = if reduced { 1.0 } else { 1.0 + 2.2 * s * s * s + 1.2 * s * s }
+        let r = p.radius_pt * (0.3 + 0.7 * pop)
+        let y = if reduced { p.y0 } else { p.y0 + p.shape * std.num.max(tau - span, 0.0) }
+        return ConfettiPose { x: p.x0, y, tail_x: p.x0, tail_y: y, vx: 0.0, vy: 0.0, radius_pt: r, tail_radius_pt: r, amp, film, active: true }
+    }
+    // A streak. Under Reduce Motion it is already at full stretch and nothing drains.
+    let s = if reduced { 1.0 } else { std.num.clamp(tau / span, 0.0, 1.0) }
+    let prog = confetti_streak_ease(p.kind_seed, s)
+    let drain = std.num.clamp((tau / life - CONFETTI_DRAIN_FROM) / (1.0 - CONFETTI_DRAIN_FROM), 0.0, 1.0)
+    let tail = if (p.kind_seed & switchblade_host.CONFETTI_PF_DRAIN) != 0 && !reduced { prog * drain * drain } else { 0.0 }
+    ConfettiPose {
+        x: p.x0 + p.vx * prog, y: p.y0 + p.vy * prog, tail_x: p.x0 + p.vx * tail, tail_y: p.y0 + p.vy * tail,
+        vx: 0.0, vy: 0.0, radius_pt: p.radius_pt, tail_radius_pt: p.radius_pt * p.shape, amp, film, active: true,
+    }
+}
+
+/// Whether `p` still has something to draw `t_ms` in: alive, not thinned and dried away, and touching the screen.
+@budget(max_heap_allocs: 0)
+priv fn cf_visible_at(p: switchblade_host.ConfettiParticle, u: switchblade_host.ConfettiUniforms, t_ms: u32) -> bool {
+    let pose = confetti_pose_at(p, u, t_ms)
+    if !pose.active || (pose.amp <= 0.01 && pose.film <= 0.01) { return false }
+    // A pool's lobes reach 1.35 radii, and the fluid's soft edge a few points more.
+    let reach = std.num.max(pose.radius_pt, pose.tail_radius_pt) * 1.35 + 8.0
+    std.num.max(pose.x, pose.tail_x) + reach >= 0.0 && std.num.min(pose.x, pose.tail_x) - reach <= u.viewport_w
+        && std.num.max(pose.y, pose.tail_y) + reach >= 0.0 && std.num.min(pose.y, pose.tail_y) - reach <= u.viewport_h
+}
+
+/// How long the overlay has to stay up for `particles`, in ms: the last instant anything is still on screen,
+/// rounded up to `CONFETTI_SETTLE_STEP_MS` and never past `u.total_s`. Drops that have fallen off the bottom
+/// or dried away keep nothing alive, so the window and its display link go away as early as the flood allows.
+@budget(max_heap_allocs: 0)
+priv fn confetti_settle_ms(particles: [switchblade_host.ConfettiParticle], u: switchblade_host.ConfettiUniforms) -> u32 {
+    let step = CONFETTI_SETTLE_STEP_MS
+    // No particle is drawn past the end of its own life, so the search starts at the last of those.
+    let last_s: f32 = 0.0
+    for i: u64 in 0..particles.len() { last_s = std.num.max(last_s, particles[i].delay_s + particles[i].life_s) }
+    let total_ms = (std.num.min(last_s, u.total_s) * 1000.0).round().to_u32()
+    let from = ((total_ms + step - 1) / step) * step
+    loop (t: u32 = std.num.max(from, step)) {
+        if t <= step { break t }
+        let probe = t - step
+        let seen = for i: u64 in 0..particles.len() { if cf_visible_at(particles[i], u, probe) { break true } } else { false }
+        if seen { break t }
+        continue(probe)
+    }
+}

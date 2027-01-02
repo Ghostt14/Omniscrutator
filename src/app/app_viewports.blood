@@ -1,0 +1,595 @@
+namespace switchblade
+
+/// The active mode's list: its viewport and how many items it holds. One table drives hit-testing,
+/// scrolling, stepping and rebuild clamping, so a new mode is one arm here, not two tables apart.
+pub struct ModeListInfo {
+    pub viewport: ListViewport
+    /// Items the mode holds (the emoji grid's tile count, not its tile rows).
+    pub count: u64
+}
+
+priv fn mode_list(move lv: ListViewport, count: u64) -> Option<ModeListInfo> {
+    Option<ModeListInfo>.Some(ModeListInfo { viewport: lv, count })
+}
+
+/// The list the active mode shows, if it has one (Camera and Weather do not; Dictionary and
+/// Timers scroll themselves).
+priv fn app_mode_list_info(st: LauncherState) -> Option<ModeListInfo> {
+    if snip_editor_open(st) || template_form_open(st) || script_output_open(st) || whats_new_open(st) { return .None }
+    match st.mode {
+        ViewMode.Root => mode_list(root_viewport(st), root_visible_count(st))
+        ViewMode.Widgets => { let n = widget_row_count(st); mode_list(widgets_list_viewport(n), n) }
+        ViewMode.Processes => mode_list(root_list_viewport(st.live.proc_indices.len()), st.live.proc_indices.len())
+        ViewMode.Clipboard => if st.overlay.paste_deck.open { .None } else { mode_list(clip_list_viewport(st.input.clip_indices.len()), st.input.clip_indices.len()) }
+        ViewMode.Schedule => mode_list(sched_viewport(st.live.schedule), st.live.schedule.rows.len())
+        ViewMode.Emoji => if st.overlay.combo_ed.open { .None } else { mode_list(emoji_viewport_for(st), st.catalog.emoji_hits.len()) }
+        ViewMode.Audio => mode_list(audio_viewport(st.live.audio, st.query), st.live.audio.filtered.len())
+        ViewMode.Bluetooth => mode_list(bluetooth_viewport(st.live.bt, st.query), st.live.bt.filtered.len())
+        ViewMode.Snippets => mode_list(snip_list_viewport(st.catalog.snippet_indices.len()), st.catalog.snippet_indices.len())
+        ViewMode.Quicklinks => if ql_picker_open(st) {
+            let lv = ql_picker_viewport(st.overlay.ql_editor.picker)
+            let n = lv.count
+            mode_list(lv, n)
+        } else if st.overlay.ql_editor.editing { .None }
+        else { mode_list(ql_list_viewport(st.catalog.quicklink_indices.len()), st.catalog.quicklink_indices.len()) }
+        ViewMode.Settings => if settings_has_page(st) { .None } else { let lv = settings_state_viewport(st); let n = lv.count; mode_list(lv, n) }
+        ViewMode.Gif => mode_list(gif_grid_viewport(st.live.gif.layout.content_h), st.live.gif.hits.len())
+        ViewMode.Tabs => mode_list(tabs_list_viewport(st.live.tabs.filtered.len()), st.live.tabs.filtered.len())
+        ViewMode.Storage => if st.storage.cleanup.reviewing {
+            let n = st.storage.cleanup.marks.len()
+            mode_list(storage_review_viewport(n), n)
+        } else { mode_list(storage_viewport(st.storage.page.visible.len()), st.storage.page.visible.len()) }
+        ViewMode.Windows => if win_layout_editor_open(st) { .None } else { mode_list(windows_list_viewport(st.live.windows.filtered.len()), st.live.windows.filtered.len()) }
+        ViewMode.MenuItems => mode_list(menu_items_list_viewport(st.live.menu_items.filtered.len()), st.live.menu_items.filtered.len())
+        ViewMode.CalcHistory => mode_list(calc_history_list_viewport(st.calc_history.filtered.len()), st.calc_history.filtered.len())
+        ViewMode.Contacts => if st.live.contacts.status is ContactsStatus.Ready { mode_list(contacts_list_viewport(st.live.contacts.filtered.len()), st.live.contacts.filtered.len()) } else { .None }
+        ViewMode.Uninstall => mode_list(uninstall_viewport(st.live.uninstall), st.live.uninstall.row_count())
+        ViewMode.Plugin => {
+            let n = plugin_row_count(st.live.plugin)
+            if n > 0 { mode_list(plugin_list_viewport(st.live.plugin), n) } else { .None }
+        }
+        ViewMode.SystemMonitor | ViewMode.Speedtest | ViewMode.Camera | ViewMode.Weather | ViewMode.Dictionary | ViewMode.Timers | ViewMode.AppIcon | ViewMode.Translate | ViewMode.Scratchpad | ViewMode.Onboarding => .None
+    }
+}
+
+/// The active mode's list viewport, when it scrolls one.
+priv fn app_list_viewport(st: LauncherState) -> Option<ListViewport> {
+    let info = app_mode_list_info(st) ?? return .None
+    .Some(info.viewport)
+}
+
+/// The list on screen and its scroll: an open Settings sub-view's own, else the mode's.
+priv fn app_scroll_list(st: LauncherState) -> Option<(ListViewport, f32)> {
+    if settings_has_page(st) { return settings_page_list(st.panel.settings.page) }
+    let lv = app_list_viewport(st) ?? return .None
+    .Some((lv, st.scroll_y))
+}
+
+/// True when the pointer is within `SCROLLBAR_HOVER_PT` of the active list's scrollbar track and the
+/// list can scroll.
+priv fn app_hit_scrollbar(st: LauncherState, px: f32, py: f32) -> bool {
+    let (lv, tx) = if st.mode is ViewMode.Root && st.overlay.dev_inspect.open {
+        let m = app_dev_inspect_model(st) ?? return false
+        (dev_inspect_viewport(m.fields), CLIP_SPLIT_X - SCROLLBAR_X_INSET)
+    } else {
+        let (lv, _) = app_scroll_list(st) ?? return false
+        (lv, app_scrollbar_x(st))
+    }
+    lv.overflows() && px >= tx - SCROLLBAR_HOVER_PT && px <= tx + SCROLLBAR_W + SCROLLBAR_HOVER_PT && py >= lv.top && py <= lv.top + lv.h
+}
+
+/// Close an open ⌘K actions menu when its backing target vanished or changed meaning, and resume
+/// any global hotkeys suspended by an active hotkey recorder sub-view.
+priv fn app_close_stale_actions(mut st: LauncherState, host: HostHandle) needs { Input } {
+    if st.overlay.actions.open {
+        ActionsMenuState.close(mut st.overlay.actions)
+        st.rt.stale_actions_in_batch = true
+        app_resume_hotkeys_after_recorder(mut st, host)
+        st.dirty = true
+    }
+}
+
+priv enum RootActionTarget {
+    Inactive
+    Empty
+    Widget { kind: WidgetKind, action: WidgetAction, action_label: str, action_url: str, title: str }
+    Row { prev_sel: u64, row: DisplayRow, script_sel: str }
+}
+
+priv fn root_row_same(a: DisplayRow, b: DisplayRow) -> bool {
+    if a.kind != b.kind || a.uri_key != b.uri_key { return false }
+    match a.kind {
+        DisplayRowKind.App => a.app_lifecycle == b.app_lifecycle && a.is_running == b.is_running && a.can_run_as_admin == b.can_run_as_admin && a.copy_text == b.copy_text
+        DisplayRowKind.Entry => a.copy_text == b.copy_text && a.entry_id == b.entry_id
+        DisplayRowKind.Transform | DisplayRowKind.Emoji | DisplayRowKind.Dictionary | DisplayRowKind.Timer | DisplayRowKind.BrowserTab | DisplayRowKind.CalendarCreate => a.copy_text == b.copy_text && a.title == b.title
+        DisplayRowKind.Script => a.script_id == b.script_id && a.script_takes_arg == b.script_takes_arg
+        DisplayRowKind.Extension => a.ext_id == b.ext_id && a.ext_arg_mode() == b.ext_arg_mode()
+        DisplayRowKind.PluginInline => a.plugin_uri == b.plugin_uri && a.plugin_item_id == b.plugin_item_id
+        DisplayRowKind.Quicklink => a.quicklink_takes_arg == b.quicklink_takes_arg && a.quicklink_key == b.quicklink_key && a.url == b.url
+        DisplayRowKind.Bookmark => a.url == b.url && a.title == b.title
+        DisplayRowKind.SshHost => a.title == b.title && a.subtitle == b.subtitle
+        DisplayRowKind.RecentProject => a.uri_key == b.uri_key && a.copy_text == b.copy_text
+        DisplayRowKind.Command => a.cmd_id == b.cmd_id && a.files_query == b.files_query && a.url == b.url
+        DisplayRowKind.Clipboard => a.clip_id == b.clip_id && a.copy_text == b.copy_text
+        DisplayRowKind.Snippet => a.snippet_id == b.snippet_id && a.copy_text == b.copy_text
+        DisplayRowKind.Contact => a.contact_has_email == b.contact_has_email && a.contact_has_phone == b.contact_has_phone
+        DisplayRowKind.Process => a.proc_pid == b.proc_pid && a.proc_port == b.proc_port
+        DisplayRowKind.Pane => a.setting_row == b.setting_row && a.url == b.url
+        DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Stock | DisplayRowKind.Color | DisplayRowKind.DateTime => {
+            a.kind_label == b.kind_label
+                && a.answer_from == b.answer_from
+                && a.copy_text == b.copy_text
+                && a.color_contrast == b.color_contrast
+                && a.url == b.url
+                && a.is_quote_status() == b.is_quote_status()
+        }
+    }
+}
+
+/// A refresh may reorder Root commands and give them new indices. Follow the visible
+/// selection by its stable key, including row zero, and retire any stale menu.
+priv fn root_selected_uri(st: LauncherState) -> str {
+    if st.mode is ViewMode.Root && st.live.strip_sel is .None && st.selected < root_visible_count(st) {
+        return st.rows[st.selected].uri_key.clone()
+    }
+    ""
+}
+
+/// True when Root row `idx` has any part inside the current Root viewport.
+priv fn root_row_visible(st: LauncherState, idx: u64) -> bool {
+    if !(st.mode is ViewMode.Root) || st.live.strip_sel is .Some || idx >= root_visible_count(st) {
+        return false
+    }
+    let lv = root_viewport(st)
+    let vr = root_viewport_row(st, idx)
+    vr >= lv.first_row(st.scroll_y) && vr < lv.end_row(st.scroll_y)
+}
+
+/// Preserve and clamp Root `scroll_y` after a background rebuild. Only reveal `next_sel` when the
+/// selection shifted while it was already visible (or anchored by an open Actions menu), so wheel
+/// scrolling away from `selected` is never pulled back.
+priv fn root_scroll_after_refresh(st: LauncherState, prev_sel: u64, next_sel: u64, was_visible: bool) -> f32 {
+    if root_visible_count(st) == 0 { return 0.0 }
+    let lv = root_viewport(st)
+    if next_sel != prev_sel && (was_visible || st.overlay.actions.open) {
+        lv.reveal(st.scroll_y, root_viewport_row(st, next_sel))
+    } else {
+        lv.clamp(st.scroll_y)
+    }
+}
+
+priv fn app_refresh_root_selection(mut st: LauncherState, host: HostHandle, uri: str) needs { AppServices, std.sys.Clock } {
+    let prev_sel = st.selected
+    let was_visible = root_row_visible(st, prev_sel)
+    app_close_stale_actions(mut st, host)
+    app_rebuild_rows(mut st, host)
+    if uri.len() == 0 || st.live.strip_sel is .Some {
+        st.scroll_y = root_viewport(st).clamp(st.scroll_y)
+        return ()
+    }
+    let limit = root_visible_count(st)
+    st.selected = if limit == 0 { 0 } else { root_back_find_row(st.rows, limit, uri, false, 0) }
+    st.scroll_y = root_scroll_after_refresh(st, prev_sel, st.selected, was_visible)
+    st.dirty = true
+}
+
+/// Rebuild Root rows after an async result, keeping the selected row by its stable key (or row
+/// identity) and keeping an open Actions menu only while its backing target row is unchanged.
+priv fn app_rebuild_root_keeping_selection(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    let keep_act = app_capture_root_action_target(st)
+    let prev_sel = st.selected
+    let was_visible = root_row_visible(st, prev_sel)
+    let prev_row = if st.live.strip_sel is .None && prev_sel < root_visible_count(st) {
+        Option<DisplayRow>.Some(st.rows[prev_sel].clone())
+    } else {
+        Option<DisplayRow>.None
+    }
+    app_rebuild_rows(mut st, host)
+    if !(keep_act is RootActionTarget.Inactive) {
+        app_restore_root_action_target(mut st, host, keep_act, true)
+        if st.overlay.actions.open { return () }
+    }
+    if st.live.strip_sel is .Some {
+        st.scroll_y = root_viewport(st).clamp(st.scroll_y)
+        return ()
+    }
+    let limit = root_visible_count(st)
+    if limit == 0 {
+        st.selected = 0
+        st.scroll_y = 0.0
+        return ()
+    }
+    if prev_row is .Some(row) {
+        let (key, transient) = root_row_back_key(row)
+        let next_sel = if key.len() > 0 {
+            root_back_find_row(st.rows, limit, key, transient, prev_sel)
+        } else if root_find_same_row(st.rows, prev_sel, row) is .Some(idx) && idx < limit {
+            idx
+        } else {
+            std.num.min(prev_sel, limit - 1)
+        }
+        st.selected = next_sel
+        st.scroll_y = root_scroll_after_refresh(st, prev_sel, next_sel, was_visible)
+    } else {
+        st.scroll_y = root_viewport(st).clamp(st.scroll_y)
+    }
+    st.dirty = true
+}
+
+priv fn root_find_same_row(rows: Vec<DisplayRow>, prev_sel: u64, want: DisplayRow) -> Option<u64> {
+    let n = rows.len()
+    if prev_sel < n && root_row_same(rows[prev_sel], want) {
+        return Option<u64>.Some(prev_sel)
+    }
+    for i in 0..n {
+        if root_row_same(rows[i], want) {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn app_capture_root_action_target(st: LauncherState) -> RootActionTarget {
+    if !(st.mode is ViewMode.Root) || !st.overlay.actions.open { return RootActionTarget.Inactive }
+    if st.live.strip_sel is .Some(wi) && wi < st.live.root_widgets.len() {
+        let aw = st.live.root_widgets[wi]
+        return RootActionTarget.Widget {
+            kind: aw.kind,
+            action: aw.action,
+            action_label: aw.action_label.clone(),
+            action_url: aw.action_url.clone(),
+            title: aw.title.clone(),
+        }
+    }
+    if st.selected < root_visible_count(st) {
+        let row = st.rows[st.selected].clone()
+        return RootActionTarget.Row {
+            prev_sel: st.selected,
+            row,
+            script_sel: app_script_selection(st),
+        }
+    }
+    RootActionTarget.Empty
+}
+
+priv fn app_restore_root_action_target(mut st: LauncherState, host: HostHandle, target: RootActionTarget, clamp_inactive: bool) needs { Input } {
+    if !(st.mode is ViewMode.Root) { return () }
+    match target {
+        RootActionTarget.Inactive => {
+            if clamp_inactive { st.scroll_y = root_viewport(st).clamp(st.scroll_y) }
+        }
+        RootActionTarget.Empty => {
+            if (st.live.strip_sel is .Some) || st.rows.len() > 0 {
+                app_close_stale_actions(mut st, host)
+            }
+            if clamp_inactive || st.rows.len() == 0 {
+                st.scroll_y = root_viewport(st).clamp(st.scroll_y)
+            }
+        }
+        RootActionTarget.Widget { kind, action, action_label, action_url, title } => {
+            let same = match st.live.strip_sel {
+                .Some(wi) => if wi < st.live.root_widgets.len() {
+                    let nw = st.live.root_widgets[wi]
+                    nw.kind == kind
+                        && nw.action == action
+                        && nw.action_label == action_label
+                        && nw.action_url == action_url
+                        && (!(kind is WidgetKind.Schedule) || nw.title == title)
+                } else {
+                    false
+                }
+                .None => false
+            }
+            if !same { app_close_stale_actions(mut st, host) }
+            st.scroll_y = root_viewport(st).clamp(st.scroll_y)
+        }
+        RootActionTarget.Row { prev_sel, row, script_sel } => {
+            let reads_sel = if row.kind is DisplayRowKind.Script {
+                true
+            } else if (row.kind is DisplayRowKind.Extension) && row.ext_id.raw.to_u64() < st.catalog.exts.items.len() {
+                ext_cmd_reads_selection(ext_at(st.catalog.exts, row.ext_id))
+            } else {
+                false
+            }
+            let same_sel = !reads_sel || app_script_selection(st) == script_sel
+            let hit = if same_sel && (st.live.strip_sel is .None) {
+                root_find_same_row(st.rows, prev_sel, row)
+            } else {
+                Option<u64>.None
+            }
+            match hit {
+                .Some(idx) => {
+                    if idx >= root_visible_count(st) {
+                        app_close_stale_actions(mut st, host)
+                        st.selected = 0
+                        st.scroll_y = 0.0
+                        return ()
+                    }
+                    st.selected = idx
+                    let lv = root_viewport(st)
+                    st.scroll_y = if idx != prev_sel { lv.reveal(st.scroll_y, root_viewport_row(st, idx)) } else { lv.clamp(st.scroll_y) }
+                }
+                .None => {
+                    app_close_stale_actions(mut st, host)
+                    let n = st.rows.len()
+                    if n == 0 {
+                        st.selected = 0
+                        st.scroll_y = 0.0
+                    } else {
+                        if st.selected >= n { st.selected = n - 1 }
+                        st.scroll_y = root_viewport(st).clamp(st.scroll_y)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sched_event_same(a: ScheduleEvent, b: ScheduleEvent) -> bool {
+    a.start_s == b.start_s
+        && a.end_s == b.end_s
+        && a.all_day == b.all_day
+        && a.has_tz_offset == b.has_tz_offset
+        && a.tz_offset_s == b.tz_offset_s
+        && a.end_tz_offset_s == b.end_tz_offset_s
+        && a.is_birthday == b.is_birthday
+        && a.from_birthday_cal == b.from_birthday_cal
+        && a.cal_name == b.cal_name
+        && a.title == b.title
+        && a.video_provider == b.video_provider
+        && a.video_url == b.video_url
+}
+
+priv fn sched_find_same_row(sc: ScheduleState, prev_sel: u64, want: ScheduleEvent) -> Option<u64> {
+    let n = sc.rows.len()
+    if prev_sel < n {
+        let ei = sc.rows[prev_sel].event_idx
+        if ei < sc.events.len() && sched_event_same(sc.events[ei], want) {
+            return Option<u64>.Some(prev_sel)
+        }
+    }
+    for i in 0..n {
+        let ei = sc.rows[i].event_idx
+        if ei < sc.events.len() && sched_event_same(sc.events[ei], want) {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn app_restore_sched_action_target(mut st: LauncherState, host: HostHandle, keep_pos: bool, prev_sel: u64, prev_can_create: bool, keep: Option<ScheduleEvent>) needs { Input } {
+    let n = st.live.schedule.rows.len()
+    let same_create = st.live.schedule.can_create_event(st.platform) == prev_can_create
+    match keep {
+        .Some(ev) => {
+            let hit = if same_create { sched_find_same_row(st.live.schedule, prev_sel, ev) } else { Option<u64>.None }
+            if hit is .Some(idx) {
+                st.selected = idx
+                let lv = sched_viewport(st.live.schedule)
+                st.scroll_y = if idx != prev_sel { lv.reveal(st.scroll_y, idx) } else { lv.clamp(st.scroll_y) }
+                return ()
+            }
+            app_close_stale_actions(mut st, host)
+        }
+        .None => {
+            if n > 0 || !same_create { app_close_stale_actions(mut st, host) }
+        }
+    }
+    if keep_pos {
+        if n == 0 { st.selected = 0 } else if st.selected >= n { st.selected = n - 1 }
+        st.scroll_y = sched_viewport(st.live.schedule).clamp(st.scroll_y)
+    } else {
+        st.selected = 0
+        st.scroll_y = 0.0
+    }
+}
+
+/// Apply a finished `ScheduleReady` payload while keeping an open ⌘K menu pinned to the same
+/// Schedule event (or Root row/widget) when unchanged, and closing it when stale or removed.
+priv fn app_apply_schedule_ready(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, raw: str, now_s: i64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if raw.len() > 0 {
+        let keep_pos = st.live.schedule.preserve_pos
+        let actions_open = st.overlay.actions.open
+        let prev_sel = st.selected
+        let prev_can_create = st.live.schedule.can_create_event(st.platform)
+        let keep_sched: Option<ScheduleEvent> = if (st.mode is ViewMode.Schedule) && actions_open && prev_sel < st.live.schedule.rows.len() {
+            let ei = st.live.schedule.rows[prev_sel].event_idx
+            if ei < st.live.schedule.events.len() {
+                Option<ScheduleEvent>.Some(st.live.schedule.events[ei].clone())
+            } else {
+                Option<ScheduleEvent>.None
+            }
+        } else {
+            Option<ScheduleEvent>.None
+        }
+        let keep_root = if st.mode is ViewMode.Root { app_capture_root_action_target(st) } else { RootActionTarget.Inactive }
+        st.live.schedule.extending = false
+        st.live.schedule.preserve_pos = false
+        ScheduleState.parse_tsv(mut st.live.schedule, raw, now_s)
+        ScheduleState.rebuild_rows(mut st.live.schedule, if st.mode is ViewMode.Schedule { st.query } else { "" }, now_s, st.rt.tz_offset_s)
+        app_sync_menu_bar_meeting(mut st, host, now_s)
+        app_sync_meeting_notices(mut st, host, now_s)
+        app_merge_contacts_birthdays(mut st, now_s)
+        if st.mode is ViewMode.Schedule {
+            if actions_open {
+                app_restore_sched_action_target(mut st, host, keep_pos, prev_sel, prev_can_create, keep_sched)
+            } else if keep_pos {
+                let n = st.live.schedule.rows.len()
+                if n == 0 { st.selected = 0 } else if st.selected >= n { st.selected = n - 1 }
+                st.scroll_y = sched_viewport(st.live.schedule).clamp(st.scroll_y)
+            } else {
+                st.selected = 0
+                st.scroll_y = 0.0
+            }
+            if st.live.schedule.rows.len() == 0 && st.query.len() == 0 {
+                app_maybe_extend_schedule(mut st, host)
+            }
+        } else if st.mode is ViewMode.Root || st.mode is ViewMode.Widgets {
+            app_sync_live_widgets(mut st, now_s)
+            if st.mode is ViewMode.Root {
+                app_restore_root_action_target(mut st, host, keep_root, true)
+            }
+        }
+        st.dirty = true
+    }
+    if st.live.pending_join_next {
+        st.live.pending_join_next = false
+        app_join_next_meeting(mut st, mut vs, host, now_ns)
+    }
+}
+
+/// Snapshot of the highlighted Browser Tabs row across `TabsReady` (also guards an open ⌘K menu).
+pub enum TabsActionTarget {
+    Inactive
+    Empty
+    Tab { prev_sel: u64, tab: BrowserTab, dup_count: u64, prev_ids: Vec<u64> }
+}
+
+priv fn tab_same_content(a: BrowserTab, b: BrowserTab) -> bool {
+    a.bundle == b.bundle
+        && a.stable_id == b.stable_id
+        && a.can_close == b.can_close
+        && a.url == b.url
+        && (a.url.len() > 0 || a.title == b.title)
+}
+
+priv fn tab_same_scope(a: BrowserTab, b: BrowserTab) -> bool {
+    (!b.stable_id || a.win_idx == b.win_idx) && tab_same_content(a, b)
+}
+
+priv fn tabs_count_matching(tabs: TabsState, want: BrowserTab) -> u64 {
+    let n: u64 = 0
+    for idx in tabs.filtered {
+        if idx < tabs.items.len() && tab_same_scope(tabs.items[idx], want) {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn tabs_window_ids(tabs: TabsState, want: BrowserTab) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for t in tabs.items {
+        if t.stable_id && t.bundle == want.bundle && t.win_idx == want.win_idx {
+            ids.push(t.tab_idx)
+        }
+    }
+    ids
+}
+
+priv fn tabs_find_same_row(tabs: TabsState, want: BrowserTab, prev_dup: u64, prev_ids: Vec<u64>) -> Option<u64> {
+    let n = tabs.filtered.len()
+    if want.stable_id {
+        for i in 0..n {
+            let idx = tabs.filtered[i]
+            if idx < tabs.items.len() {
+                let t = tabs.items[idx]
+                if t.bundle == want.bundle && t.stable_id && t.win_idx == want.win_idx && t.tab_idx == want.tab_idx {
+                    return if tab_same_content(t, want) { Option<u64>.Some(i) } else { Option<u64>.None }
+                }
+            }
+        }
+        // Windows UIA mints fresh tokens on every pass. If any old token in this window survived,
+        // the provider kept IDs across the refresh and the missing tab was removed or filtered out.
+        for t in tabs.items {
+            if t.stable_id && t.bundle == want.bundle && t.win_idx == want.win_idx && prev_ids.contains(t.tab_idx) {
+                return Option<u64>.None
+            }
+        }
+    }
+    let matches: u64 = 0
+    let only_hit: u64 = 0
+    let exact_hit: Option<u64> = Option<u64>.None
+    let exact_count: u64 = 0
+    for i in 0..n {
+        let idx = tabs.filtered[i]
+        if idx < tabs.items.len() {
+            let t = tabs.items[idx]
+            if tab_same_scope(t, want) {
+                matches = matches + 1
+                only_hit = i
+                if t.win_idx == want.win_idx && t.tab_idx == want.tab_idx && t.title == want.title {
+                    exact_hit = Option<u64>.Some(i)
+                    exact_count = exact_count + 1
+                }
+            }
+        }
+    }
+    if prev_dup == 1 && matches == 1 {
+        Option<u64>.Some(only_hit)
+    } else if prev_dup > 1 && matches == prev_dup && exact_count == 1 {
+        exact_hit
+    } else {
+        Option<u64>.None
+    }
+}
+
+/// Capture the selected tab before `tabs_on_ready` while in Browser Tabs.
+priv fn app_capture_tabs_action_target(st: LauncherState) -> TabsActionTarget {
+    if !(st.mode is ViewMode.Tabs) { return TabsActionTarget.Inactive }
+    match tabs_selected_tab(st.live.tabs) {
+        .Some(tab) => {
+            let dup_count = tabs_count_matching(st.live.tabs, tab)
+            let prev_ids = if tab.stable_id { tabs_window_ids(st.live.tabs, tab) } else { [] }
+            TabsActionTarget.Tab { prev_sel: st.live.tabs.selected, tab, dup_count, prev_ids }
+        }
+        .None => TabsActionTarget.Empty
+    }
+}
+
+/// Sync `st.selected` and `st.scroll_y` after `tabs_on_ready`, keeping the highlighted tab (and any
+/// open ⌘K menu) on the same tab when unambiguously preserved, closing a stale ⌘K menu otherwise,
+/// and keeping the highlighted row in view.
+priv fn app_finish_tabs_ready(mut st: LauncherState, host: HostHandle, target: TabsActionTarget) needs { Input } {
+    if !(st.mode is ViewMode.Tabs) { return () }
+    match target {
+        TabsActionTarget.Inactive => {
+            st.selected = st.live.tabs.selected
+            st.scroll_y = 0.0
+        }
+        TabsActionTarget.Empty => {
+            if st.live.tabs.filtered.len() > 0 { app_close_stale_actions(mut st, host) }
+            st.selected = st.live.tabs.selected
+            st.scroll_y = 0.0
+        }
+        TabsActionTarget.Tab { prev_sel, tab, dup_count, prev_ids } => {
+            let hit = tabs_find_same_row(st.live.tabs, tab, dup_count, prev_ids)
+            let cnt = st.live.tabs.filtered.len()
+            let lv = tabs_list_viewport(cnt)
+            match hit {
+                .Some(idx) => {
+                    st.live.tabs.selected = idx
+                    st.selected = idx
+                    st.scroll_y = if idx != prev_sel { lv.reveal(st.scroll_y, idx) } else { lv.clamp(st.scroll_y) }
+                }
+                .None => {
+                    app_close_stale_actions(mut st, host)
+                    st.selected = st.live.tabs.selected
+                    st.scroll_y = lv.reveal(st.scroll_y, st.selected)
+                }
+            }
+        }
+    }
+    st.dirty = true
+}
+
+/// Apply a finished `ContextReady` wire payload, keeping an open Root ⌘K menu pinned to the same
+/// target when unchanged and closing it if the target disappeared or its selection meaning changed.
+priv fn app_apply_context_ready(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, raw: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let parsed = ContextAttachment.parse_wire(raw)
+    let keep = if st.mode is ViewMode.Root { app_capture_root_action_target(st) } else { RootActionTarget.Inactive }
+    st.input.context_sel = if (parsed.status is AxStatus.Ready) && !parsed.from_clipboard { parsed.selected_text.clone() } else { "" }
+    if st.mode is ViewMode.Root {
+        app_rebuild_rows(mut st, host)
+        app_restore_root_action_target(mut st, host, keep, false)
+    } else if st.mode is ViewMode.Translate {
+        app_tr_on_context(mut st, host, parsed, now_ns)
+    }
+    st.dirty = true
+    if st.live.translator.pending_open_seq != 0 {
+        app_tr_on_pending_open(mut st, mut vs, host, parsed, now_ns)
+    }
+    if st.live.plugin.pending_launch is .Some {
+        app_plugin_on_pending_launch(mut st, mut vs, host, parsed, now_ns)
+    }
+}

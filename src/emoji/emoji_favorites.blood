@@ -1,0 +1,428 @@
+/// Favorite individual emojis: persisted in `emoji-favorites.tsv` (one escaped glyph per line,
+/// preserving insertion order and deduplicating), plus the shared sectioned-grid geometry for the
+/// `Favorites` / `All` layout shown on an empty Emoji picker query when at least one favorite exists.
+namespace switchblade
+
+priv const EMOJI_FAVORITES_TSV_HEADER: str = "SWITCHBLADE_EMOJI_FAVORITES_V1"
+/// The config file favorite emojis save to (mirrors `emoji-combos.tsv`).
+priv const EMOJI_FAVORITES_FILE: str = "emoji-favorites.tsv"
+/// Empty-query score above recent picks (`EMOJI_RECENT_BASE`) and saved combos (`EMOJI_COMBO_EMPTY_BASE`).
+priv const EMOJI_FAV_EMPTY_BASE: u64 = 1 << 42
+
+pub struct EmojiFavoriteStore {
+    pub source: Option<str> = .None
+    pub items: Vec<str> = []
+    /// Set when the favorites file exists but failed to read; blocks saves from overwriting it.
+    pub read_failed: bool = false
+}
+
+/// True when `glyph` is a single non-ASCII cluster (emoji, ZWJ sequence, flag, skin-tone variant,
+/// keycap including `#️⃣`/`#⃣`, or monochrome Unicode symbol) with no ASCII control bytes.
+priv fn emoji_favorite_glyph_valid(glyph: str) -> bool {
+    if glyph.len() <= 1 { return false }
+    for i: u64 in 0..glyph.len() {
+        let b = glyph.byte(i)
+        if b < ' ' || b == 0x7F { return false }
+    }
+    let clusters = emoji_clusters(glyph)
+    if clusters.len() != 1 { return false }
+    if glyph.byte(0) < 0x80 { emoji_is_cluster(glyph) } else { true }
+}
+
+/// Strip Fitzpatrick skin-tone modifiers (`U+1F3FB..=U+1F3FF`) and emoji presentation selector
+/// (`U+FE0F`) so hand-edited skin-tone or unqualified keycap entries still match their base tile.
+priv fn emoji_favorite_base(glyph: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(glyph.len())
+    let i: u64 = 0
+    while i < glyph.len() {
+        let (c, n) = combo_scalar_at(glyph, i)
+        if c != 0xFE0F && !(c >= 0x1F3FB && c <= 0x1F3FF) {
+            out.push_str(glyph[i..(i + n)])
+        }
+        i = i + n
+    }
+    bytes_into_str(out)
+}
+
+/// The index of the exact favorite `glyph`, if saved.
+pub fn EmojiFavoriteStore.find(st: EmojiFavoriteStore, glyph: str) -> Option<u64> {
+    for i: u64 in 0..st.items.len() {
+        if st.items[i] == glyph { return .Some(i) }
+    }
+    .None
+}
+
+/// Append `glyph` if valid and not already present, preserving existing order.
+pub fn EmojiFavoriteStore.add(mut st: EmojiFavoriteStore, glyph: str) -> bool {
+    let g = std.text.trim(glyph)
+    if !emoji_favorite_glyph_valid(g) { return false }
+    if EmojiFavoriteStore.find(st, g) is .Some { return false }
+    st.items.push(g.clone())
+    true
+}
+
+/// Remove the exact favorite `glyph`; false when absent.
+pub fn EmojiFavoriteStore.remove(mut st: EmojiFavoriteStore, glyph: str) -> bool {
+    let before = st.items.len()
+    st.items.retain(|g: str| -> bool { g != glyph })
+    st.items.len() < before
+}
+
+/// The header line, then one escaped glyph per line in saved order.
+pub fn EmojiFavoriteStore.encode_tsv(st: EmojiFavoriteStore) -> str {
+    let buf = std.bytes.Bytes.with_capacity(48 + st.items.len() * 16)
+    buf.push_str(EMOJI_FAVORITES_TSV_HEADER)
+    buf.push_byte('\n')
+    for g in st.items {
+        tsv_push_escaped(mut buf, g)
+        buf.push_byte('\n')
+    }
+    bytes_into_str(buf)
+}
+
+/// Parse `encode_tsv` output. Header, blank and `#` comment lines are skipped while keeping rows
+/// starting with `#️⃣` or unqualified `#⃣`. Invalid lines are ignored and duplicates keep first order.
+pub fn EmojiFavoriteStore.decode_tsv(raw: str) -> EmojiFavoriteStore {
+    let st = EmojiFavoriteStore {}
+    for line_raw in std.text.split(raw, "\n") {
+        let line = strip_cr(line_raw)
+        let trimmed = std.text.trim(line)
+        let is_comment = trimmed.len() > 0 && trimmed.byte(0) == '#' && !combo_starts_with_hash_keycap(trimmed)
+        if trimmed.len() == 0 || is_comment || trimmed == EMOJI_FAVORITES_TSV_HEADER { continue }
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if fields.len() == 0 { continue }
+        let glyph = std.text.trim(tsv_unescape(fields[0]))
+        let _ = EmojiFavoriteStore.add(mut st, glyph)
+    }
+    st
+}
+
+priv fn emoji_catalog_find_exact(catalog: Vec<EmojiEntry>, glyph: str) -> Option<u64> {
+    for i: u64 in 0..catalog.len() {
+        if catalog[i].category != EmojiCategory.Combos && catalog[i].glyph == glyph {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn emoji_catalog_find_favorite(catalog: Vec<EmojiEntry>, fav: str) -> Option<u64> {
+    if emoji_catalog_find_exact(catalog, fav) is .Some(i) { return .Some(i) }
+    let base = emoji_favorite_base(fav)
+    if base.len() == 0 { return .None }
+    for i: u64 in 0..catalog.len() {
+        if catalog[i].category != EmojiCategory.Combos && emoji_favorite_base(catalog[i].glyph) == base {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// True when `glyph` is favorited directly, or via a saved skin-tone / variation-selector variant
+/// that has no exact tile of its own in `catalog`.
+priv fn emoji_is_favorite_entry(store: EmojiFavoriteStore, catalog: Vec<EmojiEntry>, glyph: str) -> bool {
+    if store.items.len() == 0 { return false }
+    if EmojiFavoriteStore.find(store, glyph) is .Some { return true }
+    let base = emoji_favorite_base(glyph)
+    for f in store.items {
+        if emoji_favorite_base(f) == base && emoji_catalog_find_exact(catalog, f) is .None {
+            return true
+        }
+    }
+    false
+}
+
+/// Toggle `glyph` in `store`; returns true when pinned, false when unpinned. Unpinning also clears
+/// any saved skin-tone / variation-selector variant that resolved to this tile.
+priv fn emoji_toggle_favorite_entry(mut store: EmojiFavoriteStore, catalog: Vec<EmojiEntry>, glyph: str) -> bool {
+    let base = emoji_favorite_base(glyph)
+    let removed = EmojiFavoriteStore.remove(mut store, glyph)
+    let kept: Vec<str> = Vec.with_capacity(store.items.len())
+    for f in store.items {
+        if emoji_favorite_base(f) == base && emoji_catalog_find_exact(catalog, f) is .None {
+            removed = true
+        } else {
+            kept.push(f.clone())
+        }
+    }
+    if removed {
+        store.items = kept
+        return false
+    }
+    EmojiFavoriteStore.add(mut store, glyph)
+}
+
+/// Lift favorited individual emojis to the front of an empty-query `hits` list in saved order,
+/// without duplicating any tile. Returns the reordered hits and the leading favorite count.
+priv fn emoji_apply_favorites(catalog: Vec<EmojiEntry>, move hits: Vec<EmojiHit>, store: EmojiFavoriteStore) -> (Vec<EmojiHit>, u64) {
+    if store.items.len() == 0 || hits.len() == 0 { return (hits, 0) }
+    let fav_idxs: Vec<u64> = []
+    for f in store.items {
+        if emoji_catalog_find_favorite(catalog, f) is .Some(ci) {
+            let dup = for x in fav_idxs { if x == ci { break true } } else { false }
+            if !dup { fav_idxs.push(ci) }
+        }
+    }
+    if fav_idxs.len() == 0 { return (hits, 0) }
+    let out: Vec<EmojiHit> = Vec.with_capacity(hits.len())
+    let total_fav = fav_idxs.len()
+    for rank: u64 in 0..total_fav {
+        let ci = fav_idxs[rank]
+        let present = for h in hits { if h.emoji_idx == ci { break true } } else { false }
+        if present {
+            out.push(EmojiHit { emoji_idx: ci, score: EMOJI_FAV_EMPTY_BASE + (total_fav - rank) })
+        }
+    }
+    let fav_cnt = out.len()
+    if fav_cnt == 0 { return (hits, 0) }
+    for h in hits {
+        let is_fav = for x in fav_idxs { if x == h.emoji_idx { break true } } else { false }
+        if !is_fav { out.push(h) }
+    }
+    (out, fav_cnt)
+}
+
+/// Number of leading hits currently displayed inside the `Favorites` section (0 while filtering).
+@budget(max_heap_allocs: 0)
+priv fn emoji_fav_section_count(st: LauncherState) -> u64 {
+    std.num.min(st.catalog.emoji_fav_count, st.catalog.emoji_hits.len())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emoji_fav_rows(fav_count: u64) -> u64 {
+    (fav_count + EMOJI_COLS - 1) / EMOJI_COLS
+}
+
+/// Total tile rows across the optional `Favorites` section and the remaining `All` section.
+@budget(max_heap_allocs: 0)
+priv fn emoji_grid_row_count(count: u64, fav_count: u64) -> u64 {
+    let fav = std.num.min(fav_count, count)
+    let rest = count - fav
+    emoji_fav_rows(fav) + (rest + EMOJI_COLS - 1) / EMOJI_COLS
+}
+
+/// `(row, col)` of hit `idx` in the sectioned (or flat when `fav_count == 0`) Emoji grid.
+@budget(max_heap_allocs: 0)
+priv fn emoji_tile_row_col(idx: u64, fav_count: u64) -> (u64, u64) {
+    if fav_count == 0 || idx < fav_count {
+        (idx / EMOJI_COLS, idx % EMOJI_COLS)
+    } else {
+        let rel = idx - fav_count
+        (emoji_fav_rows(fav_count) + rel / EMOJI_COLS, rel % EMOJI_COLS)
+    }
+}
+
+/// Hit index at `(row, col)`, or `.None` on empty trailing slots of a partial row.
+@budget(max_heap_allocs: 0)
+priv fn emoji_tile_at(row: u64, col: u64, count: u64, fav_count: u64) -> Option<u64> {
+    if col >= EMOJI_COLS || count == 0 { return .None }
+    let fav = std.num.min(fav_count, count)
+    let fav_rows = emoji_fav_rows(fav)
+    if row < fav_rows {
+        let idx = row * EMOJI_COLS + col
+        if idx < fav { .Some(idx) } else { .None }
+    } else {
+        let idx = fav + (row - fav_rows) * EMOJI_COLS + col
+        if idx < count { .Some(idx) } else { .None }
+    }
+}
+
+/// Half-open `[start, end)` hit-index range occupied by tile `row`.
+@budget(max_heap_allocs: 0)
+priv fn emoji_row_bounds(row: u64, count: u64, fav_count: u64) -> (u64, u64) {
+    let fav = std.num.min(fav_count, count)
+    let fav_rows = emoji_fav_rows(fav)
+    if row < fav_rows {
+        let s = row * EMOJI_COLS
+        (s, std.num.min(s + EMOJI_COLS, fav))
+    } else {
+        let s = fav + (row - fav_rows) * EMOJI_COLS
+        if s >= count { (count, count) } else { (s, std.num.min(s + EMOJI_COLS, count)) }
+    }
+}
+
+/// Screen rect of the Emoji tile at `(row, col)` inside `lv`; shared by draw and UI snapshot.
+@budget(max_heap_allocs: 0)
+priv fn emoji_tile_rect(lv: ListViewport, scroll_y: f32, row: u64, col: u64) -> ui.Rect {
+    ui.Rect {
+        x: EMOJI_GRID_X + col.to_f32() * (EMOJI_TILE_W + EMOJI_GAP),
+        y: lv.row_y(scroll_y, row),
+        w: EMOJI_TILE_W,
+        h: EMOJI_TILE_H,
+    }
+}
+
+/// Emoji grid viewport: identical to `emoji_list_viewport_ex` when `fav_count == 0`, otherwise
+/// sectioned into `Favorites` and (when remaining hits exist) `All`.
+priv fn emoji_list_viewport_sectioned(count: u64, has_draft: bool, fav_count: u64) -> ListViewport {
+    let fav = std.num.min(fav_count, count)
+    if fav == 0 { return emoji_list_viewport_ex(count, has_draft) }
+    let top = if has_draft { EMOJI_DRAFT_LIST_TOP } else { LIST_TOP }
+    let fav_rows = emoji_fav_rows(fav)
+    let rows = emoji_grid_row_count(count, fav)
+    let sections: Vec<ListSection> = if fav < count {
+        [ListSection { start_row: 0, title: "Favorites" }, ListSection { start_row: fav_rows, title: "All" }]
+    } else {
+        [ListSection { start_row: 0, title: "Favorites" }]
+    }
+    ListViewport.standard_ex(top, rows, row_h: EMOJI_TILE_H + EMOJI_GAP, tail_gap: EMOJI_GAP, sections: sections)
+}
+
+/// The active Emoji grid viewport for `st`.
+priv fn emoji_viewport_for(st: LauncherState) -> ListViewport {
+    emoji_list_viewport_sectioned(st.catalog.emoji_hits.len(), emoji_draft_active(st), emoji_fav_section_count(st))
+}
+
+/// Hit-test an emoji tile in the sectioned (or flat when `fav_count == 0`) grid at `scroll_y`.
+priv fn hit_test_emoji_tile_sectioned(px: f32, py: f32, scroll_y: f32, count: u64, has_draft: bool, fav_count: u64) -> Option<u64> {
+    if px < EMOJI_GRID_X { return .None }
+    let lv = emoji_list_viewport_sectioned(count, has_draft, fav_count)
+    if lv.hit(py, scroll_y) is .Some(row) {
+        let cell_w = EMOJI_TILE_W + EMOJI_GAP
+        let col = ((px - EMOJI_GRID_X) / cell_w).floor().to_u64()
+        let lx = (px - EMOJI_GRID_X) - col.to_f32() * cell_w
+        let ly = py - lv.row_y(scroll_y, row)
+        if col < EMOJI_COLS && lx < EMOJI_TILE_W && ly < EMOJI_TILE_H {
+            emoji_tile_at(row, col, count, fav_count)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// 2D cursor step across the optional `Favorites` / `All` boundary: vertical steps preserve column
+/// and clamp onto partial rows; horizontal steps flow continuously across sections.
+@budget(max_heap_allocs: 0)
+priv fn emoji_grid_move_sectioned(cur: u64, count: u64, fav_count: u64, dx: i64, dy: i64) -> u64 {
+    if count == 0 { return 0 }
+    let fav = std.num.min(fav_count, count)
+    if fav == 0 { return emoji_grid_move(cur, count, EMOJI_COLS, dx, dy) }
+    let last = count - 1
+    let clamped = std.num.min(cur, last)
+    let after_y: u64 = if dy == 0 {
+        clamped
+    } else {
+        let (row, col) = emoji_tile_row_col(clamped, fav)
+        let total_rows = emoji_grid_row_count(count, fav)
+        let next_row = std.num.clamp(row.to_i64() + dy, 0, (total_rows - 1).to_i64()).to_u64()
+        let (rs, re) = emoji_row_bounds(next_row, count, fav)
+        if re > rs { std.num.min(rs + col, re - 1) } else { clamped }
+    }
+    if dx == 0 { after_y } else { std.num.clamp(after_y.to_i64() + dx, 0, last.to_i64()).to_u64() }
+}
+
+/// Keyboard stepping for the Emoji grid, respecting a partial `Favorites` section when present.
+@budget(max_heap_allocs: 0)
+priv fn step_emoji_index_sectioned(cur: u64, count: u64, fav_count: u64, top_row: u64, page: u64, key: u32, mods: KeyMods) -> u64 {
+    step_emoji_index_sectioned_on(cur, count, fav_count, top_row, page, key, mods, Platform.MacOS)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_emoji_index_sectioned_on(cur: u64, count: u64, fav_count: u64, top_row: u64, page: u64, key: u32, mods: KeyMods, platform: Platform) -> u64 {
+    let fav = std.num.min(fav_count, count)
+    if fav == 0 { return step_emoji_index_on(cur, count, top_row, page, key, mods, platform) }
+    let total_rows = emoji_grid_row_count(count, fav)
+    let (sel_row, _) = emoji_tile_row_col(std.num.min(cur, count - 1), fav)
+    let off_screen = sel_row < top_row || sel_row >= top_row + page
+    let clamped_top = std.num.min(top_row, total_rows - 1)
+    let (vis_first, _) = emoji_row_bounds(clamped_top, count, fav)
+    let end_row = std.num.min(top_row + page, total_rows)
+    let last_vis_row = if end_row > 0 { end_row - 1 } else { 0 }
+    let (_, vis_last_end) = emoji_row_bounds(last_vis_row, count, fav)
+    let vis_last = if vis_last_end > 0 { vis_last_end - 1 } else { 0 }
+    let base = if off_screen { vis_first } else { cur }
+    let hkey = emoji_horiz_key(key, mods, platform)
+    if hkey == KEY_LEFT {
+        if off_screen { vis_first } else { emoji_grid_move_sectioned(cur, count, fav, -1, 0) }
+    } else if hkey == KEY_RIGHT {
+        if off_screen { vis_first } else { emoji_grid_move_sectioned(cur, count, fav, 1, 0) }
+    } else if NavStep.for_key(key, mods) is .Some(step) {
+        match step {
+            NavStep.Up => if off_screen { vis_last } else { emoji_grid_move_sectioned(cur, count, fav, 0, -1) }
+            NavStep.Down => if off_screen { vis_first } else { emoji_grid_move_sectioned(cur, count, fav, 0, 1) }
+            NavStep.PageUp => emoji_grid_move_sectioned(base, count, fav, 0, -(page.to_i64()))
+            NavStep.PageDown => emoji_grid_move_sectioned(base, count, fav, 0, page.to_i64())
+            NavStep.Top => 0
+            NavStep.Bottom => count - 1
+        }
+    } else {
+        cur
+    }
+}
+
+/// Hover check for a drawn Emoji tile. When sectioned, tracks the viewport-clipped tile rect
+/// directly so hover matches the shifted `Favorites` / `All` layout.
+priv fn emoji_tile_is_hovered(mut vs: LauncherViewState, tile: ui.Rect, lv: ListViewport, idx: u64, is_sel: bool, actions_open: bool, sectioned: bool) -> bool {
+    if !sectioned {
+        return view_is_hovered(vs, RowHoverCheck { row: idx, selected: is_sel, actions_open })
+    }
+    if is_sel || actions_open { return false }
+    let y0 = std.num.max(tile.y, lv.top)
+    let y1 = std.num.min(tile.y + tile.h, lv.top + lv.h)
+    if y1 <= y0 { return false }
+    view_track_hover(mut vs, ui.Rect { x: tile.x, y: y0, w: tile.w, h: y1 - y0 })
+}
+
+/// Persist `next` to `emoji-favorites.tsv` in live mode (in-memory only in demo/headless runs).
+priv fn app_commit_emoji_favorites(mut st: LauncherState, move next: EmojiFavoriteStore) -> bool needs { Store, std.sys.Fs } {
+    if st.is_live() {
+        if next.read_failed { return false }
+        let raw = EmojiFavoriteStore.encode_tsv(next)
+        if !save_config_if_unchanged(st.home, EMOJI_FAVORITES_FILE, next.source, raw) { return false }
+        next.source = .Some(raw)
+    }
+    st.catalog.emoji_favorites = next
+    true
+}
+
+/// Pin or unpin the currently selected individual emoji in Emoji mode.
+priv fn app_toggle_emoji_favorite(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.selected >= st.catalog.emoji_hits.len() { return () }
+    let cur_idx = st.catalog.emoji_hits[st.selected].emoji_idx
+    if st.catalog.emojis[cur_idx].category == EmojiCategory.Combos { return () }
+    let glyph = st.catalog.emojis[cur_idx].glyph.clone()
+    let name = st.catalog.emojis[cur_idx].name.clone()
+    let prev_sel = st.selected
+    let next = st.catalog.emoji_favorites.clone()
+    let now_pin = emoji_toggle_favorite_entry(mut next, st.catalog.emojis, glyph)
+    if !app_commit_emoji_favorites(mut st, move next) {
+        return app_set_toast(mut st, "Couldn’t save. Check emoji-favorites.tsv.", now_ns)
+    }
+    host_haptic(host, HapticKind.Alignment)
+    app_rebuild_emoji_rows(mut st, host, now_epoch_s())
+    let n = st.catalog.emoji_hits.len()
+    if n == 0 {
+        st.selected = 0
+        st.scroll_y = 0.0
+    } else {
+        let empty_q = std.text.trim(st.query).len() == 0
+        let target = if now_pin || !empty_q {
+            for i: u64 in 0..n { if st.catalog.emoji_hits[i].emoji_idx == cur_idx { break i } } else { prev_sel }
+        } else {
+            prev_sel
+        }
+        st.selected = std.num.min(target, n - 1)
+        let fav = emoji_fav_section_count(st)
+        let lv = emoji_list_viewport_sectioned(n, emoji_draft_active(st), fav)
+        let (row, _) = emoji_tile_row_col(st.selected, fav)
+        st.scroll_y = lv.reveal(lv.clamp(st.scroll_y), row)
+    }
+    let shown = emoji_entry_glyph(st.catalog.emojis[cur_idx], st.overrides.emoji_skin_tone)
+    app_set_toast(mut st, if now_pin { "Pinned $shown $name" } else { "Unpinned $shown $name" }, now_ns)
+    st.dirty = true
+}
+
+/// The saved favorite emojis, or an empty store before `emoji-favorites.tsv` exists.
+priv fn load_emoji_favorite_store(home: str) -> EmojiFavoriteStore needs { std.sys.Fs } {
+    match host_read_config(home, EMOJI_FAVORITES_FILE) {
+        ConfigRead.Missing => EmojiFavoriteStore {}
+        ConfigRead.Text { text } => {
+            let store = EmojiFavoriteStore.decode_tsv(text)
+            store.source = .Some(text)
+            store
+        }
+        ConfigRead.Failed => EmojiFavoriteStore { read_failed: true }
+    }
+}

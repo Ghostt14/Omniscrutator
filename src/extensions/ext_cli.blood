@@ -1,0 +1,737 @@
+/// CLI handlers and pure helpers for `switchblade ext new | install | remove`.
+namespace switchblade
+
+priv const EXT_CLI_USAGE: str = "usage: switchblade ext <new <slug> [--dir <parent>] | install <source> [--yes] | remove <slug> [--purge] | validate <path> [--json] | list [--demo] [--json] | icons [--json] | logs <slug>>\n"
+priv const EXT_GITHUB_PART_MAX: u64 = 100
+priv const EXT_CURL_MAX_FILESIZE: str = "16777216"
+
+/// Convert a validated slug (`hello-demo`) into a display title (`Hello Demo`).
+priv fn ext_slug_to_title(slug: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(slug.len())
+    let cap_next = true
+    for i: u64 in 0..slug.len() {
+        let b = slug.byte(i)
+        if b == '-' || b == '_' {
+            if buf.len() > 0 && !cap_next {
+                buf.push_byte(' ')
+            }
+            cap_next = true
+        } else if cap_next && std.text.is_ascii_lower(b) {
+            buf.push_byte(b - ('a' - 'A'))
+            cap_next = false
+        } else {
+            buf.push_byte(b)
+            cap_next = false
+        }
+    }
+    let out = std.text.trim(bytes_into_str(buf))
+    if out.len() == 0 { slug.clone() } else { out }
+}
+
+/// True when `name` is a Blood keyword, a reserved workspace namespace, or a local binding name
+/// used inside the generated `sb_plugin_entry` shim in `scripts/build-plugin.sh`.
+priv fn ext_is_reserved_namespace(name: str) -> bool {
+    match name {
+        "plugin" | "std" | "sb_plugin_entry"
+        | "as" | "assert" | "break" | "catch" | "const" | "continue" | "default" | "defer"
+        | "else" | "ensures" | "enum" | "errdefer" | "extern" | "fail" | "fails" | "false"
+        | "fn" | "for" | "from" | "if" | "impl" | "in" | "invariant" | "is" | "layer" | "let"
+        | "linear" | "loop" | "match" | "move" | "mut" | "namespace" | "needs" | "priv"
+        | "provide" | "pub" | "recur" | "region" | "requires" | "return" | "self" | "service"
+        | "shareable" | "struct" | "super" | "test" | "trait" | "true" | "try" | "type"
+        | "unloaded" | "unsafe" | "use" | "where" | "while"
+        | "state" | "ctx" | "event" | "launch" | "handle" | "input_length" | "slot_id"
+        | "status" | "rendered" | "boxed" | "q" | "id" | "item_id" => true
+        _ => false
+    }
+}
+
+/// Convert a validated slug into a valid Blood namespace identifier (avoiding leading digits and reserved names).
+priv fn ext_slug_to_namespace(slug: str) -> str {
+    let clean = std.text.replace(slug, "-", "_")
+    if clean.len() > 0 && std.text.is_ascii_digit(clean.byte(0)) {
+        "ext_$clean"
+    } else if ext_is_reserved_namespace(clean) {
+        "${clean}_ext"
+    } else {
+        clean
+    }
+}
+
+/// Convert a validated slug into a Blood package name (avoiding leading digits and backing-store/workspace collisions).
+priv fn ext_slug_to_package_name(slug: str) -> str {
+    let clean = std.text.replace(slug, "_", "-")
+    if clean.len() > 0 && std.text.is_ascii_digit(clean.byte(0)) {
+        "ext-$clean"
+    } else if clean == "std" || clean == "plugin" || clean == "plugin-wasm" || clean == "sb-plugin-entry" {
+        "$clean-ext"
+    } else {
+        clean
+    }
+}
+
+/// Render the starter `switchblade.toml` for `switchblade ext new <slug>`.
+priv fn ext_scaffold_manifest(slug: str) -> str {
+    let title = ext_slug_to_title(slug)
+    "schema = 2\nabi = 1\nslug = \"$slug\"\ntitle = \"$title\"\nversion = \"0.1.0\"\nicon = \"puzzlepiece.extension.fill\"\ntint = \"accent\"\nwasm = \"plugin.wasm\"\n\n[capabilities]\nclipboard = \"write\"\nnotify = true\n\n[[commands]]\nname = \"open\"\ntitle = \"$title\"\nmode = \"view\"\n"
+}
+
+/// Render the starter `package.blood` for `switchblade ext new <slug>`.
+priv fn ext_scaffold_package(slug: str) -> str {
+    let title = ext_slug_to_title(slug)
+    let pkg = ext_slug_to_package_name(slug)
+    "/// $title plugin for Switchblade.\nPackage {\n    name: \"$pkg\"\n    caps: []\n    deps: [Dep { name: \"plugin\" }]\n}\n"
+}
+
+/// Render the starter `plugin.blood` for `switchblade ext new <slug>`.
+priv fn ext_scaffold_plugin(slug: str) -> str {
+    let title = ext_slug_to_title(slug)
+    let ns = ext_slug_to_namespace(slug)
+    let buf = std.bytes.Bytes.with_capacity(1400)
+    buf.push_str("/// $title plugin for Switchblade.\n")
+    buf.push_str("namespace $ns\n\n")
+    buf.push_str("pub struct State {\n")
+    buf.push_str("    pub error: str = \"\"\n")
+    buf.push_str("}\n\n")
+    buf.push_str("pub fn on(mut s: State, ev: plugin.Event) needs { plugin.Clipboard, plugin.Notify } {\n")
+    buf.push_str("    match ev {\n")
+    buf.push_str("        .Action { id, item_id } if id == \"copy\" => {\n")
+    buf.push_str("            let text = if item_id == \"second\" { \"Built with Switchblade\" } else { \"Hello from $title\" }\n")
+    buf.push_str("            match try plugin.Clipboard.copy(text) {\n")
+    buf.push_str("                .Ok(_) => { plugin.Notify.toast(\"Copied\"); s.error = \"\" }\n")
+    buf.push_str("                .Err(err) => s.error = err.message(\"Failed to copy text\"),\n")
+    buf.push_str("            }\n")
+    buf.push_str("        }\n")
+    buf.push_str("        _ => (),\n")
+    buf.push_str("    }\n")
+    buf.push_str("}\n\n")
+    buf.push_str("pub fn draw(s: State) -> plugin.View {\n")
+    buf.push_str("    plugin.list(\n")
+    buf.push_str("        placeholder: \"Filter items…\",\n")
+    buf.push_str("        filter: .Host,\n")
+    buf.push_str("        error: s.error.clone(),\n")
+    buf.push_str("        sections: [plugin.section(\"$title\", [\n")
+    buf.push_str("            plugin.item(\"first\", \"Hello from $title\",\n")
+    buf.push_str("                subtitle: \"Press Return to copy\",\n")
+    buf.push_str("                icon: \"puzzlepiece.extension.fill\",\n")
+    buf.push_str("                actions: [plugin.action(\"copy\", \"Copy Text\", icon: \"doc.on.doc\")]),\n")
+    buf.push_str("            plugin.item(\"second\", \"Sample Item\",\n")
+    buf.push_str("                subtitle: \"Edit plugin.blood and rebuild\",\n")
+    buf.push_str("                icon: \"doc.on.doc\",\n")
+    buf.push_str("                actions: [plugin.action(\"copy\", \"Copy Text\", icon: \"doc.on.doc\")]),\n")
+    buf.push_str("        ])],\n")
+    buf.push_str("    )\n")
+    buf.push_str("}\n")
+    bytes_into_str(buf)
+}
+
+/// True when `part` is a safe GitHub `owner`, `repo`, `tag`, or release asset segment.
+priv fn ext_github_part_valid(part: str) -> bool {
+    if part.len() == 0 || part.len() > EXT_GITHUB_PART_MAX { return false }
+    if part == "." || part == ".." || part.byte(0) == '-' || part.contains("..") { return false }
+    for i: u64 in 0..part.len() {
+        let b = part.byte(i)
+        let ok = std.text.is_ascii_lower(b)
+            || std.text.is_ascii_upper(b)
+            || std.text.is_ascii_digit(b)
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Strictly parse `github:<owner>/<repo>[@<tag>]` into `(owner, repo, tag)` (`tag` is `""` for latest).
+priv fn ext_parse_github_spec(raw: str) -> Result<(str, str, str), str> {
+    if !raw.starts_with("github:") {
+        return .Err("expected github:<owner>/<repo>[@<tag>]")
+    }
+    let rest = raw[7..raw.len()]
+    let slash = (try std.text.find(rest, "/")).ok() ?? return .Err("expected github:<owner>/<repo>[@<tag>]")
+    let owner = rest[0..slash]
+    let after = rest[(slash + 1)..rest.len()]
+    if after.contains("/") {
+        return .Err("unexpected extra '/' in GitHub source '$raw'")
+    }
+    let (repo, tag) = if (try std.text.find(after, "@")).ok() is .Some(at) {
+        let r = after[0..at]
+        let t = after[(at + 1)..after.len()]
+        if t.contains("@") || !ext_github_part_valid(t) {
+            return .Err("invalid GitHub release tag in '$raw'")
+        }
+        (r.clone(), t.clone())
+    } else {
+        (after.clone(), "")
+    }
+    if !ext_github_part_valid(owner) {
+        return .Err("invalid GitHub owner in '$raw'")
+    }
+    if !ext_github_part_valid(repo) {
+        return .Err("invalid GitHub repository in '$raw'")
+    }
+    .Ok((owner.clone(), repo, tag))
+}
+
+priv struct ExtGithubRelease { owner: str, repo: str, tag: str }
+
+priv fn ext_github_asset_url(release: ExtGithubRelease, file: str) -> str {
+    if release.tag.len() == 0 {
+        "https://github.com/${release.owner}/${release.repo}/releases/latest/download/$file"
+    } else {
+        "https://github.com/${release.owner}/${release.repo}/releases/download/${release.tag}/$file"
+    }
+}
+
+priv fn ext_push_joined(mut buf: std.bytes.Bytes, items: Vec<str>) {
+    for i: u64 in 0..items.len() {
+        if i > 0 { buf.push_str(", ") }
+        buf.push_str(items[i])
+    }
+}
+
+/// Format a human-readable permission summary for `switchblade ext install`.
+priv fn ext_format_permissions(m: ExtManifest) -> str {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let title = if m.title.len() > 0 { m.title.clone() } else { m.slug.clone() }
+    buf.push_str("$title (${m.slug})")
+    if m.version.len() > 0 { buf.push_str(" v${m.version}") }
+    buf.push_str(" [schema ${m.schema}]\n")
+
+    let names: Vec<str> = Vec.with_capacity<str>(m.commands.len())
+    for c in m.commands { names.push(c.name.clone()) }
+    buf.push_str("Commands (${m.commands.len()}): ")
+    if names.len() == 0 { buf.push_str("none") } else { ext_push_joined(mut buf, names) }
+    buf.push_byte('\n')
+
+    if m.schema == 2 {
+        let g = m.wasm_grants
+        buf.push_str("Memory: ${g.memory_mb} MiB\n")
+        buf.push_str("Permissions:\n")
+        let any_cap = false
+        if g.http.len() > 0 {
+            any_cap = true
+            buf.push_str("  - http: ")
+            for i: u64 in 0..g.http.len() {
+                if i > 0 { buf.push_str(", ") }
+                let host = g.http[i]
+                buf.push_str(host)
+                if std.text.lower(host).starts_with("http://") {
+                    buf.push_str(" (plaintext/LAN)")
+                }
+            }
+            buf.push_byte('\n')
+        }
+        match g.clipboard {
+            .None => ()
+            .Write => { any_cap = true; buf.push_str("  - clipboard: write\n") }
+            .ReadWrite => { any_cap = true; buf.push_str("  - clipboard: read_write\n") }
+        }
+        if g.store { any_cap = true; buf.push_str("  - store: scoped key-value storage\n") }
+        if g.secrets { any_cap = true; buf.push_str("  - secrets: scoped private secret storage\n") }
+        if g.notify { any_cap = true; buf.push_str("  - notify: toasts\n") }
+        if g.open_schemes.len() > 0 {
+            any_cap = true
+            buf.push_str("  - open: ")
+            ext_push_joined(mut buf, g.open_schemes)
+            buf.push_byte('\n')
+        }
+        if g.selection { any_cap = true; buf.push_str("  - selection: read selected text on launch\n") }
+        if g.sensitive { any_cap = true; buf.push_str("  - sensitive: omit from history and frecency\n") }
+        if m.hooks.any() {
+            any_cap = true
+            let hook_names: Vec<str> = []
+            if m.hooks.on_show { hook_names.push("on_show") }
+            if m.hooks.on_hide { hook_names.push("on_hide") }
+            buf.push_str("  - hooks: ")
+            ext_push_joined(mut buf, hook_names)
+            buf.push_str(" (runs automatically on panel show/hide)\n")
+        }
+        if !any_cap {
+            buf.push_str("  - none (fully isolated)\n")
+        }
+    } else {
+        buf.push_str("Targets:\n")
+        let any_target = false
+        for c in m.commands {
+            if c.argv.len() > 0 {
+                any_target = true
+                buf.push_str("  - argv: ${c.name} (${c.argv[0]})\n")
+            } else if c.applescript.len() > 0 {
+                any_target = true
+                buf.push_str("  - applescript: ${c.name}\n")
+            } else if c.url.len() > 0 {
+                any_target = true
+                buf.push_str("  - url: ${c.name} (${c.url})\n")
+            }
+        }
+        if m.caps.sensitive {
+            buf.push_str("  - sensitive: omit from history and frecency\n")
+        }
+        if !any_target {
+            buf.push_str("  - none\n")
+        }
+    }
+    bytes_into_str(buf)
+}
+
+priv fn ext_cli_print_diagnostics(diags: Vec<ExtDiagnostic>) needs { std.os.Libc } {
+    for d in diags {
+        let prefix = if d.severity is ExtDiagSeverity.Warning { "warning: " } else { "" }
+        let _ = std.os.eprint("$prefix${ext_format_diagnostic(d)}\n") ?? ()
+    }
+}
+
+priv fn ext_cli_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+priv fn ext_cli_ensure_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 { return false }
+    let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { .None } else { return false }
+    }
+    if existing is .Some(meta) {
+        return meta.kind is std.sys.FileKind.Dir
+    }
+    if !(try std.sys.Fs.make_dir_all(path)).is_ok() { return false }
+    match (try std.sys.Fs.lstat(path)).ok() {
+        .Some(meta) => meta.kind is std.sys.FileKind.Dir
+        .None => false
+    }
+}
+
+/// Move a fully staged sibling directory `stage` into `dest`, backing up and rolling back an
+/// existing `dest` directory if the swap fails.
+priv fn ext_cli_swap_staged_dir(ext_root: str, stage: str, dest: str, existed: bool) -> Result<(), str> needs { std.os.Libc, std.sys.Fs } {
+    if !existed {
+        if !(try std.sys.Fs.rename(stage, dest)).is_ok() {
+            let _ = std.sys.Fs.remove_tree(stage) ?? ()
+            return .Err("failed to move staged extension into '$dest'")
+        }
+        return .Ok(())
+    }
+    let backup_holder = std.os.temp_dir(ext_root, "install-bak") ?? ""
+    if backup_holder.len() == 0 {
+        let _ = std.sys.Fs.remove_tree(stage) ?? ()
+        return .Err("could not create backup directory in '$ext_root'")
+    }
+    let backup = "$backup_holder/prev"
+    if !(try std.sys.Fs.rename(dest, backup)).is_ok() {
+        let _ = std.sys.Fs.remove_tree(stage) ?? ()
+        let _ = std.sys.Fs.remove_tree(backup_holder) ?? ()
+        return .Err("failed to back up existing '$dest'")
+    }
+    if !(try std.sys.Fs.rename(stage, dest)).is_ok() {
+        let _ = std.sys.Fs.remove_tree(stage) ?? ()
+        if (try std.sys.Fs.rename(backup, dest)).is_ok() {
+            let _ = std.sys.Fs.remove_tree(backup_holder) ?? ()
+            return .Err("failed to replace '$dest'; restored previous version")
+        }
+        return .Err("failed to replace '$dest' and rollback failed; previous version kept at '$backup'")
+    }
+    let _ = std.sys.Fs.remove_tree(backup_holder) ?? ()
+    .Ok(())
+}
+
+priv fn ext_cli_download(url: str, dst: str) -> bool needs { Shell } {
+    Shell.run_process_timeout("curl", [
+        "-fsSL",
+        "--proto", "=https",
+        "--tlsv1.2",
+        "--max-time", "30",
+        "--max-filesize", EXT_CURL_MAX_FILESIZE,
+        "-o", dst.clone(),
+        url.clone(),
+    ], 35_000)
+}
+
+/// Handle `switchblade ext new <slug> [--dir <parent>]`.
+priv fn ext_cli_new(sub_args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Fs } {
+    let slug: str = ""
+    let parent_raw: str = "."
+    let i: u64 = 2
+    while i < sub_args.len() {
+        let a = sub_args[i]
+        if a == "--dir" {
+            if i + 1 >= sub_args.len() {
+                let _ = std.os.eprint("usage: switchblade ext new <slug> [--dir <parent>]\n") ?? ()
+                return 2
+            }
+            parent_raw = sub_args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("-") || slug.len() > 0 {
+            let _ = std.os.eprint("usage: switchblade ext new <slug> [--dir <parent>]\n") ?? ()
+            return 2
+        } else {
+            slug = std.text.trim(a)
+            i += 1
+        }
+    }
+    if !ext_slug_valid(slug) {
+        if ext_is_win_reserved_name(slug) {
+            let _ = std.os.eprint("error: invalid plugin slug '$slug' (reserved Windows device name)\n") ?? ()
+        } else {
+            let _ = std.os.eprint("error: invalid plugin slug '$slug' (expected [a-z0-9][a-z0-9_-]*, 1..64 bytes)\n") ?? ()
+        }
+        return 2
+    }
+    let parent_trimmed = trim_trailing_slash(parent_raw)
+    let parent = if parent_trimmed.len() == 0 { "." } else { parent_trimmed }
+    let target = "$parent/$slug"
+    if (try std.sys.Fs.lstat(target)).ok() is .Some {
+        let _ = std.os.eprint("error: target already exists: $target\n") ?? ()
+        return 1
+    }
+    if !(try std.sys.Fs.make_dir_all(target)).is_ok() {
+        let _ = std.os.eprint("error: could not create directory '$target'\n") ?? ()
+        return 1
+    }
+    let ok = ext_cli_write_text("$target/switchblade.toml", ext_scaffold_manifest(slug))
+        && ext_cli_write_text("$target/package.blood", ext_scaffold_package(slug))
+        && ext_cli_write_text("$target/plugin.blood", ext_scaffold_plugin(slug))
+    if !ok {
+        let _ = std.os.eprint("error: failed to write scaffold files in '$target'\n") ?? ()
+        return 1
+    }
+    let _ = std.os.print("Created plugin '$slug' in $target\nNext steps:\n  bash scripts/build-plugin.sh $target\n  switchblade ext install $target\n") ?? ()
+    0
+}
+
+priv fn ext_cli_finish_install(
+    home: str,
+    manifest_text: str,
+    manifest: ExtManifest,
+    wasm_bytes: Vec<u8>,
+    assume_yes: bool,
+) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let slug = manifest.slug.clone()
+    if !ext_slug_valid(slug) {
+        let _ = std.os.eprint("error: ${ext_slug_invalid_msg("manifest slug", slug)}\n") ?? ()
+        return 1
+    }
+    let has_wasm = manifest.schema == 2 && manifest.wasm.len() > 0
+    if has_wasm {
+        if wasm_bytes.len() == 0 {
+            let _ = std.os.eprint("error: cannot read wasm module '${manifest.wasm}' (missing, empty, symlink, or > 16 MiB)\n") ?? ()
+            return 1
+        }
+        if plugin.host.validate_wasm(wasm_bytes.view_of(), manifest.wasm_grants.memory_mb) is .Err(reason) {
+            let _ = std.os.eprint("error: invalid wasm module '${manifest.wasm}': $reason\n") ?? ()
+            return 1
+        }
+    }
+
+    let _ = std.os.print(ext_format_permissions(manifest)) ?? ()
+    if !assume_yes {
+        if std.sys.Stdio.is_tty(0) {
+            let _ = std.os.print("Install '$slug'? [y/N] ") ?? ()
+            let line = host_stdin_readline() ?? ""
+            let answer = std.text.lower(std.text.trim(line))
+            if answer != "y" && answer != "yes" {
+                let _ = std.os.print("Cancelled.\n") ?? ()
+                return 1
+            }
+        } else {
+            let _ = std.os.eprint("Pass --yes to approve these permissions and install.\n") ?? ()
+            return 1
+        }
+    }
+
+    let ext_root = host_extensions_dir(home)
+    if !ext_cli_ensure_real_dir(ext_root) {
+        let _ = std.os.eprint("error: extensions directory '$ext_root' is unavailable or a symlink\n") ?? ()
+        return 1
+    }
+    let dest = "$ext_root/$slug"
+    let existed = try {
+        let meta = std.sys.Fs.lstat(dest)?
+        if !(meta.kind is std.sys.FileKind.Dir) {
+            let _ = std.os.eprint("error: refusing to install over non-directory or symlink '$dest'\n") ?? ()
+            return 1
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is std.sys.IoKind.NotFound) {
+                let _ = std.os.eprint("error: cannot inspect '$dest'\n") ?? ()
+                return 1
+            }
+            false
+        }
+    }
+    if has_wasm && !ext_wasm_rel_valid(manifest.wasm) {
+        let _ = std.os.eprint("error: invalid wasm path '${manifest.wasm}'\n") ?? ()
+        return 1
+    }
+    let stage = std.os.temp_dir(ext_root, "install-stage") ?? ""
+    if stage.len() == 0 {
+        let _ = std.os.eprint("error: could not create staging directory in '$ext_root'\n") ?? ()
+        return 1
+    }
+    if has_wasm {
+        let wasm_stage = "$stage/${manifest.wasm}"
+        let wasm_parent = path_parent_dir(wasm_stage)
+        if !ext_cli_ensure_real_dir(wasm_parent) || !(try std.sys.Fs.write(wasm_stage, wasm_bytes)).is_ok() {
+            let _ = std.sys.Fs.remove_tree(stage) ?? ()
+            let _ = std.os.eprint("error: failed to write '$dest/${manifest.wasm}'\n") ?? ()
+            return 1
+        }
+    }
+    if !ext_cli_write_text("$stage/switchblade.toml", manifest_text) {
+        let _ = std.sys.Fs.remove_tree(stage) ?? ()
+        let _ = std.os.eprint("error: failed to write '$dest/switchblade.toml'\n") ?? ()
+        return 1
+    }
+    if ext_cli_swap_staged_dir(ext_root, stage, dest, existed) is .Err(reason) {
+        let _ = std.os.eprint("error: $reason\n") ?? ()
+        return 1
+    }
+    let title = if manifest.title.len() > 0 { manifest.title.clone() } else { slug.clone() }
+    let _ = std.os.print("Installed $title ($slug) to $dest\n") ?? ()
+    0
+}
+
+priv fn ext_cli_install_github(source: str, home: str, assume_yes: bool) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let (owner, repo, tag) = match ext_parse_github_spec(source) {
+        .Ok(parts) => parts
+        .Err(reason) => {
+            let _ = std.os.eprint("error: $reason\n") ?? ()
+            return 2
+        }
+    }
+    let ext_root = host_extensions_dir(home)
+    if !ext_cli_ensure_real_dir(ext_root) {
+        let _ = std.os.eprint("error: extensions directory '$ext_root' is unavailable or a symlink\n") ?? ()
+        return 1
+    }
+    let stage = std.os.temp_dir(ext_root, "install-tmp") ?? ""
+    if stage.len() == 0 {
+        let _ = std.os.eprint("error: could not create staging directory in '$ext_root'\n") ?? ()
+        return 1
+    }
+    defer { let _ = std.sys.Fs.remove_tree(stage) ?? () }
+
+    let release = ExtGithubRelease { owner, repo, tag }
+    let stage_manifest = "$stage/switchblade.toml"
+    let manifest_url = ext_github_asset_url(release, "switchblade.toml")
+    if !ext_cli_download(manifest_url, stage_manifest) {
+        let _ = std.os.eprint("error: failed to download $manifest_url\n") ?? ()
+        return 1
+    }
+    let text = host_ext_read_manifest(stage_manifest)
+    if text.len() == 0 {
+        let _ = std.os.eprint("error: downloaded switchblade.toml is unreadable or invalid\n") ?? ()
+        return 1
+    }
+    let parsed = parse_ext_manifest(text, true)
+    if !parsed.ok {
+        ext_cli_print_diagnostics(parsed.diagnostics)
+        return 1
+    }
+    let wasm_bytes: Vec<u8> = if parsed.manifest.schema == 2 && parsed.manifest.wasm.len() > 0 {
+        let rel = parsed.manifest.wasm.clone()
+        if !ext_wasm_rel_valid(rel) || rel.contains("/") || !ext_github_part_valid(rel) {
+            let _ = std.os.eprint("error: GitHub release wasm asset must be a single filename without '/', got '$rel'\n") ?? ()
+            return 1
+        }
+        let stage_wasm = "$stage/$rel"
+        let wasm_url = ext_github_asset_url(release, rel)
+        if !ext_cli_download(wasm_url, stage_wasm) {
+            let _ = std.os.eprint("error: failed to download $wasm_url\n") ?? ()
+            return 1
+        }
+        Extensions.read_wasm(stage_wasm)
+    } else {
+        []
+    }
+    ext_cli_finish_install(home, text, parsed.manifest, wasm_bytes, assume_yes)
+}
+
+priv fn ext_cli_path_is_same_or_within(child: str, parent: str) -> bool {
+    let c_end = path_trimmed_len(child)
+    let p_end = path_trimmed_len(parent)
+    let c = if c_end == 0 { child.clone() } else { child[0..c_end].clone() }
+    let p = if p_end == 0 { parent.clone() } else { parent[0..p_end].clone() }
+    if c == p { return true }
+    if c.len() <= p.len() || !c.starts_with(p) { return false }
+    is_path_sep(p.byte(p.len() - 1)) || is_path_sep(c.byte(p.len()))
+}
+
+priv fn ext_cli_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let meta = (try std.sys.Fs.stat(path)).ok() ?? return .None
+    meta.file_id()
+}
+
+/// Return true when `source_dir` resolves to `dest`, a subdirectory inside `dest`, or `ext_root`
+/// itself, so an in-place `ext install` cannot delete the caller's source files during swap.
+priv fn ext_cli_source_overlaps_dest(source_dir: str, ext_root: str, dest: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let real_src = (try std.sys.Fs.resolve(source_dir)).ok() ?? return .Err("cannot resolve source directory '$source_dir'")
+    let real_root = (try std.sys.Fs.resolve(ext_root)).ok() ?? return .Err("cannot resolve extensions directory '$ext_root'")
+    let real_dest = (try std.sys.Fs.resolve(dest)).ok() ?? return .Err("cannot resolve destination directory '$dest'")
+    if ext_cli_path_is_same_or_within(real_src, real_dest) || real_src == real_root {
+        return .Ok(true)
+    }
+    let src_id = ext_cli_file_id(real_src)
+    if src_id is .Some(sid) {
+        if ext_cli_file_id(real_root) is .Some(rid) && sid == rid {
+            return .Ok(true)
+        }
+        if ext_cli_file_id(real_dest) is .Some(did) {
+            if sid == did { return .Ok(true) }
+            let cur = real_src.clone()
+            for _ in 0..256 {
+                let parent = path_parent_dir(cur)
+                if parent == cur { break }
+                if ext_cli_file_id(parent) is .Some(pid) && pid == did {
+                    return .Ok(true)
+                }
+                cur = parent
+            }
+        }
+    }
+    .Ok(false)
+}
+
+/// Handle `switchblade ext install <source> [--yes]`.
+priv fn ext_cli_install(sub_args: Vec<str>, home: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let source: str = ""
+    let assume_yes = false
+    for i: u64 in 2..sub_args.len() {
+        let a = sub_args[i]
+        if a == "--yes" || a == "-y" {
+            assume_yes = true
+        } else if a.starts_with("-") || source.len() > 0 {
+            let _ = std.os.eprint("usage: switchblade ext install <source> [--yes]\n") ?? ()
+            return 2
+        } else {
+            source = a.clone()
+        }
+    }
+    if source.len() == 0 {
+        let _ = std.os.eprint("usage: switchblade ext install <source> [--yes]\n") ?? ()
+        return 2
+    }
+    if home.len() == 0 {
+        let _ = std.os.eprint("error: could not determine Switchblade home directory\n") ?? ()
+        return 1
+    }
+    if source.starts_with("github:") {
+        return ext_cli_install_github(source, home, assume_yes)
+    }
+    let manifest_path = ext_cli_resolve_manifest_path(source)
+    let text = host_ext_read_manifest(manifest_path)
+    if text.len() == 0 {
+        let _ = std.os.eprint("error: cannot read manifest '$manifest_path' (missing, symlink, world-writable, or invalid UTF-8)\n") ?? ()
+        return 1
+    }
+    let parsed = parse_ext_manifest(text, true)
+    if !parsed.ok {
+        ext_cli_print_diagnostics(parsed.diagnostics)
+        return 1
+    }
+    let source_dir = path_parent_dir(manifest_path)
+    if ext_slug_valid(parsed.manifest.slug) {
+        let ext_root = host_extensions_dir(home)
+        let dest = "$ext_root/${parsed.manifest.slug}"
+        match ext_cli_source_overlaps_dest(source_dir, ext_root, dest) {
+            .Ok(true) => {
+                let _ = std.os.eprint("error: refusing to install '${parsed.manifest.slug}' in place from '$source_dir' into '$dest' (keep plugin source outside '$ext_root')\n") ?? ()
+                return 1
+            }
+            .Ok(false) => ()
+            .Err(reason) => {
+                let _ = std.os.eprint("error: $reason\n") ?? ()
+                return 1
+            }
+        }
+    }
+    let wasm_bytes: Vec<u8> = if parsed.manifest.schema == 2 && parsed.manifest.wasm.len() > 0 {
+        let rel = parsed.manifest.wasm.clone()
+        if !ext_wasm_rel_valid(rel) {
+            let _ = std.os.eprint("error: invalid wasm path '$rel'\n") ?? ()
+            return 1
+        }
+        Extensions.read_wasm("$source_dir/$rel")
+    } else {
+        []
+    }
+    ext_cli_finish_install(home, text, parsed.manifest, wasm_bytes, assume_yes)
+}
+
+/// Handle `switchblade ext remove <slug> [--purge]`.
+priv fn ext_cli_remove(sub_args: Vec<str>, home: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs } {
+    let slug: str = ""
+    let purge = false
+    for i: u64 in 2..sub_args.len() {
+        let a = sub_args[i]
+        if a == "--purge" {
+            purge = true
+        } else if a.starts_with("-") || slug.len() > 0 {
+            let _ = std.os.eprint("usage: switchblade ext remove <slug> [--purge]\n") ?? ()
+            return 2
+        } else {
+            slug = std.text.trim(a)
+        }
+    }
+    if !ext_slug_valid(slug) {
+        if ext_is_win_reserved_name(slug) {
+            let _ = std.os.eprint("error: invalid plugin slug '$slug' (reserved Windows device name)\n") ?? ()
+        } else {
+            let _ = std.os.eprint("usage: switchblade ext remove <slug> [--purge]\n") ?? ()
+        }
+        return 2
+    }
+    if home.len() == 0 {
+        let _ = std.os.eprint("error: could not determine Switchblade home directory\n") ?? ()
+        return 1
+    }
+    let ext_root = trim_trailing_slash(host_extensions_dir(home))
+    let root_meta = try { std.sys.Fs.lstat(ext_root)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                let _ = std.os.eprint("error: extension '$slug' is not installed\n") ?? ()
+            } else {
+                let _ = std.os.eprint("error: extensions directory '$ext_root' is unavailable\n") ?? ()
+            }
+            return 1
+        }
+    }
+    if !(root_meta.kind is std.sys.FileKind.Dir) {
+        let _ = std.os.eprint("error: refusing to remove from non-directory or symlink '$ext_root'\n") ?? ()
+        return 1
+    }
+    let dest = "$ext_root/$slug"
+    if path_parent_dir(dest) != ext_root {
+        let _ = std.os.eprint("error: refusing to remove path outside '$ext_root'\n") ?? ()
+        return 1
+    }
+    let dest_meta = try { std.sys.Fs.lstat(dest)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                let _ = std.os.eprint("error: extension '$slug' is not installed\n") ?? ()
+            } else {
+                let _ = std.os.eprint("error: cannot inspect '$dest'\n") ?? ()
+            }
+            return 1
+        }
+    }
+    if !(dest_meta.kind is std.sys.FileKind.Dir) {
+        let _ = std.os.eprint("error: refusing to remove non-directory or symlink '$dest'\n") ?? ()
+        return 1
+    }
+    if !(try std.sys.Fs.remove_tree(dest)).is_ok() {
+        let _ = std.os.eprint("error: failed to remove '$dest'\n") ?? ()
+        return 1
+    }
+    if purge {
+        let kv_path = plugin_kv_path(home, slug)
+        let secrets_path = plugin_secrets_path(home, slug)
+        let log_path = plugin_log_path(home, slug)
+        if kv_path.len() > 0 { Store.unlink(kv_path) }
+        if secrets_path.len() > 0 { Store.unlink(secrets_path) }
+        if log_path.len() > 0 { Store.unlink(log_path) }
+        let _ = std.os.print("Removed $slug (and purged plugin data)\n") ?? ()
+    } else {
+        let _ = std.os.print("Removed $slug\n") ?? ()
+    }
+    0
+}

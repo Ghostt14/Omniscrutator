@@ -1,0 +1,456 @@
+/// Unit tests for `stocks_net.blood`: symbol validation, URL/range encoding, Yahoo Finance v8
+/// JSON-to-TSV decoding, fallback sequencing, stale-sequence suppression, and null-host guards.
+namespace switchblade
+
+priv fn stock_test_resp(status: u16, body_str: str, rflags: u8) -> HttpEvent {
+    let b = std.bytes.Bytes.with_capacity(body_str.len())
+    b.push_str(body_str)
+    HttpEvent { kind: HttpEventKind.Response, rflags, status, req_id: 1, meta: "", body: b }
+}
+
+priv fn stock_test_sample_json() -> str {
+    "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"AMZN\",\"shortName\":\"  Amazon.com,\\tInc.\\n\",\"currency\":\"USD\",\"exchangeName\":\"NMS\",\"regularMarketPrice\":262.47,\"chartPreviousClose\":258.35,\"regularMarketDayLow\":257.9,\"regularMarketDayHigh\":264.1,\"fiftyTwoWeekLow\":166.32,\"fiftyTwoWeekHigh\":267.0,\"regularMarketVolume\":42840000},\"indicators\":{\"quote\":[{\"close\":[258.4,null,0,-5.0,260.1,262.47]}]}}],\"error\":null}}"
+}
+
+test "stock_net_normalize_sym uppercases valid tickers and rejects invalid input" {
+    assert stock_net_normalize_sym("amzn") == Option<str>.Some("AMZN")
+    assert stock_net_normalize_sym("brk.b") == Option<str>.Some("BRK.B")
+    assert stock_net_normalize_sym("btc-usd") == Option<str>.Some("BTC-USD")
+    assert stock_net_normalize_sym("^gspc") == Option<str>.Some("^GSPC")
+    assert stock_net_normalize_sym("0005.hk") == Option<str>.Some("0005.HK")
+    assert stock_net_normalize_sym("abcdefghijkl") == Option<str>.Some("ABCDEFGHIJKL")
+
+    assert stock_net_normalize_sym("") is .None
+    assert stock_net_normalize_sym("abcdefghijklm") is .None
+    assert stock_net_normalize_sym("AAPL ") is .None
+    assert stock_net_normalize_sym("AA/PL") is .None
+    assert stock_net_normalize_sym("AA?X=1") is .None
+    assert stock_net_normalize_sym("AA_B") is .None
+    assert stock_net_normalize_sym("café") is .None
+}
+
+test "stock_net_spec maps all range codes, encodes caret, and switches query1/query2" {
+    let s0 = stock_net_spec("^GSPC", 0, false)
+    assert s0.method == "GET" && s0.flags == 0
+    assert s0.timeout_ms == 6_000 && s0.max_bytes == 524_288
+    assert s0.url == "https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?range=1d&interval=5m"
+    assert s0.headers.len() == 1
+    assert s0.headers[0] == HttpHeader { name: "User-Agent", value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" }
+
+    assert stock_net_spec("AAPL", 1, false).url == "https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=5d&interval=30m"
+    assert stock_net_spec("AAPL", 2, false).url == "https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=1mo&interval=1d"
+    assert stock_net_spec("AAPL", 3, false).url == "https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=3mo&interval=1d"
+    assert stock_net_spec("AAPL", 4, false).url == "https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=1y&interval=1wk"
+    assert stock_net_spec("AAPL", 5, true).url == "https://query2.finance.yahoo.com/v8/finance/chart/AAPL?range=5y&interval=1mo"
+    assert stock_net_spec("AAPL", 99, true).url == "https://query2.finance.yahoo.com/v8/finance/chart/AAPL?range=1d&interval=5m"
+}
+
+test "stock_parse_chart_json decodes full quote and round-trips through stock_parse_tsv" {
+    let rec = stock_parse_chart_json(stock_test_sample_json(), "AMZN", 1) ?? {
+        assert false
+        ""
+    }
+    assert rec == "OK\tAMZN\tAmazon.com, Inc.\tUSD\tNMS\t26247\t25835\t25790\t26410\t16632\t26700\t42840000\t1\t25840,26010,26247\n"
+
+    let parsed = stock_parse_tsv(rec, 1_700_000_000) ?? {
+        assert false
+        StockQuote {}
+    }
+    assert parsed.status is StockStatus.Ready
+    assert parsed.symbol == "AMZN" && parsed.name == "Amazon.com, Inc."
+    assert parsed.currency == "USD" && parsed.exchange == "NMS"
+    assert parsed.price_cents == 26247 && parsed.prev_close_cents == 25835
+    assert parsed.day_lo_cents == 25790 && parsed.day_hi_cents == 26410
+    assert parsed.w52_lo_cents == 16632 && parsed.w52_hi_cents == 26700
+    assert parsed.volume == 42840000 && parsed.range == StockRange.W1
+    assert parsed.points.len() == 3 && parsed.points[0] == 25840 && parsed.points[2] == 26247
+}
+
+test "stock_parse_chart_json keeps DAY RANGE unchanged across multi-day historical closes" {
+    let raw_m1 = stock_test_sample_json().replace("258.4,null,0,-5.0,260.1,262.47", "240,265,262.47")
+    let rec_m1 = stock_parse_chart_json(raw_m1, "AMZN", stock_range_code(StockRange.M1)) ?? ""
+    let q_m1 = stock_parse_tsv(rec_m1, 1000) ?? StockQuote {}
+    assert q_m1.day_lo_cents == 25790 && q_m1.day_hi_cents == 26410
+    assert q_m1.w52_lo_cents == 16632 && q_m1.w52_hi_cents == 26700
+    assert q_m1.points == [24000, 26500, 26247]
+
+    let sv = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv, GlassConfig {}, stock_build_root_row(q_m1, "AMZN"), q_m1, StockRange.M1, vt_full())
+    }
+    let rendered = bytes_into_str(sv.text)
+    assert rendered.contains("$257.90 – $264.10")
+    assert !rendered.contains("$240.00 – $265.00")
+}
+
+test "stock card and root row label GBp quotes in pence while keeping GBP in pounds" {
+    let vod_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"VOD.L\",\"shortName\":\"VODAFONE GRP\",\"currency\":\"GBp\",\"exchangeName\":\"LSE\",\"regularMarketPrice\":125.95,\"chartPreviousClose\":127.05,\"regularMarketDayLow\":125.02,\"regularMarketDayHigh\":127.25,\"fiftyTwoWeekLow\":96.92,\"fiftyTwoWeekHigh\":132.07,\"regularMarketVolume\":1000000},\"indicators\":{\"quote\":[{\"close\":[127.05,125.02,125.95]}]}}]}}"
+    let vod_rec = stock_parse_chart_json(vod_json, "VOD.L", 0) ?? ""
+    let vod = stock_parse_tsv(vod_rec, 1000) ?? StockQuote {}
+    let vod_row = stock_build_root_row(vod, "VOD.L")
+    assert vod_row.title == "125.95p" && vod_row.copy_text == "125.95p"
+    assert vod_row.subtitle == "▼ -1.10p (-0.87%)"
+
+    let sv = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv, GlassConfig {}, vod_row, vod, StockRange.D1, vt_full())
+    }
+    let rendered = bytes_into_str(sv.text)
+    assert rendered.contains("125.95p")
+    assert rendered.contains("125.02p – 127.25p")
+    assert rendered.contains("127.05p")
+    assert rendered.contains("96.92p – 132.07p")
+    assert !rendered.contains("£")
+
+    let vusa_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"VUSA.L\",\"shortName\":\"VANGUARD S&P\",\"currency\":\"GBP\",\"exchangeName\":\"LSE\",\"regularMarketPrice\":109.887,\"chartPreviousClose\":109.60}}]}}"
+    let vusa_rec = stock_parse_chart_json(vusa_json, "VUSA.L", 0) ?? ""
+    let vusa = stock_parse_tsv(vusa_rec, 1000) ?? StockQuote {}
+    let vusa_row = stock_build_root_row(vusa, "VUSA.L")
+    assert vusa_row.title == "£109.89" && vusa_row.copy_text == "£109.89"
+}
+
+test "stock_parse_chart_json handles fallback fields, rounding, bounds, and errors" {
+    // Non-object roots and invalid JSON return None to trigger query2 fallback.
+    assert stock_parse_chart_json("{bad json", "AAPL", 0) is .None
+    assert stock_parse_chart_json("[]", "AAPL", 0) is .None
+    assert stock_parse_chart_json("123", "AAPL", 0) is .None
+    assert stock_parse_chart_json("\"hi\"", "AAPL", 0) is .None
+    assert stock_parse_chart_json("null", "AAPL", 0) is .None
+
+    // Missing meta or price emit terminal ERR records without falling back.
+    assert stock_parse_chart_json("{}", "ZZZZ", 2) == Option<str>.Some("ERR\tZZZZ\t2\tTicker not found\n")
+    assert stock_parse_chart_json("{\"chart\":{\"result\":null}}", "ZZZZ", 0) == Option<str>.Some("ERR\tZZZZ\t0\tTicker not found\n")
+    assert stock_parse_chart_json("{\"chart\":{\"result\":[]}}", "ZZZZ", 0) == Option<str>.Some("ERR\tZZZZ\t0\tTicker not found\n")
+    assert stock_parse_chart_json("{\"chart\":{\"result\":[{\"meta\":{}}]}}", "ZZZZ", 3) == Option<str>.Some("ERR\tZZZZ\t3\tNo market price\n")
+    // Huge float overflowing i64 after * 100.0 is rejected cleanly.
+    assert stock_parse_chart_json("{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":1e308}}]}}", "BIG", 0)
+        == Option<str>.Some("ERR\tBIG\t0\tNo market price\n")
+    assert stock_parse_chart_json("{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":1e20}}]}}", "BIG", 0)
+        == Option<str>.Some("ERR\tBIG\t0\tNo market price\n")
+
+    // previousClose fallback, longName fallback, default USD, scientific volume, and closes widening lo/hi.
+    let fb_json = "{\"chart\":{\"result\":[{\"meta\":{\"shortName\":\"  \\t \",\"longName\":\"Long Corp\",\"regularMarketPrice\":10.125,\"previousClose\":9.874,\"regularMarketDayLow\":10.0,\"regularMarketDayHigh\":10.2,\"regularMarketVolume\":1.5e6},\"indicators\":{\"quote\":[{\"close\":[9.5,10.8]}]}}]}}"
+    let fb_rec = stock_parse_chart_json(fb_json, "FOO", 0) ?? ""
+    assert fb_rec == "OK\tFOO\tLong Corp\tUSD\t\t1013\t987\t950\t1080\t950\t1080\t1500000\t0\t950,1080\n"
+
+    // Multi-day range anchors prev_c to raw_pts[0] when both previous-close fields are absent,
+    // without replacing the missing day range with historical closing prices.
+    let multi = "{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":20.0},\"indicators\":{\"quote\":[{\"close\":[15.0,18.0,20.0]}]}}]}}"
+    assert stock_parse_chart_json(multi, "BAR", 2)
+        == Option<str>.Some("OK\tBAR\tBAR\tUSD\t\t2000\t1500\t2000\t2000\t2000\t2000\t0\t2\t1500,1800,2000\n")
+    // Range 0 keeps prev_c == price_c when previous-close fields are absent.
+    assert stock_parse_chart_json(multi, "BAR", 0)
+        == Option<str>.Some("OK\tBAR\tBAR\tUSD\t\t2000\t2000\t1500\t2000\t1500\t2000\t0\t0\t1500,1800,2000\n")
+    // Zero chartPreviousClose counts as present and is not replaced by raw_pts[0].
+    let zero_prev = "{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":20.0,\"chartPreviousClose\":0},\"indicators\":{\"quote\":[{\"close\":[15.0]}]}}]}}"
+    assert stock_parse_chart_json(zero_prev, "BAR", 2)
+        == Option<str>.Some("OK\tBAR\tBAR\tUSD\t\t2000\t0\t2000\t2000\t2000\t2000\t0\t2\t1500\n")
+    // Negative half-cent rounding rounds away from zero.
+    let neg_json = "{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":-1.125,\"chartPreviousClose\":0.0}}]}}"
+    assert stock_parse_chart_json(neg_json, "NEG", 0)
+        == Option<str>.Some("OK\tNEG\tNEG\tUSD\t\t-113\t0\t-113\t-113\t-113\t-113\t0\t0\t\n")
+}
+
+test "stock_parse_chart_json strips control chars, truncates UTF-8 at 256 bytes, and downsamples to 48 points" {
+    let long_name = "${std.text.repeat("a", 255)}é"
+    let ctrl_json = "{\"chart\":{\"result\":[{\"meta\":{\"shortName\":\"${long_name}\",\"exchangeName\":\"NY\\u0007\\u001f\\u007fSE\",\"regularMarketPrice\":5.0}}]}}"
+    let ctrl_rec = stock_parse_chart_json(ctrl_json, "UTF", 0) ?? ""
+    let cols = std.text.split(ctrl_rec, "\t")
+    assert cols[2].len() == 255 && cols[2] == std.text.repeat("a", 255)
+    assert cols[4] == "NY   SE"
+
+    let closes = std.bytes.Bytes.with_capacity(512)
+    closes.push_str("[")
+    for i in 1..101 {
+        if i > 1 { closes.push_byte(',') }
+        closes.push_u64(i)
+    }
+    closes.push_str("]")
+    let many_json = "{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":100.0},\"indicators\":{\"quote\":[{\"close\":${bytes_into_str(closes)}}]}}]}}"
+    let many_rec = stock_parse_chart_json(many_json, "BIG", 1) ?? ""
+    let parsed = stock_parse_tsv(many_rec, 100) ?? {
+        assert false
+        StockQuote {}
+    }
+    assert parsed.points.len() == 48
+    assert parsed.points[0] == 100
+    assert parsed.points[1] == 300
+    assert parsed.points[47] == 10000
+
+    let one_json = "{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":4.0},\"indicators\":{\"quote\":[{\"close\":[4.0]}]}}]}}"
+    let one_rec = stock_parse_chart_json(one_json, "ONE", 0) ?? ""
+    let one_p = stock_parse_tsv(one_rec, 100) ?? {
+        assert false
+        StockQuote {}
+    }
+    assert one_p.points.len() == 1 && one_p.points[0] == 400
+}
+
+test "stock_net_step and stock_net_on_event sequence fallback, ignore stale seq, and fail closed" {
+    let active = StockNetState { seq: 3, req_id: 10, active: true, sym: "AMZN", range_code: 1, on_fallback: false }
+    let err_ev = HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }
+    let ok_ev = stock_test_resp(200, stock_test_sample_json(), 0)
+    let bad_utf8 = std.bytes.Bytes.with_capacity(2)
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_byte(0xfe)
+    let bad_utf8_ev = HttpEvent { kind: HttpEventKind.Response, status: 200, body: bad_utf8 }
+
+    // Stale seq, inactive state, and mid-stream frames are ignored.
+    assert stock_net_step(active, 2, ok_ev) == StockNetStep.Ignore
+    assert stock_net_step(StockNetState { seq: 3, active: false, sym: "AMZN" }, 3, ok_ev) == StockNetStep.Ignore
+    assert stock_net_step(active, 3, HttpEvent { kind: HttpEventKind.Headers }) == StockNetStep.Ignore
+    assert stock_net_step(active, 3, HttpEvent { kind: HttpEventKind.Chunk }) == StockNetStep.Ignore
+
+    // Primary failures transition to Fallback.
+    assert stock_net_step(active, 3, stock_test_resp(500, "{}", 0)) == StockNetStep.Fallback
+    assert stock_net_step(active, 3, stock_test_resp(429, "{}", 0)) == StockNetStep.Fallback
+    assert stock_net_step(active, 3, stock_test_resp(200, "[]", 0)) == StockNetStep.Fallback
+    assert stock_net_step(active, 3, stock_test_resp(200, "{bad", 0)) == StockNetStep.Fallback
+    assert stock_net_step(active, 3, stock_test_resp(200, "{}", HTTP_RFLAG_TRUNCATED)) == StockNetStep.Fallback
+    assert stock_net_step(active, 3, bad_utf8_ev) == StockNetStep.Fallback
+    assert stock_net_step(active, 3, err_ev) == StockNetStep.Fallback
+    assert stock_net_step(active, 3, HttpEvent { kind: HttpEventKind.Done }) == StockNetStep.Fallback
+
+    // Fallback failure emits terminal Quote unavailable.
+    let fb = StockNetState { seq: 3, req_id: 11, active: true, sym: "AMZN", range_code: 1, on_fallback: true }
+    assert stock_net_step(fb, 3, stock_test_resp(503, "", 0))
+        == StockNetStep.Record { rec: "ERR\tAMZN\t1\tQuote unavailable\n" }
+    assert stock_net_step(fb, 3, err_ev)
+        == StockNetStep.Record { rec: "ERR\tAMZN\t1\tQuote unavailable\n" }
+
+    provide { std.sys.Host, Http.None } {
+        let http = HttpRouter {}
+        let null_host = HostHandle { raw: 0 }
+        assert !stock_net_request(mut http, null_host, "AAPL", 0)
+        assert !stock_net_request(mut http, HostHandle { raw: 1 }, "BAD!", 0)
+        assert !stock_net_request(mut http, HostHandle { raw: 1 }, "", 0)
+
+        // When fallback send fails on null host, emit Quote unavailable and clear active state.
+        // Null host and invalid tickers reject without disturbing an active request.
+        let rid = HttpRouter.alloc_id(mut http)
+        HttpRouter.register(mut http, rid, HttpOwner.Stock { seq: 1 })
+        http.stock = StockNetState { seq: 1, req_id: rid, active: true, sym: "AAPL", range_code: 4, on_fallback: false }
+        assert !stock_net_request(mut http, null_host, "MSFT", 0)
+        assert !stock_net_request(mut http, HostHandle { raw: 1 }, "BAD!", 0)
+        assert http.stock.active && http.stock.req_id == rid && HttpRouter.find(http, rid) is .Some
+
+        // When fallback send fails on null host, emit Quote unavailable and clear active state.
+        assert stock_net_on_event(mut http, null_host, 1, HttpEvent { kind: HttpEventKind.Headers }) is .None
+        assert http.stock.active && http.stock.req_id == rid
+        assert stock_net_on_event(mut http, null_host, 1, err_ev)
+            == Option<str>.Some("ERR\tAAPL\t4\tQuote unavailable\n")
+        assert !http.stock.active && http.stock.req_id == 0
+        // Duplicate terminal event after completion is ignored.
+        assert stock_net_on_event(mut http, null_host, 1, ok_ev) is .None
+
+        // Terminal OK, Ticker not found, and No market price each clear active state directly.
+        http.stock = StockNetState { seq: 2, req_id: 20, active: true, sym: "AMZN", range_code: 1, on_fallback: false }
+        let ok_rec = stock_net_on_event(mut http, null_host, 2, ok_ev) ?? ""
+        assert ok_rec.starts_with("OK\tAMZN\tAmazon.com, Inc.\tUSD\tNMS\t26247\t")
+        assert !http.stock.active && http.stock.req_id == 0
+
+        http.stock = StockNetState { seq: 3, req_id: 21, active: true, sym: "ZZZZ", range_code: 0, on_fallback: false }
+        assert stock_net_on_event(mut http, null_host, 3, stock_test_resp(200, "{}", 0))
+            == Option<str>.Some("ERR\tZZZZ\t0\tTicker not found\n")
+        assert !http.stock.active && http.stock.req_id == 0
+
+        http.stock = StockNetState { seq: 4, req_id: 22, active: true, sym: "ZZZZ", range_code: 0, on_fallback: false }
+        assert stock_net_on_event(mut http, null_host, 4, stock_test_resp(200, "{\"chart\":{\"result\":[{\"meta\":{}}]}}", 0))
+            == Option<str>.Some("ERR\tZZZZ\t0\tNo market price\n")
+        assert !http.stock.active && http.stock.req_id == 0
+    }
+}
+
+test "stock_parse_chart_json preserves sub-dollar precision, deltas, and chart points" {
+    let shib_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"SHIB-USD\",\"shortName\":\"SHIBA INU USD\",\"currency\":\"USD\",\"exchangeName\":\"CCC\",\"regularMarketPrice\":0.0000031,\"chartPreviousClose\":0.0000030513,\"regularMarketDayLow\":0.0000030,\"regularMarketDayHigh\":0.0000032,\"fiftyTwoWeekLow\":0.0000025,\"fiftyTwoWeekHigh\":0.0000090},\"indicators\":{\"quote\":[{\"close\":[0.00000305,0.00000312,0.0000031]}]}}]}}"
+    let shib = stock_parse_tsv(stock_parse_chart_json(shib_json, "SHIB-USD", 0) ?? "", 1000) ?? StockQuote {}
+    assert shib.status is StockStatus.Ready && shib.points.len() == 3
+    let shib_row = stock_build_root_row(shib, "SHIB-USD")
+    assert shib_row.title == "$0.0000031" && shib_row.copy_text == "$0.0000031"
+    assert shib_row.subtitle.contains("(+1.60%)")
+    let sv_shib = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv_shib, GlassConfig {}, shib_row, shib, StockRange.D1, vt_full())
+    }
+    let shib_txt = bytes_into_str(sv_shib.text)
+    assert !shib_txt.contains("Loading chart")
+    assert shib_txt.contains("$0.000003 – $0.0000032")
+    assert shib_txt.contains("$0.0000030513")
+
+    let doge_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"DOGE-USD\",\"currency\":\"USD\",\"regularMarketPrice\":0.04662,\"chartPreviousClose\":0.046232108},\"indicators\":{\"quote\":[{\"close\":[0.04623,0.04662]}]}}]}}"
+    let doge = stock_parse_tsv(stock_parse_chart_json(doge_json, "DOGE-USD", 0) ?? "", 1000) ?? StockQuote {}
+    let doge_row = stock_build_root_row(doge, "DOGE-USD")
+    assert doge_row.title == "$0.04662" && doge_row.subtitle.contains("(+0.84%)")
+    let sv_doge = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv_doge, GlassConfig {}, doge_row, doge, StockRange.D1, vt_full())
+    }
+    assert !bytes_into_str(sv_doge.text).contains("-$")
+
+    let buru_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"BURU\",\"currency\":\"USD\",\"regularMarketPrice\":0.042,\"chartPreviousClose\":0.0477}}]}}"
+    let buru = stock_parse_tsv(stock_parse_chart_json(buru_json, "BURU", 0) ?? "", 1000) ?? StockQuote {}
+    let buru_row = stock_build_root_row(buru, "BURU")
+    assert buru_row.title == "$0.042" && buru_row.subtitle == "▼ -$0.0057 (-11.95%)"
+
+    let penny_gbp = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"AIM.L\",\"currency\":\"GBp\",\"regularMarketPrice\":0.425,\"chartPreviousClose\":0.40}}]}}"
+    let aim = stock_parse_tsv(stock_parse_chart_json(penny_gbp, "AIM.L", 0) ?? "", 1000) ?? StockQuote {}
+    assert stock_build_root_row(aim, "AIM.L").title == "0.425p"
+}
+
+test "1D stock chart uses Yahoo timestamps and gmtoffset for axis labels and point spacing" {
+    // Base midnight UTC: 2026-12-30 00:00:00 UTC = 1798588800 (exact multiple of 86400).
+    let day: i64 = 1_798_588_800
+    // BTC-USD: 00:00 to 05:28 UTC.
+    let btc_json = "{\"chart\":{\"result\":[{\"meta\":{\"currency\":\"USD\",\"gmtoffset\":0,\"regularMarketPrice\":90000.0,\"chartPreviousClose\":89000.0},\"timestamp\":[${day},${day + 10_000},${day + 5 * 3_600 + 28 * 60}],\"indicators\":{\"quote\":[{\"close\":[89000,89500,90000]}]}}]}}"
+    let btc = stock_parse_tsv(stock_parse_chart_json(btc_json, "BTC-USD", 0) ?? "", day) ?? StockQuote {}
+    let btc_lbls = stock_axis_labels(btc, StockRange.D1)
+    assert btc_lbls[0] == "12:00a" && btc_lbls[3] == "5:28a"
+    let sv = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv, GlassConfig {}, stock_build_root_row(btc, "BTC-USD"), btc, StockRange.D1, vt_full())
+    }
+    let btc_txt = bytes_into_str(sv.text)
+    assert btc_txt.contains("12:00a") && btc_txt.contains("5:28a") && !btc_txt.contains("4:00p")
+
+    // VOD.L: 08:00 to 16:30 London (UTC+0).
+    let vod_json = "{\"chart\":{\"result\":[{\"meta\":{\"currency\":\"GBp\",\"gmtoffset\":0,\"regularMarketPrice\":125.95,\"chartPreviousClose\":127.05},\"timestamp\":[${day + 8 * 3_600},${day + 16 * 3_600 + 1_800}],\"indicators\":{\"quote\":[{\"close\":[127.05,125.95]}]}}]}}"
+    let vod = stock_parse_tsv(stock_parse_chart_json(vod_json, "VOD.L", 0) ?? "", day) ?? StockQuote {}
+    let vod_lbls = stock_axis_labels(vod, StockRange.D1)
+    assert vod_lbls[0] == "8:00a" && vod_lbls[3] == "4:30p"
+
+    // ^HSI: 09:30 to 13:13 HKT (UTC+8 = 28800), with a null lunch-break bar between 12:00 and 13:00.
+    let hkt: i64 = 28_800
+    let t_open = day + 9 * 3_600 + 1_800 - hkt
+    let t_noon = day + 12 * 3_600 - hkt
+    let t_lunch = day + 12 * 3_600 + 1_800 - hkt
+    let t_pm = day + 13 * 3_600 - hkt
+    let t_last = day + 13 * 3_600 + 13 * 60 - hkt
+    let hsi_json = "{\"chart\":{\"result\":[{\"meta\":{\"currency\":\"HKD\",\"gmtoffset\":28800,\"regularMarketPrice\":20100.0,\"chartPreviousClose\":20000.0},\"timestamp\":[${t_open},${t_noon},${t_lunch},${t_pm},${t_last}],\"indicators\":{\"quote\":[{\"close\":[20000,20050,null,20080,20100]}]}}]}}"
+    let hsi = stock_parse_tsv(stock_parse_chart_json(hsi_json, "^HSI", 0) ?? "", day) ?? StockQuote {}
+    let hsi_lbls = stock_axis_labels(hsi, StockRange.D1)
+    assert hsi_lbls[0] == "9:30a" && hsi_lbls[3] == "1:13p"
+    // 13:00 is 210/223 (~0.94) of the way from 09:30 to 13:13, not 2/3 (~0.67).
+    assert hsi.points.len() == 4 && stock_point_x_frac(hsi, 2, true) > 0.90
+
+    // AAPL: 09:30 to 16:00 EST (UTC-5 = -18000).
+    let est: i64 = -18_000
+    let aapl_json = "{\"chart\":{\"result\":[{\"meta\":{\"currency\":\"USD\",\"gmtoffset\":-18000,\"regularMarketPrice\":250.0,\"chartPreviousClose\":248.0},\"timestamp\":[${day + 9 * 3_600 + 1_800 - est},${day + 16 * 3_600 - est}],\"indicators\":{\"quote\":[{\"close\":[248,250]}]}}]}}"
+    let aapl = stock_parse_tsv(stock_parse_chart_json(aapl_json, "AAPL", 0) ?? "", day) ?? StockQuote {}
+    let aapl_lbls = stock_axis_labels(aapl, StockRange.D1)
+    assert aapl_lbls[0] == "9:30a" && aapl_lbls[3] == "4:00p"
+}
+
+test "stock_net_step reports Ticker not found for Yahoo HTTP 404 Not Found responses" {
+    let nf = "{\"chart\":{\"result\":null,\"error\":{\"code\":\"Not Found\",\"description\":\"No data found, symbol may be delisted\"}}}"
+    let primary = StockNetState { seq: 1, active: true, on_fallback: false, sym: "ZZZZQQ", range_code: 0 }
+    let fallback = StockNetState { seq: 1, active: true, on_fallback: true, sym: "ZZZZQQ", range_code: 0 }
+    for status: u16 in [200u16, 404u16] {
+        for s in [primary.clone(), fallback.clone()] {
+            let rec = match stock_net_step(s, 1, stock_test_resp(status, nf, 0)) {
+                StockNetStep.Record { rec } => rec
+                _ => ""
+            }
+            let q = stock_parse_tsv(rec, 1000) ?? StockQuote {}
+            assert q.status is StockStatus.Error && q.error_msg == "Ticker not found"
+        }
+    }
+
+    // Non-Yahoo 404s, truncated 404s, and 404s carrying a result still fall back then fail closed.
+    let with_res = "{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":100.0}}],\"error\":{\"code\":\"Not Found\"}}}"
+    for body in ["", "<html>Not Found</html>", "{}", with_res] {
+        assert stock_net_step(primary, 1, stock_test_resp(404, body, 0)) == StockNetStep.Fallback
+        assert stock_net_step(fallback, 1, stock_test_resp(404, body, 0))
+            == StockNetStep.Record { rec: "ERR\tZZZZQQ\t0\tQuote unavailable\n" }
+    }
+    assert stock_net_step(primary, 1, stock_test_resp(404, nf, HTTP_RFLAG_TRUNCATED)) == StockNetStep.Fallback
+    assert stock_net_step(fallback, 1, stock_test_resp(404, nf, HTTP_RFLAG_TRUNCATED))
+        == StockNetStep.Record { rec: "ERR\tZZZZQQ\t0\tQuote unavailable\n" }
+
+    // 429 and 500 from both hosts remain Quote unavailable.
+    for status: u16 in [429u16, 500u16] {
+        assert stock_net_step(primary, 1, stock_test_resp(status, nf, 0)) == StockNetStep.Fallback
+        assert stock_net_step(fallback, 1, stock_test_resp(status, nf, 0))
+            == StockNetStep.Record { rec: "ERR\tZZZZQQ\t0\tQuote unavailable\n" }
+    }
+}
+
+test "stock_net_spec hyphenates US share classes and preserves exchange suffixes" {
+    let brk = stock_parse_query(st_dollar("brk.b")) ?? ""
+    let brk_norm = stock_net_normalize_sym(brk) ?? ""
+    assert brk_norm == "BRK.B"
+    assert stock_net_spec(brk_norm, 0, false).url.contains("/BRK-B?")
+    assert stock_net_spec("BF.B", 0, false).url.contains("/BF-B?")
+    assert stock_net_spec("BRK.A", 0, true).url.contains("/BRK-A?")
+    assert stock_net_spec("FOO.C", 0, false).url.contains("/FOO-C?")
+
+    for intl in ["VOD.L", "0005.HK", "7203.T", "SAP.F", "ABRA.V", "RY.TO", "A..B"] {
+        assert stock_net_spec(intl, 0, false).url.contains("/${intl}?")
+    }
+
+    // Response keeps the caller's symbol so it matches active_symbol and Price widget config.
+    let body = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"BRK-B\",\"shortName\":\"Berkshire Hathaway Inc. New\",\"currency\":\"USD\",\"regularMarketPrice\":590.88,\"chartPreviousClose\":588.00}}]}}"
+    let q = stock_parse_tsv(stock_parse_chart_json(body, "BRK.B", 0) ?? "", 1000) ?? StockQuote {}
+    assert q.status is StockStatus.Ready && q.symbol == "BRK.B" && q.price_cents == 59088
+}
+
+priv fn stock_test_render_card(q: StockQuote, range: StockRange) -> str {
+    let sv = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv, GlassConfig {}, stock_build_root_row(q, q.symbol), q, range, vt_full())
+    }
+    bytes_into_str(sv.text)
+}
+
+test "PREV CLOSE tracks the previous session close while range delta uses chartPreviousClose" {
+    let d1_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"AMZN\",\"shortName\":\"Amazon.com, Inc.\",\"currency\":\"USD\",\"exchangeName\":\"NMS\",\"regularMarketPrice\":273.99,\"chartPreviousClose\":274.04,\"previousClose\":274.04},\"indicators\":{\"quote\":[{\"close\":[274.04,273.99]}]}}],\"error\":null}}"
+    let d1_rec = stock_parse_chart_json(d1_json, "AMZN", stock_range_code(StockRange.D1)) ?? ""
+    let d1 = stock_parse_tsv(d1_rec, 1000) ?? StockQuote {}
+    let d1_txt = stock_test_render_card(d1, StockRange.D1)
+    assert d1_txt.contains("PREV CLOSE") && d1_txt.contains("Prev $274.04")
+
+    // 1W includes both chartPreviousClose (range start) and previousClose (prior session).
+    let w1_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"AMZN\",\"shortName\":\"Amazon.com, Inc.\",\"currency\":\"USD\",\"exchangeName\":\"NMS\",\"regularMarketPrice\":273.99,\"chartPreviousClose\":269.62,\"previousClose\":274.04},\"indicators\":{\"quote\":[{\"close\":[269.62,274.04,273.99]}]}}],\"error\":null}}"
+    let w1_rec = stock_parse_chart_json(w1_json, "AMZN", stock_range_code(StockRange.W1)) ?? ""
+    let w1 = stock_parse_tsv(w1_rec, 1000) ?? StockQuote {}
+    assert w1.prev_close_cents == 26962 && w1.session_prev_close_cents == 27404
+    let w1_txt = stock_test_render_card(w1, StockRange.W1)
+    assert w1_txt.contains("Prev $274.04") && !w1_txt.contains("Prev $269.62")
+    assert w1_txt.contains("+$4.37")
+
+    // Standalone 1Y omits previousClose: never display the year-ago chartPreviousClose as Prev.
+    let y1_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"AMZN\",\"shortName\":\"Amazon.com, Inc.\",\"currency\":\"USD\",\"exchangeName\":\"NMS\",\"regularMarketPrice\":273.99,\"chartPreviousClose\":232.07},\"indicators\":{\"quote\":[{\"close\":[250.0,274.04,273.99]}]}}],\"error\":null}}"
+    let y1_rec = stock_parse_chart_json(y1_json, "AMZN", stock_range_code(StockRange.Y1)) ?? ""
+    let y1 = stock_parse_tsv(y1_rec, 1000) ?? StockQuote {}
+    assert y1.prev_close_cents == 23207 && y1.session_prev_close_cents == 0
+    let y1_txt = stock_test_render_card(y1, StockRange.Y1)
+    assert !y1_txt.contains("Prev $232.07") && !y1_txt.contains("$232.07")
+    assert y1_txt.contains("+$41.92 (+18.06%)")
+
+    // Switching from 1D to 1Y carries the cached 1D previous-session close while keeping 1Y delta.
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let now_s = now_epoch_s()
+            let st = test_launcher(ViewMode.Root, false)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.query = st_dollar("amzn")
+            st.live.stocks.active_symbol = "AMZN"
+            st.live.stocks.range = StockRange.D1
+            app_stock_apply_record(mut st, mut vs, host, d1_rec, now_s - 5)
+            st.live.stocks.range = StockRange.Y1
+            app_stock_apply_record(mut st, mut vs, host, y1_rec, now_s)
+            let cur = st.live.stocks.quote
+            assert cur.prev_close_cents == 23207 && cur.session_prev_close_cents == 27404
+            let cur_txt = stock_test_render_card(cur, StockRange.Y1)
+            assert cur_txt.contains("Prev $274.04") && !cur_txt.contains("Prev $232.07")
+            assert cur_txt.contains("+$41.92 (+18.06%)")
+
+            // Stale 1D entries past STOCK_PREV_CLOSE_TTL_S are not reused.
+            let old_d1 = stock_parse_tsv(d1_rec, now_s - STOCK_PREV_CLOSE_TTL_S - 1) ?? StockQuote {}
+            st.live.stocks.cache.insert(stock_cache_key("AMZN", StockRange.D1), old_d1)
+            app_stock_apply_record(mut st, mut vs, host, y1_rec, now_s)
+            assert st.live.stocks.quote.prev_close_cents == 23207
+            assert st.live.stocks.quote.session_prev_close_cents == 0
+        }
+    }
+}

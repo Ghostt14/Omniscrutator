@@ -1,0 +1,272 @@
+/// A frame as a value: what a grid of cells shows after one turn, apart from whatever drew it.
+/// `pkg/terminal` copies a `term.Grid` into one (`term.capture`); a test can paint one directly.
+/// `CellFrame.text` is the characters and `CellFrame.first_fault` the first row and cell
+/// where two frames part; `golden.blood` writes a frame as text with its styles and reads it back.
+namespace ui
+
+/// How a cell is drawn, as the numbers its host packs colours and attributes into. `ui` compares
+/// and prints them and never reads inside them; all zero is the default style.
+@derive(Copy)
+pub struct CellStyle { fg: u32 = 0, bg: u32 = 0, attr: u16 = 0 }
+
+pub fn CellStyle.same(a: ui.CellStyle, b: ui.CellStyle) -> bool {
+    a.fg == b.fg && a.bg == b.bg && a.attr == b.attr
+}
+
+pub fn CellStyle.plain(s: ui.CellStyle) -> bool { s.fg == 0 && s.bg == 0 && s.attr == 0 }
+
+/// `cols` by `rows` cells in two lanes, row by row. Lane `a` holds a cell's first scalar (low 32
+/// bits), attributes (next 16) and width in columns (next 2: 0 for the right half of a wide
+/// glyph); lane `b` holds foreground (low 32) and background. A cell of several scalars keeps
+/// them in `clusters` as a count and the scalars, and its glyph is that index with the top bit
+/// set. `reset` keeps the lanes' storage, so a warm frame allocates nothing.
+pub struct CellFrame { cols: u64 = 0, rows: u64 = 0, a: Vec<u64>, b: Vec<u64>, clusters: Vec<u32> }
+
+/// Lane `a`'s layout, the one statement of it: `pkg/terminal`'s grid packs its cells by these. The
+/// first scalar is the low 32 bits (with `CELL_POOLED` set, an index into the clusters instead),
+/// the attributes the next 16, the width the next 2, and the 14 above (`CELL_FLAGS_SHIFT`) are the
+/// host's own (term keeps a link slot there), which a frame does not copy.
+pub const CELL_GLYPH_MASK: u64 = 0xffff_ffff
+pub const CELL_POOLED: u32 = 0x8000_0000
+pub const CELL_ATTR_SHIFT: u64 = 32
+pub const CELL_WIDTH_SHIFT: u64 = 48
+pub const CELL_WIDTH_MASK: u64 = 3
+pub const CELL_FLAGS_SHIFT: u64 = 50
+
+/// A blank in the default style: a space one column wide (`cell_a(32, 0, 1)`).
+pub const CELL_BLANK: u64 = 0x0001_0000_0000_0020
+
+/// Lane `a` of a cell: `glyph`, attribute bits already shifted to `CELL_ATTR_SHIFT`, and `width`.
+pub fn cell_a(glyph: u64, attr_bits: u64, width: u64) -> u64 { glyph | attr_bits | (width << ui.CELL_WIDTH_SHIFT) }
+
+pub fn CellFrame.new() -> ui.CellFrame { ui.CellFrame { a: [], b: [], clusters: [] } }
+
+/// Every cell blank, at a new size if it changed.
+pub fn CellFrame.reset(mut f: ui.CellFrame, cols: u64, rows: u64) {
+    f.a.clear()
+    f.b.clear()
+    f.clusters.clear()
+    for _i: u64 in 0..cols * rows {
+        f.a.push(ui.CELL_BLANK)
+        f.b.push(0)
+    }
+    f.cols = cols
+    f.rows = rows
+}
+
+/// Makes `f` show what `from` shows, in `f`'s own storage.
+pub fn CellFrame.copy_from(mut f: ui.CellFrame, from: ui.CellFrame) {
+    f.a.clear()
+    f.b.clear()
+    f.clusters.clear()
+    for w in from.a { f.a.push(w) }
+    for w in from.b { f.b.push(w) }
+    for s in from.clusters { f.clusters.push(s) }
+    f.cols = from.cols
+    f.rows = from.rows
+}
+
+/// Lane `a`'s glyph and width, without its attributes or the host's flags.
+priv fn cf_shape(a: u64) -> u64 { a & (ui.CELL_GLYPH_MASK | (ui.CELL_WIDTH_MASK << ui.CELL_WIDTH_SHIFT)) }
+priv fn cf_glyph(a: u64) -> u32 { (a & ui.CELL_GLYPH_MASK).to_u32() }
+priv fn cf_width(a: u64) -> u8 { ((a >> ui.CELL_WIDTH_SHIFT) & ui.CELL_WIDTH_MASK).to_u8() }
+priv fn cf_style(a: u64, b: u64) -> ui.CellStyle {
+    ui.CellStyle { fg: (b & 0xffff_ffff).to_u32(), bg: (b >> 32).to_u32(), attr: ((a >> ui.CELL_ATTR_SHIFT) & 0xffff).to_u16() }
+}
+priv fn cf_pack(glyph: u32, width: u8, attr: u16) -> u64 {
+    ui.cell_a(glyph.to_u64(), attr.to_u64() << ui.CELL_ATTR_SHIFT, width.to_u64() & ui.CELL_WIDTH_MASK)
+}
+
+/// One cell, exactly as given: `scalar` is its first (usually only) scalar and `width` its
+/// columns, 0 for the right half of a wide glyph. A cell outside the frame is dropped.
+pub fn CellFrame.put(mut f: ui.CellFrame, col: u64, row: u64, scalar: u32, width: u8, style: ui.CellStyle) {
+    if col < f.cols && row < f.rows {
+        let i = row * f.cols + col
+        f.a[i] = cf_pack(scalar & 0x7fff_ffff, width, style.attr)
+        f.b[i] = style.fg.to_u64() | (style.bg.to_u64() << 32)
+    }
+}
+
+/// Adds `scalar` to the cell `put` last wrote at `(col, row)`: a combining mark, a joiner or a
+/// variation selector of the same grapheme.
+pub fn CellFrame.extend(mut f: ui.CellFrame, col: u64, row: u64, scalar: u32) {
+    if col < f.cols && row < f.rows {
+        let i = row * f.cols + col
+        let a = f.a[i]
+        let g = cf_glyph(a)
+        let at = (g & 0x7fff_ffff).to_u64()
+        if (g & ui.CELL_POOLED) != 0 && at + 1 + f.clusters[at].to_u64() == f.clusters.len() {
+            f.clusters[at] = f.clusters[at] + 1
+            f.clusters.push(scalar)
+        } else {
+            let fresh = f.clusters.len()
+            let n: u64 = if (g & ui.CELL_POOLED) != 0 { f.clusters[at].to_u64() } else { 1 }
+            f.clusters.push((n + 1).to_u32())
+            if (g & ui.CELL_POOLED) != 0 {
+                for k: u64 in 0..n {
+                    let s = f.clusters[at + 1 + k]
+                    f.clusters.push(s)
+                }
+            } else {
+                f.clusters.push(g)
+            }
+            f.clusters.push(scalar)
+            f.a[i] = (a & ~ui.CELL_GLYPH_MASK) | (ui.CELL_POOLED | fresh.to_u32()).to_u64()
+        }
+    }
+}
+
+/// Writes `s` from `(col, row)` and returns the column after it. A wide glyph takes its cell and
+/// the next one; a glyph that does not fit before the right edge ends the text there.
+pub fn CellFrame.put_text(mut f: ui.CellFrame, col: u64, row: u64, s: str, style: ui.CellStyle) -> u64 {
+    loop (i: u64 = 0, x: u64 = col) {
+        if i >= s.len {
+            break x
+        } else {
+            let cl = s.cluster_at(i)
+            if cl.width == 0 {
+                continue(cl.end, x)
+            } else if x + cl.width > f.cols {
+                break x
+            } else {
+                f.put(x, row, s.scalar_at(i), cl.width.to_u8(), style)
+                loop (j: u64 = i + std.text.scalar_len(s.byte(i))) {
+                    if j < cl.end {
+                        f.extend(x, row, s.scalar_at(j))
+                        continue(j + std.text.scalar_len(s.byte(j)))
+                    } else {
+                        break ()
+                    }
+                }
+                if cl.width == 2 { f.put(x + 1, row, 0, 0, style) }
+                continue(cl.end, x + cl.width)
+            }
+        }
+    }
+}
+
+/// Gives the cell at `(col, row)` a new style and keeps its text.
+pub fn CellFrame.restyle(mut f: ui.CellFrame, col: u64, row: u64, style: ui.CellStyle) {
+    if col < f.cols && row < f.rows {
+        let i = row * f.cols + col
+        f.a[i] = (f.a[i] & ~(0xffff << ui.CELL_ATTR_SHIFT)) | (style.attr.to_u64() << ui.CELL_ATTR_SHIFT)
+        f.b[i] = style.fg.to_u64() | (style.bg.to_u64() << 32)
+    }
+}
+
+/// Fills `w` by `h` cells from `(col, row)` with blanks in `style`.
+pub fn CellFrame.fill(mut f: ui.CellFrame, col: u64, row: u64, w: u64, h: u64, style: ui.CellStyle) {
+    for y: u64 in row..row + h {
+        for x: u64 in col..col + w { f.put(x, y, 32, 1, style) }
+    }
+}
+
+/// Columns the cell at `(col, row)` takes: 1, 2 for a wide glyph's left half, 0 for its right.
+pub fn CellFrame.width_at(f: ui.CellFrame, col: u64, row: u64) -> u8 requires col < f.cols && row < f.rows {
+    cf_width(f.a[row * f.cols + col])
+}
+
+pub fn CellFrame.style_at(f: ui.CellFrame, col: u64, row: u64) -> ui.CellStyle requires col < f.cols && row < f.rows {
+    let i = row * f.cols + col
+    cf_style(f.a[i], f.b[i])
+}
+
+priv fn cf_push_cell(f: ui.CellFrame, i: u64, mut out: str) {
+    let a = f.a[i]
+    let g = cf_glyph(a)
+    if cf_width(a) != 0 {
+        if (g & ui.CELL_POOLED) == 0 {
+            out.push_char(std.text.Char(g))
+        } else {
+            let at = (g & 0x7fff_ffff).to_u64()
+            for k: u64 in 0..f.clusters[at].to_u64() { out.push_char(std.text.Char(f.clusters[at + 1 + k])) }
+        }
+    }
+}
+
+/// Appends the text of the cell at `(col, row)`; the right half of a wide glyph adds nothing.
+pub fn CellFrame.push_cell(f: ui.CellFrame, col: u64, row: u64, mut out: str) requires col < f.cols && row < f.rows {
+    cf_push_cell(f, row * f.cols + col, mut out)
+}
+
+/// Appends the text of the cells of `row` from column `from` up to `to`.
+pub fn CellFrame.push_row(f: ui.CellFrame, row: u64, from: u64, to: u64, mut out: str) requires row < f.rows && to <= f.cols {
+    for col: u64 in from..to { cf_push_cell(f, row * f.cols + col, mut out) }
+}
+
+/// The frame's characters: one line a row, trailing blanks dropped.
+pub fn CellFrame.text(f: ui.CellFrame) -> str {
+    let out = ""
+    for row: u64 in 0..f.rows {
+        let end = loop (c: u64 = f.cols) {
+            if c > 0 && cf_shape(f.a[row * f.cols + c - 1]) == ui.CELL_BLANK { continue(c - 1) } else { break c }
+        }
+        f.push_row(row, 0, end, mut out)
+        out.push("\n")
+    }
+    out
+}
+
+/// How two frames differ at a cell. `Missing` is a frame only one of two runs has.
+@derive(std.Name, Copy)
+pub enum CellFault { Size, Text, Style, Missing }
+
+/// The first place two runs part: the frame's number, then the row and cell in it. `Missing`
+/// means one run ended at `frame` and the other went on.
+@derive(Copy)
+pub struct FrameDiff { frame: u64, row: u64, col: u64, fault: ui.CellFault }
+
+priv fn cf_same_text(x: ui.CellFrame, y: ui.CellFrame, i: u64) -> bool {
+    let a = cf_shape(x.a[i])
+    let b = cf_shape(y.a[i])
+    let ga = cf_glyph(a)
+    let gb = cf_glyph(b)
+    if (ga & ui.CELL_POOLED) == 0 || (gb & ui.CELL_POOLED) == 0 { a == b } else if cf_width(a) != cf_width(b) { false } else {
+        let pa = (ga & 0x7fff_ffff).to_u64()
+        let pb = (gb & 0x7fff_ffff).to_u64()
+        let n = x.clusters[pa].to_u64()
+        if n != y.clusters[pb].to_u64() { false } else {
+            for k: u64 in 1..n + 1 {
+                if x.clusters[pa + k] != y.clusters[pb + k] { break false }
+            } else { true }
+        }
+    }
+}
+
+/// The first cell where `want` and `got` differ, stamped with the frame's number, or `None`
+/// when they show the same thing. `Size` leaves `row` and `col` at 0.
+pub fn CellFrame.first_fault(want: ui.CellFrame, got: ui.CellFrame, frame: u64) -> Option<ui.FrameDiff> {
+    if want.cols != got.cols || want.rows != got.rows {
+        Option<ui.FrameDiff>.Some { value: ui.FrameDiff { frame, row: 0, col: 0, fault: ui.CellFault.Size } }
+    } else {
+        for i: u64 in 0..want.cols * want.rows {
+            if !cf_same_text(want, got, i) {
+                break Option<ui.FrameDiff>.Some { value: ui.FrameDiff { frame, row: i / want.cols, col: i % want.cols, fault: ui.CellFault.Text } }
+            } else if want.b[i] != got.b[i] || ((want.a[i] >> ui.CELL_ATTR_SHIFT) & 0xffff) != ((got.a[i] >> ui.CELL_ATTR_SHIFT) & 0xffff) {
+                break Option<ui.FrameDiff>.Some { value: ui.FrameDiff { frame, row: i / want.cols, col: i % want.cols, fault: ui.CellFault.Style } }
+            }
+        } else { Option<ui.FrameDiff>.None }
+    }
+}
+
+pub fn CellFrame.same(a: ui.CellFrame, b: ui.CellFrame) -> bool {
+    a.first_fault(b, 0) is Option.None
+}
+
+/// The packed-colour tags, the one statement of them: `term`'s colours pack by these words and a
+/// canvas style packs by the same, so a painted cell reaches the screen holding the word the
+/// terminal would have packed for it (`pkg/terminal/cell.blood` names them, never restates them).
+pub const COLOR_TAG_ANSI: u32 = 1
+pub const COLOR_TAG_PALETTE: u32 = 2
+pub const COLOR_TAG_RGB: u32 = 3
+
+/// The SGR attribute bits over lane `a`'s attribute field, `term`'s `Attr` in bits. They are not
+/// `ui.BOLD`..`ui.STRIKE` (`libs/ui/theme.blood`), which sit at other bit positions.
+pub const ATTR_BOLD: u16 = 1
+pub const ATTR_DIM: u16 = 2
+pub const ATTR_ITALIC: u16 = 4
+pub const ATTR_UNDERLINE: u16 = 8
+pub const ATTR_REVERSE: u16 = 32
+pub const ATTR_STRIKE: u16 = 128
+pub const ATTR_UNDERCURL: u16 = 256
+

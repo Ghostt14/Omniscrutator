@@ -1,0 +1,435 @@
+/// Snippet placeholder grammar: `{cursor}`, `{clipboard}` (optional `| trim`), `{selection}`, and `{date}`/`{time}`/`{day}`
+/// with a `format="…"` pattern and a case-sensitive `offset=±N[mhdwMy]` shift on the local clock.
+namespace switchblade
+
+@derive(Copy)
+pub enum SnippetTokenKind {
+    Date,
+    Time,
+    Day,
+    Clipboard,
+    Selection,
+    Cursor,
+}
+
+/// One parsed `{…}` placeholder: what it emits, its UTS #35 pattern when it has one, its signed
+/// second and calendar-month shifts, and the byte just past its closing brace.
+pub struct SnippetPlaceholder {
+    pub kind: SnippetTokenKind
+    pub format: str = ""
+    pub has_format: bool = false
+    pub offset_secs: i64 = 0
+    pub offset_months: i64 = 0
+    pub trim: bool = false
+    pub end: u64 = 0
+}
+
+/// Expanded snippet text plus how many extended grapheme clusters the caret must move back from the
+/// end, which is 0 when the template had no `{cursor}` or it sat at the very end.
+pub struct SnippetExpanded {
+    pub text: str
+    pub cursor_back: u64
+}
+
+priv const SNIP_DATE_DEFAULT: str = "yyyy-MM-dd"
+priv const SNIP_TIME_DEFAULT: str = "HH:mm"
+priv const SNIP_DAY_DEFAULT: str = "EEEE"
+
+@budget(max_heap_allocs: 0)
+priv fn snip_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// First byte at or after `from` that is not a space or tab (never skips a line break).
+@budget(max_heap_allocs: 0)
+priv fn snip_skip_hspace(s: str, from: u64) -> u64 {
+    std.text.skip_bytes(s, from, snip_hspace)
+}
+
+/// Byte-wise prefix compare, so probing a tag that would end inside a multi-byte character is safe.
+@budget(max_heap_allocs: 0)
+priv fn snip_tag_at(content: str, at: u64, tag: str) -> bool {
+    if at + tag.len() > content.len() { return false }
+    for i: u64 in 0..tag.len() {
+        if content.byte(at + i) != tag.byte(i) { return false }
+    }
+    true
+}
+
+/// Read `format="…"` starting at its opening quote; `\"` and `\\` unescape, a raw line break or a
+/// missing closing quote fails. Returns the value and the byte past the closing quote.
+priv fn snip_quoted(s: str, at: u64) -> Option<(str, u64)> {
+    let i = at + 1
+    let buf = std.bytes.Bytes.with_capacity(s.len() - at)
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' { return .Some((bytes_into_str(buf), i + 1)) }
+        if b == '\n' || b == '\r' { return .None }
+        if b == '\\' && i + 1 < s.len() && (s.byte(i + 1) == '"' || s.byte(i + 1) == '\\') {
+            buf.push_byte(s.byte(i + 1))
+            i = i + 2
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    Option<(str, u64)>.None
+}
+
+/// `<sign><1..6 digits><unit>`: `m`/`h`/`d`/`w` are fixed seconds, `M`/`y` calendar months
+/// (case-sensitive). Returns seconds, months, and the byte past the unit.
+priv fn snip_offset_value(s: str, at: u64) -> Option<(i64, i64, u64)> {
+    if at >= s.len() || (s.byte(at) != '+' && s.byte(at) != '-') { return .None }
+    let negative: bool = s.byte(at) == '-'
+    let i = at + 1
+    let digits: u64 = 0
+    let n: i64 = 0
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+        if digits >= 6 { return .None }
+        n = n * 10 + (s.byte(i) - '0').to_i64()
+        digits = digits + 1
+        i = i + 1
+    }
+    if digits == 0 || i >= s.len() { return .None }
+    let unit: u8 = s.byte(i)
+    let signed: i64 = if negative { 0 - n } else { n }
+    let secs: i64 = match unit {
+        'm' => signed * 60
+        'h' => signed * 3600
+        'd' => signed * DT_DAY_S
+        'w' => signed * 7 * DT_DAY_S
+        'M' | 'y' => 0
+        _ => return .None
+    }
+    let months: i64 = match unit {
+        'M' => signed
+        'y' => signed * 12
+        _ => 0
+    }
+    .Some((secs, months, i + 1))
+}
+
+/// `date`, `time` and `day` followed by zero or more horizontal-space attributes and `}`.
+priv fn snip_parse_dated(content: str, at: u64, kind: SnippetTokenKind, name_len: u64) -> Option<SnippetPlaceholder> {
+    let i = at + 1 + name_len
+    // The tag name must end at once: {dateformat="yyyy"} and friends stay literal.
+    if i >= content.len() || (content.byte(i) != '}' && !snip_hspace(content.byte(i))) { return .None }
+    let fmt: str = ""
+    let has_format = false
+    let has_offset = false
+    let secs: i64 = 0
+    let months: i64 = 0
+    loop {
+        i = snip_skip_hspace(content, i)
+        if i >= content.len() { return .None }
+        if content.byte(i) == '}' { break }
+        let ident_at = i
+        while i < content.len() && std.text.is_ascii_lower(content.byte(i)) { i = i + 1 }
+        if i == ident_at || i >= content.len() || content.byte(i) != '=' { return .None }
+        let ident = content[ident_at..i]
+        i = i + 1
+        if ident == "format" {
+            if has_format || i >= content.len() || content.byte(i) != '"' { return .None }
+            let (pv, p_next) = snip_quoted(content, i) ?? return .None
+            if pv.len() == 0 { return .None }
+            fmt = pv
+            has_format = true
+            i = p_next
+        } else if ident == "offset" {
+            if has_offset { return .None }
+            has_offset = true
+            let mut_at = i
+            let quoted = i < content.len() && content.byte(i) == '"'
+            if quoted { mut_at = i + 1 }
+            let (shift_s, shift_m, shift_end) = snip_offset_value(content, mut_at) ?? return .None
+            secs = shift_s
+            months = shift_m
+            i = shift_end
+            if quoted {
+                if i >= content.len() || content.byte(i) != '"' { return .None }
+                i = i + 1
+            }
+        } else {
+            return .None
+        }
+        if i < content.len() && content.byte(i) != '}' && !snip_hspace(content.byte(i)) { return .None }
+    }
+    .Some(SnippetPlaceholder { kind, format: fmt, has_format, offset_secs: secs, offset_months: months, end: i + 1 })
+}
+
+/// `{clipboard}` or `{clipboard | trim}` (optional horizontal ASCII whitespace around `|`).
+priv fn snip_parse_clipboard(content: str, at: u64) -> Option<SnippetPlaceholder> {
+    let i = at + 10
+    if i >= content.len() { return .None }
+    if content.byte(i) == '}' {
+        return .Some(SnippetPlaceholder { kind: SnippetTokenKind.Clipboard, end: i + 1 })
+    }
+    i = snip_skip_hspace(content, i)
+    if i >= content.len() || content.byte(i) != '|' { return .None }
+    i = snip_skip_hspace(content, i + 1)
+    if !snip_tag_at(content, i, "trim") { return .None }
+    i = i + 4
+    if i >= content.len() || content.byte(i) != '}' { return .None }
+    .Some(SnippetPlaceholder { kind: SnippetTokenKind.Clipboard, trim: true, end: i + 1 })
+}
+
+/// Parse the placeholder starting at byte `at` (where `content.byte(at) == '{'`); None keeps it literal.
+priv fn snippet_parse_placeholder(content: str, at: u64) -> Option<SnippetPlaceholder> {
+    if at >= content.len() || content.byte(at) != '{' { return .None }
+    if snip_tag_at(content, at, "{cursor}") {
+        return .Some(SnippetPlaceholder { kind: SnippetTokenKind.Cursor, end: at + 8 })
+    }
+    if snip_tag_at(content, at + 1, "clipboard") {
+        return snip_parse_clipboard(content, at)
+    }
+    if snip_tag_at(content, at, "{selection}") {
+        return .Some(SnippetPlaceholder { kind: SnippetTokenKind.Selection, end: at + 11 })
+    }
+    if snip_tag_at(content, at + 1, "date") {
+        return snip_parse_dated(content, at, SnippetTokenKind.Date, 4)
+    }
+    if snip_tag_at(content, at + 1, "time") {
+        return snip_parse_dated(content, at, SnippetTokenKind.Time, 4)
+    }
+    if snip_tag_at(content, at + 1, "day") {
+        return snip_parse_dated(content, at, SnippetTokenKind.Day, 3)
+    }
+    Option<SnippetPlaceholder>.None
+}
+
+/// Apply a signed second or calendar-month offset to a local second, keeping the time of day for
+/// month shifts and falling back to `local_s` when the result leaves 0001-01-01..9999-12-31.
+priv fn snippet_shift_local(local_s: i64, offset_secs: i64, offset_months: i64) -> i64 {
+    let shifted: i64 = if offset_months != 0 {
+        let base_day: i64 = dt_floor_div(local_s, DT_DAY_S)
+        let tod: i64 = dt_floor_mod(local_s, DT_DAY_S)
+        let target_day: i64 = dt_add_months(base_day, offset_months)
+        if target_day < dt_min_day() || target_day > dt_max_day() { local_s } else { target_day * DT_DAY_S + tod }
+    } else {
+        local_s + offset_secs
+    }
+    let day: i64 = dt_floor_div(shifted, DT_DAY_S)
+    if day < dt_min_day() || day > dt_max_day() { local_s } else { shifted }
+}
+
+priv fn snip_pad4(y: i64) -> str {
+    let u: u64 = y.to_u64()
+    if u < 10 { "000$u" } else if u < 100 { "00$u" } else if u < 1000 { "0$u" } else { "$u" }
+}
+
+/// Emit a `'…'` literal run starting at the opening quote; `''` is one quote and an unclosed
+/// quote emits the rest of the pattern. Returns the byte past the run.
+priv fn snip_emit_quoted(fmt: str, at: u64, mut buf: std.bytes.Bytes) -> u64 {
+    let i = at + 1
+    while i < fmt.len() {
+        if fmt.byte(i) == '\'' {
+            if i + 1 < fmt.len() && fmt.byte(i + 1) == '\'' {
+                buf.push_byte('\'')
+                i = i + 2
+            } else {
+                return i + 1
+            }
+        } else {
+            buf.push_byte(fmt.byte(i))
+            i = i + 1
+        }
+    }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snip_pattern_letter(b: u8) -> bool {
+    match b {
+        'y' | 'M' | 'd' | 'E' | 'H' | 'h' | 'm' | 's' | 'a' => true,
+        _ => false,
+    }
+}
+
+priv fn snip_emit_run(letter: u8, run: u64, local_s: i64, mut buf: std.bytes.Bytes) {
+    let day: i64 = dt_floor_div(local_s, DT_DAY_S)
+    let tod: i64 = dt_floor_mod(local_s, DT_DAY_S)
+    let (year, month, dom) = civil_from_days(day)
+    let h24: u64 = (tod / 3600).to_u64()
+    let min: u64 = ((tod / 60) % 60).to_u64()
+    let sec: u64 = (tod % 60).to_u64()
+    let out: str = match letter {
+        'y' => if run == 2 { fmt_pad2((year % 100).to_u64()) } else if run == 1 { "$year" } else { snip_pad4(year) },
+        'M' => if run == 1 { "$month" } else if run == 2 { fmt_pad2(month) } else if run == 3 { month_name(month) } else if run == 5 { month_name(month)[0..1].clone() } else { month_long_name(month) },
+        'd' => if run == 1 { "$dom" } else { fmt_pad2(dom) },
+        'E' => if run <= 3 { weekday_name(day) } else if run == 5 { weekday_name(day)[0..1].clone() } else if run == 6 { weekday_name(day)[0..2].clone() } else { weekday_long_name(day) },
+        'H' => if run == 1 { "$h24" } else { fmt_pad2(h24) },
+        'h' => {
+            let h12: u64 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
+            if run == 1 { "$h12" } else { fmt_pad2(h12) }
+        }
+        'm' => if run == 1 { "$min" } else { fmt_pad2(min) },
+        's' => if run == 1 { "$sec" } else { fmt_pad2(sec) },
+        _ => if h24 < 12 { "AM" } else { "PM" },
+    }
+    buf.push_str(out)
+}
+
+/// Format a local second with a UTS #35 pattern over English Gregorian month and weekday names:
+/// `yyyy MM MMM MMMM MMMMM dd EEE EEEE EEEEE EEEEEE HH hh mm ss a`, `'quoted'` literals, and every other byte verbatim.
+priv fn snippet_format_datetime(local_s: i64, fmt: str) -> str {
+    if fmt.len() == 0 { return "" }
+    let buf = std.bytes.Bytes.with_capacity(fmt.len() + 16)
+    let i: u64 = 0
+    while i < fmt.len() {
+        let b: u8 = fmt.byte(i)
+        if b == '\'' {
+            if i + 1 < fmt.len() && fmt.byte(i + 1) == '\'' {
+                buf.push_byte('\'')
+                i = i + 2
+            } else {
+                i = snip_emit_quoted(fmt, i, mut buf)
+            }
+        } else if snip_pattern_letter(b) {
+            let run: u64 = 1
+            while i + run < fmt.len() && fmt.byte(i + run) == b { run = run + 1 }
+            snip_emit_run(b, run, local_s, mut buf)
+            i = i + run
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    bytes_into_str(buf)
+}
+
+priv fn snip_default_format(kind: SnippetTokenKind) -> str {
+    match kind {
+        SnippetTokenKind.Time => SNIP_TIME_DEFAULT,
+        SnippetTokenKind.Day => SNIP_DAY_DEFAULT,
+        _ => SNIP_DATE_DEFAULT,
+    }
+}
+
+/// Expand `content` once: built-in placeholders become text, the first `{cursor}` is dropped
+/// and remembered, and substituted clipboard or selection text is never rescanned.
+priv fn snippet_expand_with_cursor(content: str, ctx: SnippetExpandContext) -> SnippetExpanded {
+    let empty_f: Vec<TemplateField> = []
+    let empty_v: Vec<str> = []
+    snippet_expand_with_args(content, ctx, empty_f, empty_v)
+}
+
+/// Expand `content` in a single pass with optional named `{argument ...}` values (plus built-in
+/// placeholders and `{cursor}`). Neither supplied values nor clipboard/selection are rescanned.
+priv fn snippet_expand_with_args(content: str, ctx: SnippetExpandContext, fields: Vec<TemplateField>, values: Vec<str>) -> SnippetExpanded {
+    let base_local_s: i64 = ctx.now_s + ctx.tz_offset_s
+    let clip: str = ctx.clipboard.clone()
+    let sel: str = ctx.selection.clone()
+    let buf = std.bytes.Bytes.with_capacity(content.len() + 32)
+    let run: u64 = 0
+    let i: u64 = 0
+    let has_cursor = false
+    let cursor_byte: u64 = 0
+    while i < content.len() {
+        let parsed = if content.byte(i) == '{' { snippet_parse_placeholder(content, i) } else { Option<SnippetPlaceholder>.None }
+        if parsed is .Some(p) {
+            if i > run { buf.push_str(content[run..i]) }
+            let kind: SnippetTokenKind = p.kind
+            let end: u64 = p.end
+            if kind is SnippetTokenKind.Cursor {
+                if !has_cursor {
+                    has_cursor = true
+                    cursor_byte = buf.len()
+                }
+            } else if kind is SnippetTokenKind.Clipboard {
+                if p.trim {
+                    buf.push_str(std.text.trim_view(clip))
+                } else {
+                    buf.push_str(clip[0..clip.len()])
+                }
+            } else if kind is SnippetTokenKind.Selection {
+                buf.push_str(sel[0..sel.len()])
+            } else {
+                let local: i64 = snippet_shift_local(base_local_s, p.offset_secs, p.offset_months)
+                let pattern: str = if p.has_format { p.format } else { snip_default_format(kind) }
+                buf.push_str(snippet_format_datetime(local, pattern))
+            }
+            i = end
+            run = i
+        } else if fields.len() > 0 && content.byte(i) == '{' {
+            if tpl_parse_arg(content, i) is .Some(a) {
+                if tpl_find_field(fields, a.name) is .Some(k) && k < values.len() {
+                    if i > run { buf.push_str(content[run..i]) }
+                    let val: str = values[k].clone()
+                    buf.push_str(val[0..val.len()])
+                    i = a.end
+                    run = i
+                } else {
+                    i = a.end
+                }
+            } else {
+                i = i + 1
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    if content.len() > run { buf.push_str(content[run..content.len()]) }
+    let text: str = bytes_into_str(buf)
+    let cursor_back: u64 = if has_cursor && cursor_byte < text.len() {
+        text[cursor_byte..text.len()].grapheme_count()
+    } else {
+        0
+    }
+    SnippetExpanded { text, cursor_back }
+}
+
+/// True when `content` contains a parsed clipboard placeholder (`{clipboard}` or `{clipboard | trim}`).
+priv fn snippet_uses_clipboard(content: str) -> bool {
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) == '{' {
+            if snippet_parse_placeholder(content, i) is .Some(p) {
+                if p.kind is SnippetTokenKind.Clipboard { return true }
+                i = p.end
+                continue
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// The placeholder kinds `content` uses, as `{date}`, `{time}`, `{day}`, `{clipboard}`,
+/// `{selection}`, `{cursor}`, in that fixed order.
+priv fn snippet_present_tokens(content: str) -> Vec<str> {
+    let seen_date = false
+    let seen_time = false
+    let seen_day = false
+    let seen_clip = false
+    let seen_sel = false
+    let seen_cursor = false
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) == '{' {
+            if snippet_parse_placeholder(content, i) is .Some(p) {
+                match p.kind {
+                    SnippetTokenKind.Date => seen_date = true,
+                    SnippetTokenKind.Time => seen_time = true,
+                    SnippetTokenKind.Day => seen_day = true,
+                    SnippetTokenKind.Clipboard => seen_clip = true,
+                    SnippetTokenKind.Selection => seen_sel = true,
+                    SnippetTokenKind.Cursor => seen_cursor = true,
+                }
+                i = p.end
+            } else {
+                i = i + 1
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    let out: Vec<str> = []
+    if seen_date { out.push("{date}") }
+    if seen_time { out.push("{time}") }
+    if seen_day { out.push("{day}") }
+    if seen_clip { out.push("{clipboard}") }
+    if seen_sel { out.push("{selection}") }
+    if seen_cursor { out.push("{cursor}") }
+    if tpl_has_args(content) { out.push("{argument}") }
+    out
+}

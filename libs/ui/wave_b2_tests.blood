@@ -1,0 +1,433 @@
+/// Unit and headless integration tests for Wave B2 `ui.slab` escape hatches and upstream fixes:
+/// - `View.surface` (`Kind.Surface`), `SurfacePlacement` layout/radii/clip/visibility/overlay,
+///   `Window.surface`, `Window.surfaces`, `Window.surfaces_changed`, zero warm-frame heap allocs,
+///   and automatic `PRESENT_SYNC_TX` in `WindowShell.present`
+/// - `WindowShell.run_app` closed-shell return and `EV_QUIT` termination
+/// - `TriInst` submission inside `ui.slab` via `View.tri`, `View.tris`, and `canvas.Ctx.tri` /
+///   `Ctx.tri_solid` (translation, clip slot interning, opacity scaling, overlay, culling,
+///   `encode_gpu` emission, zero warm-frame heap allocs)
+/// - `Window.release_stale` modal-backdrop occlusion focus clearing (while preserving offscreen
+///   scroll focus, partial-backdrop non-covered focus, and in-modal focus)
+/// - `Role.Dialog` (10) & `Role.Embed` (11), `View.describe_dialog`, and `View.surface` a11y
+/// - Custom material constant parity (`QUAD_MATERIAL_BASE`, `MAX_MATERIALS`)
+namespace ui.wave_b2_tests
+
+@derive(Eq, Copy)
+enum SurfaceMsg { Noop }
+
+@derive(Copy)
+struct SurfaceApp {
+    show: bool = true
+    pad_left: f32 = 16.0
+    pad_top: f32 = 12.0
+    w: f32 = 240.0
+    h: f32 = 160.0
+    clip_parent: bool = false
+    clip_h: f32 = 80.0
+    scroll_y: f32 = 0.0
+    alpha: f32 = 1.0
+    overlay: bool = false
+    radius: f32 = 10.0
+}
+
+impl ui.slab.App<SurfaceMsg> for SurfaceApp {
+    fn draw(s: SurfaceApp, mut v: ui.slab.View<SurfaceMsg>) {
+        let root = v.col("root", .Fill, .Fill, 0.0)
+        if s.clip_parent {
+            let box = v.col("clip", .Fixed(300.0), .Fixed(s.clip_h), 0.0)
+            v.style(ui.slab.Style { clip_children: true, opacity: s.alpha, overlay: s.overlay })
+            if s.show {
+                v.spacer("off", .Fixed(1.0), .Fixed(s.pad_top))
+                v.surface("web", 7u32, .Fixed(s.w), .Fixed(s.h))
+                v.style(ui.slab.Style { radius: s.radius })
+            }
+            v.end(move box)
+        } else {
+            let wrap = v.col("wrap", .Fill, .Fill, 0.0)
+            v.style(ui.slab.Style {
+                pad: ui.slab.Insets { left: s.pad_left, top: s.pad_top, right: 0.0, bottom: 0.0 }
+                opacity: s.alpha
+                overlay: s.overlay
+            })
+            if s.show {
+                v.surface("web", 7u32, .Fixed(s.w), .Fixed(s.h))
+                v.style(ui.slab.Style {
+                    radii: Option.Some(ui.CornerRadii.new(s.radius, 0.0, 6.0, 2.0))
+                })
+            }
+            v.end(move wrap)
+        }
+        v.end(move root)
+    }
+    fn on(mut s: SurfaceApp, msg: SurfaceMsg) -> ui.Cmd<SurfaceMsg> {
+        let _ = s
+        let _ = msg
+        ui.Cmd.none<SurfaceMsg>()
+    }
+}
+
+priv fn approx(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+test "View.surface resolves placement, clip, visibility, overlay, a11y Role.Embed, and surfaces_changed" {
+    let app = SurfaceApp {}
+    let w = ui.slab.Window.open<SurfaceMsg>(64, 400.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.WindowShell.headless(.Dark)
+    let text = ui.slab.OutlineText {}
+
+    // Initial appear: prev is empty, curr has slot 7 -> surfaces_changed == true.
+    let _ = w.step(app, mut sh, text)
+    assert w.surfaces().len == 1u64
+    assert w.surfaces_changed()
+    assert w.surface(99u32) is .None
+    let .Some(p0) = w.surface(7u32) else { assert false; return }
+    assert p0.slot_id == 7u32 && p0.visible && !p0.overlay
+    assert approx(p0.rect.x, 16.0) && approx(p0.rect.y, 12.0) && approx(p0.rect.w, 240.0) && approx(p0.rect.h, 160.0)
+    assert approx(p0.radii.tl, 10.0) && approx(p0.radii.tr, 0.0) && approx(p0.radii.br, 6.0) && approx(p0.radii.bl, 2.0)
+    assert ui.slab.is_no_clip(p0.clip)
+
+    // Surface is emitted as Role.Embed in accessibility and produces no GPU quad.
+    let web_id = ui.key("root").child("wrap").child("web")
+    let .Some(sem) = w.a11y.node(web_id) else { assert false; return }
+    assert sem.role == ui.slab.Role.Embed && sem.role.raw() == 11u8
+    assert sh.core.fb.quads.len() == 0u64
+
+    // Static re-paint: unchanged -> surfaces_changed == false, and zero warm heap allocs.
+    w.pending = .Paint
+    let _ = w.step(app, mut sh, text)
+    assert !w.surfaces_changed()
+    let a0 = std.perf.heap_allocs()
+    w.pending = .Paint
+    let _ = w.step(app, mut sh, text)
+    assert !w.surfaces_changed() && std.perf.heap_allocs() == a0
+
+    // Sub-threshold delta (<= 0.001 pt) does not trigger sync tx.
+    app.pad_left = 16.0004
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step(app, mut sh, text)
+    assert !w.surfaces_changed()
+
+    // Move > 0.001 pt triggers sync tx.
+    app.pad_left = 20.0
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step(app, mut sh, text)
+    assert w.surfaces_changed()
+    let .Some(p1) = w.surface(7u32) else { assert false; return }
+    assert approx(p1.rect.x, 20.0)
+
+    // Clipped parent + overlay propagation + off-clip invisibility.
+    app.clip_parent = true
+    app.clip_h = 50.0
+    app.pad_top = 10.0
+    app.overlay = true
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step(app, mut sh, text)
+    assert w.surfaces_changed()
+    let .Some(p2) = w.surface(7u32) else { assert false; return }
+    assert p2.visible && p2.overlay && approx(p2.clip.h, 50.0)
+
+    app.pad_top = 120.0
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step(app, mut sh, text)
+    let .Some(p3) = w.surface(7u32) else { assert false; return }
+    assert !p3.visible
+
+    // Zero alpha marks invisible even when inside clip.
+    app.pad_top = 10.0
+    app.alpha = 0.0
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step(app, mut sh, text)
+    let .Some(p4) = w.surface(7u32) else { assert false; return }
+    assert !p4.visible
+
+    // Vanish triggers sync tx once, then stays async.
+    app.show = false
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step(app, mut sh, text)
+    assert w.surfaces().len == 0u64 && w.surfaces_changed()
+    w.pending = .Paint
+    let _ = w.step(app, mut sh, text)
+    assert !w.surfaces_changed()
+}
+
+test "WindowShell.present automatically sets PRESENT_SYNC_TX only when surfaces change, and run_app handles EV_QUIT" {
+    provide { ui.WindowHost } {
+        let closed = ui.WindowShell.headless(.Dark)
+        let cw = ui.slab.Window.open<SurfaceMsg>(32, 200.0, 120.0)
+        let capp = SurfaceApp {}
+        closed.run_app(mut cw, mut capp, 0u64)
+
+        let sh = ui.WindowShell.open(320u64, 200u64, "b2-present", .Dark, .Headless)
+        if !sh.is_open() { return }
+        defer sh.close()
+
+        let app = SurfaceApp { pad_left: 10.0 }
+        let w = ui.slab.Window.open<SurfaceMsg>(64, 320.0, 200.0)
+        w.prefer(.Instant)
+        w.reserve(128)
+
+        let k0 = w.step_host(app, mut sh)
+        let _ = sh.present(mut w, k0, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_SYNC_TX) != 0u64
+
+        w.pending = .Paint
+        let k1 = w.step_host(app, mut sh)
+        let _ = sh.present(mut w, k1, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_SYNC_TX) == 0u64
+
+        app.pad_left = 42.0
+        w.pending = .Rebuild(.Msg)
+        let k2 = w.step_host(app, mut sh)
+        let _ = sh.present(mut w, k2, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_SYNC_TX) != 0u64
+
+        assert sh.post_event(ui.EV_QUIT, 0u32, 0, 0)
+        let before = w.frames
+        sh.run_app(mut w, mut app, 0u64)
+        assert w.frames >= before + 1u64
+    }
+}
+
+@derive(Copy)
+struct TriState { color: ui.Color, clipped_out: bool }
+
+fn paint_canvas_tri(st: TriState, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    if st.clipped_out {
+        c.set_clip(ui.Rect.new(0.0, 0.0, 5.0, 5.0))
+        c.tri_solid(ui.canvas.Pt.new(80.0, 80.0), ui.canvas.Pt.new(90.0, 80.0), ui.canvas.Pt.new(85.0, 90.0), st.color, 0u32)
+        c.clear_clip()
+    }
+    c.tri_solid(ui.canvas.Pt.new(2.0, 4.0), ui.canvas.Pt.new(22.0, 4.0), ui.canvas.Pt.new(12.0, 24.0), st.color, ui.TRI_SHARP_AB)
+    c
+}
+
+@derive(Copy)
+struct TriApp { alpha: f32 = 0.5, overlay: bool = false }
+
+impl ui.slab.App<SurfaceMsg> for TriApp {
+    fn draw(s: TriApp, mut v: ui.slab.View<SurfaceMsg>) {
+        let red = ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+        let blue = ui.Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }
+        let root = v.col("root", .Fill, .Fill, 0.0)
+        v.pad(ui.slab.Insets.all(20.0))
+
+        // Direct View.tri + View.tris inside a clipped overlay container at half opacity.
+        let box = v.col("mesh", .Fixed(100.0), .Fixed(100.0), 0.0)
+        v.style(ui.slab.Style { clip_children: true, radius: 8.0, opacity: s.alpha, overlay: s.overlay })
+        v.tri(ui.tri_solid(0.0, 0.0, 20.0, 0.0, 10.0, 20.0, red, 1.0, ui.NO_CLIP, 0u32))
+        let batch: [ui.TriInst; 2] = [
+            ui.tri_solid(5.0, 5.0, 15.0, 5.0, 10.0, 15.0, blue, 1.0, ui.NO_CLIP, ui.TRI_SHARP_BC),
+            // Outside the 100x100 clip -> culled in resolve_tris.
+            ui.tri_solid(300.0, 300.0, 320.0, 300.0, 310.0, 320.0, red, 1.0, ui.NO_CLIP, 0u32),
+        ]
+        v.tris(batch)
+        v.end(move box)
+
+        // Canvas Ctx.tri_solid (with one locally culled triangle).
+        v.canvas("cv", ui.slab.Size { w: 100.0, h: 100.0 }, TriState { color: red, clipped_out: true }, paint_canvas_tri)
+        v.end(move root)
+    }
+    fn on(mut s: TriApp, msg: SurfaceMsg) -> ui.Cmd<SurfaceMsg> {
+        let _ = s
+        let _ = msg
+        ui.Cmd.none<SurfaceMsg>()
+    }
+}
+
+test "TriInst submits through View.tri, View.tris, and canvas.Ctx with clip, alpha, overlay, and zero warm allocs" {
+    let app = TriApp { alpha: 0.5, overlay: true }
+    let w = ui.slab.Window.open<SurfaceMsg>(64, 300.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.WindowShell.headless(.Dark)
+    let text = ui.slab.OutlineText {}
+
+    let _ = w.step(app, mut sh, text)
+    // 1 base canvas tri + 2 overlay mesh tris (1 mesh tri culled by 100x100 clip, 1 canvas tri culled by 5x5 local clip).
+    assert w.slab.shown.tris.len() == 3u64
+    assert sh.core.fb.tris.len() == 3u64
+
+    // Base canvas tri comes first (node at x=20, y=120 -> a=(22, 124)).
+    let t0 = sh.core.fb.tris[0u64]
+    let t0_a = std.simd.f32x2.to_array(t0.a)
+    let t0_m = std.simd.u32x4.to_array(t0.meta)
+    assert approx(t0_a[0u64], 22.0) && approx(t0_a[1u64], 124.0)
+    assert t0_m[0u64] == ui.NO_CLIP && (t0_m[1u64] & ui.QUAD_OVERLAY) == 0u32
+    assert (t0_m[1u64] & ui.TRI_SHARP_AB) != 0u32
+
+    // Overlay mesh tris come after base (node at x=20, y=20, clipped rounded slot, alpha scaled to 0.5).
+    let t1 = sh.core.fb.tris[1u64]
+    let t1_a = std.simd.f32x2.to_array(t1.a)
+    let t1_m = std.simd.u32x4.to_array(t1.meta)
+    let t1_ink = std.simd.f16x4.to_array(t1.ink_a)
+    assert approx(t1_a[0u64], 20.0) && approx(t1_a[1u64], 20.0)
+    assert t1_m[0u64] != ui.NO_CLIP && t1_m[0u64].to_u64() < sh.core.fb.clips.len()
+    assert (t1_m[1u64] & ui.QUAD_OVERLAY) != 0u32
+    assert approx(t1_ink[3u64].to_f32(), 0.5)
+
+    // Warm paint frame makes zero heap allocations.
+    w.pending = .Paint
+    let _ = w.step(app, mut sh, text)
+    let a0 = std.perf.heap_allocs()
+    w.pending = .Paint
+    let _ = w.step(app, mut sh, text)
+    assert std.perf.heap_allocs() == a0
+}
+
+@derive(Eq, Copy)
+enum ModalMsg { Open, Partial, Close, Hit }
+
+@derive(Copy)
+struct ModalApp {
+    modal: u8 = 0u8
+    hits: u64 = 0u64
+}
+
+impl ui.slab.App<ModalMsg> for ModalApp {
+    fn draw(s: ModalApp, mut v: ui.slab.View<ModalMsg>) {
+        let root = v.stack("root", .Fill, .Fill)
+        let bg = v.col("bg", .Fill, .Fill, 8.0)
+        v.button_box("a", "Alpha", .Fixed(100.0), .Fixed(30.0), ui.slab.Font.body(), .Hit)
+        v.button_box("b", "Beta", .Fixed(100.0), .Fixed(30.0), ui.slab.Font.body(), .Hit)
+        v.end(move bg)
+        if s.modal == 1u8 {
+            let dlg = v.col("dlg", .Fill, .Fill, 0.0)
+            v.style(ui.slab.Style { overlay: true })
+            v.describe_dialog()
+            v.button_box("ok", "OK", .Fixed(80.0), .Fixed(30.0), ui.slab.Font.body(), .Close)
+            v.end(move dlg)
+        } else if s.modal == 2u8 {
+            // Partial overlay covering only the top 30 pt (covers "a", leaves "b" uncovered).
+            let strip = v.col("strip", .Fixed(100.0), .Fixed(30.0), 0.0)
+            v.style(ui.slab.Style { overlay: true })
+            v.end(move strip)
+        }
+        v.end(move root)
+    }
+    fn on(mut s: ModalApp, msg: ModalMsg) -> ui.Cmd<ModalMsg> {
+        match msg {
+            .Open => s.modal = 1u8
+            .Partial => s.modal = 2u8
+            .Close => s.modal = 0u8
+            .Hit => s.hits += 1u64
+        }
+        ui.Cmd.none<ModalMsg>()
+    }
+}
+
+test "release_stale clears focus occluded by active modal backdrop and Role.Dialog maps cleanly" {
+    assert ui.slab.Role.Dialog.raw() == 10u8 && ui.slab.Role.Embed.raw() == 11u8
+    assert ui.QUAD_MATERIAL_BASE == 64u32 && ui.MAX_MATERIALS == 8u32
+
+    let app = ModalApp {}
+    let w = ui.slab.Window.open<ModalMsg>(64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.WindowShell.headless(.Dark)
+    let text = ui.slab.OutlineText {}
+
+    let _ = w.step(app, mut sh, text)
+    let id_a = ui.key("root").child("bg").child("a")
+    let id_b = ui.key("root").child("bg").child("b")
+    let id_dlg = ui.key("root").child("dlg")
+    let id_ok = id_dlg.child("ok")
+
+    // Focus "a", open partial overlay covering only "a": "a" is cleared.
+    w.input(mut app, .Focus(id_a))
+    assert w.eph.focus == id_a
+    ui.slab.dispatch(mut w, mut app, .Partial)
+    let _ = w.step(app, mut sh, text)
+    assert w.eph.focus.is_none()
+    // Focus "b" (uncovered by partial strip): "b" stays focused.
+    w.input(mut app, .Focus(id_b))
+    assert w.eph.focus == id_b
+    w.pending = .Paint
+    let _ = w.step(app, mut sh, text)
+    assert w.eph.focus == id_b
+
+    // Open full modal covering both "a" and "b": focus is cleared and a11y agrees.
+    ui.slab.dispatch(mut w, mut app, .Open)
+    let _ = w.step(app, mut sh, text)
+    assert w.eph.focus.is_none() && w.a11y.focus.is_none()
+
+    // Dialog container carries Role.Dialog in a11y.
+    let .Some(dlg_sem) = w.a11y.node(id_dlg) else { assert false; return }
+    assert dlg_sem.role == ui.slab.Role.Dialog && dlg_sem.role.raw() == 10u8
+
+    // Tab enters the modal's "ok" button, and subsequent steps keep focus on "ok".
+    w.input(mut app, .Key { key: .Tab })
+    assert w.eph.focus == id_ok
+    w.pending = .Paint
+    let _ = w.step(app, mut sh, text)
+    assert w.eph.focus == id_ok
+}
+
+test "surfaces_changed resets on FrameKind.Idle and poll_window bypasses live_relayout_cb when surfaces exist" {
+    provide { ui.WindowHost } {
+        let sh = ui.WindowShell.open(320u64, 200u64, "b2-idle-resize", .Dark, .Headless)
+        if !sh.is_open() { return }
+        defer sh.close()
+
+        let app = SurfaceApp { pad_left: 10.0 }
+        let w = ui.slab.Window.open<SurfaceMsg>(64, 320.0, 200.0)
+        w.prefer(.Instant)
+        w.reserve(128)
+        let text = ui.slab.OutlineText {}
+
+        // Initial frame sets surfaces_changed = true; subsequent Idle step resets it to false.
+        let k0 = w.step_host(app, mut sh)
+        assert !(k0 is ui.slab.FrameKind.Idle) && w.surfaces_changed()
+        let _ = sh.present(mut w, k0, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_SYNC_TX) != 0u64
+
+        let k_idle = w.step_host(app, mut sh)
+        assert k_idle is ui.slab.FrameKind.Idle && !w.surfaces_changed()
+        let _ = sh.present(mut w, k_idle, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_SYNC_TX) == 0u64
+
+        // Posting EV_RESIZE must NOT be swallowed by live_relayout_cb while View.surface is present.
+        assert sh.post_event(ui.EV_RESIZE, 0u32, 480 * 16, 320 * 16)
+        let empty = ui.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let ev: [ui.HostEvent; 8] = [empty, empty, empty, empty, empty, empty, empty, empty]
+        let n = sh.poll_window(0u64, mut ev, mut w, text)
+        assert n == 1u64 && ev[0u64].kind == ui.EV_RESIZE
+        assert ev[0u64].a == 480 * 16 && ev[0u64].b == 320 * 16
+        assert w.pending is ui.slab.FrameKind.Idle
+    }
+}
+
+fn draw_memo_b2(mut v: ui.slab.View<u64>, stamp: u64) -> bool {
+    if v.begin_memo("b2_cached", stamp) is .Some(m) {
+        let dlg = v.col("dlg", .Fill, .Fill, 0.0)
+        v.describe_dialog()
+        v.surface("slot", 42u32, .Fixed(120.0), .Fixed(80.0))
+        let green = ui.Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }
+        v.tri(ui.tri_solid(0.0, 0.0, 10.0, 0.0, 5.0, 10.0, green, 1.0, ui.NO_CLIP, 0u32))
+        v.end(move dlg)
+        v.end_memo(move m)
+        return true
+    }
+    false
+}
+
+test "memo replay preserves surfaces, tris, and is_dialog on a cached subtree hit" {
+    let v = ui.slab.View.new<u64>(32, 300.0, 200.0)
+    let r0 = v.col("root", .Fill, .Fill, 0.0)
+    assert draw_memo_b2(mut v, 1u64)
+    v.end(move r0)
+    v.finish_build()
+    assert v.decl.surfaces.len() == 1u64 && v.decl.surfaces[0u64].slot_id == 42u32
+    assert v.decl.surfaces[0u64].node.to_u64() == 2u64
+    assert v.decl.tris.len() == 1u64 && v.decl.tris[0u64].node.to_u64() == 1u64
+    assert v.decl.marks.len() == 1u64 && v.decl.marks[0u64].is_dialog && v.decl.marks[0u64].node.to_u64() == 1u64
+
+    // Shift the cached subtree by inserting a leading sibling node on replay.
+    v.begin()
+    let r1 = v.col("root", .Fill, .Fill, 0.0)
+    v.spacer("lead", .Fixed(4.0), .Fixed(4.0))
+    assert !draw_memo_b2(mut v, 1u64)
+    v.end(move r1)
+    v.finish_build()
+    assert v.decl.surfaces.len() == 1u64 && v.decl.surfaces[0u64].slot_id == 42u32
+    assert v.decl.surfaces[0u64].node.to_u64() == 3u64
+    assert v.decl.tris.len() == 1u64 && v.decl.tris[0u64].node.to_u64() == 2u64
+    assert v.decl.marks.len() == 1u64 && v.decl.marks[0u64].is_dialog && v.decl.marks[0u64].node.to_u64() == 2u64
+}

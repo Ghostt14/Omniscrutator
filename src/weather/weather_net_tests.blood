@@ -1,0 +1,765 @@
+/// Unit tests for the pure-Blood Weather HTTP fetcher: coordinate & TSV sanitization, geocoding
+/// and IP-geo decoding, Open-Meteo and MET Norway TSV formatting, and state-machine transitions.
+namespace switchblade
+
+priv fn wx_test_resp(status: u16, body_str: str, rflags: u8) -> HttpEvent {
+    let b = std.bytes.Bytes.with_capacity(body_str.len())
+    b.push_str(body_str)
+    HttpEvent { kind: HttpEventKind.Response, rflags, status, req_id: 1, meta: "", body: b }
+}
+
+priv fn wx_test_err() -> HttpEvent {
+    HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }
+}
+
+priv fn wx_test_repeat(byte: u8, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count { b.push_byte(byte) }
+    bytes_into_str(b)
+}
+
+test "wx_valid_location and wx_tsv_field enforce bounds, control replacement, and UTF-8 boundaries" {
+    assert wx_valid_location(30.2672, -97.7431)
+    assert wx_valid_location(90.0, 0.0) && wx_valid_location(-90.0, 180.0)
+    assert wx_valid_location(0.0, -180.0)
+    assert !wx_valid_location(0.0, 0.0)
+    assert !wx_valid_location(90.001, 0.0) && !wx_valid_location(-90.1, 0.0)
+    assert !wx_valid_location(0.0, 180.1) && !wx_valid_location(0.0, -180.1)
+    assert !wx_valid_location(0.0 / 0.0, 10.0)
+    assert !wx_valid_location(10.0, 1.0 / 0.0)
+    assert !wx_valid_location(-1.0 / 0.0, 10.0)
+
+    assert wx_tsv_field("", 16) == ""
+    assert wx_tsv_field("Austin", 0) == ""
+    let dirty = std.bytes.Bytes.with_capacity(9)
+    dirty.push_str("a\tb\rc\nd")
+    dirty.push_byte(0x01)
+    dirty.push_byte(0x7f)
+    assert wx_tsv_field(bytes_into_str(dirty), 32) == "a b c d  "
+
+    // "café" is 5 UTF-8 bytes ('é' is 0xC3 0xA9); capping at 4 must not split 'é'.
+    assert wx_tsv_field("café", 4) == "caf"
+    assert wx_tsv_field("café", 5) == "café"
+    // "東京" is 6 UTF-8 bytes (3 each).
+    assert wx_tsv_field("東京", 5) == "東"
+    assert wx_tsv_field("東京", 2) == ""
+    assert wx_tsv_field("東京", 6) == "東京"
+}
+
+test "wx_metno_symbol_to_wmo, wx_metno_precip_pct, and wx_parse_iso8601_utc match macOS mapping" {
+    assert wx_metno_symbol_to_wmo("") == 0
+    assert wx_metno_symbol_to_wmo("heavyrainandthunder") == 95
+    assert wx_metno_symbol_to_wmo("heavysnow_day") == 75
+    assert wx_metno_symbol_to_wmo("lightsnow_night") == 73
+    assert wx_metno_symbol_to_wmo("sleetshowers_day") == 66
+    assert wx_metno_symbol_to_wmo("heavyrain") == 65
+    assert wx_metno_symbol_to_wmo("rainshowers_day") == 80
+    assert wx_metno_symbol_to_wmo("lightrain_night") == 51
+    assert wx_metno_symbol_to_wmo("rain") == 63
+    assert wx_metno_symbol_to_wmo("fog") == 45
+    assert wx_metno_symbol_to_wmo("cloudy") == 3
+    assert wx_metno_symbol_to_wmo("partlycloudy_day") == 2
+    assert wx_metno_symbol_to_wmo("fair_night") == 1
+    assert wx_metno_symbol_to_wmo("clearsky_day") == 0
+    assert wx_metno_symbol_to_wmo("unknown_code") == 2
+
+    assert wx_metno_precip_pct(0.0) == 0
+    assert wx_metno_precip_pct(0.01) == 0
+    assert wx_metno_precip_pct(-1.0) == 0
+    assert wx_metno_precip_pct(0.0 / 0.0) == 0
+    assert wx_metno_precip_pct(1.0) == 55
+    assert wx_metno_precip_pct(5.0) == 95
+
+    let ep = days_from_civil(2026, 12, 20) * DT_DAY_S + 14 * 3600 + 30 * 60 + 5
+    assert wx_parse_iso8601_utc("2026-12-20T14:30:05Z") == Option<i64>.Some(ep)
+    assert wx_parse_iso8601_utc("2026-12-20T14:30:05+00:00") == Option<i64>.Some(ep)
+    assert wx_parse_iso8601_utc("2026-12-20T14:30") is .None
+    assert wx_parse_iso8601_utc("2026/12/20T14:30:05Z") is .None
+    assert wx_parse_iso8601_utc("2026-13-20T14:30:05Z") is .None
+    assert wx_parse_iso8601_utc("2026-12-20T24:00:00Z") is .None
+    assert wx_parse_iso8601_utc("abcd-12-20T14:30:05Z") is .None
+}
+
+test "geocoding and IP geolocation parsers format labels and distinguish NotFound from NetError" {
+    let om_ok = "{\"results\":[{\"latitude\":30.2672,\"longitude\":-97.7431,\"name\":\"Austin\",\"admin1\":\"Texas\",\"country\":\"United States\"}]}"
+    match wx_parse_geo_openmeteo(om_ok, "austin") {
+        WxGeoResult.Found { loc } => assert loc.label == "Austin, Texas" && (loc.lat - 30.2672).abs() < 0.0001
+        _ => assert false
+    }
+    let om_ctry = "{\"results\":[{\"latitude\":48.85,\"longitude\":2.35,\"name\":\"Paris\",\"admin1\":\"Paris\",\"country\":\"France\"}]}"
+    match wx_parse_geo_openmeteo(om_ctry, "paris") {
+        WxGeoResult.Found { loc } => assert loc.label == "Paris, France"
+        _ => assert false
+    }
+    let om_same = "{\"results\":[{\"latitude\":1.35,\"longitude\":103.82,\"name\":\"Singapore\",\"admin1\":\"Singapore\",\"country\":\"Singapore\"}]}"
+    match wx_parse_geo_openmeteo(om_same, "sg") {
+        WxGeoResult.Found { loc } => assert loc.label == "Singapore"
+        _ => assert false
+    }
+    assert wx_parse_geo_openmeteo("{\"results\":[]}", "nowhere") is WxGeoResult.NotFound
+    assert wx_parse_geo_openmeteo("{}", "nowhere") is WxGeoResult.NotFound
+    assert wx_parse_geo_openmeteo("{\"results\":[{\"latitude\":0,\"longitude\":0,\"name\":\"Null\"}]}", "null") is WxGeoResult.NotFound
+    assert wx_parse_geo_openmeteo("[]", "austin") is WxGeoResult.NetError
+    assert wx_parse_geo_openmeteo("{bad", "austin") is WxGeoResult.NetError
+
+    let nom_ok = "[{\"lat\":\"35.6762\",\"lon\":\"139.6503\",\"display_name\":\"Tokyo, Kanto, Japan\"}]"
+    match wx_parse_geo_nominatim(nom_ok, "tokyo") {
+        WxGeoResult.Found { loc } => assert loc.label == "Tokyo, Kanto"
+        _ => assert false
+    }
+    let nom_one = "[{\"lat\":64.14,\"lon\":-21.94,\"display_name\":\"Reykjavik\"}]"
+    match wx_parse_geo_nominatim(nom_one, "reyk") {
+        WxGeoResult.Found { loc } => assert loc.label == "Reykjavik"
+        _ => assert false
+    }
+    assert wx_parse_geo_nominatim("[]", "nowhere") is WxGeoResult.NotFound
+    assert wx_parse_geo_nominatim("{\"error\":\"rate\"}", "austin") is WxGeoResult.NetError
+
+    let ip_ok = wx_parse_ip_geo("{\"success\":true,\"latitude\":30.26,\"longitude\":-97.74,\"city\":\"Austin\",\"region\":\"Texas\"}", true)
+    assert ip_ok is .Some(l) && l.label == "Austin, Texas"
+    let ip_local = wx_parse_ip_geo("{\"success\":true,\"latitude\":30.26,\"longitude\":-97.74,\"city\":\"\",\"region\":\"Texas\"}", true)
+    assert ip_local is .Some(l) && l.label == "Local"
+    let ip_same = wx_parse_ip_geo("{\"success\":true,\"latitude\":35.68,\"longitude\":139.65,\"city\":\"Tokyo\",\"region\":\"Tokyo\"}", true)
+    assert ip_same is .Some(l) && l.label == "Tokyo"
+    assert wx_parse_ip_geo("{\"success\":false,\"latitude\":30.26,\"longitude\":-97.74}", true) is .None
+    assert wx_parse_ip_geo("{\"latitude\":30.26,\"longitude\":-97.74}", true) is .None
+
+    let geojs_ok = wx_parse_ip_geo("{\"latitude\":\"37.7749\",\"longitude\":\"-122.4194\",\"city\":\"San Francisco\",\"region\":\"California\"}", false)
+    assert geojs_ok is .Some(l) && l.label == "San Francisco, California" && (l.lon + 122.4194).abs() < 0.0001
+    assert wx_parse_ip_geo("{\"latitude\":\"37.7xyz\",\"longitude\":\"-122.4\"}", false) is .None
+    assert wx_parse_ip_geo("{\"latitude\":\"NaN\",\"longitude\":\"10\"}", false) is .None
+    assert wx_parse_ip_geo("{\"latitude\":\"0\",\"longitude\":\"0\"}", false) is .None
+}
+
+test "wx_format_openmeteo aligns hourly to current hour, caps rows, and round-trips WeatherState" {
+    assert wx_format_openmeteo("{}", "Austin", true, 1_795_608_000) is .None
+    assert wx_format_openmeteo("{\"current\":{}}", "Austin", true, 1_795_608_000) is .None
+    assert wx_format_openmeteo("{\"current\":{\"temperature_2m\":\"70\"}}", "Austin", true, 1_795_608_000) is .None
+
+    let raw = "{\"utc_offset_seconds\":-21600,\"current\":{\"time\":\"2026-12-20T14:15\",\"temperature_2m\":74.24,\"apparent_temperature\":73.55,\"weather_code\":1,\"is_day\":1,\"relative_humidity_2m\":48,\"wind_speed_10m\":8.46,\"wind_direction_10m\":180},"
+    raw.push("\"hourly\":{\"time\":[\"2026-12-20T13:00\",\"2026-12-20T14:00\",\"2026-12-20T15:00\"],\"temperature_2m\":[70.0,74.0,76.0],\"weather_code\":[0,1,2],\"precipitation_probability\":[0,5,20],\"is_day\":[1,1,null],\"apparent_temperature\":[69.0,null,75.0],\"relative_humidity_2m\":[50,48,44],\"wind_speed_10m\":[5.0,8.5,9.0],\"wind_direction_10m\":[90,180,270]},")
+    raw.push("\"daily\":{\"time\":[\"2026-12-20\",\"2026-12-21\"],\"temperature_2m_max\":[78.0,75.0],\"temperature_2m_min\":[56.0,54.0],\"weather_code\":[0,61],\"precipitation_probability_max\":[0,40],\"sunrise\":[\"2026-12-20T07:20\",\"2026-12-21T07:21\"],\"sunset\":[\"2026-12-20T17:35\",\"2026-12-21T17:36\"]}}")
+    let tsv = wx_format_openmeteo(raw, "Austin\tTexas", true, 1_795_608_000) ?? { assert false; "" }
+    let lines = std.text.split(tsv, "\n")
+    assert lines[0] == "NOW\tAustin Texas\t742\t736\t1\t1\t48\t85\t180\t1\t1795608000"
+    assert lines[1] == "HR\t2026-12-20T14:00\t740\t1\t5\t1\t\t48\t85\t180\t2026-12-20T07:20\t2026-12-20T17:35\t-21600"
+    assert lines[2] == "HR\t2026-12-20T15:00\t760\t2\t20\t\t750\t44\t90\t270\t2026-12-20T07:20\t2026-12-20T17:35\t-21600"
+    assert lines[3] == "DAY\t2026-12-20\t780\t560\t0\t0"
+    assert lines[4] == "DAY\t2026-12-21\t750\t540\t61\t40"
+
+    let ws = WeatherState.new()
+    WeatherState.parse_tsv(mut ws, tsv)
+    assert ws.status is WeatherStatus.Ready && ws.location_label == "Austin Texas"
+    assert ws.temp_x10 == 742 && ws.feels_x10 == 736 && ws.humidity == 48 && ws.units is WeatherUnits.Imperial
+    assert ws.hourly.len() == 2 && ws.hourly[0].feels_x10 is .None && ws.hourly[0].offset_s == -21600
+    assert ws.hourly[1].feels_x10 == Option<i64>.Some(750)
+    assert ws.daily.len() == 2 && ws.daily[1].code == 61 && ws.daily[1].precip_pct == 40
+}
+
+test "wx_format_metno converts UTC to local time, picks curIdx, and folds late-night H/L" {
+    assert wx_format_metno("{}", "Oslo", false, 1_795_608_000, 0) is .None
+    assert wx_format_metno("{\"properties\":{\"timeseries\":[]}}", "Oslo", false, 1_795_608_000, 0) is .None
+
+    // Local timezone UTC-5 (-18000): 2026-12-21T03:00Z is 2026-12-20 22:00 local (only 2 samples on Dec 20).
+    let now_s = days_from_civil(2026, 12, 21) * DT_DAY_S + 3 * 3600 + 600
+    let tz: i64 = -18000
+    let raw = "{\"properties\":{\"timeseries\":["
+    raw.push("{\"time\":\"2026-12-21T02:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":5.0}}}},")
+    raw.push("{\"time\":\"2026-12-21T03:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":10.0,\"wind_speed\":2.0,\"wind_from_direction\":90.6}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"clearsky_night\"},\"details\":{\"precipitation_amount\":0.0}}}},")
+    raw.push("{\"time\":\"2026-12-21T04:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":8.0,\"relative_humidity\":80.0,\"wind_speed\":1.0,\"wind_from_direction\":180.9}},\"next_6_hours\":{\"summary\":{\"symbol_code\":\"lightrain_night\"},\"details\":{\"precipitation_amount\":1.0}}}},")
+    raw.push("{\"time\":\"2026-12-21T18:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":20.0,\"relative_humidity\":40.0,\"wind_speed\":3.0}},\"next_12_hours\":{\"summary\":{\"symbol_code\":\"fair_day\"},\"details\":{\"precipitation_amount\":0.0}}}}")
+    raw.push("]}}")
+    let tsv = wx_format_metno(raw, "New York", false, now_s, tz) ?? { assert false; "" }
+    let lines = std.text.split(tsv, "\n")
+    // curIdx = 1 (03:00Z <= now + 1800; 04:00Z > now + 1800). Default rh=50, wdir rounded to 91, wind=2*3.6=7.2.
+    assert std.text.starts_with(lines[0], "NOW\tNew York\t100\t")
+    let now_cols = std.text.split(lines[0], "\t")
+    assert now_cols[4] == "0" && now_cols[5] == "0" && now_cols[6] == "50" && now_cols[7] == "72" && now_cols[8] == "91" && now_cols[9] == "0"
+    // Hourly starts at curIdx (22:00 local) with tz offset in col 12 and empty sunrise/sunset.
+    let hr0 = std.text.split(lines[1], "\t")
+    assert hr0[0] == "HR" && hr0[1] == "2026-12-20T22:00" && hr0[2] == "100" && hr0[5] == "0" && hr0[7] == "0" && hr0[9] == "90" && hr0[10] == "" && hr0[11] == "" && hr0[12] == "-18000"
+    let hr1 = std.text.split(lines[2], "\t")
+    assert hr1[1] == "2026-12-20T23:00" && hr1[3] == "51" && hr1[4] == "55" && hr1[9] == "180"
+    // Dec 20 had only 2 samples (< 4), so Dec 21 13:00 local (20.0 C) folds into Dec 20 high!
+    assert lines[4] == "DAY\t2026-12-20\t200\t80\t0\t55"
+    assert lines[5] == "DAY\t2026-12-21\t200\t200\t1\t0"
+
+    let ws = WeatherState.new()
+    WeatherState.parse_tsv(mut ws, tsv)
+    assert ws.status is WeatherStatus.Ready && ws.units is WeatherUnits.Metric && ws.hourly.len() == 3 && ws.daily.len() == 2
+}
+
+test "weather_net_begin validates city length, trimming, env_location, reuse, and cooldown" {
+    let wx = WeatherNetState {}
+    assert weather_net_begin(mut wx, wx_test_repeat('a', 160), 0, 1000) is .None
+    assert wx.seq == 0
+    assert weather_net_begin(mut wx, "   \t\n ", 0, 1000) is .None
+    assert wx.seq == 0
+
+    // Background empty city with no cached auto_location fails closed after bumping seq.
+    wx.env_location = "Austin"
+    assert weather_net_begin(mut wx, "", WX_BACKGROUND, 1000) is .None
+    assert wx.seq == 1 && !wx.active
+
+    // Foreground empty city uses env_location and marks save_auto (matching macOS line 553).
+    let env_spec = weather_net_begin(mut wx, "", 0, 1000) ?? { assert false; HttpSpec { url: "" } }
+    assert wx.seq == 2 && wx.active && wx.phase == WxPhase.GeoPrimary && wx.save_auto
+    assert env_spec.url == "https://geocoding-api.open-meteo.com/v1/search?name=Austin&count=1&language=en&format=json"
+    assert env_spec.timeout_ms == 4_000 && env_spec.max_bytes == 524_288 && env_spec.flags == 0
+
+    // City with spaces and non-ASCII is URL-encoded; explicit city does not set save_auto.
+    let enc_spec = weather_net_begin(mut wx, "  São Paulo  ", WX_IMPERIAL, 1000) ?? { assert false; HttpSpec { url: "" } }
+    assert !wx.save_auto && wx.imperial && std.text.contains(enc_spec.url, "name=S%C3%A3o%20Paulo&")
+
+    // Empty city without env_location starts IP geolocation with GeoJS.
+    wx.env_location = ""
+    let ip_spec = weather_net_begin(mut wx, "", 0, 1000) ?? { assert false; HttpSpec { url: "" } }
+    assert wx.phase == WxPhase.IpPrimary && ip_spec.url == "https://get.geojs.io/v1/ip/geo.json" && wx.save_auto
+
+    // Cached auto_location jumps straight to forecast, honoring the 600 s Open-Meteo cooldown.
+    wx.auto_lat = 30.2672
+    wx.auto_lon = -97.7431
+    wx.auto_label = "Austin, Texas"
+    wx.om_cooldown_until = 1600
+    let met_spec = weather_net_begin(mut wx, "", WX_BACKGROUND | WX_IMPERIAL, 1599) ?? { assert false; HttpSpec { url: "" } }
+    assert wx.phase == WxPhase.ForecastMetno && !wx.save_auto
+    assert met_spec.url == "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=30.2672&lon=-97.7431"
+    assert met_spec.timeout_ms == 5_000 && met_spec.max_bytes == 1_048_576
+
+    let om_spec = weather_net_begin(mut wx, "", WX_BACKGROUND | WX_IMPERIAL, 1600) ?? { assert false; HttpSpec { url: "" } }
+    assert wx.phase == WxPhase.ForecastOm
+    assert std.text.starts_with(om_spec.url, "https://api.open-meteo.com/v1/forecast?latitude=30.2672&longitude=-97.7431&")
+    assert std.text.contains(om_spec.url, "temperature_unit=fahrenheit&wind_speed_unit=mph")
+}
+
+test "weather_net_step drives geocoder, IP, and forecast fallbacks and saves auto_location" {
+    let wx = WeatherNetState {}
+    let _ = weather_net_begin(mut wx, "Atlantis", 0, 1000)
+    let seq1 = wx.seq
+    // Stale seq and non-terminal frames are ignored.
+    assert weather_net_step(mut wx, seq1 + 1, wx_test_err(), 1000, 0) is WxStep.Ignore
+    assert weather_net_step(mut wx, seq1, HttpEvent { kind: HttpEventKind.Headers }, 1000, 0) is WxStep.Ignore
+    assert weather_net_step(mut wx, seq1, HttpEvent { kind: HttpEventKind.Chunk }, 1000, 0) is WxStep.Ignore
+    assert wx.active
+    // Valid JSON object with empty results => NotFound without calling Nominatim.
+    match weather_net_step(mut wx, seq1, wx_test_resp(200, "{\"results\":[]}", 0), 1000, 0) {
+        WxStep.Done { record } => assert record == "ERR\tLocation not found: Atlantis\n"
+        _ => assert false
+    }
+    assert !wx.active
+
+    // Truncated/500 Open-Meteo geo falls back to Nominatim; Nominatim network error emits lookup ERR.
+    let _ = weather_net_begin(mut wx, "Oslo", 0, 1000)
+    let s2 = wx.seq
+    match weather_net_step(mut wx, s2, wx_test_resp(200, "{}", HTTP_RFLAG_TRUNCATED), 1000, 0) {
+        WxStep.Send { spec, on_send_fail } => {
+            assert spec.url == "https://nominatim.openstreetmap.org/search?format=json&limit=1&q=Oslo"
+            assert on_send_fail == "ERR\tUnable to look up Oslo\n"
+        }
+        _ => assert false
+    }
+    assert wx.phase == WxPhase.GeoFallback
+    match weather_net_step(mut wx, s2, wx_test_err(), 1000, 0) {
+        WxStep.Done { record } => assert record == "ERR\tUnable to look up Oslo\n"
+        _ => assert false
+    }
+
+    // Valid GeoJS reply (no success field) goes straight to forecast without calling ipwho.is.
+    let _ = weather_net_begin(mut wx, "", 0, 1900)
+    let s_geo = wx.seq
+    let geojs = "{\"latitude\":\"37.7749\",\"longitude\":\"-122.4194\",\"city\":\"San Francisco\",\"region\":\"California\",\"timezone\":\"America/Los_Angeles\"}"
+    match weather_net_step(mut wx, s_geo, wx_test_resp(200, geojs, 0), 1900, 0) {
+        WxStep.Send { spec, .. } => assert std.text.starts_with(spec.url, "https://api.open-meteo.com/v1/forecast?latitude=37.7749&longitude=-122.4194")
+        _ => assert false
+    }
+    assert wx.phase == WxPhase.ForecastOm && wx.label == "San Francisco, California" && wx.tz_name == "America/Los_Angeles"
+
+    // Unusable GeoJS coordinates fall back to ipwho.is, which requires success = true.
+    for bad_ipwho in [
+        "{\"latitude\":59.9139,\"longitude\":10.7522,\"city\":\"Oslo\"}",
+        "{\"success\":false,\"latitude\":59.9139,\"longitude\":10.7522,\"city\":\"Oslo\"}",
+    ] {
+        let _ = weather_net_begin(mut wx, "", 0, 1950)
+        let s_bad = wx.seq
+        match weather_net_step(mut wx, s_bad, wx_test_resp(200, "{\"latitude\":\"0\",\"longitude\":\"0\"}", 0), 1950, 0) {
+            WxStep.Send { spec, on_send_fail } => {
+                assert spec.url == "https://ipwho.is/"
+                assert on_send_fail == "ERR\tUnable to determine location\n"
+            }
+            _ => assert false
+        }
+        assert wx.phase == WxPhase.IpFallback
+        match weather_net_step(mut wx, s_bad, wx_test_resp(200, bad_ipwho, 0), 1950, 0) {
+            WxStep.Done { record } => assert record == "ERR\tUnable to determine location\n"
+            _ => assert false
+        }
+        assert !wx.active && wx.phase == WxPhase.Idle
+    }
+
+    // GeoJS failure -> ipwho.is -> Open-Meteo fail (sets 600 s cooldown) -> MET Norway success saves auto_location.
+    let _ = weather_net_begin(mut wx, "", 0, 2000)
+    let s3 = wx.seq
+    match weather_net_step(mut wx, s3, wx_test_resp(503, "", 0), 2000, 0) {
+        WxStep.Send { spec, .. } => assert spec.url == "https://ipwho.is/"
+        _ => assert false
+    }
+    let ipwho = "{\"success\":true,\"latitude\":59.9139,\"longitude\":10.7522,\"city\":\"Oslo\\tCenter\",\"region\":\"\"}"
+    match weather_net_step(mut wx, s3, wx_test_resp(200, ipwho, 0), 2000, 0) {
+        WxStep.Send { spec, .. } => assert std.text.starts_with(spec.url, "https://api.open-meteo.com/v1/forecast?latitude=59.9139&longitude=10.7522")
+        _ => assert false
+    }
+    match weather_net_step(mut wx, s3, wx_test_resp(503, "", 0), 2005, 0) {
+        WxStep.Send { spec, .. } => assert std.text.starts_with(spec.url, "https://api.met.no/")
+        _ => assert false
+    }
+    assert wx.om_cooldown_until == 2605
+    let met_ok = "{\"properties\":{\"timeseries\":[{\"time\":\"1970-01-01T00:30:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":4.0}}}}]}}"
+    match weather_net_step(mut wx, s3, wx_test_resp(200, met_ok, 0), 2010, 0) {
+        WxStep.Done { record } => assert std.text.starts_with(record, "NOW\tOslo Center\t40\t")
+        _ => assert false
+    }
+    assert !wx.active && (wx.auto_lat - 59.9139).abs() < 0.0001 && wx.auto_label == "Oslo Center"
+}
+
+test "weather_net_request rejects null host and weather_net_on_event emits ERR if fallback send fails" {
+    provide { std.sys.Host, Http.None } {
+        let http = HttpRouter {}
+        let null_host = HostHandle { raw: 0 }
+        assert !weather_net_request(mut http, null_host, "Austin", 0, 1000, 0)
+        assert http.wx.seq == 0 && !http.wx.active
+
+        http.wx = WeatherNetState { active: true, seq: 7, phase: WxPhase.GeoPrimary, city_arg: "Austin" }
+        assert weather_net_on_event(mut http, null_host, 7, wx_test_err(), 1000, 0) == Option<str>.Some("ERR\tUnable to look up Austin\n")
+        assert !http.wx.active && http.wx.req_id == 0
+
+        http.wx = WeatherNetState { active: true, seq: 8, phase: WxPhase.IpPrimary }
+        assert weather_net_on_event(mut http, null_host, 8, wx_test_err(), 1000, 0) == Option<str>.Some("ERR\tUnable to determine location\n")
+        assert !http.wx.active
+
+        http.wx = WeatherNetState { active: true, seq: 9, phase: WxPhase.ForecastOm, lat: 30.0, lon: -97.0, label: "Austin" }
+        assert weather_net_on_event(mut http, null_host, 9, wx_test_err(), 1000, 0) == Option<str>.Some("ERR\tUnable to reach weather service\n")
+        assert !http.wx.active && http.wx.om_cooldown_until == 1600
+
+        let dummy_id = HttpRouter.alloc_id(mut http)
+        HttpRouter.register(mut http, dummy_id, HttpOwner.Weather { seq: 10 })
+        assert HttpRouter.find(http, dummy_id) is .Some
+        HttpRouter.remove(mut http, dummy_id)
+    }
+}
+
+test "wx_format_openmeteo caps 12 hourly and 7 daily rows and weather_net_step covers remaining fallbacks" {
+    let ht = std.bytes.Bytes.with_capacity(256)
+    let hv = std.bytes.Bytes.with_capacity(128)
+    let hc = std.bytes.Bytes.with_capacity(128)
+    for i in 0..15 {
+        if i > 0 {
+            ht.push_byte(',')
+            hv.push_byte(',')
+            hc.push_byte(',')
+        }
+        let hh = fmt_pad2(i)
+        ht.push_str("\"2026-12-20T$hh:00\"")
+        hv.push_str("$i.0")
+        hc.push_str("0")
+    }
+    let dt = std.bytes.Bytes.with_capacity(256)
+    let dv = std.bytes.Bytes.with_capacity(128)
+    let dc = std.bytes.Bytes.with_capacity(128)
+    for i in 0..9 {
+        if i > 0 {
+            dt.push_byte(',')
+            dv.push_byte(',')
+            dc.push_byte(',')
+        }
+        let dd = fmt_pad2(i + 1)
+        dt.push_str("\"2026-12-$dd\"")
+        dv.push_str("10.0")
+        dc.push_str("1")
+    }
+    let big = "{\"current\":{\"time\":\"2026-12-20T00:00\",\"temperature_2m\":-2.5},"
+    big.push("\"hourly\":{\"time\":[${bytes_into_str(ht)}],\"temperature_2m\":[${bytes_into_str(hv)}],\"weather_code\":[${bytes_into_str(hc)}]},")
+    big.push("\"daily\":{\"time\":[${bytes_into_str(dt)}],\"temperature_2m_max\":[${bytes_into_str(dv)}],\"temperature_2m_min\":[${bytes_into_str(dv)}],\"weather_code\":[${bytes_into_str(dc)}]}}")
+    let tsv = wx_format_openmeteo(big, "Cap", false, 1_795_608_000) ?? { assert false; "" }
+    assert std.text.count(tsv, "\nHR\t") == 12 && std.text.count(tsv, "\nDAY\t") == 7
+    assert std.text.starts_with(tsv, "NOW\tCap\t-25\t")
+
+    // MET Norway imperial conversion + no late-night fold when day 0 has >= 4 samples.
+    let ts = std.bytes.Bytes.with_capacity(512)
+    for i in 0..4 {
+        if i > 0 { ts.push_byte(',') }
+        let hh = fmt_pad2(i + 1)
+        ts.push_str("{\"time\":\"2026-12-20T$hh:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":0.0,\"wind_speed\":10.0}}}}")
+    }
+    ts.push_str(",{\"time\":\"2026-12-21T12:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":30.0}}}}")
+    let met = "{\"properties\":{\"timeseries\":[${bytes_into_str(ts)}]}}"
+    let now_s = days_from_civil(2026, 12, 20) * DT_DAY_S + 3600
+    let mtsv = wx_format_metno(met, "Ice", true, now_s, 0) ?? { assert false; "" }
+    assert std.text.starts_with(mtsv, "NOW\tIce\t320\t")
+    assert std.text.contains(mtsv, "\t224\t")
+    assert std.text.contains(mtsv, "\nDAY\t2026-12-20\t320\t320\t0\t0\n")
+    assert std.text.contains(mtsv, "\nDAY\t2026-12-21\t860\t860\t0\t0\n")
+
+    // Nominatim empty array, IP dual failure, Nominatim success -> forecast dual failure, Done frame.
+    let wx = WeatherNetState {}
+    let _ = weather_net_begin(mut wx, "Tokyo", WX_BACKGROUND, 3000)
+    let st1 = wx.seq
+    assert wx.phase == WxPhase.GeoPrimary && !wx.save_auto
+    let _ = weather_net_step(mut wx, st1, HttpEvent { kind: HttpEventKind.Done }, 3000, 0)
+    assert wx.phase == WxPhase.GeoFallback
+    match weather_net_step(mut wx, st1, wx_test_resp(200, "[]", 0), 3000, 0) {
+        WxStep.Done { record } => assert record == "ERR\tLocation not found: Tokyo\n"
+        _ => assert false
+    }
+
+    let _ = weather_net_begin(mut wx, "", 0, 3000)
+    let st2 = wx.seq
+    match weather_net_step(mut wx, st2, wx_test_err(), 3000, 0) {
+        WxStep.Send { spec, .. } => assert spec.url == "https://ipwho.is/"
+        _ => assert false
+    }
+    assert wx.phase == WxPhase.IpFallback
+    match weather_net_step(mut wx, st2, wx_test_err(), 3000, 0) {
+        WxStep.Done { record } => assert record == "ERR\tUnable to determine location\n"
+        _ => assert false
+    }
+    assert !wx.active && wx.phase == WxPhase.Idle
+
+    let _ = weather_net_begin(mut wx, "Paris", 0, 3000)
+    let st3 = wx.seq
+    let _ = weather_net_step(mut wx, st3, wx_test_err(), 3000, 0)
+    let nom = "[{\"lat\":\"48.8566\",\"lon\":\"2.3522\",\"display_name\":\"Paris, France\"}]"
+    let _ = weather_net_step(mut wx, st3, wx_test_resp(200, nom, 0), 3000, 0)
+    assert wx.phase == WxPhase.ForecastOm
+    let _ = weather_net_step(mut wx, st3, wx_test_resp(200, "{}", 0), 3000, 0)
+    assert wx.phase == WxPhase.ForecastMetno && wx.om_cooldown_until == 3600
+    match weather_net_step(mut wx, st3, wx_test_resp(500, "", 0), 3000, 0) {
+        WxStep.Done { record } => assert record == "ERR\tUnable to reach weather service\n"
+        _ => assert false
+    }
+
+    // Long city name in ERR is capped at 64 bytes; auto_label is capped at 127 bytes.
+    let long_city = wx_test_repeat('x', 100)
+    let _ = weather_net_begin(mut wx, long_city, 0, 3000)
+    let st4 = wx.seq
+    match weather_net_step(mut wx, st4, wx_test_resp(200, "{}", 0), 3000, 0) {
+        WxStep.Done { record } => assert record == "ERR\tLocation not found: ${wx_test_repeat('x', 64)}\n"
+        _ => assert false
+    }
+    let long_lbl = wx_test_repeat('y', 150)
+    wx.env_location = ""
+    let _ = weather_net_begin(mut wx, "", 0, 4000)
+    let st5 = wx.seq
+    let ip_long = "{\"success\":true,\"latitude\":10.0,\"longitude\":20.0,\"city\":\"$long_lbl\",\"region\":\"\"}"
+    let _ = weather_net_step(mut wx, st5, wx_test_resp(200, ip_long, 0), 4000, 0)
+    let _ = weather_net_step(mut wx, st5, wx_test_resp(200, "{\"current\":{\"temperature_2m\":20.0}}", 0), 4000, 0)
+    assert wx.auto_label == wx_test_repeat('y', 127)
+}
+
+test "wx_spec_geo_suggest uses count=6 and wx_parse_geo_suggestions filters, formats, and caps" {
+    let spec = wx_spec_geo_suggest("San Francisco")
+    assert spec.method == "GET"
+    assert spec.url == "https://geocoding-api.open-meteo.com/v1/search?name=San%20Francisco&count=6&language=en&format=json"
+
+    assert wx_parse_geo_suggestions("").len() == 0
+    assert wx_parse_geo_suggestions("{bad").len() == 0
+    assert wx_parse_geo_suggestions("[]").len() == 0
+    assert wx_parse_geo_suggestions("{}").len() == 0
+    assert wx_parse_geo_suggestions("{\"results\":[]}").len() == 0
+    assert wx_parse_geo_suggestions("{\"results\":\"nope\"}").len() == 0
+
+    let raw = "{\"results\":["
+    raw.push("{\"name\":\"Portland\",\"admin1\":\"Oregon\",\"country\":\"United States\",\"country_code\":\"US\",\"latitude\":45.5152,\"longitude\":-122.6784},")
+    raw.push("{\"name\":\"Null Island\",\"latitude\":0,\"longitude\":0},")
+    raw.push("{\"name\":\"   \",\"latitude\":10,\"longitude\":20},")
+    raw.push("\"not-an-object\",")
+    raw.push("{\"name\":\"Tokyo\",\"admin1\":\"Tokyo\",\"country\":\"Japan\",\"country_code\":\"JP\",\"latitude\":35.6762,\"longitude\":139.6503},")
+    raw.push("{\"name\":\"Singapore\",\"country\":\"Singapore\",\"country_code\":\"SG\",\"latitude\":1.3521,\"longitude\":103.8198},")
+    raw.push("{\"name\":\"Reykjavik\",\"country\":\"Iceland\",\"latitude\":64.1466,\"longitude\":-21.9426}")
+    raw.push("]}")
+    let items = wx_parse_geo_suggestions(raw)
+    assert items.len() == 4
+    assert items[0].name == "Portland" && items[0].detail() == "Oregon, United States" && items[0].country_code == "US"
+    assert items[1].name == "Tokyo" && items[1].detail() == "Japan" && items[1].label() == "Tokyo, Japan"
+    assert items[2].name == "Singapore" && items[2].detail() == "" && items[2].label() == "Singapore"
+    assert items[3].name == "Reykjavik" && items[3].admin1 == "" && items[3].detail() == "Iceland"
+
+    // More than 6 valid candidates cap strictly at WX_SUGGEST_COUNT (6).
+    let many = std.bytes.Bytes.with_capacity(512)
+    many.push_str("{\"results\":[")
+    for i: u64 in 0..8 {
+        if i > 0 { many.push_byte(',') }
+        many.push_str("{\"name\":\"City$i\",\"country\":\"Testland\",\"latitude\":${10 + i},\"longitude\":20}")
+    }
+    many.push_str("]}")
+    let capped = wx_parse_geo_suggestions(bytes_into_str(many))
+    assert capped.len() == WX_SUGGEST_COUNT && capped[0].name == "City0" && capped[5].name == "City5"
+}
+
+test "weather_net_begin_place skips geocoding and honors Open-Meteo cooldown" {
+    let wx = WeatherNetState {}
+    assert weather_net_begin_place(mut wx, "Null", 0.0, 0.0, "Null", 0, 1000) is .None
+    assert weather_net_begin_place(mut wx, "Bad", 91.0, 0.0, "Bad", 0, 1000) is .None
+    assert weather_net_begin_place(mut wx, "   ", 35.6, 139.6, "Tokyo", 0, 1000) is .None
+    assert weather_net_begin_place(mut wx, wx_test_repeat('a', 160), 35.6, 139.6, "Long", 0, 1000) is .None
+    assert wx.seq == 0 && !wx.active
+
+    let spec = weather_net_begin_place(mut wx, "Portland, Oregon", 45.5152, -122.6784, "Portland, Oregon", WX_IMPERIAL, 1000) ?? { assert false; HttpSpec { url: "" } }
+    assert wx.active && wx.phase == WxPhase.ForecastOm && !wx.save_auto && wx.imperial
+    assert wx.label == "Portland, Oregon" && wx.city_arg == "Portland, Oregon"
+    assert std.text.starts_with(spec.url, "https://api.open-meteo.com/v1/forecast?latitude=45.5152&longitude=-122.6784")
+    assert std.text.contains(spec.url, "temperature_unit=fahrenheit")
+
+    // During Open-Meteo cooldown, direct-place jumps straight to MET Norway.
+    wx.om_cooldown_until = 2000
+    let met = weather_net_begin_place(mut wx, "Tokyo, Japan", 35.6762, 139.6503, "Tokyo, Japan", 0, 1500) ?? { assert false; HttpSpec { url: "" } }
+    assert wx.phase == WxPhase.ForecastMetno && !wx.imperial
+    assert std.text.starts_with(met.url, "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=35.6762&lon=139.6503")
+}
+
+test "weather_suggest_net rejects stale generations and cancels independently of forecast" {
+    provide { std.sys.Host, Http.None } {
+        let http = HttpRouter {}
+        let null_host = HostHandle { raw: 0 }
+        assert !weather_suggest_net_request(mut http, null_host, "Tokyo")
+        assert !weather_net_request_place(mut http, null_host, "Tokyo, Japan", 35.6762, 139.6503, "Tokyo, Japan", 0, 1000)
+        assert http.wx.seq == 0 && http.wx_suggest.seq == 0
+
+        // Register an active forecast and an active suggestion simultaneously.
+        let fx_id = HttpRouter.alloc_id(mut http)
+        HttpRouter.register(mut http, fx_id, HttpOwner.Weather { seq: 3 })
+        http.wx = WeatherNetState { active: true, seq: 3, req_id: fx_id, phase: WxPhase.ForecastOm }
+
+        let sg_id = HttpRouter.alloc_id(mut http)
+        HttpRouter.register(mut http, sg_id, HttpOwner.WeatherSuggest { seq: 5 })
+        http.wx_suggest = WeatherSuggestNetState { seq: 5, req_id: sg_id, active: true, query: "Tokyo" }
+
+        // Non-terminal and stale frames are ignored without clearing active state.
+        assert weather_suggest_net_on_event(mut http, 5, HttpEvent { kind: HttpEventKind.Headers }) is .None
+        assert weather_suggest_net_on_event(mut http, 5, HttpEvent { kind: HttpEventKind.Chunk }) is .None
+        assert weather_suggest_net_on_event(mut http, 4, wx_test_resp(200, "{\"results\":[]}", 0)) is .None
+        assert http.wx_suggest.active && http.wx_suggest.req_id == sg_id
+
+        // Cancelling suggestions removes only the suggestion request and leaves forecast intact.
+        weather_suggest_net_cancel(mut http, null_host)
+        assert !http.wx_suggest.active && http.wx_suggest.req_id == 0 && http.wx_suggest.seq == 6
+        assert HttpRouter.find(http, sg_id) is .None
+        assert HttpRouter.find(http, fx_id) is .Some
+        assert http.wx.active && http.wx.req_id == fx_id && http.wx.seq == 3
+        // Late response for cancelled seq 5 is dropped.
+        assert weather_suggest_net_on_event(mut http, 5, wx_test_resp(200, "{\"results\":[]}", 0)) is .None
+
+        // Matching 200 response parses items and marks ok = true.
+        http.wx_suggest = WeatherSuggestNetState { seq: 6, req_id: 99, active: true, query: "Tokyo" }
+        let body = "{\"results\":[{\"name\":\"Tokyo\",\"admin1\":\"Tokyo\",\"country\":\"Japan\",\"latitude\":35.6762,\"longitude\":139.6503}]}"
+        match weather_suggest_net_on_event(mut http, 6, wx_test_resp(200, body, 0)) {
+            .Some(rep) => assert rep.ok && rep.query == "Tokyo" && rep.items.len() == 1 && rep.items[0].label() == "Tokyo, Japan"
+            .None => assert false
+        }
+        assert !http.wx_suggest.active && http.wx_suggest.req_id == 0
+
+        // HTTP error and truncated body yield ok = false with empty items.
+        http.wx_suggest = WeatherSuggestNetState { seq: 7, req_id: 100, active: true, query: "Paris" }
+        match weather_suggest_net_on_event(mut http, 7, wx_test_resp(500, "", 0)) {
+            .Some(rep) => assert !rep.ok && rep.items.len() == 0 && rep.query == "Paris"
+            .None => assert false
+        }
+        http.wx_suggest = WeatherSuggestNetState { seq: 8, req_id: 101, active: true, query: "Paris" }
+        match weather_suggest_net_on_event(mut http, 8, wx_test_resp(200, body, HTTP_RFLAG_TRUNCATED)) {
+            .Some(rep) => assert !rep.ok && rep.items.len() == 0
+            .None => assert false
+        }
+    }
+}
+
+test "MET Norway fallback uses the target city's time zone instead of the host's" {
+    // 2026-12-21T03:00Z is 12:00 noon in Tokyo (UTC+9) and 22:00 on Dec 20 in New York (UTC-5).
+    let now_s = days_from_civil(2026, 12, 21) * DT_DAY_S + 3 * 3600
+    let met = "{\"properties\":{\"timeseries\":["
+    met.push("{\"time\":\"2026-12-21T03:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":9.0}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"cloudy\"},\"details\":{\"precipitation_amount\":0.0}}}},")
+    met.push("{\"time\":\"2026-12-21T04:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":8.0}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"cloudy\"},\"details\":{\"precipitation_amount\":0.0}}}},")
+    met.push("{\"time\":\"2026-12-21T16:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":3.0}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"lightrain_night\"},\"details\":{\"precipitation_amount\":1.0}}}}")
+    met.push("]}}")
+
+    // Saved coords for Tokyo with no prior cache produce identical output on UTC-5 and UTC+9 hosts.
+    let wx_ny = WeatherNetState { om_cooldown_until: now_s + 600 }
+    let _ = weather_net_begin_place(mut wx_ny, "Tokyo, Japan", 35.6895, 139.6917, "Tokyo, Japan", 0, now_s)
+    let rec_ny = match weather_net_step(mut wx_ny, wx_ny.seq, wx_test_resp(200, met, 0), now_s, -18000) {
+        WxStep.Done { record } => record
+        _ => { assert false; "" }
+    }
+    let wx_tyo = WeatherNetState { om_cooldown_until: now_s + 600 }
+    let _ = weather_net_begin_place(mut wx_tyo, "Tokyo, Japan", 35.6895, 139.6917, "Tokyo, Japan", 0, now_s)
+    let rec_tyo = match weather_net_step(mut wx_tyo, wx_tyo.seq, wx_test_resp(200, met, 0), now_s, 32400) {
+        WxStep.Done { record } => record
+        _ => { assert false; "" }
+    }
+    assert rec_ny == rec_tyo
+    let lines = std.text.split(rec_ny, "\n")
+    let now_cols = std.text.split(lines[0], "\t")
+    // `cloudy` has no day/night suffix; noon in Tokyo must be day (1), not night (0).
+    assert now_cols[5] == "1"
+    let hr0 = std.text.split(lines[1], "\t")
+    assert hr0[1] == "2026-12-21T12:00" && hr0[12] == "32400"
+    let hr2 = std.text.split(lines[3], "\t")
+    assert hr2[1] == "2026-12-22T01:00" && hr2[12] == "32400"
+    assert std.text.starts_with(lines[4], "DAY\t2026-12-21\t")
+    assert std.text.starts_with(lines[5], "DAY\t2026-12-22\t")
+
+    // Geocoded IANA timezone (including DST and aliases) is captured and used on fallback.
+    let summer_s = days_from_civil(2026, 7, 15) * DT_DAY_S + 12 * 3600
+    let wx_geo = WeatherNetState { om_cooldown_until: summer_s + 600 }
+    let _ = weather_net_begin(mut wx_geo, "Burlington", 0, summer_s)
+    let geo_body = "{\"results\":[{\"name\":\"Burlington\",\"admin1\":\"Vermont\",\"country\":\"United States\",\"latitude\":44.4759,\"longitude\":-73.2121,\"timezone\":\"America/New_York\"}]}"
+    let _ = weather_net_step(mut wx_geo, wx_geo.seq, wx_test_resp(200, geo_body, 0), summer_s, 32400)
+    assert wx_geo.tz_name == "America/New_York"
+    assert wx_metno_tz_offset(wx_geo, summer_s, 32400) == -14400
+    assert wx_iana_offset_at("Asia/Kolkata", now_s) == Option<i64>.Some(19800)
+    assert wx_iana_offset_at("Etc/GMT-9", now_s) == Option<i64>.Some(32400)
+    assert wx_iana_offset_at("Etc/GMT+5", now_s) == Option<i64>.Some(-18000)
+    // Full IANA names disambiguate namesakes instead of matching a bare leaf across regions (#1714).
+    assert wx_iana_offset_at("America/Argentina/San_Juan", now_s) == Option<i64>.Some(-10800)
+    assert wx_iana_offset_at("America/Puerto_Rico", now_s) == Option<i64>.Some(-14400)
+    assert wx_iana_offset_at("Pacific/Norfolk", now_s) == Option<i64>.Some(43200)
+    assert wx_iana_offset_at("Pacific/Norfolk", summer_s) == Option<i64>.Some(39600)
+    assert wx_iana_offset_at("America/Indiana/Knox", now_s) == Option<i64>.Some(-21600)
+    assert wx_iana_offset_at("America/North_Dakota/Center", now_s) == Option<i64>.Some(-21600)
+    assert wx_iana_offset_at("Pacific/Boston", now_s) is .None
+
+    // Homonyms are guarded by longitude; unknown cities fall back to mean solar hour, not host TZ.
+    let paris_tx = WeatherNetState { city_arg: "Paris, Texas", label: "Paris, Texas", lat: 33.6609, lon: -95.5555 }
+    assert wx_metno_tz_offset(paris_tx, now_s, 32400) == -21600
+    let portland_me = WeatherNetState { city_arg: "Portland, Maine", label: "Portland, Maine", lat: 43.6591, lon: -70.2568 }
+    assert wx_metno_tz_offset(portland_me, now_s, 32400) == -18000
+    let sapporo = WeatherNetState { city_arg: "Sapporo, Hokkaido", label: "Sapporo, Hokkaido", lat: 43.0618, lon: 141.3545 }
+    assert wx_metno_tz_offset(sapporo, now_s, -18000) == 32400
+
+    // Prior live Open-Meteo offset for the same coordinates is reused (e.g. non-integer zone).
+    let wx_om = WeatherNetState {}
+    let _ = weather_net_begin_place(mut wx_om, "Pokhara", 28.2096, 83.9856, "Pokhara", 0, now_s)
+    let om_ok = "{\"utc_offset_seconds\":20700,\"current\":{\"time\":\"2026-12-21T08:45\",\"temperature_2m\":14.0}}"
+    assert weather_net_step(mut wx_om, wx_om.seq, wx_test_resp(200, om_ok, 0), now_s, -18000) is WxStep.Done { .. }
+    let _ = weather_net_begin_place(mut wx_om, "Pokhara", 28.2096, 83.9856, "Pokhara", 0, now_s + 10)
+    assert wx_metno_tz_offset(wx_om, now_s + 10, -18000) == 20700
+
+    // Current-location (empty city_arg) prefers IP-geo offset, else keeps the host's offset.
+    let ip_loc = wx_parse_ip_geo("{\"success\":true,\"latitude\":35.68,\"longitude\":139.65,\"city\":\"Tokyo\",\"timezone\":{\"id\":\"Asia/Tokyo\",\"offset\":32400}}", true)
+    assert ip_loc is .Some(l) && l.tz_name == "Asia/Tokyo" && l.tz_offset_s == Option<i64>.Some(32400)
+    let auto_local = WeatherNetState { city_arg: "", label: "Local", lat: 40.71, lon: -74.0 }
+    assert wx_metno_tz_offset(auto_local, now_s, -18000) == -18000
+}
+
+priv fn wx_test_metno_hourly(start_ep: i64, count: i64, split: i64, t_lo: str, t_hi: str) -> str {
+    let out = "{\"type\":\"Feature\",\"properties\":{\"timeseries\":["
+    for i: i64 in 0..count {
+        if i > 0 { out.push(",") }
+        let ep = start_ep + i * 3600
+        let t = if i < split { t_lo } else { t_hi }
+        out.push("{\"time\":\"${dt_ymd(dt_floor_div(ep, DT_DAY_S))}T${dt_hms(dt_floor_mod(ep, DT_DAY_S))}Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":$t,\"wind_speed\":2.0,\"wind_from_direction\":90.0,\"relative_humidity\":50.0}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"cloudy\"},\"details\":{\"precipitation_amount\":0.0}}}}")
+    }
+    out.push("]}}")
+    out
+}
+
+priv fn wx_test_first_line(tsv: str, prefix: str) -> str {
+    for line in std.text.split(tsv, "\n") {
+        if line.starts_with(prefix) { return line.clone() }
+    }
+    ""
+}
+
+test "saved city keeps its IANA time zone on MET Norway fallback after a restart" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, TextMeasure.Proportional, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let start_ep = days_from_civil(2026, 12, 16) * DT_DAY_S + 18 * 3600
+        let now_s = start_ep + 300
+        let body = wx_test_metno_hourly(start_ep, 6, 6, "12.0", "12.0")
+        for place in [
+            WxPlace { name: "Toulouse", admin1: "Occitanie", country: "France", country_code: "FR", lat: 43.60426, lon: 1.44367, tz_name: "Europe/Paris" },
+            WxPlace { name: "Vigo", admin1: "Galicia", country: "Spain", country_code: "ES", lat: 42.23282, lon: -8.72264, tz_name: "Europe/Madrid" },
+        ] {
+            let st = test_launcher(ViewMode.Weather, false)
+            app_weather_select_place(mut st, host, place)
+            let seq1 = st.live.http.wx.seq
+            let _ = weather_net_on_event(mut st.live.http, host, seq1, wx_test_resp(503, "", 0), now_s, 0)
+            let rec1 = weather_net_on_event(mut st.live.http, host, seq1, wx_test_resp(200, body, 0), now_s, 0) ?? ""
+            let hr1 = std.text.split(wx_test_first_line(rec1, "HR\t"), "\t")
+            assert hr1.len() > 12 && hr1[1] == "2026-12-16T19:00" && hr1[12] == "3600"
+
+            let again = test_launcher(ViewMode.Weather, false)
+            WeatherState.apply_prefs(mut again.weather, st.weather.prefs_tsv(), "")
+            let city = again.weather.query_city.clone()
+            app_start_weather(mut again, host, city, now_s, false)
+            let seq2 = again.live.http.wx.seq
+            let _ = weather_net_on_event(mut again.live.http, host, seq2, wx_test_resp(503, "", 0), now_s, 0)
+            let rec2 = weather_net_on_event(mut again.live.http, host, seq2, wx_test_resp(200, body, 0), now_s, 0) ?? ""
+            let hr2 = std.text.split(wx_test_first_line(rec2, "HR\t"), "\t")
+            assert hr2.len() > 12 && hr2[1] == hr1[1] && hr2[12] == hr1[12]
+        }
+    } }
+}
+
+test "wx_format_metno keeps today as the first DAY row between 23:30 and midnight" {
+    let day = days_from_civil(2026, 12, 16) * DT_DAY_S
+    let body = wx_test_metno_hourly(day, 48, 24, "5.0", "15.0")
+    for mins: i64 in [1400i64, 1420] {
+        let raw = wx_format_metno(body, "London", false, day + mins * 60, 0) ?? { assert false; "" }
+        assert wx_test_first_line(raw, "DAY\t").starts_with("DAY\t2026-12-16\t")
+    }
+    let after = wx_format_metno(body, "London", false, day + DT_DAY_S + 300, 0) ?? { assert false; "" }
+    assert wx_test_first_line(after, "DAY\t").starts_with("DAY\t2026-12-17\t")
+}
+
+test "wx_iana_offset_at resolves Russian, Kazakh, Brazilian, and Pacific IANA zones (#1823)" {
+    let winter_s = days_from_civil(2026, 12, 31) * DT_DAY_S + 15 * 3600
+    let summer_s = days_from_civil(2026, 7, 15) * DT_DAY_S + 12 * 3600
+    let fixed: [(str, i64); 29] = [
+        // Russia (no DST)
+        ("Europe/Kirov", 3 * 3600),
+        ("Europe/Simferopol", 3 * 3600),
+        ("Europe/Astrakhan", 4 * 3600),
+        ("Europe/Ulyanovsk", 4 * 3600),
+        ("Asia/Barnaul", 7 * 3600),
+        ("Asia/Novokuznetsk", 7 * 3600),
+        ("Asia/Khandyga", 9 * 3600),
+        ("Asia/Ust-Nera", 10 * 3600),
+        ("Asia/Sakhalin", 11 * 3600),
+        ("Asia/Srednekolymsk", 11 * 3600),
+        // Kazakhstan (unified UTC+5, no DST)
+        ("Asia/Atyrau", 5 * 3600),
+        ("Asia/Aqtobe", 5 * 3600),
+        ("Asia/Aqtau", 5 * 3600),
+        ("Asia/Oral", 5 * 3600),
+        ("Asia/Qyzylorda", 5 * 3600),
+        ("Asia/Qostanay", 5 * 3600),
+        // Brazil (no DST)
+        ("America/Noronha", -2 * 3600),
+        ("America/Santarem", -3 * 3600),
+        ("America/Araguaina", -3 * 3600),
+        ("America/Bahia", -3 * 3600),
+        ("America/Eirunepe", -5 * 3600),
+        // Pacific (fixed offsets, including across the date line)
+        ("Pacific/Tongatapu", 13 * 3600),
+        ("Pacific/Kanton", 13 * 3600),
+        ("Pacific/Fakaofo", 13 * 3600),
+        ("Pacific/Marquesas", -9 * 3600 - 1800),
+        ("Pacific/Gambier", -9 * 3600),
+        ("Pacific/Guadalcanal", 11 * 3600),
+        ("Pacific/Bougainville", 11 * 3600),
+        ("Pacific/Wake", 12 * 3600),
+    ]
+    for (zone, want_s) in fixed {
+        assert wx_iana_offset_at(zone, winter_s) == Option<i64>.Some(want_s)
+        assert wx_iana_offset_at(zone, summer_s) == Option<i64>.Some(want_s)
+    }
+    // Southern-hemisphere DST aliases.
+    assert wx_iana_offset_at("Pacific/Chatham", winter_s) == Option<i64>.Some(13 * 3600 + 2700)
+    assert wx_iana_offset_at("Pacific/Chatham", summer_s) == Option<i64>.Some(12 * 3600 + 2700)
+    assert wx_iana_offset_at("Pacific/Easter", winter_s) == Option<i64>.Some(-5 * 3600)
+    assert wx_iana_offset_at("Pacific/Easter", summer_s) == Option<i64>.Some(-6 * 3600)
+    // End-to-end MET Norway fallback for Tonga avoids the -12h longitude guess.
+    let wx = WeatherNetState {
+        city_arg: "Nuku'alofa", label: "Nuku'alofa, Tonga",
+        lat: -21.1368, lon: -175.2011, tz_name: "Pacific/Tongatapu",
+    }
+    assert wx_metno_tz_offset(wx, winter_s, 0) == 13 * 3600
+}

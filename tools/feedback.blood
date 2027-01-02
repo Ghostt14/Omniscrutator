@@ -1,0 +1,217 @@
+/// Local Blood friction & timing JSONL logger and auditor for `scripts/blood-feedback.sh`.
+namespace sb_feedback
+
+priv struct Entry {
+    priv kind: str,
+    priv ms: i64,
+    priv msg: str,
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let bytes = std.bytes.of_str(line)
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn fmt_seconds_2(ms: i64) -> str {
+    let mag: u64 = if ms < 0 { 0 } else { ms.to_u64() }
+    let centis: u64 = (mag + 5) / 10
+    let whole: u64 = centis / 100
+    let frac: u64 = centis % 100
+    if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str, fallback: str) -> str {
+    match (try obj.get(key)).ok() {
+        .Some(std.json.Value.Str { value }) => value.clone()
+        _ => fallback.clone()
+    }
+}
+
+priv fn json_field_i64(obj: std.json.Value, key: str, fallback: i64) -> i64 {
+    match (try obj.get(key)).ok() {
+        .Some(std.json.Value.Number { value }) => {
+            if (try std.num.parse_i64(value.text)).ok() is .Some(n) {
+                n
+            } else if (try std.num.parse_f64(value.text)).ok() is .Some(d) {
+                d.to_i64()
+            } else {
+                fallback
+            }
+        }
+        _ => fallback
+    }
+}
+
+priv fn cmd_log(path: str, entry: Entry) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ts: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+    let kind_json = std.json.encode<str>(entry.kind)
+    let msg_json = std.json.encode<str>(entry.msg)
+    let line = "{\"ts\": $ts, \"kind\": $kind_json, \"ms\": ${entry.ms}, \"msg\": $msg_json}\n"
+    let content: str = if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.read_text(path) ?? ""
+    } else {
+        ""
+    }
+    content.push(line)
+    if !(try std.sys.Fs.write(path, std.bytes.of_str(content))).is_ok() {
+        std.sys.Stdio.eprintln("feedback: failed to write $path")
+        return 1
+    }
+    0
+}
+
+priv fn sort_slow_desc(rows: Vec<Entry>, mut idxs: Vec<u64>) {
+    // Stable insertion sort by `ms` descending.
+    for i in 1..idxs.len() {
+        let key_idx = idxs[i]
+        let key_ms = rows[key_idx].ms
+        let j: u64 = i
+        while j > 0 && rows[idxs[j - 1]].ms < key_ms {
+            let prev = idxs[j - 1]
+            idxs[j] = prev
+            j -= 1
+        }
+        idxs[j] = key_idx
+    }
+}
+
+priv fn cmd_audit(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = match (try std.sys.Fs.read_text(path)).ok() {
+        .Some(s) => s
+        .None => {
+            std.sys.Stdio.eprintln("feedback: failed to read $path")
+            return 1
+        }
+    }
+    let rows: Vec<Entry> = []
+    for raw_line in std.text.split(raw, "\n") {
+        let line = std.text.trim(raw_line)
+        if line.len() == 0 { continue }
+        let parsed = match (try std.json.decode<std.json.Value>(line)).ok() {
+            .Some(v) => v
+            .None => continue
+        }
+        if !(parsed is std.json.Value.Object { .. }) { continue }
+        let kind = json_field_str(parsed, "kind", "note")
+        let ms = json_field_i64(parsed, "ms", 0)
+        let msg = json_field_str(parsed, "msg", "")
+        rows.push(Entry { kind, ms, msg })
+    }
+
+    let counts: Map<str, u64> = Map.new()
+    let kinds: Vec<str> = []
+    let slow_idxs: Vec<u64> = []
+    let snag_idxs: Vec<u64> = []
+    for i in 0..rows.len() {
+        let k = rows[i].kind.clone()
+        match counts.lookup(k) {
+            .Some(n) => counts.insert(k, n + 1)
+            .None => {
+                kinds.push(k.clone())
+                counts.insert(k, 1)
+            }
+        }
+        if rows[i].ms >= 3000 {
+            slow_idxs.push(i)
+        }
+        if rows[i].kind != "run" {
+            snag_idxs.push(i)
+        }
+    }
+    kinds.sort()
+
+    println("blood-feedback audit (${rows.len()} local events in .blood/feedback.jsonl):")
+    for k in kinds {
+        let v = counts.lookup(k) ?? 0
+        let col = pad_right(k, 12)
+        println("  $col $v")
+    }
+
+    if slow_idxs.len() > 0 {
+        sort_slow_desc(rows, mut slow_idxs)
+        let limit: u64 = if slow_idxs.len() < 8 { slow_idxs.len() } else { 8 }
+        println("\nSlowest runs (>= 3s):")
+        for i in 0..limit {
+            let idx = slow_idxs[i]
+            let secs = fmt_seconds_2(rows[idx].ms)
+            println("  ${secs}s  [${rows[idx].kind}] ${rows[idx].msg}")
+        }
+    }
+
+    if snag_idxs.len() > 0 {
+        let start: u64 = if snag_idxs.len() > 12 { snag_idxs.len() - 12 } else { 0 }
+        println("\nRecent snags / refusals:")
+        for i in start..snag_idxs.len() {
+            let idx = snag_idxs[i]
+            println("  [${rows[idx].kind}] ${rows[idx].msg}")
+        }
+    }
+
+    println("\nTo report to Blood: gh issue create -R anomalyco/switchblade --label blood-feedback")
+    0
+}
+
+priv const USAGE: str = """
+usage: scripts/blood-feedback.sh VERB [ARGS]
+
+  log <kind> <ms> <summary>    append a local entry (kind: refusal|slow|bug|ergonomics|run)
+  audit                        summarize local refusal counts, slowest runs, and logged snags
+  clear                        reset .blood/feedback.jsonl
+"""
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = std.sys.Env.var_non_empty("SB_ROOT") ?? (std.sys.Fs.resolve(".") ?? ".")
+    let dir = "$root/.blood"
+    let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+    let path = "$dir/feedback.jsonl"
+    let args = std.os.args()
+    let verb = if args.is_empty() { "audit" } else { args[0].clone() }
+    if verb == "log" {
+        let kind = if args.len() > 1 { args[1].clone() } else { "note" }
+        let ms_s = if args.len() > 2 { args[2].clone() } else { "0" }
+        let ms: i64 = std.num.parse_i64(std.text.trim(ms_s)) ?? 0
+        let msg = if args.len() > 3 { std.text.join(args.slice(3, args.len()), " ") } else { "" }
+        cmd_log(path, Entry { kind, ms, msg })
+    } else if verb == "audit" {
+        let non_empty = match (try std.sys.Fs.stat(path)).ok() {
+            .Some(st) => st.kind is std.sys.FileKind.File && st.len > 0,
+            .None => false,
+        }
+        if !non_empty {
+            println("blood-feedback: no local entries yet (.blood/feedback.jsonl).")
+            println("  Log snags with: ./scripts/blood-feedback.sh log refusal|slow|bug|ergonomics <ms> <note>")
+            println("  File issues with: gh issue create -R anomalyco/switchblade --label blood-feedback")
+            return 0
+        }
+        cmd_audit(path)
+    } else if verb == "clear" {
+        let _ = (try std.sys.Fs.remove(path)).ok()
+        println("blood-feedback: cleared .blood/feedback.jsonl")
+        0
+    } else if verb == "-h" || verb == "--help" || verb == "help" {
+        println(USAGE)
+        0
+    } else {
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run()
+    }
+}

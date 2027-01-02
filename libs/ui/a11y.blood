@@ -1,0 +1,797 @@
+/// Accessibility, derived from the frame. Phase 1 declares roles and labels with the nodes
+/// (`View.describe` adds states and a value); phase 4 builds this frame's semantic nodes and
+/// diffs them against the last committed tree on (id, parent, role, label hash, value hash,
+/// flags, set position, parent-relative presented bounds) into an AccessKit-shaped
+/// `TreeUpdate`. Hover and press alone need no tree work. Value, focus, scroll
+/// and motion settlement can update the tree without running layout.
+namespace ui.slab
+
+/// What a node is to a screen reader. A list's rows are `ListItem`s and its pinned group
+/// header a `Heading`; spacers are not in the tree.
+@derive(Eq, Show, std.Name, Copy)
+pub enum Role {
+    Group
+    Grid
+    @std.Name(text: "scroll area")
+    ScrollView
+    List
+    @std.Name(text: "list item")
+    ListItem
+    Heading
+    @std.Name(text: "text")
+    Label
+    Button
+    @std.Name(text: "text field")
+    TextField
+    Switch
+    Dialog
+    Embed
+}
+
+/// Wire discriminant of `Role` matching `UI_A11Y_ROLE_*` in `ui_host_abi.h`.
+@budget(max_heap_allocs: 0)
+pub fn Role.raw(r: ui.slab.Role) -> u8 {
+    match r {
+        ui.slab.Role.Group => 0u8
+        ui.slab.Role.Grid => 1u8
+        ui.slab.Role.ScrollView => 2u8
+        ui.slab.Role.List => 3u8
+        ui.slab.Role.ListItem => 4u8
+        ui.slab.Role.Heading => 5u8
+        ui.slab.Role.Label => 6u8
+        ui.slab.Role.Button => 7u8
+        ui.slab.Role.TextField => 8u8
+        ui.slab.Role.Switch => 9u8
+        ui.slab.Role.Dialog => 10u8
+        ui.slab.Role.Embed => 11u8
+    }
+}
+
+/// C ABI semantic node matching `UiA11yNode` in `ui_host_abi.h`:
+/// 64 bytes, align 8, zero implicit padding. `label_at`/`value_at` index the sibling UTF-8 slice.
+@repr(C, nopad) @derive(Eq, Show, abi.C, Copy)
+pub struct A11yNode {
+    id: u64
+    parent: u64
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    label_at: u32
+    label_len: u32
+    value_at: u32
+    value_len: u32
+    pos_in_set: u32
+    set_size: u32
+    role: u8
+    flags: u8
+    reserved: u16
+    pad: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_u32(v: u64) -> u32 {
+    if v > 4294967295u64 { 4294967295u32 } else { v.to_u32() }
+}
+
+/// Bits of `Sem.flags`, which `View.describe` sets on a node.
+pub const CHECKED: u8 = 1u8
+pub const EXPANDED: u8 = 2u8
+pub const SELECTED: u8 = 4u8
+pub const DISABLED: u8 = 8u8
+pub const SELECTABLE: u8 = 16u8
+
+/// One node as a screen reader sees it. `parent` is its declared parent (`Id.none()` at the
+/// root); its label and value are bytes of its tree's `bytes`, each with its hash for the diff;
+/// `bounds` is its presented rect against its parent's. A list's row is `pos_in_set` (from 1) of
+/// `set_size`, the list's whole count, realized or not; every other node is 0 of 0.
+@derive(Copy)
+pub struct Sem {
+    id: ui.Id
+    parent: ui.Id
+    role: ui.slab.Role
+    label_at: u32
+    label_len: u32
+    label: u64
+    value_at: u32
+    value_len: u32
+    value: u64
+    flags: u8
+    pos_in_set: u64
+    set_size: u64
+    bounds: ui.Rect
+}
+
+@budget(max_heap_allocs: 0)
+priv fn no_sem() -> ui.slab.Sem {
+    ui.slab.Sem {
+        id: ui.Id.none(), parent: ui.Id.none(), role: ui.slab.Role.Group, label_at: 0u32, label_len: 0u32, label: 0,
+        value_at: 0u32, value_len: 0u32, value: 0, flags: 0u8, pos_in_set: 0, set_size: 0, bounds: ui.Rect.zero()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_sem(a: ui.slab.Sem, b: ui.slab.Sem) -> bool {
+    a.parent == b.parent && a.role == b.role && a.label == b.label && a.value == b.value && a.flags == b.flags
+        && a.pos_in_set == b.pos_in_set && a.set_size == b.set_size && a.bounds == b.bounds
+}
+
+/// FNV-1a over `len` bytes of `bytes` from `at`: what the diff compares labels and values by.
+@budget(max_heap_allocs: 0)
+priv fn text_hash(bytes: Vec<u8>, at: u32, len: u32) -> u64 {
+    let h: u64 = 14695981039346656037
+    let from = at.to_u64()
+    let end = from + len.to_u64()
+    if end <= bytes.len() {
+        for i: u64 in from..end { h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211) }
+    }
+    h
+}
+
+/// One frame's semantic nodes, their ids (which `index` finds them by) and their text.
+pub struct SemTree { nodes: Vec<ui.slab.Sem>, ids: Vec<ui.Id>, bytes: Vec<u8>, index: ui.slab.IdIndex }
+
+pub fn SemTree.new(cap: u64) -> ui.slab.SemTree {
+    ui.slab.SemTree {
+        nodes: ui.slab.reserved(cap, no_sem())
+        ids: ui.slab.reserved(cap, ui.Id.none())
+        bytes: ui.slab.reserved(cap * 16 + 256, 0u8)
+        index: ui.slab.IdIndex.new(cap)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clear_tree(mut t: ui.slab.SemTree) {
+    t.nodes.clear()
+    t.ids.clear()
+    t.bytes.clear()
+}
+
+priv fn seal(mut t: ui.slab.SemTree) { t.index.fill(t.ids) }
+
+@budget(max_heap_allocs: 0)
+pub fn SemTree.find(t: ui.slab.SemTree, id: ui.Id) -> Option<u64> { t.index.find(t.ids, id) }
+
+/// Swaps `curr` and `was` in O(1) without copying any vectors or re-indexing `was`.
+@budget(max_heap_allocs: 0)
+priv fn swap_trees(mut a: ui.slab.Access) {
+    let old = move a.was
+    a.was = move a.curr
+    a.curr = move old
+}
+
+/// Appends `len` bytes of `from` at `at` to `t`'s text, returning `(start, copied_len)`, or
+/// `(0, 0)` when empty, out of bounds, or `t.bytes` would exceed `u32` offsets.
+priv fn put_text(mut t: ui.slab.SemTree, from: Vec<u8>, at: u32, len: u32) -> (u32, u32) {
+    pack_bytes(mut t.bytes, from, at, len)
+}
+
+/// What changed since the last committed tree: nodes added or changed, ids removed, and the
+/// keyboard focus when it moved.
+pub struct TreeUpdate { nodes: Vec<ui.slab.Sem>, removed: Vec<ui.Id>, focus: Option<ui.Id> }
+
+@budget(max_heap_allocs: 0)
+pub fn TreeUpdate.is_empty(u: ui.slab.TreeUpdate) -> bool {
+    u.nodes.len() == 0 && u.removed.len() == 0 && u.focus is Option.None
+}
+
+/// How many things the update tells the adapter: nodes, removals and a focus move.
+@budget(max_heap_allocs: 0)
+pub fn TreeUpdate.size(u: ui.slab.TreeUpdate) -> u64 {
+    u.nodes.len() + u.removed.len() + (if u.focus is Option.Some { value: _ } { 1 } else { 0 })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TreeUpdate.removes(u: ui.slab.TreeUpdate, id: ui.Id) -> bool {
+    for r in u.removed { if r == id { break true } } else { false }
+}
+
+/// Where pass 1 found a node under its parent: a list's row `pos` of `of`, or its pinned header.
+@derive(Copy)
+pub enum Seat {
+    Plain
+    Row { pos: u64, of: u64 }
+    Header
+}
+
+/// One active overlay container collected once per frame for linear backdrop occlusion.
+@derive(Copy)
+pub struct OverlayBackdrop {
+    at: u64
+    end: u64
+    cover: ui.Rect
+}
+
+@budget(max_heap_allocs: 0)
+priv fn no_overlay() -> ui.slab.OverlayBackdrop {
+    ui.slab.OverlayBackdrop { at: 0u64, end: 0u64, cover: ui.Rect.zero() }
+}
+
+/// The window's accessibility tree: this frame's (`curr`) and the last committed one's
+/// (`was`), the update between them, the focus and VoiceOver cursor the adapter was last told,
+/// and how many frames built and diffed a tree. `seat` is empty without lists;
+/// otherwise it has one entry per declared node.
+pub struct Access {
+    curr: ui.slab.SemTree
+    was: ui.slab.SemTree
+    update: ui.slab.TreeUpdate
+    seat: Vec<ui.slab.Seat>
+    overlays: Vec<ui.slab.OverlayBackdrop>
+    focus: ui.Id
+    voice: ui.Id
+    diffs: u64
+    marks: u64 = 0
+    vis_sig: u64 = 0
+    moving: bool = false
+    scrolling: bool = false
+    scroll_clock: u64 = 0
+}
+
+pub fn Access.new(cap: u64) -> ui.slab.Access {
+    let ov_cap = if cap < 16u64 { 16u64 } else if cap > 64u64 { 64u64 } else { cap }
+    ui.slab.Access {
+        curr: ui.slab.SemTree.new(cap)
+        was: ui.slab.SemTree.new(cap)
+        update: ui.slab.TreeUpdate { nodes: ui.slab.reserved(cap, no_sem()), removed: ui.slab.reserved(cap, ui.Id.none()), focus: Option<ui.Id>.None }
+        seat: ui.slab.reserved(cap, ui.slab.Seat.Plain)
+        overlays: ui.slab.reserved(ov_cap, no_overlay())
+        focus: ui.Id.none()
+        voice: ui.Id.none()
+        diffs: 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn role_of(k: ui.slab.Kind, seat: ui.slab.Seat) -> Option<ui.slab.Role> {
+    match seat {
+        ui.slab.Seat.Header => Option<ui.slab.Role>.Some { value: ui.slab.Role.Heading }
+        ui.slab.Seat.Row { pos: _, of: _ } => Option<ui.slab.Role>.Some { value: ui.slab.Role.ListItem }
+        ui.slab.Seat.Plain => match k {
+            ui.slab.Kind.Row { align: _ } | ui.slab.Kind.Col | ui.slab.Kind.Stack => Option<ui.slab.Role>.Some { value: ui.slab.Role.Group }
+            ui.slab.Kind.Grid { at: _, cols: _ } => Option<ui.slab.Role>.Some { value: ui.slab.Role.Grid }
+            ui.slab.Kind.Scroll => Option<ui.slab.Role>.Some { value: ui.slab.Role.ScrollView }
+            ui.slab.Kind.List { at: _ } => Option<ui.slab.Role>.Some { value: ui.slab.Role.List }
+            ui.slab.Kind.Text => Option<ui.slab.Role>.Some { value: ui.slab.Role.Label }
+            ui.slab.Kind.Button => Option<ui.slab.Role>.Some { value: ui.slab.Role.Button }
+            ui.slab.Kind.Surface { slot: _ } => Option<ui.slab.Role>.Some { value: ui.slab.Role.Embed }
+            ui.slab.Kind.Spacer | ui.slab.Kind.Icon => Option<ui.slab.Role>.None
+        }
+    }
+}
+
+/// Pass 1: each list child's seat: row `first + k` of the list's count, or the header pinned last.
+priv fn seat_all(decl: ui.slab.Decl, mut a: ui.slab.Access) {
+    let n = decl.len()
+    a.seat.clear()
+    if decl.lists.len() == 0 { return }
+    for _i: u64 in 0..n { a.seat.push(ui.slab.Seat.Plain) }
+    for i: u64 in 0..n {
+        if decl.kind[i] is ui.slab.Kind.List { at } {
+            let end = decl.end[i].to_u64()
+            let value = decl.lists[at.to_u64()]
+            let k: u64 = 0
+            loop (j: u64 = i + 1) {
+                if j >= end { break () } else {
+                    let next = decl.end[j].to_u64()
+                    let header = next >= end && value.sticky is Option.Some { value: _ }
+                    let umax: u64 = 18446744073709551615u64
+                    let base = if k >= umax - value.first { umax } else { value.first + k }
+                    let pos = if base == umax { umax } else { base + 1 }
+                    a.seat[j] = if header { ui.slab.Seat.Header } else { ui.slab.Seat.Row { pos, of: value.count } }
+                    k = k + 1
+                    continue(next)
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn a11y_is_container(k: ui.slab.Kind) -> bool {
+    !(k is ui.slab.Kind.Text | ui.slab.Kind.Button | ui.slab.Kind.Spacer | ui.slab.Kind.Icon | ui.slab.Kind.Surface { slot: _ })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn a11y_clips_children(decl: ui.slab.Decl, i: u64) -> bool {
+    decl.style_of(i).clip_children
+        || decl.kind[i] is ui.slab.Kind.Scroll
+        || decl.kind[i] is ui.slab.Kind.List { at: _ }
+}
+
+/// Effective screen footprint of node `i` for modal backdrop coverage: clips `area` to any
+/// enclosing `Scroll`/`List`/`clip_children` viewport (`shown.clip[i]`), falling back to that
+/// viewport itself when `i` is an offscreen row inside a scroll/list.
+@budget(max_heap_allocs: 0)
+priv fn a11y_backdrop_area(shown: ui.slab.Shown, i: u64, area: ui.Rect) -> ui.Rect {
+    let clip = shown.clip[i]
+    if ui.slab.is_no_clip(clip) { return area }
+    let vis = ui.slab.clip_to(clip, area)
+    if vis.w > 0.0 && vis.h > 0.0 { vis } else { clip }
+}
+
+/// Collects active overlay backdrops once per frame into `out` so occlusion runs in O(N * O)
+/// instead of rescanning all `decl.len()` nodes per sibling.
+priv fn collect_overlays(decl: ui.slab.Decl, shown: ui.slab.Shown, mut out: Vec<ui.slab.OverlayBackdrop>) {
+    out.clear()
+    let n = if decl.len() < shown.presented.len() { decl.len() } else { shown.presented.len() }
+    for k: u64 in 0..n {
+        if decl.style_of(k).overlay && decl.style_of(k).blocks_input && a11y_is_container(decl.kind[k])
+            && std.f32.is_finite(shown.alpha[k]) && shown.alpha[k] > 0.0 {
+            let cover = ui.slab.clip_to(shown.clip[k], shown.presented[k])
+            if cover.w > 0.0 && cover.h > 0.0 {
+                out.push(ui.slab.OverlayBackdrop { at: k, end: decl.end[k].to_u64(), cover })
+            }
+        }
+    }
+}
+
+/// Whether an active modal backdrop strictly in front of and outside node `i` fully covers `area`
+/// (clipped to any enclosing scroll/list viewport). Never occludes an overlay's own subtree
+/// `[k..end[k])` or an ancestor container enclosing `k`.
+@budget(max_heap_allocs: 0)
+priv fn a11y_covered_by_backdrop(
+    decl: ui.slab.Decl,
+    shown: ui.slab.Shown,
+    overlays: Vec<ui.slab.OverlayBackdrop>,
+    i: u64,
+    area: ui.Rect,
+) -> bool {
+    let test_area = a11y_backdrop_area(shown, i, area)
+    if !(test_area.w > 0.0 && test_area.h > 0.0) { return true }
+    let own_overlay = shown.style[i].overlay
+    let i_end = decl.end[i].to_u64()
+    for ov in overlays {
+        let k = ov.at
+        if (i >= k && i < ov.end) || (i < k && k < i_end) { continue }
+        if own_overlay && k <= i { continue }
+        if ui.slab.clip_to(ov.cover, test_area) == test_area { return true }
+    }
+    false
+}
+
+/// Visible bounds of node `i` under explicit `clip_children` containers up to the nearest
+/// enclosing `Scroll` or `List` (offscreen rows in a live scroll/list stay navigable in A11y).
+/// Outside any `Scroll`/`List`, `shown.clip[i]` already holds the ancestor clip chain in O(1);
+/// inside a `Scroll`/`List`, only subtrees under an inner `clip_children` walk up.
+@budget(max_heap_allocs: 0)
+priv fn a11y_local_area(decl: ui.slab.Decl, shown: ui.slab.Shown, i: u64, in_scroll: bool, in_inner_clip: bool) -> ui.Rect {
+    if i >= shown.presented.len() { return ui.slab.empty_clip() }
+    let area = shown.presented[i]
+    if !std.f32.is_finite(area.w) || !std.f32.is_finite(area.h) || !(area.w > 0.0 && area.h > 0.0) {
+        return ui.slab.empty_clip()
+    }
+    if !in_scroll {
+        let clip = shown.clip[i]
+        return if ui.slab.is_no_clip(clip) { area } else { ui.slab.clip_to(clip, area) }
+    }
+    if !in_inner_clip { return area }
+    let p = decl.parent[i]
+    while p != ui.NO_NODE {
+        let px = p.to_u64()
+        if decl.kind[px] is ui.slab.Kind.Scroll | ui.slab.Kind.List { at: _ } { break }
+        if decl.style_of(px).clip_children {
+            area = ui.slab.clip_to(shown.presented[px], area)
+            if !(area.w > 0.0 && area.h > 0.0) { return area }
+        }
+        p = decl.parent[px]
+    }
+    area
+}
+
+/// Hash of which declared nodes are visible this frame, so a paint-only frame
+/// that fades/clips/covers a control rebuilds the tree without repainting layout.
+@budget(max_heap_allocs: 0)
+priv fn visibility_signature(
+    decl: ui.slab.Decl,
+    shown: ui.slab.Shown,
+    overlays: Vec<ui.slab.OverlayBackdrop>,
+) -> u64 {
+    let any_ov = overlays.len() > 0
+    let h: u64 = 14695981039346656037
+    let hidden_until: u64 = 0
+    let occluded_until: u64 = 0
+    let scroll_until: u64 = 0
+    let inner_clip_until: u64 = 0
+    for i: u64 in 0..decl.len() {
+        if i < hidden_until {
+            h = h.wrapping_mul(1099511628211)
+            continue
+        }
+        let in_scroll = i < scroll_until
+        let alpha_ok = i < shown.presented.len() && std.f32.is_finite(shown.alpha[i]) && shown.alpha[i] > 0.0
+        let area = if alpha_ok { a11y_local_area(decl, shown, i, in_scroll, i < inner_clip_until) } else { ui.slab.empty_clip() }
+        let geom_ok = alpha_ok && area.w > 0.0 && area.h > 0.0
+        if !geom_ok && (!alpha_ok || a11y_clips_children(decl, i)) {
+            let end = decl.end[i].to_u64()
+            if end > hidden_until { hidden_until = end }
+        }
+        let k = decl.kind[i]
+        if k is ui.slab.Kind.Scroll | ui.slab.Kind.List { at: _ } {
+            let end = decl.end[i].to_u64()
+            if end > scroll_until { scroll_until = end }
+        } else if in_scroll && decl.style_of(i).clip_children {
+            let end = decl.end[i].to_u64()
+            if end > inner_clip_until { inner_clip_until = end }
+        }
+        let occluded = geom_ok && any_ov && (
+            (i < occluded_until && !decl.style_of(i).overlay)
+            || a11y_covered_by_backdrop(decl, shown, overlays, i, area)
+        )
+        if occluded && a11y_is_container(k) {
+            let end = decl.end[i].to_u64()
+            if end > occluded_until { occluded_until = end }
+        }
+        let vis = geom_ok && !occluded
+        let v: u64 = if vis { 1u64 } else { 0u64 }
+        h = (h ^ v).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+/// Preserve the voice cursor only across virtualization. A deleted button
+/// and a row whose list disappeared are no longer valid native elements.
+fn offscreen_row(decl: Decl, curr: SemTree, old: Sem) -> bool {
+    if !(old.role is .ListItem) || old.pos_in_set == 0 { return false }
+    let .Some(i) = decl.find(old.parent) else { return false }
+    let .List(at) = decl.kind[i] else { return false }
+    let list = decl.lists[at.to_u64()]
+    if old.set_size != list.count || old.pos_in_set > list.count { return false }
+    if old.pos_in_set > list.first && old.pos_in_set <= list.end { return false }
+    for node in curr.nodes {
+        if node.id == old.parent { break node.role is .List }
+    } else { false }
+}
+
+/// Pass 2: this frame's nodes in declaration order, then the VoiceOver row when it is no longer
+/// declared: it stays as it was last committed, so scrolling never pulls the cursor away.
+priv fn build(decl: ui.slab.Decl, shown: ui.slab.Shown, voice: ui.Id, mut a: ui.slab.Access) {
+    clear_tree(mut a.curr)
+    let any_ov = a.overlays.len() > 0
+    let hidden_until: u64 = 0
+    let occluded_until: u64 = 0
+    let scroll_until: u64 = 0
+    let inner_clip_until: u64 = 0
+    let saw_voice = false
+    let disabled_until: u64 = 0
+    let m: u64 = 0
+    for i: u64 in 0..decl.len() {
+        let k = decl.kind[i]
+        let is_switch = false
+        let is_dialog = false
+        let field_label = Option<(u32, u32)>.None
+        let flags: u8 = 0u8
+        let vat: u32 = 0u32
+        let vlen: u32 = 0u32
+        m = loop (q: u64 = m) {
+            if q < decl.marks.len() && decl.marks[q].node.to_u64() == i {
+                let mk = decl.marks[q]
+                if mk.decorative && i >= hidden_until { hidden_until = decl.end[i].to_u64() }
+                is_switch = is_switch || mk.is_switch
+                is_dialog = is_dialog || mk.is_dialog
+                if mk.field_label is .Some(_) { field_label = mk.field_label }
+                flags = flags | mk.flags
+                if mk.value_len > 0u32 {
+                    vat = mk.value_at
+                    vlen = mk.value_len
+                }
+                continue(q + 1)
+            } else { break q }
+        }
+        if i < hidden_until { continue }
+        let in_scroll = i < scroll_until
+        let alpha_ok = i < shown.presented.len() && std.f32.is_finite(shown.alpha[i]) && shown.alpha[i] > 0.0
+        let area = if alpha_ok { a11y_local_area(decl, shown, i, in_scroll, i < inner_clip_until) } else { ui.slab.empty_clip() }
+        if !alpha_ok || !(area.w > 0.0 && area.h > 0.0) {
+            if !alpha_ok || a11y_clips_children(decl, i) {
+                let end = decl.end[i].to_u64()
+                if end > hidden_until { hidden_until = end }
+            }
+            continue
+        }
+        if k is ui.slab.Kind.Scroll | ui.slab.Kind.List { at: _ } {
+            let end = decl.end[i].to_u64()
+            if end > scroll_until { scroll_until = end }
+        } else if in_scroll && decl.style_of(i).clip_children {
+            let end = decl.end[i].to_u64()
+            if end > inner_clip_until { inner_clip_until = end }
+        }
+        let occluded = any_ov && (
+            (i < occluded_until && !decl.style_of(i).overlay)
+            || a11y_covered_by_backdrop(decl, shown, a.overlays, i, area)
+        )
+        if occluded {
+            if a11y_is_container(k) {
+                let end = decl.end[i].to_u64()
+                if end > occluded_until { occluded_until = end }
+            }
+            continue
+        }
+        if i < disabled_until { flags |= DISABLED }
+        else if (flags & DISABLED) != 0 { disabled_until = decl.end[i].to_u64() }
+        let seat: Seat = if a.seat.len() == 0 { .Plain } else { a.seat[i] }
+        if role_of(k, seat) is Option.Some { value } {
+            let p = decl.parent[i]
+            let has_parent = p != ui.NO_NODE
+            let r = area
+            let o = if has_parent { shown.presented[p.to_u64()] } else { ui.Rect.zero() }
+            let raw_llen = if k is ui.slab.Kind.Text || k is ui.slab.Kind.Button { decl.text_len[i] } else { 0u32 }
+            let (label_at, label_len) = field_label ?? (decl.text_at[i], raw_llen)
+            let (lat, llen) = put_text(mut a.curr, decl.bytes, label_at, label_len)
+            let (vstart, vcopied) = put_text(mut a.curr, decl.bytes, vat, vlen)
+            let pos: u64 = if seat is ui.slab.Seat.Row { pos, of: _ } { pos } else { 0 }
+            let of: u64 = if seat is ui.slab.Seat.Row { pos: _, of } { of } else { 0 }
+            let id = decl.id[i]
+            if id == voice { saw_voice = true }
+            a.curr.ids.push(id)
+            a.curr.nodes.push(ui.slab.Sem {
+                id
+                parent: if has_parent { decl.id[p.to_u64()] } else { ui.Id.none() }
+                role: if field_label is .Some(_) { ui.slab.Role.TextField } else if is_switch { ui.slab.Role.Switch } else if is_dialog { ui.slab.Role.Dialog } else { value }
+                label_at: lat
+                label_len: llen
+                label: text_hash(decl.bytes, label_at, llen)
+                value_at: vstart
+                value_len: vcopied
+                value: text_hash(decl.bytes, vat, vcopied)
+                flags
+                pos_in_set: pos
+                set_size: of
+                bounds: ui.Rect { x: r.x - o.x, y: r.y - o.y, w: r.w, h: r.h }
+            })
+        }
+    }
+    if !voice.is_none() && !saw_voice {
+        if a.was.find(voice) is Option.Some { value } {
+            let s = a.was.nodes[value]
+            if !offscreen_row(decl, a.curr, s) { seal(mut a.curr); return }
+            let (lat, llen) = put_text(mut a.curr, a.was.bytes, s.label_at, s.label_len)
+            let (vat, vlen) = put_text(mut a.curr, a.was.bytes, s.value_at, s.value_len)
+            s.label_at = lat
+            s.label_len = llen
+            s.value_at = vat
+            s.value_len = vlen
+            a.curr.ids.push(voice)
+            a.curr.nodes.push(s)
+        }
+    }
+    seal(mut a.curr)
+}
+
+/// The nodes of `curr` new or changed since `was`, and the ids `was` had that `curr` lost.
+priv fn diff(mut a: ui.slab.Access) {
+    // A run of insertions needs a surviving successor as an ordering anchor,
+    // even if that successor hasn't moved (for example, stacked children).
+    // A permutation of survivors needs the whole order, not only dirty slots.
+    let anchor = false
+    let next: u64 = 0
+    for s in a.curr.nodes {
+        let .Some(i) = a.was.find(s.id) else {
+            a.update.nodes.push(s)
+            anchor = true
+            continue
+        }
+        if i < next {
+            a.update.nodes.clear()
+            for node in a.curr.nodes { a.update.nodes.push(node) }
+            break
+        }
+        if anchor || !same_sem(a.was.nodes[i], s) { a.update.nodes.push(s) }
+        anchor = false
+        next = i + 1
+    }
+    for k: u64 in 0..a.was.ids.len() {
+        let id = a.was.ids[k]
+        if a.curr.find(id) is .None && a.was.find(id) is .Some(first) && first == k {
+            a.update.removed.push(id)
+        }
+    }
+}
+
+/// Empties the update at the start of every frame, so an idle frame reports nothing.
+@budget(max_heap_allocs: 0)
+pub fn Access.begin(mut a: ui.slab.Access) {
+    a.update.nodes.clear()
+    a.update.removed.clear()
+    a.update.focus = Option<ui.Id>.None
+}
+
+/// Only sparse semantic rows can change independently of a declaration.
+/// Reuse the diff's byte hash so an in-place, same-length value edit counts.
+/// There is no walk of layout/paint nodes on a hover-only frame.
+@budget(max_heap_allocs: 0)
+fn mark_signature(decl: Decl) -> u64 {
+    let h = decl.marks.len()
+    for mark in decl.marks {
+        h = (h ^ mark.node.to_u64()).wrapping_mul(1099511628211)
+        h = (h ^ mark.flags.to_u64()).wrapping_mul(1099511628211)
+        if mark.value_len != 0 {
+            h = (h ^ text_hash(decl.bytes, mark.value_at, mark.value_len)).wrapping_mul(1099511628211)
+        }
+    }
+    h
+}
+
+/// Accessibility observes the same sealed position as the rasterizer. The
+/// tree is parent-relative; a translated group moves as a unit. Motion
+/// publishes its final coordinates once, instead of speaking every sample.
+pub fn Access.sync(mut a: ui.slab.Access, decl: ui.slab.Decl, shown: ui.slab.Shown, eph: ui.slab.Ephemera, laid_out: bool) {
+    let marks = mark_signature(decl)
+    collect_overlays(decl, shown, mut a.overlays)
+    let vis = visibility_signature(decl, shown, a.overlays)
+    // A sprung scroll settling is its own event: another busy track must not hide it.
+    let settled = shown.bounds_settled || (a.moving && !shown.moving) || (a.scrolling && !shown.scrolling)
+    a.moving = shown.moving
+    a.scrolling = shown.scrolling
+    if laid_out || eph.voice != a.voice || marks != a.marks || vis != a.vis_sig || settled || a.scroll_clock != eph.scroll_clock {
+        a.marks = marks
+        a.vis_sig = vis
+        a.scroll_clock = eph.scroll_clock
+        swap_trees(mut a)
+        seat_all(decl, mut a)
+        build(decl, shown, eph.voice, mut a)
+        diff(mut a)
+        a.voice = eph.voice
+        a.diffs = a.diffs + 1
+    }
+    if eph.focus != a.focus {
+        a.update.focus = Option<ui.Id>.Some { value: eph.focus }
+        a.focus = eph.focus
+    }
+}
+
+/// Converts `s` to its 64-byte C ABI wire record using rebased text offsets `label_at`/`value_at`.
+@budget(max_heap_allocs: 0)
+pub fn Sem.to_abi(s: ui.slab.Sem, label_at: u32, value_at: u32) -> ui.slab.A11yNode {
+    ui.slab.A11yNode {
+        id: s.id.bits
+        parent: s.parent.bits
+        x: s.bounds.x
+        y: s.bounds.y
+        w: s.bounds.w
+        h: s.bounds.h
+        label_at
+        label_len: s.label_len
+        value_at
+        value_len: s.value_len
+        pos_in_set: clamp_u32(s.pos_in_set)
+        set_size: clamp_u32(s.set_size)
+        role: s.role.raw()
+        flags: s.flags
+        reserved: 0u16
+        pad: 0u32
+    }
+}
+
+/// Copies `src[at..at + len]` into `dst`, returning `(rebased_at, packed_len)`. Returns
+/// `(0, 0)` when empty, out of bounds, or `dst` would overflow `u32` offsets so a bad slice
+/// can never alias neighbouring nodes' text bytes.
+priv fn pack_bytes(mut dst: Vec<u8>, src: Vec<u8>, at: u32, len: u32) -> (u32, u32) {
+    if len == 0u32 { return (0u32, 0u32) }
+    let from = at.to_u64()
+    let n = len.to_u64()
+    let end = from + n
+    let dst_len = dst.len()
+    if end > src.len() || dst_len > 4294967295u64 || n > 4294967295u64 - dst_len {
+        return (0u32, 0u32)
+    }
+    let start = dst_len.to_u32()
+    for i: u64 in from..end { dst.push(src[i]) }
+    (start, len)
+}
+
+priv fn pack_slice(src_nodes: Vec<ui.slab.Sem>, src_bytes: Vec<u8>, mut nodes: Vec<ui.slab.A11yNode>, mut bytes: Vec<u8>) {
+    for k: u64 in 0..src_nodes.len() {
+        let s = src_nodes[k]
+        let (lat, llen) = pack_bytes(mut bytes, src_bytes, s.label_at, s.label_len)
+        let (vat, vlen) = pack_bytes(mut bytes, src_bytes, s.value_at, s.value_len)
+        let node = s.to_abi(lat, vat)
+        nodes.push(ui.slab.A11yNode { label_len: llen, value_len: vlen, ..node })
+    }
+}
+
+/// Packs `a.update` into caller-owned C ABI buffers, rebasing `label_at`/`value_at` into `bytes`
+/// so only changed nodes' text crosses FFI. Returns the updated keyboard focus, if it moved.
+/// Makes zero heap allocations once output buffers have enough capacity.
+pub fn Access.pack_update(
+    a: ui.slab.Access,
+    mut nodes: Vec<ui.slab.A11yNode>,
+    mut removed: Vec<u64>,
+    mut bytes: Vec<u8>,
+) -> Option<ui.Id> {
+    nodes.clear()
+    removed.clear()
+    bytes.clear()
+    pack_slice(a.update.nodes, a.curr.bytes, mut nodes, mut bytes)
+    for k: u64 in 0..a.update.removed.len() { removed.push(a.update.removed[k].bits) }
+    a.update.focus
+}
+
+/// Packs the entire committed `a.curr` tree into caller-owned C ABI buffers (used when coalescing
+/// multiple uncommitted `step` updates before a single native `flush`).
+pub fn Access.pack_full(
+    a: ui.slab.Access,
+    mut nodes: Vec<ui.slab.A11yNode>,
+    mut removed: Vec<u64>,
+    mut bytes: Vec<u8>,
+) -> Option<ui.Id> {
+    nodes.clear()
+    removed.clear()
+    bytes.clear()
+    pack_slice(a.curr.nodes, a.curr.bytes, mut nodes, mut bytes)
+    Option<ui.Id>.Some { value: a.focus }
+}
+
+/// Coalesces `a` onto an already-staged update buffer before native flush: replaces `nodes` and
+/// `bytes` with the full committed `a.curr` tree while retaining pending `removed` ids absent from
+/// `a.curr` and appending `a.update.removed` without duplicates. Call after
+/// `begin`/`sync`: the delta must describe these same two sealed trees.
+pub fn Access.pack_coalesced(
+    a: ui.slab.Access,
+    mut nodes: Vec<ui.slab.A11yNode>,
+    mut removed: Vec<u64>,
+    mut bytes: Vec<u8>,
+) -> Option<ui.Id> {
+    nodes.clear()
+    bytes.clear()
+    // diff emitted exactly one id per member of was − curr. A pending id in
+    // curr is live again; one in was − curr will come from this diff, even
+    // when retrying the same update. Keep the rest in their original order.
+    let kept: u64 = 0
+    let deleting = a.update.removed.len() != 0
+    for i in 0..removed.len() {
+        let id = ui.Id { bits: removed[i] }
+        if a.curr.find(id) is .Some(_) { continue }
+        if deleting && a.was.find(id) is .Some(_) { continue }
+        removed[kept] = id.bits
+        kept += 1
+    }
+    removed.truncate(kept)
+    for id in a.update.removed { removed.push(id.bits) }
+    pack_slice(a.curr.nodes, a.curr.bytes, mut nodes, mut bytes)
+    Option<ui.Id>.Some { value: a.focus }
+}
+
+/// The node `id` in the committed tree.
+@budget(max_heap_allocs: 0)
+pub fn Access.node(a: ui.slab.Access, id: ui.Id) -> Option<ui.slab.Sem> {
+    let Option.Some { value } = a.curr.find(id) else { return Option<ui.slab.Sem>.None }
+    Option<ui.slab.Sem>.Some { value: a.curr.nodes[value] }
+}
+
+/// Appends `len` bytes of `bytes` from `at`, ASCII as is and any other byte as `?`.
+priv fn say_text(mut out: str, bytes: Vec<u8>, at: u32, len: u32) {
+    let from = at.to_u64()
+    let end = from + len.to_u64()
+    if end <= bytes.len() {
+        for i: u64 in from..end {
+            let b = bytes[i]
+            out.push_char(std.text.Char(if b < 128u8 { b.to_u32() } else { 63u32 }))
+        }
+    }
+}
+
+/// What a screen reader says on reaching `id`, for tests: "Flag, button, checked" or
+/// "row, list item, 3 of 19"; empty when the tree has no such node.
+pub fn Access.speak(a: ui.slab.Access, id: ui.Id) -> str {
+    let out = ""
+    if a.node(id) is Option.Some { value } {
+        say_text(mut out, a.curr.bytes, value.label_at, value.label_len)
+        if value.label_len > 0u32 { out.push(", ") }
+        out.push(value.role.name())
+        if value.value_len > 0u32 {
+            out.push(", ")
+            say_text(mut out, a.curr.bytes, value.value_at, value.value_len)
+        }
+        if (value.flags & ui.slab.CHECKED) != 0u8 { out.push(", checked") }
+        if (value.flags & ui.slab.EXPANDED) != 0u8 { out.push(", expanded") }
+        if (value.flags & ui.slab.SELECTED) != 0u8 { out.push(", selected") }
+        if (value.flags & ui.slab.DISABLED) != 0u8 { out.push(", dimmed") }
+        if value.set_size > 0 {
+            out.push(", ")
+            out.push_u64(value.pos_in_set)
+            out.push(" of ")
+            out.push_u64(value.set_size)
+        }
+    }
+    out
+}

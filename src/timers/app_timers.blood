@@ -1,0 +1,342 @@
+/// Timers at the app seam: private TSV persistence, the action list the ⌘K popover shows, what Enter
+/// does in the Timers view, and the one silent native notification per finished timer.
+namespace switchblade
+
+/// Read `~/.local/share/switchblade/timers.tsv`. A timer that expired while Switchblade was closed comes back
+/// Done and already notified, so reopening never fires stale alerts.
+priv fn timers_load_from_disk(home: str, now_s: i64) -> TimersState needs { std.sys.Fs } {
+    match host_read_data(home, "timers.tsv") {
+        ConfigRead.Missing => TimersState.new()
+        ConfigRead.Text { text } => if text.len() == 0 { TimersState.new() } else { TimersState.decode_tsv(text, now_s) }
+        ConfigRead.Failed => TimersState { read_failed: true }
+    }
+}
+
+priv const TIMERS_UNREADABLE_TOAST: str = "Timers file unreadable · changes won't be saved"
+priv const TIMERS_SAVE_FAILED_TOAST: str = "Could not save timers · changes lost on restart"
+
+priv fn timers_save_error_toast(timers: TimersState) -> str {
+    if timers.read_failed { TIMERS_UNREADABLE_TOAST } else { TIMERS_SAVE_FAILED_TOAST }
+}
+
+/// Write the timers atomically with 0600 permissions to `~/.local/share/switchblade/timers.tsv`.
+/// Refuses to overwrite an existing `timers.tsv` that failed to read.
+priv fn timers_save_to_disk(home: str, timers: TimersState) -> bool needs { Store } {
+    !timers.read_failed && host_write_private_data(home, "timers.tsv", TimersState.encode_tsv(timers))
+}
+/// What one timer row offers in the ⌘K popover. Phase 2 maps each kind onto a `RowActionKind`.
+@derive(Eq, Copy)
+pub enum TimerActionKind { Pause, Resume, Float, AddMinute, Reset, Remove, ClearDone, Lap, Copy, CopyLaps, Snooze }
+
+pub struct TimerAction {
+    pub kind: TimerActionKind
+    pub title: str
+    pub symbol: str
+    pub shortcut: str
+    pub id: u32
+    pub label: str
+}
+
+/// The actions for the current timers: countdowns keep pause/resume, +1m, reset, remove; stopwatches
+/// offer lap, copy time/laps, reset, remove; alarms/reminders offer snooze and dismiss/remove.
+/// Per-item shortcuts are attached only to the focused hero timer so ⌘K shortcut lookup matches
+/// the timer that closed-menu shortcuts target instead of firing on the first item in the list.
+priv fn timers_build_actions(timers: TimersState) -> Vec<TimerAction> {
+    timers_build_actions_for(timers, false, 0)
+}
+
+priv fn timers_build_actions_for(timers: TimersState, allow_float: bool, floating_id: u32) -> Vec<TimerAction> {
+    let out: Vec<TimerAction> = []
+    let focused = TimersState.hero_index(timers)
+    let multi = timers.items.len() > 1
+    for i: u64 in 0..timers.items.len() {
+        let it = timers.items[i]
+        let is_focused = i == focused
+        let name = timer_item_name(it)
+        let toggle_key = if is_focused { "Space" } else { "" }
+        if it.run == TimerRun.Running {
+            out.push(TimerAction { kind: TimerActionKind.Pause, title: "Pause $name", symbol: "pause.fill", shortcut: toggle_key, id: it.id, label: name.clone() })
+        } else if it.run == TimerRun.Paused {
+            out.push(TimerAction { kind: TimerActionKind.Resume, title: "Resume $name", symbol: "play.fill", shortcut: toggle_key, id: it.id, label: name.clone() })
+        }
+        if allow_float && timer_shows_float_action(it, floating_id) {
+            let is_floating = floating_id != 0 && it.id == floating_id
+            let float_title = if is_floating { "Hide Floating Timer" } else if multi { "Float $name on Screen" } else { "Float on Screen" }
+            let float_sym = if is_floating { "pin.slash" } else { "pin" }
+            out.push(TimerAction { kind: TimerActionKind.Float, title: float_title, symbol: float_sym, shortcut: "", id: it.id, label: name.clone() })
+        }
+        if it.kind == TimerKind.Stopwatch {
+            if it.run == TimerRun.Running {
+                out.push(TimerAction { kind: TimerActionKind.Lap, title: "Lap $name", symbol: "plus.circle", shortcut: if is_focused { "⌘L" } else { "" }, id: it.id, label: name.clone() })
+            }
+            out.push(TimerAction { kind: TimerActionKind.Copy, title: "Copy Time", symbol: "doc.on.doc", shortcut: if is_focused { "⌘C" } else { "" }, id: it.id, label: name.clone() })
+            if it.laps.len() > 0 {
+                out.push(TimerAction { kind: TimerActionKind.CopyLaps, title: "Copy Laps", symbol: "doc.on.doc", shortcut: if is_focused { "⌘⇧C" } else { "" }, id: it.id, label: name.clone() })
+            }
+            out.push(TimerAction { kind: TimerActionKind.Reset, title: "Reset $name", symbol: "arrow.counterclockwise", shortcut: if is_focused { "⌘R" } else { "" }, id: it.id, label: name.clone() })
+            out.push(TimerAction { kind: TimerActionKind.Remove, title: "Remove $name", symbol: "xmark.circle", shortcut: "", id: it.id, label: name.clone() })
+        } else if it.kind.is_scheduled() {
+            out.push(TimerAction { kind: TimerActionKind.Snooze, title: "Snooze 5 Minutes", symbol: "clock", shortcut: if is_focused { "⌘S" } else { "" }, id: it.id, label: name.clone() })
+            let rm_title = if it.run == TimerRun.Done { "Dismiss $name" } else { "Remove $name" }
+            out.push(TimerAction { kind: TimerActionKind.Remove, title: rm_title, symbol: "xmark.circle", shortcut: "", id: it.id, label: name.clone() })
+        } else {
+            if it.run != TimerRun.Done {
+                out.push(TimerAction { kind: TimerActionKind.AddMinute, title: "Add 1 Minute to $name", symbol: "plus.circle", shortcut: "", id: it.id, label: name.clone() })
+            }
+            out.push(TimerAction { kind: TimerActionKind.Reset, title: "Reset $name", symbol: "arrow.counterclockwise", shortcut: "", id: it.id, label: name.clone() })
+            out.push(TimerAction { kind: TimerActionKind.Remove, title: "Remove $name", symbol: "xmark.circle", shortcut: "", id: it.id, label: name.clone() })
+        }
+    }
+    for it in timers.items {
+        if it.run == TimerRun.Done {
+            out.push(TimerAction { kind: TimerActionKind.ClearDone, title: "Clear Finished Timers", symbol: "checkmark.circle", shortcut: "⌘⇧⌫", id: it.id, label: it.label.clone() })
+            break ()
+        }
+    }
+    out
+}
+/// Two-step local UTC offset lookup for a local wall-clock instant `wall_s` across a DST boundary.
+priv fn timer_wall_offset_s(wall_s: i64, fallback_s: i64) -> i64 needs { std.sys.Clock } {
+    let off0 = dt_local_offset_at(wall_s - fallback_s, fallback_s)
+    dt_local_offset_at(wall_s - off0, off0)
+}
+
+/// Resolve the local UTC offset in force at a parsed entry's target instant when the active `Clock`
+/// matches `fallback_s` at `now_s` (so callers/tests supplying a synthetic `tz_offset_s` stay honored).
+/// Wall-clock entries use a two-step lookup so alarms across a DST boundary keep their typed clock.
+priv fn timer_entry_target_offset_s(entry: TimerEntrySpec, now_s: i64, fallback_s: i64) -> Option<i64> needs { std.sys.Clock } {
+    if entry.kind == TimerKind.Stopwatch { return .None }
+    if dt_local_offset_at(now_s, fallback_s) != fallback_s { return .None }
+    if entry.wall_clock {
+        return .Some(timer_wall_offset_s(entry.ends_s + fallback_s, fallback_s))
+    }
+    .Some(dt_local_offset_at(entry.ends_s, fallback_s))
+}
+
+/// Roll a passed, paused alarm or reminder forward by whole local civil days so its wall-clock time
+/// stays unchanged across a DST transition. Returns `(ends_s, due_tz_s)` when `Clock` matches `fallback_s`.
+priv fn timer_roll_scheduled_local(it: TimerItem, now_s: i64, fallback_s: i64) -> Option<(i64, i64)> needs { std.sys.Clock } {
+    if !it.kind.is_scheduled() || it.run != TimerRun.Paused || it.ends_s > now_s { return .None }
+    if dt_local_offset_at(now_s, fallback_s) != fallback_s { return .None }
+    let orig_tz = it.due_tz_s ?? dt_local_offset_at(it.ends_s, fallback_s)
+    let orig_wall = it.ends_s + orig_tz
+    let now_wall = now_s + fallback_s
+    let days: i64 = if now_wall >= orig_wall { (now_wall - orig_wall) / DT_DAY_S + 1 } else { 1 }
+    for _ in 0..3 {
+        let wall_s = orig_wall + days * DT_DAY_S
+        let off = timer_wall_offset_s(wall_s, fallback_s)
+        let cand = wall_s - off
+        if cand > now_s { return .Some((cand, off)) }
+        days = days + 1
+    }
+    .None
+}
+
+/// Pause or resume `id`, preserving stopwatch milliseconds and a passed paused alarm/reminder's
+/// local wall-clock time across DST.
+priv fn timers_pause_toggle_local_ms(mut timers: TimersState, id: u32, now_ms: i64, tz_offset_s: i64) needs { std.sys.Clock } {
+    let now_s = dt_floor_div(now_ms, 1000)
+    let rolled: Option<(i64, i64)> = .None
+    for it in timers.items {
+        if it.id == id {
+            rolled = timer_roll_scheduled_local(it, now_s, tz_offset_s)
+            break ()
+        }
+    }
+    TimersState.pause_toggle_ms(mut timers, id, now_ms, rolled)
+}
+
+/// Whole-second wrapper for `timers_pause_toggle_local_ms`.
+priv fn timers_pause_toggle_local(mut timers: TimersState, id: u32, now_s: i64, tz_offset_s: i64) needs { std.sys.Clock } {
+    timers_pause_toggle_local_ms(mut timers, id, now_s * 1000, tz_offset_s)
+}
+
+priv fn timer_query_target_offset_s(query: str, now_s: i64, fallback_s: i64) -> Option<i64> needs { std.sys.Clock } {
+    let entry = timer_parse_entry_query(query, now_s, fallback_s) ?? return .None
+    timer_entry_target_offset_s(entry, now_s, fallback_s)
+}
+
+priv fn timer_parse_entry_query_local(query: str, now_s: i64, tz_offset_s: i64) -> Option<TimerEntrySpec> needs { std.sys.Clock } {
+    let entry = timer_parse_entry_query(query, now_s, tz_offset_s) ?? return .None
+    let target_tz = timer_entry_target_offset_s(entry, now_s, tz_offset_s)
+    timer_entry_with_target_tz(entry, now_s, tz_offset_s, target_tz)
+}
+
+priv fn timer_parse_view_entry_local(query: str, now_s: i64, tz_offset_s: i64) -> Option<TimerEntrySpec> needs { std.sys.Clock } {
+    let entry = timer_parse_view_entry(query, now_s, tz_offset_s) ?? return .None
+    let target_tz = timer_entry_target_offset_s(entry, now_s, tz_offset_s)
+    timer_entry_with_target_tz(entry, now_s, tz_offset_s, target_tz)
+}
+
+/// Populate `due_tz_s` on non-stopwatch items from `Clock` so rows and widgets display the target
+/// instant's local UTC offset across DST changes without adding `Clock` to render functions.
+priv fn timers_sync_due_tz(mut timers: TimersState, now_s: i64, fallback_s: i64) needs { std.sys.Clock } {
+    if timers.items.len() == 0 { return () }
+    if dt_local_offset_at(now_s, fallback_s) != fallback_s { return () }
+    for i: u64 in 0..timers.items.len() {
+        if timers.items[i].kind != TimerKind.Stopwatch {
+            timers.items[i].due_tz_s = .Some(dt_local_offset_at(timers.items[i].ends_s, fallback_s))
+        }
+    }
+}
+
+/// What Enter does in the Timers view: start the typed entry (countdown, alarm, reminder, or
+/// stopwatch), else dismiss/restart/pause/resume the selected item, else start the highlighted preset.
+priv fn timers_handle_enter(mut timers: TimersState, query: str, now_s: i64, tz_offset_s: i64) -> (bool, str) {
+    timers_handle_enter_in(mut timers, query, now_s, tz_offset_s, .None, .None, LocaleFormat {})
+}
+
+priv fn timers_handle_enter_in(mut timers: TimersState, query: str, now_s: i64, tz_offset_s: i64, target_tz_s: Option<i64>, resume_roll: Option<(i64, i64)>, fmt: LocaleFormat) -> (bool, str) {
+    timers_handle_enter_in_ms(mut timers, query, now_s * 1000, tz_offset_s, target_tz_s, resume_roll, fmt)
+}
+
+priv fn timers_handle_enter_in_ms(mut timers: TimersState, query: str, now_ms: i64, tz_offset_s: i64, target_tz_s: Option<i64>, resume_roll: Option<(i64, i64)>, fmt: LocaleFormat) -> (bool, str) {
+    let now_s = dt_floor_div(now_ms, 1000)
+    if timer_parse_view_entry(query, now_s, tz_offset_s) is .Some(raw_entry) {
+        if timer_entry_with_target_tz(raw_entry, now_s, tz_offset_s, target_tz_s) is .Some(entry) {
+            let _ = TimersState.start_entry_ms(mut timers, entry, now_ms)
+            return (true, timer_entry_start_toast(entry, now_s, tz_offset_s, fmt))
+        }
+        return (false, "")
+    }
+    if timers.selected < timers.items.len() {
+        let idx: u64 = timers.selected
+        let id: u32 = timers.items[idx].id
+        let name: str = timer_item_name(timers.items[idx])
+        let run: TimerRun = timers.items[idx].run
+        let kind: TimerKind = timers.items[idx].kind
+        if run == TimerRun.Done {
+            if kind.is_scheduled() {
+                TimersState.remove(mut timers, id)
+                return (true, "Dismissed $name")
+            }
+            TimersState.reset(mut timers, id, now_s)
+            return (true, "Restarted $name")
+        }
+        TimersState.pause_toggle_ms(mut timers, id, now_ms, resume_roll)
+        return (true, if run == TimerRun.Running { "Paused $name" } else { "Resumed $name" })
+    }
+    let presets = timer_presets()
+    if presets.len() > 0 {
+        let off = timers.selected - timers.items.len()
+        let pi = if off < presets.len() { off } else { 0 }
+        let spec = presets[pi]
+        let _ = TimersState.start(mut timers, spec.secs, spec.label, now_s)
+        return (true, "Started ${timer_format_duration(spec.secs)} · ${spec.label}")
+    }
+    (false, "")
+}
+
+/// Post one silent notification per finished item, but only for a real, visible run: demo frames and
+/// headless renders never reach the platform. Returns the toast for the footer either way.
+priv fn timers_notify_finished(host: HostHandle, run_mode: RunMode, fired: Vec<(TimerKind, str)>) -> str needs { Notify } {
+    let n: u64 = fired.len()
+    if n == 0 { return "" }
+    if run_mode is RunMode.Live {
+        for (kind, label) in fired {
+            match kind {
+                TimerKind.Alarm => { let _ = host_notify_timer(host, "Alarm", label) }
+                TimerKind.Reminder => { let _ = host_notify_timer(host, "Reminder", label) }
+                _ => { let _ = host_notify_timer(host, "Timer", "$label finished") }
+            }
+        }
+    }
+    if n == 1 {
+        let (kind, first) = fired[0]
+        match kind {
+            TimerKind.Alarm => "Alarm · $first"
+            TimerKind.Reminder => "Reminder · $first"
+            _ => "$first finished"
+        }
+    } else {
+        let alarms: u64 = 0
+        let reminders: u64 = 0
+        for (kind, _) in fired {
+            match kind {
+                TimerKind.Alarm => { alarms = alarms + 1 }
+                TimerKind.Reminder => { reminders = reminders + 1 }
+                _ => ()
+            }
+        }
+        if alarms == 0 && reminders == 0 {
+            return "${n} timers finished"
+        }
+        let show = std.num.min(n, 3)
+        let buf = std.bytes.Bytes.with_capacity(96)
+        for i: u64 in 0..show {
+            if i > 0 { buf.push_str(", ") }
+            let (_, label) = fired[i]
+            buf.push_str(label)
+        }
+        if n > show { buf.push_str(" +${n - show} more") }
+        let list = bytes_into_str(buf)
+        let noun = if reminders == n { "reminders" } else if alarms == n { "alarms" } else { "alerts" }
+        "$n $noun · $list"
+    }
+}
+
+/// Drain any alarms/reminders that came due while Switchblade was closed and post one combined
+/// notification (live runs only). Returns the toast string, empty when nothing was missed.
+priv fn timers_notify_missed(mut timers: TimersState, host: HostHandle, run_mode: RunMode, now_s: i64, tz_offset_s: i64, fmt: LocaleFormat) -> str needs { Notify, std.sys.Clock } {
+    if timers.missed.len() == 0 { return "" }
+    let missed = std.mem.replace(mut timers.missed, [])
+    let due_tz = if missed.len() == 1 && dt_local_offset_at(now_s, tz_offset_s) == tz_offset_s {
+        dt_local_offset_at(missed[0].ends_s, tz_offset_s)
+    } else {
+        tz_offset_s
+    }
+    let (title, body, toast) = timers_format_missed_in(missed, now_s, tz_offset_s, due_tz, fmt)
+    if run_mode is RunMode.Live && title.len() > 0 {
+        let _ = host_notify_timer(host, title, body)
+    }
+    toast
+}
+
+/// True when `act` is an intentional timer state confirmation (pause, resume, reset, lap, or snooze).
+@budget(max_heap_allocs: 0)
+priv fn timer_action_has_haptic(act: RowActionKind) -> bool {
+    act is RowActionKind.TimerPause || act is RowActionKind.TimerResume || act is RowActionKind.TimerReset
+        || act is RowActionKind.TimerLap || act is RowActionKind.TimerSnooze
+}
+
+/// Run `timers_handle_enter_in_ms` and fire a crisp Force Touch tick when an item starts, pauses, resumes, or resets.
+priv fn timers_handle_enter_live_ms(mut st: LauncherState, host: HostHandle, now_ms: i64) -> (bool, str) needs { Notify, std.sys.Clock } {
+    let now_s = dt_floor_div(now_ms, 1000)
+    let target_tz = if timer_parse_view_entry(st.query, now_s, st.rt.tz_offset_s) is .Some(e) {
+        timer_entry_target_offset_s(e, now_s, st.rt.tz_offset_s)
+    } else {
+        Option<i64>.None
+    }
+    let resume_roll = if st.live.timers.selected < st.live.timers.items.len() {
+        timer_roll_scheduled_local(st.live.timers.items[st.live.timers.selected], now_s, st.rt.tz_offset_s)
+    } else {
+        Option<(i64, i64)>.None
+    }
+    let (acted, msg) = timers_handle_enter_in_ms(mut st.live.timers, st.query, now_ms, st.rt.tz_offset_s, target_tz, resume_roll, st.rt.locale)
+    if acted { host_haptic(host, HapticKind.Alignment) }
+    (acted, msg)
+}
+
+/// Whole-second wrapper for `timers_handle_enter_live_ms`.
+priv fn timers_handle_enter_live(mut st: LauncherState, host: HostHandle, now_s: i64) -> (bool, str) needs { Notify, std.sys.Clock } {
+    timers_handle_enter_live_ms(mut st, host, now_s * 1000)
+}
+
+/// Fire a crisp Force Touch tick when executing a timer pause, resume, reset, lap, or snooze action.
+priv fn timers_exec_action_haptic(st: LauncherState, host: HostHandle, act: RowActionKind) needs { Notify } {
+    let _ = st
+    if timer_action_has_haptic(act) { host_haptic(host, HapticKind.Alignment) }
+}
+
+/// One frame step for the app loop: advance the timers, then notify for whatever finished. Returns the
+/// toast string, empty when nothing finished.
+priv fn timers_tick_and_notify(mut timers: TimersState, host: HostHandle, run_mode: RunMode, now_s: i64) -> str needs { Notify } {
+    let due: Vec<(TimerKind, str)> = []
+    for it in timers.items {
+        if it.run == TimerRun.Running && it.kind != TimerKind.Stopwatch && now_s >= it.ends_s {
+            due.push((it.kind, timer_item_name(it)))
+        }
+    }
+    let _ = TimersState.tick(mut timers, now_s)
+    timers_notify_finished(host, run_mode, due)
+}

@@ -1,0 +1,543 @@
+/// Placeholder rewriting, unsupported-syntax flagging, keyword checks, and URL safety validation
+/// for `src/migration.blood`.
+namespace switchblade
+
+priv const MIGRATION_MAX_WARNINGS: u64 = 8
+priv const MIGRATION_MAX_TOKEN_PREVIEW: u64 = 48
+
+priv enum MigArgTag {
+    Clean { slot: str },
+    Warn { slot: str },
+    Invalid,
+}
+
+/// Flag keywords Switchblade's TSV stores reject (spaces, leading `#`, or leading `-` on quicklinks)
+/// while keeping the imported keyword visible for review.
+priv fn mig_warn_keyword(mut warnings: Vec<str>, keyword: str, is_quicklink: bool) {
+    if keyword.len() == 0 { return () }
+    if std.text.contains(keyword, " ") {
+        mig_push_warning(mut warnings, "keyword contains spaces; review before saving")
+    }
+    let first: u8 = keyword.byte(0)
+    if first == '#' {
+        mig_push_warning(mut warnings, "keyword starts with #; review before saving")
+    } else if is_quicklink && first == '-' {
+        mig_push_warning(mut warnings, "keyword starts with -; review before saving")
+    }
+}
+
+/// Join accumulated deduplicated review warnings into one summary string.
+priv fn mig_join_warnings(warnings: Vec<str>) -> str {
+    if warnings.len() == 0 { "" } else { std.text.join(warnings, "; ") }
+}
+
+priv fn mig_token_preview(tok: str) -> str {
+    if tok.len() <= MIGRATION_MAX_TOKEN_PREVIEW {
+        tok.clone()
+    } else {
+        "${tok[0..utf8_floor(tok, MIGRATION_MAX_TOKEN_PREVIEW)]}…"
+    }
+}
+
+priv fn mig_push_warning(mut warnings: Vec<str>, msg: str) {
+    if msg.len() == 0 { return () }
+    for i: u64 in 0..warnings.len() {
+        if warnings[i] == msg { return () }
+    }
+    if warnings.len() < MIGRATION_MAX_WARNINGS {
+        warnings.push(msg.clone())
+    } else if warnings.len() == MIGRATION_MAX_WARNINGS {
+        warnings.push("more warnings omitted")
+    }
+}
+
+priv fn mig_push_slot(mut slots: Vec<str>, slot: str) {
+    for i: u64 in 0..slots.len() {
+        if slots[i] == slot { return () }
+    }
+    slots.push(slot.clone())
+}
+
+priv fn mig_is_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn mig_skip_hspace(s: str, from: u64, limit: u64) -> u64 {
+    let i: u64 = from
+    while i < limit && mig_is_hspace(s.byte(i)) { i = i + 1 }
+    i
+}
+
+priv fn mig_is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b)
+}
+
+priv fn mig_is_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn mig_ident_end(s: str, from: u64, limit: u64) -> u64 {
+    let i: u64 = from
+    while i < limit && mig_is_ident_byte(s.byte(i)) { i = i + 1 }
+    i
+}
+
+priv fn mig_scan_quoted(s: str, at: u64) -> Option<(str, u64)> {
+    if at >= s.len() || s.byte(at) != '"' { return Option<(str, u64)>.None }
+    let i: u64 = at + 1
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(s.len() - at, 64))
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '"' { return Option<(str, u64)>.Some((bytes_into_str(buf), i + 1)) }
+        if b == '\n' || b == '\r' || b == 0 { return Option<(str, u64)>.None }
+        if b == '\\' && i + 1 < s.len() && (s.byte(i + 1) == '"' || s.byte(i + 1) == '\\') {
+            buf.push_byte(s.byte(i + 1))
+            i = i + 2
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    Option<(str, u64)>.None
+}
+
+priv fn mig_brace_end(s: str, at: u64) -> Option<u64> {
+    let i: u64 = at + 1
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '}' { return Option<u64>.Some(i) }
+        if b == '{' || b == '\n' || b == '\r' || b == 0 { return Option<u64>.None }
+        if b == '"' {
+            let (_, next) = mig_scan_quoted(s, i) ?? return Option<u64>.None
+            i = next
+        } else {
+            i = i + 1
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn mig_is_known_placeholder_head(head_low: str) -> bool {
+    match head_low {
+        "date" | "time" | "day" | "datetime" | "isodate"
+        | "clipboard" | "selection" | "cursor"
+        | "uuid" | "uid" | "argument" | "arg" | "query"
+        | "snippet" | "random" | "var"
+        | "browser-tab" | "browser-url" | "file"
+        | "selected-text" | "frontmost-app" => true
+        _ => false
+    }
+}
+
+priv fn mig_has_unquoted_eq_or_pipe(s: str, from: u64, limit: u64) -> bool {
+    let i: u64 = from
+    while i < limit {
+        let b: u8 = s.byte(i)
+        if b == '=' || b == '|' { return true }
+        if b == '"' {
+            let (_, next) = mig_scan_quoted(s, i) ?? return false
+            i = next
+        } else {
+            i = i + 1
+        }
+    }
+    false
+}
+
+/// True when `{head...}` resembles a Raycast or Alfred dynamic placeholder rather than ordinary
+/// code braces (such as `{"a": 1}`, `const {a, b}`, `fn f() { x }`, or `{bar: 1}`).
+priv fn mig_looks_like_placeholder(s: str, head_start: u64, head_end: u64, close: u64) -> bool {
+    if head_end == close { return true }
+    let sep: u8 = s.byte(head_end)
+    if sep == '|' { return true }
+    if sep == ':' { return head_end + 1 < close && !mig_is_hspace(s.byte(head_end + 1)) }
+    if sep == '.' {
+        return head_end + 1 < close
+            && mig_is_ident_start(s.byte(head_end + 1))
+            && mig_is_known_placeholder_head(std.text.lower(s[head_start..head_end]))
+    }
+    if !mig_is_hspace(sep) { return false }
+    if mig_is_known_placeholder_head(std.text.lower(s[head_start..head_end])) { return true }
+    let rest: u64 = mig_skip_hspace(s, head_end, close)
+    rest < close && mig_has_unquoted_eq_or_pipe(s, rest, close)
+}
+
+priv fn mig_parse_argument_tag(s: str, head_end: u64, close: u64) -> MigArgTag {
+    let i: u64 = mig_skip_hspace(s, head_end, close)
+    if i == close { return MigArgTag.Clean { slot: "" } }
+    let has_name = false
+    let has_encoding = false
+    let name_val: str = ""
+    let unsupported = false
+    while i < close {
+        if s.byte(i) == '|' { unsupported = true; break () }
+        let k_start: u64 = i
+        while i < close && mig_is_ident_byte(s.byte(i)) { i = i + 1 }
+        if i == k_start || i >= close || s.byte(i) != '=' {
+            return if has_name { MigArgTag.Warn { slot: std.text.lower(name_val) } } else { MigArgTag.Invalid }
+        }
+        let key: str = s[k_start..i].clone()
+        i = i + 1
+        if i >= close {
+            return if has_name { MigArgTag.Warn { slot: std.text.lower(name_val) } } else { MigArgTag.Invalid }
+        }
+        let is_quoted: bool = s.byte(i) == '"'
+        let (val, next_i): (str, u64) = if is_quoted {
+            mig_scan_quoted(s, i) ?? return MigArgTag.Invalid
+        } else {
+            let v_end: u64 = i
+            while v_end < close && !mig_is_hspace(s.byte(v_end)) && s.byte(v_end) != '|' {
+                v_end = v_end + 1
+            }
+            (s[i..v_end].clone(), v_end)
+        }
+        if key == "name" {
+            let trimmed: str = std.text.trim(val)
+            if !is_quoted || trimmed.len() == 0 { return MigArgTag.Invalid }
+            if has_name { unsupported = true } else { has_name = true; name_val = trimmed }
+        } else if key == "percent-encoded" || key == "percentEncoded" {
+            if has_encoding || val != "true" { unsupported = true }
+            has_encoding = true
+        } else {
+            unsupported = true
+        }
+        i = next_i
+        if i < close && !mig_is_hspace(s.byte(i)) && s.byte(i) != '|' { unsupported = true; break () }
+        i = mig_skip_hspace(s, i, close)
+    }
+    if !has_name { return MigArgTag.Invalid }
+    let slot: str = std.text.lower(name_val)
+    if unsupported { MigArgTag.Warn { slot } } else { MigArgTag.Clean { slot } }
+}
+
+/// Raycast's URL encoding flag is redundant in a Quicklink. Drop just that attribute,
+/// leaving quoted names/defaults and their escapes untouched, then validate the whole field.
+priv fn mig_encoded_arg(s: str, start: u64, head_end: u64, close: u64) -> Option<str> {
+    let i = head_end
+    while i < close {
+        if s.byte(i) == '"' {
+            let (_, after) = mig_scan_quoted(s, i) ?? return .None
+            i = after
+            continue
+        }
+        if !mig_is_hspace(s.byte(i)) { i += 1; continue }
+        let attr = mig_skip_hspace(s, i, close)
+        let end = mig_ident_end(s, attr, close)
+        if end >= close || s.byte(end) != '=' || (s[attr..end] != "percent-encoded" && s[attr..end] != "percentEncoded") {
+            i = end
+            continue
+        }
+        let (encoded, next) = tpl_parse_bool(s, end + 1) ?? return .None
+        if !encoded || next > close || (next < close && !mig_is_hspace(s.byte(next))) { return .None }
+        let clean = "${s[start..i]}${s[next..close + 1]}"
+        let parsed = tpl_parse_arg(clean, 0) ?? return .None
+        if parsed.end == clean.len() { return .Some(clean) }
+        return .None
+    }
+    .None
+}
+
+priv fn mig_placeholder_starts_at(s: str, i: u64) -> bool {
+    s.byte(i) == '{'
+        && !(i > 0 && s.byte(i - 1) == '$')
+        && i + 1 < s.len()
+        && mig_is_ident_start(s.byte(i + 1))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mig_starts_ci(s: str, pfx: str) -> bool {
+    if pfx.len() > s.len() { return false }
+    for k in 0..pfx.len() {
+        if std.text.ascii_lower(s.byte(k)) != pfx.byte(k) { return false }
+    }
+    true
+}
+
+/// Count unnamed `{argument}` tags in `raw_url` and collect lowercased existing argument names
+/// so multiple unnamed `{argument}` fields in the path or query receive distinct names.
+priv fn mig_scan_quicklink_args(raw_url: str) -> (u64, Vec<str>) {
+    let anon: u64 = 0
+    let used: Vec<str> = []
+    let i: u64 = 0
+    while i < raw_url.len() {
+        if mig_placeholder_starts_at(raw_url, i) {
+            if mig_brace_end(raw_url, i) is .Some(close) {
+                let head_start = i + 1
+                let head_end = mig_ident_end(raw_url, head_start, close)
+                if std.text.lower(raw_url[head_start..head_end]) == "argument"
+                    && (head_end == close || mig_is_hspace(raw_url.byte(head_end))) {
+                    if mig_skip_hspace(raw_url, head_end, close) == close {
+                        anon += 1
+                    } else if tpl_parse_arg(raw_url, i) is .Some(named) {
+                        mig_push_slot(mut used, std.text.lower(named.name))
+                    } else if mig_encoded_arg(raw_url, i, head_end, close) is .Some(clean) {
+                        if tpl_parse_arg(clean, 0) is .Some(named) {
+                            mig_push_slot(mut used, std.text.lower(named.name))
+                        }
+                    } else {
+                        match mig_parse_argument_tag(raw_url, head_end, close) {
+                            MigArgTag.Clean { slot } | MigArgTag.Warn { slot } => {
+                                if slot.len() > 0 { mig_push_slot(mut used, slot) }
+                            }
+                            MigArgTag.Invalid => ()
+                        }
+                    }
+                }
+                i = close + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    (anon, used)
+}
+
+priv fn mig_next_anon_arg_name(mut used: Vec<str>, mut seq: u64) -> str {
+    loop {
+        seq += 1
+        let label = "Argument $seq"
+        let low = std.text.lower(label)
+        if !used.contains(low) {
+            used.push(low)
+            return label
+        }
+    }
+}
+
+/// Preserve named fields in paths and queries. A single anonymous input and dynamic
+/// subdomains use the existing URL-encoded query token; multiple anonymous inputs (or an
+/// anonymous input after a named subdomain argument) in the path or query become distinct
+/// named fields so they do not share one answer.
+priv fn mig_rewrite_quicklink(raw_url: str, mut warnings: Vec<str>) -> str {
+    let (anon_total, used_names) = mig_scan_quicklink_args(raw_url)
+    let anon_seq: u64 = 0
+    let anon_host: u64 = 0
+    let slots: Vec<str> = []
+    let host_slots: Vec<str> = []
+    let buf = std.bytes.Bytes.with_capacity(raw_url.len())
+    let start: u64 = if mig_starts_ci(raw_url, "http://") { 7 } else { 8 }
+    let path = for idx: u64 in std.num.min(start, raw_url.len())..raw_url.len() {
+        let c = raw_url.byte(idx)
+        if c == '/' || c == '?' || c == '#' { break idx }
+    } else { raw_url.len() }
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < raw_url.len() {
+        if mig_placeholder_starts_at(raw_url, i) {
+            if mig_brace_end(raw_url, i) is .Some(close) {
+                let head_start: u64 = i + 1
+                let head_end: u64 = mig_ident_end(raw_url, head_start, close)
+                let head_low: str = std.text.lower(raw_url[head_start..head_end])
+                if head_low == "argument" && i > path {
+                    if tpl_parse_arg(raw_url, i) is .Some(named) {
+                        if !host_slots.contains(std.text.lower(named.name)) {
+                            i = named.end
+                            continue
+                        }
+                    } else if mig_encoded_arg(raw_url, i, head_end, close) is .Some(clean) {
+                        let shared = tpl_parse_arg(clean, 0) is .Some(named) && host_slots.contains(std.text.lower(named.name))
+                        if !shared {
+                            if i > run { buf.push_str(raw_url[run..i]) }
+                            buf.push_str(clean)
+                            run = close + 1
+                            i = run
+                            continue
+                        }
+                    }
+                }
+                if head_end == close && head_low == "query" {
+                    mig_push_slot(mut slots, "query")
+                    if raw_url[head_start..head_end] != "query" {
+                        if i > run { buf.push_str(raw_url[run..i]) }
+                        buf.push_str("{query}")
+                        run = close + 1
+                    }
+                } else if head_low == "argument" && (head_end == close || mig_is_hspace(raw_url.byte(head_end))) {
+                    match mig_parse_argument_tag(raw_url, head_end, close) {
+                        MigArgTag.Clean { slot } => {
+                            if slot.len() == 0 && (anon_total > 1 || host_slots.len() > 0) && i > path {
+                                let label = mig_next_anon_arg_name(mut used_names, mut anon_seq)
+                                if i > run { buf.push_str(raw_url[run..i]) }
+                                buf.push_str("{argument name=\"$label\"}")
+                                run = close + 1
+                            } else {
+                                if i < path && slot.len() > 0 { mig_push_slot(mut host_slots, slot) }
+                                let key: str = if slot.len() == 0 {
+                                    anon_host += 1
+                                    if anon_host == 1 && !used_names.contains("query") {
+                                        "query"
+                                    } else {
+                                        std.text.lower(mig_next_anon_arg_name(mut used_names, mut anon_seq))
+                                    }
+                                } else {
+                                    slot.clone()
+                                }
+                                mig_push_slot(mut slots, key)
+                                if i > run { buf.push_str(raw_url[run..i]) }
+                                buf.push_str("{query}")
+                                run = close + 1
+                            }
+                        }
+                        MigArgTag.Warn { slot } => {
+                            if i < path && slot.len() > 0 { mig_push_slot(mut host_slots, slot) }
+                            let key: str = if slot.len() == 0 { "query" } else { slot.clone() }
+                            mig_push_slot(mut slots, key)
+                            let tok: str = mig_token_preview(raw_url[i..(close + 1)].clone())
+                            mig_push_warning(mut warnings, "unsupported placeholder option in $tok")
+                            if i > run { buf.push_str(raw_url[run..i]) }
+                            buf.push_str("{query}")
+                            run = close + 1
+                        }
+                        MigArgTag.Invalid => {
+                            let tok: str = mig_token_preview(raw_url[i..(close + 1)].clone())
+                            mig_push_warning(mut warnings, "unsupported placeholder $tok")
+                        }
+                    }
+                } else {
+                    let tok: str = mig_token_preview(raw_url[i..(close + 1)].clone())
+                    mig_push_warning(mut warnings, "unsupported placeholder $tok")
+                }
+                i = close + 1
+                continue
+            }
+        }
+        i = i + 1
+    }
+    if slots.len() > 1 {
+        let joined: str = mig_token_preview(std.text.join(slots, ", "))
+        mig_push_warning(mut warnings, "multiple distinct arguments ($joined); review or split quicklink")
+    }
+    if run == 0 {
+        raw_url.clone()
+    } else {
+        if raw_url.len() > run { buf.push_str(raw_url[run..raw_url.len()]) }
+        bytes_into_str(buf)
+    }
+}
+
+/// Accept only `http://` or `https://` URLs with a non-empty host, no userinfo (`@`), no control
+/// or HTML/shell-unsafe bytes, and no bare spaces or quotes outside flagged `{placeholder}` spans.
+priv fn mig_url_safe(raw: str) -> Option<str> {
+    if raw.len() == 0 || raw.len() > MIGRATION_MAX_URL_BYTES { return Option<str>.None }
+    let (scheme, scheme_len): (str, u64) = if mig_starts_ci(raw, "https://") {
+        ("https://", 8)
+    } else if mig_starts_ci(raw, "http://") {
+        ("http://", 7)
+    } else {
+        return Option<str>.None
+    }
+    if raw.len() <= scheme_len { return Option<str>.None }
+    let auth_end: u64 = raw.len()
+    for i: u64 in scheme_len..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '/' || b == '?' || b == '#' { auth_end = i; break () }
+    }
+    if auth_end <= scheme_len { return Option<str>.None }
+    let first: u8 = raw.byte(scheme_len)
+    if first == '/' || first == '?' || first == '#' || first == ':' || first == '@'
+        || first == '.' || first == '-' || first == ']' || first == '}' {
+        return Option<str>.None
+    }
+    let auth: str = raw[scheme_len..auth_end].clone()
+    if auth == "{query}" || std.text.starts_with(auth, "{query}:") { return Option<str>.None }
+    for i: u64 in 0..auth.len() {
+        let b: u8 = auth.byte(i)
+        if b <= ' ' || b == 0x7f || b == '@' || b == '\\' || b == '<' || b == '>'
+            || b == '`' || b == '"' || b == '\'' {
+            return Option<str>.None
+        }
+    }
+    let i: u64 = auth_end
+    let brace_limit: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '{' && tpl_parse_arg(raw, i) is .Some(field) {
+            i = field.end
+            continue
+        }
+        let b: u8 = raw.byte(i)
+        if b < ' ' || b == 0x7f || b == '\\' || b == '<' || b == '>' || b == '`' || b == '\'' {
+            return Option<str>.None
+        }
+        if brace_limit == 0 && mig_placeholder_starts_at(raw, i) {
+            if mig_brace_end(raw, i) is .Some(close) { brace_limit = close }
+        } else if brace_limit > 0 && i == brace_limit {
+            brace_limit = 0
+        } else if brace_limit == 0 && (b == ' ' || b == '"') {
+            return Option<str>.None
+        }
+        i = i + 1
+    }
+    let rest: str = raw[scheme_len..raw.len()].clone()
+    Option<str>.Some("$scheme$rest")
+}
+
+/// Keep Switchblade-supported snippet placeholders, rewrite `{datetime}` to `{date} {time}` and
+/// Alfred's `{clipboard.trim}` to `{clipboard | trim}`, and flag other placeholder-like tokens for
+/// review without altering them.
+priv fn mig_rewrite_snippet(content: str, mut warnings: Vec<str>) -> str {
+    let cap: u64 = if std.text.contains(content, "{datetime}") || std.text.contains(content, "{clipboard.trim}") {
+        content.len() + 16
+    } else {
+        0
+    }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) == '{' {
+            if tpl_parse_arg(content, i) is .Some(named) {
+                i = named.end
+                continue
+            }
+            if snippet_parse_placeholder(content, i) is .Some(p) {
+                if p.has_format {
+                    let quoted = false
+                    for j: u64 in 0..p.format.len() {
+                        let b = p.format.byte(j)
+                        if b == '\'' { quoted = !quoted }
+                        else if !quoted && std.text.is_ascii_alpha(b) && !snip_pattern_letter(b) {
+                            mig_push_warning(mut warnings, "Unsupported date or time format")
+                            break ()
+                        }
+                    }
+                    if quoted { mig_push_warning(mut warnings, "Unclosed quote in date or time format") }
+                }
+                i = p.end
+                continue
+            }
+            if std.text.matches_at(content, i, "{datetime}") {
+                if i > run { buf.push_str(content[run..i]) }
+                buf.push_str("{date} {time}")
+                i = i + 10
+                run = i
+                continue
+            }
+            if !(i > 0 && content.byte(i - 1) == '$') && std.text.matches_at(content, i, "{clipboard.trim}") {
+                if i > run { buf.push_str(content[run..i]) }
+                buf.push_str("{clipboard | trim}")
+                i = i + 16
+                run = i
+                continue
+            }
+            if mig_placeholder_starts_at(content, i) {
+                if mig_brace_end(content, i) is .Some(close) {
+                    let head_start: u64 = i + 1
+                    let head_end: u64 = mig_ident_end(content, head_start, close)
+                    if mig_looks_like_placeholder(content, head_start, head_end, close) {
+                        let tok: str = mig_token_preview(content[i..(close + 1)].clone())
+                        mig_push_warning(mut warnings, "unsupported placeholder $tok")
+                    }
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        i = i + 1
+    }
+    if run == 0 {
+        content.clone()
+    } else {
+        if content.len() > run { buf.push_str(content[run..content.len()]) }
+        bytes_into_str(buf)
+    }
+}

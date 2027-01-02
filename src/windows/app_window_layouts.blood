@@ -1,0 +1,327 @@
+/// Controller helpers for macOS Switch Window named layouts: lazy private-config loading, ⌘K
+/// action-menu entries, live snapshot capture/apply with per-window Restore history, delete, and
+/// the lightweight save-name editor.
+namespace switchblade
+
+@budget(max_heap_allocs: 0)
+priv fn win_layout_editor_open(st: LauncherState) -> bool {
+    st.live.windows.layout_ed.open && !st.live.windows.cmd_tab_hold && st.mode is ViewMode.Windows
+}
+
+/// Drop any open save-layout editor when leaving Windows or hiding the panel.
+priv fn app_win_layout_editor_reset(mut st: LauncherState) {
+    if st.live.windows.layout_ed.open { st.live.windows.layout_ed = WinLayoutEditorState {} }
+}
+
+priv fn app_close_win_layout_editor(mut st: LauncherState) {
+    st.live.windows.layout_ed = WinLayoutEditorState {}
+    st.dirty = true
+}
+
+/// Load `window-layouts.tsv` from `home`, preserving `read_failed` when an existing file cannot be read.
+priv fn load_win_layouts_store(home: str) -> WindowLayoutsStore needs { std.sys.Fs } {
+    match host_read_config(home, WIN_LAYOUTS_FILE) {
+        ConfigRead.Missing => WindowLayoutsStore { loaded: true }
+        ConfigRead.Text { text } => {
+            let s = WindowLayoutsStore.decode_tsv(text)
+            s.source = .Some(text)
+            s.loaded = true
+            s
+        }
+        ConfigRead.Failed => WindowLayoutsStore { loaded: true, read_failed: true }
+    }
+}
+
+/// Atomically persist `store` to `~/.config/switchblade/window-layouts.tsv` (0600 inside 0700 dir).
+/// Refuses to overwrite an unreadable existing file.
+priv fn save_win_layouts_store(home: str, mut store: WindowLayoutsStore) -> bool needs { Store, std.sys.Fs } {
+    if store.read_failed || home.len() == 0 { return false }
+    let raw = WindowLayoutsStore.encode_tsv(store)
+    if !save_config_if_unchanged(home, WIN_LAYOUTS_FILE, store.source, raw) { return false }
+    store.source = .Some(raw)
+    true
+}
+
+/// Lazily populate `st.live.win_layout.saved` once for live runs; synthetic runs stay in memory.
+priv fn app_win_layouts_ensure_loaded(mut st: LauncherState) needs { std.sys.Fs } {
+    if st.live.win_layout.saved.loaded { return () }
+    if !st.is_live() || st.home.len() == 0 {
+        st.live.win_layout.saved.loaded = true
+        return ()
+    }
+    st.live.win_layout.saved = load_win_layouts_store(st.home)
+}
+
+/// Switch Window's ⌘K menu: preserves `build_windows_view_actions`, inserting macOS-only layout
+/// actions before `Refresh Windows`.
+priv fn build_windows_mode_actions(st: LauncherState) -> Vec<RowAction> {
+    let base = build_windows_view_actions(st.live.windows, st.platform)
+    if !st.platform.is_macos() { return base }
+    let out: Vec<RowAction> = []
+    let has_refresh = false
+    for a in base {
+        if a.kind is RowActionKind.WinRefresh { has_refresh = true } else { out.push(a.clone()) }
+    }
+    let g_save = out.len()
+    out.push(RowAction {
+        keywords: "layout save arrange workspace preset",
+        ..act_make(RowActionKind.WinLayoutSave, "Save Window Layout…", "rectangle.3.group", "⌘S")
+    })
+    let items = st.live.win_layout.saved.items
+    for i: u64 in 0..items.len() {
+        let lay = items[i]
+        let apps = std.text.lower(win_layout_summary_apps(lay.slots))
+        out.push(RowAction {
+            keywords: "layout apply arrange workspace $apps",
+            ..act_make_idx(RowActionKind.WinLayoutApply, "Apply ${lay.name}", "rectangle.split.2x1", "", i)
+        })
+    }
+    act_mark_group(mut out, g_save)
+    if items.len() > 0 {
+        let g_del = out.len()
+        for i: u64 in 0..items.len() {
+            let lay = items[i]
+            out.push(RowAction {
+                keywords: "layout delete remove",
+                ..act_make_idx(RowActionKind.WinLayoutDelete, "Delete ${lay.name}", "trash", "", i)
+            })
+        }
+        act_mark_group(mut out, g_del)
+    }
+    if has_refresh { act_push_refresh(mut out, RowActionKind.WinRefresh, "Refresh Windows") }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_is_window_layout_action(act: RowActionKind) -> bool {
+    act is RowActionKind.WinLayoutSave | RowActionKind.WinLayoutApply | RowActionKind.WinLayoutDelete
+}
+
+priv fn app_win_layout_needs_ax(mut st: LauncherState) -> bool needs { Input } {
+    if !st.is_live() || (host_permissions_status() & 3) == 1 { return false }
+    st.overlay.card = PanelCard.AxPrimer { copied: "", emoji: false, window_mgmt: true }
+    st.dirty = true
+    true
+}
+
+priv fn app_win_layout_read_snap(st: LauncherState, host: HostHandle) -> Option<WinLayoutSnapshot> needs { Windows } {
+    if !st.is_live() { return Option<WinLayoutSnapshot>.Some(WinLayoutSnapshot.demo()) }
+    win_layout_parse_snapshot(host_window_metrics_read_layouts(host))
+}
+
+priv fn app_exec_window_layout_action(mut st: LauncherState, host: HostHandle, act: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    if !st.platform.is_macos() { return () }
+    app_win_layouts_ensure_loaded(mut st)
+    match act {
+        RowActionKind.WinLayoutSave => app_win_layout_begin_save(mut st, host, now_ns)
+        RowActionKind.WinLayoutApply => app_win_layout_apply(mut st, host, payload_idx, now_ns)
+        RowActionKind.WinLayoutDelete => app_win_layout_delete(mut st, payload_idx, now_ns)
+        _ => ()
+    }
+}
+
+priv fn app_win_layout_begin_save(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if st.live.win_layout.saved.read_failed {
+        app_set_toast(mut st, "Couldn't read saved layouts", now_ns)
+        return ()
+    }
+    if st.live.win_layout.saved.items.len() >= WIN_LAYOUT_MAX_SAVED {
+        app_set_toast(mut st, "Layout limit reached ($WIN_LAYOUT_MAX_SAVED); delete one first", now_ns)
+        return ()
+    }
+    if app_win_layout_needs_ax(mut st) { return () }
+    let snap = match app_win_layout_read_snap(st, host) {
+        .Some(s) => s
+        .None => {
+            app_set_toast(mut st, "Couldn't read open window frames", now_ns)
+            return ()
+        }
+    }
+    let cap = win_layout_capture(snap)
+    if cap.slots.len() == 0 {
+        let msg = if cap.skipped_ambiguous > 0 {
+            "Skipped ambiguous windows; nothing to save"
+        } else {
+            "No resizable windows on this desktop"
+        }
+        app_set_toast(mut st, msg, now_ns)
+        return ()
+    }
+    let suggested = win_layout_suggest_name(st.live.win_layout.saved, cap.slots)
+    let summary = win_layout_summary_apps(cap.slots)
+    ActionsMenuState.close(mut st.overlay.actions)
+    windows_clear_hold(mut st.live.windows)
+    st.live.windows.layout_ed = WinLayoutEditorState {
+        open: true,
+        draft: suggested,
+        sel_all: true,
+        note: "",
+        summary,
+        display_count: cap.display_count,
+        slots: cap.slots,
+        skipped_fixed: cap.skipped_fixed,
+        skipped_ambiguous: cap.skipped_ambiguous,
+        truncated: cap.truncated,
+    }
+    st.dirty = true
+}
+
+/// Apply saved layout `idx` against a supplied snapshot, pushing each moved window's prior frame
+/// onto `WindowLayoutState.history` so existing Restore reverts it.
+priv fn app_win_layout_apply_snap(mut st: LauncherState, host: HostHandle, idx: u64, snap: WinLayoutSnapshot, now_ns: u64) needs { Windows, Notify } {
+    if idx >= st.live.win_layout.saved.items.len() { return () }
+    let lay = st.live.win_layout.saved.items[idx].clone()
+    let name = lay.name.clone()
+    match win_layout_plan_apply(lay, snap) {
+        WinLayoutApplyPlan.DisplayMismatch { saved, current } => {
+            let need = if saved == 1 { "1 display" } else { "$saved displays" }
+            app_set_toast(mut st, "Needs $need ($current connected)", now_ns)
+        }
+        WinLayoutApplyPlan.Ambiguous { .. } => {
+            app_set_toast(mut st, "Refused \"$name\": ambiguous window match", now_ns)
+        }
+        WinLayoutApplyPlan.NothingToApply { missing, fixed } => {
+            app_set_toast(mut st, win_layout_nothing_toast(name, missing, fixed), now_ns)
+        }
+        WinLayoutApplyPlan.Ready { moves, unchanged, missing, fixed } => {
+            let applied: u64 = 0
+            let failed: u64 = 0
+            let last_mv: Option<WinLayoutMove> = Option<WinLayoutMove>.None
+            for mv in moves {
+                let ok = host_window_set_frame_strict(host, mv.wid, mv.pid, mv.target)
+                if ok {
+                    win_groups_drop_member(mut st.live.win_layout, WinId { pid: mv.pid, wid: mv.wid })
+                    win_restore_push(mut st.live.win_layout, mv.pid, mv.wid, mv.prev)
+                    applied = applied + 1
+                    last_mv = Option<WinLayoutMove>.Some(mv)
+                } else {
+                    failed = failed + 1
+                }
+            }
+            if last_mv is .Some(lm) {
+                st.live.win_layout.last_cmd = Option<WinCommand>.None
+                st.live.win_layout.cycle_stage = 0
+                st.live.win_layout.last_pid = lm.pid
+                st.live.win_layout.last_wid = lm.wid
+                st.live.win_layout.last_expected = lm.target
+                st.live.win_layout.last_applied_ns = now_ns
+            }
+            app_notify_hud(mut st, host, win_layout_applied_toast(name, applied, unchanged, missing, fixed, failed), AUDIO_TOAST_TTL_MS, now_ns)
+        }
+    }
+    st.dirty = true
+}
+
+priv fn app_win_layout_apply(mut st: LauncherState, host: HostHandle, idx: u64, now_ns: u64) needs { AppServices } {
+    if app_win_layout_needs_ax(mut st) { return () }
+    let snap = match app_win_layout_read_snap(st, host) {
+        .Some(s) => s
+        .None => {
+            app_set_toast(mut st, "Couldn't read open window frames", now_ns)
+            return ()
+        }
+    }
+    app_win_layout_apply_snap(mut st, host, idx, snap, now_ns)
+}
+
+priv fn app_win_layout_delete(mut st: LauncherState, idx: u64, now_ns: u64) needs { Store, std.sys.Fs } {
+    if st.live.win_layout.saved.read_failed {
+        app_set_toast(mut st, "Couldn't read saved layouts", now_ns)
+        return ()
+    }
+    let next = st.live.win_layout.saved.clone()
+    let removed = WindowLayoutsStore.remove_at(mut next, idx) ?? return ()
+    if st.is_live() && !save_win_layouts_store(st.home, mut next) {
+        st.live.win_layout.saved.loaded = false
+        app_set_toast(mut st, "Couldn't save. Reopen layouts to refresh.", now_ns)
+        return ()
+    }
+    st.live.win_layout.saved = next
+    app_set_toast(mut st, "Deleted \"$removed\"", now_ns)
+    st.dirty = true
+}
+
+priv fn app_win_layout_set_draft(mut st: LauncherState, draft: str, sel_all: bool, note: str) {
+    st.live.windows.layout_ed.draft = draft.clone()
+    st.live.windows.layout_ed.sel_all = sel_all
+    st.live.windows.layout_ed.note = note.clone()
+    st.dirty = true
+}
+
+priv fn app_win_layout_commit(mut st: LauncherState, now_ns: u64) needs { Store, std.sys.Fs } {
+    let draft = st.live.windows.layout_ed.draft.clone()
+    match win_layout_validate_name(st.live.win_layout.saved, draft) {
+        WinLayoutNameVerdict.Empty => app_win_layout_set_draft(mut st, "", false, "Give the layout a name first")
+        WinLayoutNameVerdict.Taken => app_win_layout_set_draft(mut st, draft, false, "\"${std.text.trim(draft)}\" already exists")
+        WinLayoutNameVerdict.Ok { name } => {
+            let slots = st.live.windows.layout_ed.slots.clone()
+            let dcnt = st.live.windows.layout_ed.display_count
+            let count = slots.len()
+            let next = st.live.win_layout.saved.clone()
+            let saved_nm = name.clone()
+            if !WindowLayoutsStore.put(mut next, SavedWindowLayout { name, display_count: dcnt, slots }) {
+                app_win_layout_set_draft(mut st, draft, false, "Couldn't save layout")
+                return ()
+            }
+            if st.is_live() && !save_win_layouts_store(st.home, mut next) {
+                st.live.win_layout.saved.loaded = false
+                app_win_layout_set_draft(mut st, draft, false, "Couldn't save. Reopen layouts to refresh.")
+                return ()
+            }
+            st.live.win_layout.saved = next
+            app_close_win_layout_editor(mut st)
+            let noun = if count == 1 { "window" } else { "windows" }
+            app_set_toast(mut st, "Saved \"$saved_nm\" ($count $noun)", now_ns)
+        }
+    }
+}
+
+/// Handle a key while the save-layout editor is open; returns false when closed or on ⌘Q.
+priv fn app_win_layout_editor_key(mut st: LauncherState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { Store, Clipboard, std.sys.Fs } {
+    if !win_layout_editor_open(st) || (m.only_cmd() && key == 'q') { return false }
+    let d = st.live.windows.layout_ed.draft.clone()
+    let sel_all = st.live.windows.layout_ed.sel_all
+    if key == KEY_ESCAPE {
+        app_close_win_layout_editor(mut st)
+    } else if key == KEY_RETURN {
+        app_win_layout_commit(mut st, now_ns)
+    } else if m.cmd && key == 'a' {
+        if d.len() > 0 { app_win_layout_set_draft(mut st, d, true, "") }
+    } else if m.only_cmd() && key == 'v' {
+        let pasted = std.text.trim(host_read_paste_line(host))
+        if pasted.len() > 0 {
+            let base = if sel_all { "" } else { d }
+            app_win_layout_set_draft(mut st, win_layout_draft_append(base, pasted), false, "")
+        }
+    } else if (key == KEY_LEFT || key == KEY_RIGHT || key == KEY_HOME || key == KEY_END) && !m.shift && sel_all {
+        let note = st.live.windows.layout_ed.note.clone()
+        app_win_layout_set_draft(mut st, d, false, note)
+    } else if key == KEY_BACKSPACE {
+        let anchor = if sel_all { 0 } else { d.len() }
+        let (next, _, _) = ti_backspace_at(d, d.len(), anchor, 0, m, !st.platform.is_macos())
+        app_win_layout_set_draft(mut st, next, false, "")
+    }
+    true
+}
+
+/// Handle typed text while the save-layout editor is open.
+priv fn app_win_layout_editor_text(mut st: LauncherState, ch: i32) -> bool {
+    if !win_layout_editor_open(st) { return false }
+    if ch >= ' ' {
+        let base = if st.live.windows.layout_ed.sel_all { "" } else { st.live.windows.layout_ed.draft.clone() }
+        app_win_layout_set_draft(mut st, win_layout_draft_append(base, std.text.from_scalar(ch.to_u32())), false, "")
+    }
+    true
+}
+
+/// Handle clicks while the save-layout editor is open (back button, Cancel, Save).
+priv fn app_win_layout_editor_click(mut st: LauncherState, vs: LauncherViewState, px: f32, py: f32, now_ns: u64) -> bool needs { Store, std.sys.Fs } {
+    if !win_layout_editor_open(st) { return false }
+    let hint = hit_test_footer_hint(vs, px, py) ?? ""
+    if hit_test_mode_back(px, py) || hint == "Cancel" {
+        app_close_win_layout_editor(mut st)
+    } else if hint == "Save" {
+        app_win_layout_commit(mut st, now_ns)
+    }
+    true
+}

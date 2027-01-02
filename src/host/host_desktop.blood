@@ -1,0 +1,593 @@
+/// Desktop integration wrappers over swappable host services: apps, processes, URLs, clipboard, AX, permissions, browser tab.
+namespace switchblade
+
+/// Internal app names passed to Windows `open_file_with`; they are not filesystem paths (a colon
+/// is illegal in one), so `apps_win.c` routes them to native Shell/Explorer calls instead of
+/// spawning a helper. Only the Windows file-action branches use them.
+priv const WIN_FILE_ACTION_REVEAL: str = "switchblade:reveal"
+priv const WIN_FILE_ACTION_EDIT: str = "switchblade:edit"
+priv const WIN_FILE_ACTION_TERMINAL: str = "switchblade:terminal"
+
+/// A Windows path ShellExecute can trust: drive-absolute, UNC with a share, verbatim, or
+/// device. A drive-rooted `\foo` is not enough: it depends on the process's current drive, so
+/// it is resolved before it reaches the shell instead of being treated as fully qualified.
+priv fn windows_path_absolute(path: str) -> bool {
+    path.len() > 0 && std.path.is_fully_qualified_win(path)
+}
+
+/// Resolve relative Windows roots once for indexing and watching. On failure, retain the
+/// requested root: returning an empty path would start indexing the entire home directory.
+priv fn host_resolve_custom_root(raw: str) -> str needs { std.sys.Fs } {
+    if !std.os.windows() || raw.len() == 0 { return raw.clone() }
+    std.sys.Fs.resolve(raw) ?? raw.clone()
+}
+
+/// Resolve, normalize, and deduplicate repeated `--root` folders for indexing and watching.
+priv fn host_resolve_custom_roots(raw_roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let resolved: Vec<str> = []
+    for raw in raw_roots {
+        if raw.len() == 0 { continue }
+        resolved.push(host_resolve_custom_root(raw))
+    }
+    idx_normalize_roots_fs(resolved)
+}
+
+/// Encode zero or more custom roots for the native `watch_start` ABI: empty for default home,
+/// the bare path for a single root, and NUL-separated UTF-8 paths for multiple roots.
+priv fn encode_watch_roots(roots: Vec<str>) -> str {
+    if roots.len() == 0 { return "" }
+    if roots.len() == 1 { return roots[0].clone() }
+    let buf = std.bytes.Bytes.new()
+    for r in roots {
+        if r.len() == 0 { continue }
+        if !buf.is_empty() { buf.push_byte(0) }
+        buf.push_str(r)
+    }
+    bytes_into_str(buf)
+}
+
+/// A well-formed packaged-app spec: `shell:AppsFolder\<PackageFamilyName>!<AppId>` with exactly
+/// one `!`, the package-family `_`, and only the characters Windows app ids use.
+priv fn windows_store_app_spec_ok(spec: str) -> bool {
+    let low = std.text.lower(std.text.trim(spec).clone())
+    let prefix = "shell:appsfolder\\"
+    if !low.starts_with(prefix) || low.len() <= prefix.len() { return false }
+    let aumid = low[prefix.len()..low.len()]
+    let bangs: u64 = 0
+    let package_sep = false
+    for i in 0..aumid.len() {
+        let c = aumid.byte(i)
+        if c == '!' {
+            if !package_sep || i + 1 == aumid.len() { return false }
+            bangs = bangs + 1
+        } else {
+            if c == '_' && i > 0 && i + 1 < aumid.len() && aumid.byte(i + 1) != '!' { package_sep = true }
+            if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-') { return false }
+        }
+    }
+    bangs == 1 && package_sep
+}
+
+priv fn host_scan_apps_catalog_for(store_home: str, user_home: str) -> CatalogIndex needs { Apps } {
+    let cpath = if store_home.len() > 0 { host_data_path(store_home, "catalog.tsv") } else { "" }
+    let raw = Apps.scan_catalog_raw(cpath)
+    let disp_home = if user_home.len() > 0 { user_home.clone() } else { store_home.clone() }
+    if raw.len() == 0 { CatalogIndex.new() } else { CatalogIndex.parse_tsv(raw, disp_home) }
+}
+
+priv fn host_scan_apps_catalog(home: str) -> CatalogIndex needs { Apps } {
+    host_scan_apps_catalog_for(home, home)
+}
+
+priv fn host_watch_start_for(host: HostHandle, store_home: str, user_home: str, custom_roots: Vec<str>) -> bool needs { Apps } {
+    Apps.watch_start(host, store_home, user_home, encode_watch_roots(custom_roots))
+}
+
+priv fn host_watch_stop(host: HostHandle) needs { Apps } {
+    Apps.watch_stop(host)
+}
+
+priv fn host_apps_request_rescan(host: HostHandle, discard_cache: bool) -> bool needs { Apps } {
+    Apps.request_rescan(host, discard_cache)
+}
+
+priv fn host_watch_drain_apps(host: HostHandle, home: str) -> Option<CatalogIndex> needs { Apps } {
+    let raw = Apps.drain_watch_raw(host)
+    if raw.len() == 0 { .None } else { .Some(CatalogIndex.parse_tsv(raw, home)) }
+}
+
+priv fn host_watch_drain_files(host: HostHandle) -> str needs { Apps } {
+    Apps.watch_drain_files(host)
+}
+
+priv fn host_refresh_running_apps(mut cat: CatalogIndex) needs { Apps } {
+    CatalogIndex.refresh_running(mut cat, Apps.running_raw())
+}
+
+priv fn app_url_path_allowed(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 { return false }
+    if std.os.windows() {
+        // A packed app id is not a filesystem path; only a well-formed AppsFolder spec may reach
+        // the shell, so `shell:AppsFolder\..\..\...` and junk ids are rejected here.
+        if !windows_store_app_spec_ok(path) {
+            if path.contains("://") {
+                // URLs use the same scheme allowlist as [[open_url]]; a Windows path contains no
+                // `://`, so it must still be an absolute existing file.
+                if !open_url_allowed(path) { return false }
+            } else if !windows_path_absolute(path) || !(std.sys.Fs.exists(path) ?? false) {
+                return false
+            }
+        }
+    } else if !path.contains("://") && !(std.sys.Fs.exists(path) ?? false) {
+        return false
+    }
+    true
+}
+
+priv fn host_open_app_url_ok(path: str) -> bool needs { Apps, std.sys.Fs } {
+    if !app_url_path_allowed(path) { return false }
+    Apps.open_url(path)
+}
+
+priv fn host_open_app_url(path: str) needs { Apps, std.sys.Fs } {
+    let _ = host_open_app_url_ok(path)
+}
+
+/// Launch a local Windows application elevated via UAC (`switchblade-runas:`).
+/// Only the explicit `RowActionKind.RunAsAdmin` action calls this; `app_url_path_allowed` and
+/// `open_url_allowed` continue to reject `switchblade-runas:` for all other callers.
+priv fn host_open_app_runas_ok(path: str) -> bool needs { Apps, std.sys.Fs } {
+    if !std.os.windows() { return false }
+    if is_win_runas_target(path) {
+        if !(std.sys.Fs.exists(path) ?? false) { return false }
+    } else if !is_win_appsfolder_runas_spec(path) {
+        return false
+    }
+    Apps.open_url("switchblade-runas:$path")
+}
+
+priv fn host_log(mut logs: LogRing, msg: str) {
+    LogRing.push(mut logs, msg)
+}
+
+/// Extract `name` (e.g. `"PATH"`, `"HOME"`) from NUL-delimited `/proc/self/environ` bytes.
+priv fn parse_proc_environ_var(raw: Vec<u8>, name: str) -> str {
+    if raw.len() == 0 || name.len() == 0 { return "" }
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && raw[i] != 0 { i = i + 1 }
+        let seg_len = i - start
+        if seg_len > name.len() && raw[start + name.len()] == '=' {
+            let matches = for k in 0..name.len() {
+                if raw[start + k] != name.byte(k) { break false }
+            } else {
+                true
+            }
+            if matches {
+                let val_start = start + name.len() + 1
+                let out = std.bytes.Bytes.with_capacity(i - val_start)
+                for j in val_start..i { out.push_byte(raw[j]) }
+                return bytes_into_str(out)
+            }
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn host_linux_env_var(name: str) -> str needs { std.sys.Fs } {
+    parse_proc_environ_var(std.sys.Fs.read("/proc/self/environ") ?? [], name)
+}
+
+/// A status check is read-only. Only explicit requests may call a termination operation.
+priv fn host_quit_status(target: str, request: Option<AppLifecycleVerb>) -> QuitStatus needs { Apps } {
+    Apps.quit_status(target, request)
+}
+
+/// Quit, Force Quit, Restart, or Hide a running application by `.app` path or bundle identifier.
+priv fn host_app_lifecycle(path_or_bid: str, verb: AppLifecycleVerb) -> bool needs { Apps } {
+    Apps.lifecycle(path_or_bid, verb)
+}
+
+priv fn host_open_calendar_settings() needs { Calendar } {
+    Calendar.open_settings()
+}
+
+/// Open the local calendar app (Calendar on macOS, Outlook's calendar folder on Windows); false
+/// when no provider is installed.
+priv fn host_open_calendar_app() -> bool needs { Calendar } {
+    Calendar.open_app()
+}
+
+/// Whether Switchblade holds the Accessibility grant that paste-back needs.
+priv fn host_ax_is_trusted() -> bool needs { Input } {
+    Input.ax_is_trusted()
+}
+
+/// Register Switchblade in Privacy & Security → Accessibility and open that pane (blur-hide held off meanwhile).
+priv fn host_open_accessibility_settings() needs { Input } {
+    Input.open_accessibility_settings()
+}
+
+/// Set or clear the monospaced timer countdown beside Switchblade's menu-bar NSStatusItem.
+priv fn host_set_menu_bar_title(host: HostHandle, title: str) needs { Notify } {
+    Notify.set_menu_bar_title(host, title)
+}
+
+/// Push the next meeting's menu bar status line ("" clears it) onto the dedicated status buffer.
+priv fn host_set_menu_bar_meeting(host: HostHandle, line: str) needs { Notify } {
+    Notify.set_menu_bar_meeting(host, line)
+}
+
+/// Show, update, or hide the optional always-on-top floating timer pill (macOS).
+priv fn host_set_floating_timer(host: HostHandle, snap: FloatingTimerSnapshot) needs { Notify } {
+    Notify.set_floating_timer(host, snap)
+}
+
+/// Read the active live camera QR/barcode scan TSV (`<kind>\t<payload>\t<x>\t<y>\t<w>\t<h>`), or empty when none.
+priv fn host_camera_scan_read(host: HostHandle) -> str needs { Devices } {
+    if host.raw == 0 { "" } else { Devices.camera_scan_read(host) }
+}
+
+/// Active camera frame `(width, height)` in pixels, defaulting to `(1280, 720)`.
+priv fn host_camera_frame_size(host: HostHandle) -> (u32, u32) needs { Devices } {
+    if host.raw == 0 { (1280, 720) } else { Devices.camera_frame_size(host) }
+}
+
+/// True when the system is in Dark Mode (always, where the host can't tell).
+priv fn host_system_is_dark() -> bool needs { System } {
+    System.is_dark()
+}
+
+/// True when macOS Spotlight (symbolic hotkey 64) is enabled and bound to `⌘Space`.
+priv fn host_spotlight_cmd_space_active() -> bool needs { Input } {
+    Input.spotlight_cmd_space_active()
+}
+
+/// Explicitly enable or disable macOS Spotlight's `⌘Space` shortcut (key 64) and apply live.
+priv fn host_set_spotlight_cmd_space(enabled: bool) -> bool needs { Input } {
+    Input.set_spotlight_cmd_space(enabled)
+}
+
+/// Open System Settings → Keyboard Shortcuts as a fallback when macOS blocks live changes.
+priv fn host_open_keyboard_shortcuts() needs { Input } {
+    Input.open_keyboard_shortcuts()
+}
+
+/// Update NSApp's live Dock and ⌘Tab icon to `slug` without mutating the signed app bundle.
+priv fn host_set_app_icon(slug: str) -> bool needs { System } {
+    System.set_app_icon(slug)
+}
+
+/// Apply the user's chosen base `edition` + `blood` toggle to NSApp's live Dock and ⌘Tab icon.
+priv fn host_apply_app_icon(edition: str, blood: bool) -> bool needs { System } {
+    host_set_app_icon(app_icon_variant_slug(edition, blood))
+}
+
+/// Resolved filesystem path to a bundled PNG or multi-size ICNS, or empty when unavailable.
+priv fn host_app_icon_path(slug: str) -> str needs { Panel } {
+    Panel.app_icon_path(slug)
+}
+
+/// Resolved filesystem paths for plain finishes followed by their `-blood` variants.
+priv fn host_app_icon_paths() -> Vec<str> needs { Panel } {
+    let out: Vec<str> = []
+    for i in 0..APP_ICON_COUNT { out.push(host_app_icon_path(app_icon_slug(i))) }
+    for i in 0..APP_ICON_COUNT { out.push(host_app_icon_path(app_icon_variant_slug(app_icon_slug(i), true))) }
+    out
+}
+
+/// Bitmask of Accessibility, Camera, Calendar and Contacts permission states.
+priv fn host_permissions_status() -> u64 needs { Input } {
+    Input.permissions_status()
+}
+
+/// Request or open System Settings for a macOS TCC permission.
+priv fn host_request_permission(host: HostHandle, kind: PermissionKind) needs { Input } {
+    Input.request_permission(host, kind)
+}
+
+priv fn run_process_ok(prog: str, proc_args: Vec<str>) -> bool needs { Shell } {
+    if prog.len() == 0 { return false }
+    Shell.run_process(prog, proc_args)
+}
+
+priv fn run_process(prog: str, proc_args: Vec<str>) needs { Shell } {
+    let _ = run_process_ok(prog, proc_args)
+}
+
+priv fn host_is_linux() -> bool {
+    Platform.detect().is_linux()
+}
+
+priv fn path_parent_dir(path: str) -> str {
+    let end = path_trimmed_len(path)
+    if end == 3 && is_win_drive_root(path[0..end]) { return path[0..end].clone() }
+    let i = end
+    while i > 0 && !is_path_sep(path.byte(i - 1)) { i = i - 1 }
+    if i == 0 { "." } else if i == 1 { "/" } else if i == 3 && is_win_drive_prefix(path) { path[0..3].clone() } else { path[0..i - 1].clone() }
+}
+
+priv fn open_path_ok(path: str, reveal: bool) -> bool needs { Shell } {
+    if path.len() == 0 { return false }
+    Shell.open_path(path, reveal)
+}
+
+/// An empty argument to macOS open can resolve to the working directory.
+priv fn editor_or_terminal_path_ok(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 { return false }
+    if !std.os.windows() { return true }
+    windows_path_absolute(path) && (std.sys.Fs.exists(path) ?? false)
+}
+
+/// Open `path` in the default text editor. Windows asks the shell's edit verb (a `.bat`/`.cmd`
+/// is edited, never run); macOS uses `open -t`, and Linux keeps `$VISUAL`/`$EDITOR`/`xdg-open`.
+priv fn open_in_editor(path: str) needs { Shell } {
+    if path.len() == 0 { return () }
+    Shell.open_in_editor(path)
+}
+
+priv fn open_in_terminal(path: str) -> bool needs { Shell } {
+    if path.len() == 0 { return false }
+    Shell.open_in_terminal(path)
+}
+
+/// Exclusive byte cap enforced by `switchblade_mac_open_url` on macOS, Windows, and Linux (max 4095 bytes).
+priv const OPEN_URL_MAX_BYTES: u64 = 4096
+
+/// True when `url` uses a safe web or desktop meeting scheme Switchblade may open directly
+/// and fits within `OPEN_URL_MAX_BYTES`.
+priv fn open_url_allowed(url: str) -> bool {
+    let trimmed = std.text.trim(url)
+    if trimmed.len() == 0 || trimmed.len() >= OPEN_URL_MAX_BYTES { return false }
+    let low = std.text.lower(trimmed)
+    if std.os.windows() && low.starts_with("ms-settings:") { return windows_settings_url_allowed(low) }
+    for scheme in ["https://", "http://", "dict://", "zoommtg://", "zoomus://", "msteams://", "facetime://", "facetime-audio://", "x-apple.systempreferences:", "mailto:", "sms:", "imessage:", "addressbook:"] {
+        if low.starts_with(scheme) { return true }
+    }
+    false
+}
+
+priv fn open_url_opened(url: str) -> bool needs { Shell } {
+    let trimmed = std.text.trim(url).clone()
+    if !open_url_allowed(trimmed) { return false }
+    Shell.open_url(trimmed)
+}
+
+priv fn open_url(url: str) needs { Shell } {
+    let _ = open_url_opened(url)
+}
+
+@derive(Copy)
+pub enum OpenUrlWithAppOutcome {
+    OpenedInApp,
+    OpenedDefault,
+    Failed,
+}
+
+priv fn open_quicklink_default(target: str, is_path: bool) -> bool needs { Shell, Extensions } {
+    if is_path {
+        open_path_ok(target, false)
+    } else if open_url_allowed(target) {
+        open_url_opened(target)
+    } else {
+        host_open_ext_url(target)
+    }
+}
+
+/// Open a quicklink URL or resolved local path with its launch command (`open -a` on macOS, the
+/// app's desktop file on Linux, `open_file_with` on Windows; see [[st_quicklink_launch_cmd]]); a
+/// blank app uses the default handler. The outcome distinguishes the requested app from a default
+/// fallback and a target that cannot be opened, so a failed named-app launch is reported as a
+/// fallback rather than as a total failure.
+priv fn open_url_with_app(url: str, launch: Option<QuicklinkLaunchCmd>) -> OpenUrlWithAppOutcome needs { Apps, Shell, Extensions } {
+    let target = std.text.trim(url)
+    let is_path = quicklink_is_path_literal(target)
+    if is_path {
+        if target.byte(0) == '~' { return OpenUrlWithAppOutcome.Failed }
+    } else if !ext_url_allowed(target) {
+        return OpenUrlWithAppOutcome.Failed
+    }
+    match launch {
+        .None => {
+            if open_quicklink_default(target, is_path) { OpenUrlWithAppOutcome.OpenedDefault } else { OpenUrlWithAppOutcome.Failed }
+        }
+        .Some(cmd) => {
+            let opened_in_app = if std.os.windows() {
+                host_open_file_with(target, cmd.prog)
+            } else {
+                run_process_ok(cmd.prog, cmd.args)
+            }
+            if opened_in_app { return OpenUrlWithAppOutcome.OpenedInApp }
+            if open_quicklink_default(target, is_path) { OpenUrlWithAppOutcome.OpenedDefault } else { OpenUrlWithAppOutcome.Failed }
+        }
+    }
+}
+
+priv fn host_tz_offset_s() -> i64 needs { System } {
+    System.tz_offset_s()
+}
+
+priv fn host_quicklook(host: HostHandle, path: str) -> bool needs { Shell } {
+    if path.len() == 0 && !std.os.windows() { return false }
+    Shell.quicklook(host, path)
+}
+
+priv fn host_pick_color(host: HostHandle) -> bool needs { Shell } {
+    Shell.pick_color(host)
+}
+
+priv fn host_list_processes_raw(host: HostHandle) -> str needs { System } {
+    System.list_processes_raw(host)
+}
+
+priv fn host_kill_process(host: HostHandle, pid: u32, force: bool) -> bool needs { System } {
+    System.kill_process(host, pid, force)
+}
+
+priv fn host_write_clipboard_image(host: HostHandle, path: str) -> bool needs { Clipboard } {
+    Clipboard.write_image(host, path)
+}
+
+/// Copy the real file or directory at `path` onto the system clipboard (`NSURL` on macOS, `text/uri-list` on Linux).
+priv fn host_write_clipboard_file(host: HostHandle, path: str) -> bool needs { Clipboard } {
+    Clipboard.write_file(host, path)
+}
+
+priv fn host_poll_clipboard_image_raw(host: HostHandle, home: str) -> Option<str> needs { Clipboard } {
+    Clipboard.poll_image_raw(host, home)
+}
+
+@derive(Eq, Copy)
+pub enum ClipboardWriteKind {
+    Standard,
+    ConcealedSecret,
+}
+
+/// Write secret UTF-8 text (e.g. generated password) onto the system clipboard tagged with
+/// `ConcealedType`, `TransientType`, and `AutoGeneratedType` so clipboard managers skip it.
+priv fn host_clipboard_set_secret(host: HostHandle, text: str) -> bool needs { Clipboard } {
+    Clipboard.write_text(host, text, ClipboardWriteKind.ConcealedSecret)
+}
+
+priv fn host_write_clipboard_as(host: HostHandle, text: str, kind: ClipboardWriteKind) -> bool needs { Clipboard } {
+    Clipboard.write_text(host, text, kind)
+}
+
+priv fn host_write_clipboard(host: HostHandle, text: str) -> bool needs { Clipboard } {
+    host_write_clipboard_as(host, text, ClipboardWriteKind.Standard)
+}
+
+priv fn host_clipboard_sync(host: HostHandle) needs { Clipboard } {
+    Clipboard.sync(host)
+}
+
+priv fn host_clipboard_watch(host: HostHandle, enabled: bool) needs { Clipboard } {
+    Clipboard.set_watch(host, enabled)
+}
+
+priv fn host_read_paste_line(host: HostHandle) -> str needs { Clipboard } {
+    clip_flatten_line(Clipboard.read_paste_line(host))
+}
+
+/// Read multi-line clipboard text for an explicit user paste into a Switchblade field.
+priv fn host_read_paste_text(host: HostHandle) -> str needs { Clipboard } {
+    Clipboard.read_paste_text(host)
+}
+
+/// Read multi-line non-concealed clipboard text for explicit Chat Context Chip attachment.
+priv fn host_read_clipboard_context(host: HostHandle) -> str needs { Clipboard } {
+    Clipboard.read_context(host)
+}
+
+/// Read up to 256 KiB of non-concealed clipboard text to pipe into a script command's stdin.
+priv fn host_read_clipboard_script(host: HostHandle) -> str needs { Clipboard } {
+    Clipboard.read_script(host)
+}
+
+/// Poll pasteboard text into a caller-owned buffer to avoid a 64 KiB allocation on every event-loop tick.
+priv fn host_poll_clipboard_into(host: HostHandle, mut buf: [u8]) -> Option<str> needs { Clipboard } {
+    Clipboard.poll_text(host, mut buf)
+}
+
+/// Read the frontmost source app (bundle_id, localized_name) captured on the last clipboard poll.
+priv fn host_clipboard_source(host: HostHandle) -> (str, str) needs { Clipboard } {
+    Clipboard.source(host)
+}
+
+priv fn host_ax_read_context(host: HostHandle) -> str needs { Input } {
+    Input.ax_read_context(host)
+}
+
+/// Start a foreground Accessibility selection capture; zero on failure, else the snapshot generation.
+priv fn host_capture_selection(host: HostHandle) -> u64 needs { Input } {
+    Input.ai_capture_selection(host)
+}
+
+/// Paste UTF-8 text into the previous frontmost app via pasteboard + synthetic ⌘V; false triggers clipboard fallback.
+priv fn host_ax_paste_back(host: HostHandle, text: str) -> bool needs { Clipboard } {
+    host_ax_paste_back_cursor(host, text, 0)
+}
+
+/// Paste UTF-8 text and then step the caret `cursor_back` extended grapheme clusters left (0 leaves it
+/// at the end of the pasted text); false triggers clipboard fallback.
+priv fn host_ax_paste_back_cursor(host: HostHandle, text: str, cursor_back: u64) -> bool needs { Clipboard } {
+    host_start_paste(host, text, cursor_back) != 0
+}
+
+priv fn host_start_paste(host: HostHandle, text: str, cursor_back: u64) -> u64 needs { Clipboard } {
+    Clipboard.start_paste(host, text, cursor_back)
+}
+
+/// Paste a secret into the previous frontmost app with concealed and transient clipboard markers.
+priv fn host_ax_paste_back_secret(host: HostHandle, text: str) -> bool needs { Clipboard } {
+    Clipboard.start_paste_secret(host, text) != 0
+}
+
+/// Paste the image at `path` into the previous frontmost app via pasteboard + synthetic ⌘V.
+priv fn host_ax_paste_back_image(host: HostHandle, path: str) -> bool needs { Clipboard } {
+    host_start_paste_image(host, path) != 0
+}
+
+priv fn host_start_paste_image(host: HostHandle, path: str) -> u64 needs { Clipboard } {
+    Clipboard.start_paste_image(host, path)
+}
+
+/// Paste the file or folder at `path` into the previous frontmost app via pasteboard + synthetic paste.
+priv fn host_ax_paste_back_file(host: HostHandle, path: str) -> bool needs { Clipboard } {
+    Clipboard.start_paste_file(host, path) != 0
+}
+
+/// Cached macOS standard file-open dialog state for the current summon (no AX IPC on UI thread).
+priv fn host_open_dialog_target(host: HostHandle) -> OpenDialogTarget needs { Shell } {
+    if host.raw == 0 { return OpenDialogTarget {} }
+    Shell.open_dialog_target(host)
+}
+
+/// Fill an already-open, identity-verified macOS Go to Folder sheet via AX (no clipboard or keys).
+priv fn host_open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool needs { Shell } {
+    if host.raw == 0 || expected_seq == 0 || !open_dialog_path_valid(path) { return false }
+    Shell.open_dialog_use(host, expected_seq, path)
+}
+
+/// Sync active global auto-expanding snippet rules (`SWITCHBLADE_SNIPPETS_V1` or `keyword\ttemplate` TSV; empty disables).
+priv fn host_snippets_sync(host: HostHandle, tsv: str) -> bool needs { Input } {
+    if host.raw == 0 { return false }
+    Input.snippets_sync(host, tsv)
+}
+
+/// Buffer capacity for one `<keyword_len>\n<template>` Windows expansion candidate.
+priv const SNIPPET_PENDING_CAP: u64 = 16640
+
+/// Whether the Windows UIA expander has a matched candidate waiting.
+priv fn host_snippets_pending(host: HostHandle) -> bool needs { Input } {
+    if host.raw == 0 { return false }
+    Input.snippets_pending(host)
+}
+
+/// Dequeue the Windows UIA expander's pending snippet; returns bytes written (0 when none).
+priv fn host_snippets_take(host: HostHandle, mut buf: [u8]) -> u64 needs { Input } {
+    if host.raw == 0 { return 0 }
+    Input.snippets_take(host, mut buf)
+}
+
+/// Apply a Blood-expanded snippet into the still-focused Windows caret; false when focus changed.
+priv fn host_snippets_apply(host: HostHandle, text: str, cursor_back: u64) -> bool needs { Input } {
+    if host.raw == 0 { return false }
+    Input.snippets_apply(host, text, cursor_back)
+}
+
+/// Read the active tab of the previously frontmost (or topmost visible) macOS browser.
+/// Demo/headless runs return a fixed synthetic page so proofs stay deterministic and private.
+priv fn host_read_active_browser_tab(host: HostHandle, mode: RunMode) -> Option<ActiveBrowserTab> needs { Tabs } {
+    if mode is RunMode.Synthetic {
+        return .Some(ActiveBrowserTab {
+                url: "https://github.com/anomalyco/switchblade",
+                title: "anomalyco/switchblade — GitHub",
+                browser: "Brave Browser",
+            })
+    }
+    Tabs.read_active(host, mode)
+}

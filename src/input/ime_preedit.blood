@@ -1,0 +1,303 @@
+/// Inline IME preedit state and native cursor anchoring for the shared search bar.
+namespace switchblade
+
+/// True when uncommitted IME text belongs in `st.query`'s shared search bar rather than
+/// Translate, an overlay, a card, a sub-editor, or a non-text mode.
+priv fn app_query_ime_target(st: LauncherState) -> bool {
+    if !st.visible || st.overlay.actions.open || st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None) {
+        return false
+    }
+    if alias_editor_open(st) || template_form_open(st) || script_output_open(st) || whats_new_open(st)
+        || emoji_combo_editor_open(st) || snip_editor_open(st) || win_layout_editor_open(st)
+        || settings_has_page(st) {
+        return false
+    }
+    if (st.mode is ViewMode.Quicklinks && st.overlay.ql_editor.editing)
+        || (st.mode is ViewMode.Storage && st.storage.cleanup.reviewing)
+        || (st.mode is ViewMode.Clipboard && st.overlay.paste_deck.open)
+        || (st.mode is ViewMode.Plugin && (plugin_is_form(st.live.plugin) || !plugin_has_search(st.live.plugin))) {
+        return false
+    }
+    !(st.mode is ViewMode.Translate | ViewMode.Scratchpad | ViewMode.Onboarding | ViewMode.Camera | ViewMode.AppIcon | ViewMode.Uninstall | ViewMode.SystemMonitor | ViewMode.Speedtest)
+}
+
+/// Clear any displayed search-bar preedit without touching the native input context.
+priv fn app_clear_query_preedit(mut st: LauncherState) {
+    if st.input.preedit.marked.len() == 0 { return () }
+    st.input.preedit = QueryPreedit {}
+    st.dirty = true
+}
+
+/// Clear displayed search-bar preedit and tell the native host to discard active marked text.
+/// The next `app_present` re-activates the IME cursor if the new focus still accepts text.
+priv fn app_discard_query_preedit(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    if st.input.preedit.marked.len() == 0 { return () }
+    st.input.preedit = QueryPreedit {}
+    st.dirty = true
+    if !st.headless { host_tr_ime_cursor(host, ui.ImeCursor.inactive()) }
+}
+
+/// Splice uncommitted `text` over `st.query`'s current selection for display only and measure
+/// its underline span and caret without mutating `st.query` or refreshing results.
+priv fn app_set_query_preedit(mut st: LauncherState, host: HostHandle, text: str, cursor_byte: u64) needs { Panel } {
+    if text.len() == 0 {
+        app_clear_query_preedit(mut st)
+        return ()
+    }
+    let mcur = ti_clamp(text, cursor_byte)
+    let (preview, end, _) = ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, text)
+    let start = end - text.len()
+    let caret = start + mcur
+    let pw = host_measure_pt(host, preview, QUERY_SIZE_X16)
+    let x0 = if start == 0 { 0.0 } else { host_measure_pt(host, preview[0..start], QUERY_SIZE_X16) }
+    let x1 = if end == preview.len() { pw } else { host_measure_pt(host, preview[0..end], QUERY_SIZE_X16) }
+    let cx = if caret == end { x1 } else if caret == start { x0 } else { host_measure_pt(host, preview[0..caret], QUERY_SIZE_X16) }
+    st.input.preedit = QueryPreedit {
+        marked: text.clone(),
+        cursor: mcur,
+        preview,
+        preview_w: pw,
+        x0,
+        x1,
+        caret_x: cx,
+    }
+    st.dirty = true
+}
+
+/// Route a host `Preedit` or `Commit` event. Always drains the host buffer so the commit FIFO
+/// stays in sync even when dropping stale or ignored input.
+priv fn app_handle_ime_event(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    commit: bool,
+    ev: ui.HostEvent,
+    latest_t: u64,
+) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let text = host_tr_ime_text(host, commit, ev.mods)
+    if st.rt.stale_actions_in_batch { return () }
+    if app_tr_editing(st) {
+        app_clear_query_preedit(mut st)
+        app_tr_ime(mut st, mut vs, host, commit, text)
+        return ()
+    }
+    if app_scratchpad_editing(st) {
+        app_clear_query_preedit(mut st)
+        app_scratchpad_ime(mut st, mut vs, host, commit, text)
+        return ()
+    }
+    if commit {
+        let had_preedit = st.input.preedit.marked.len() > 0 || (ev.mods & ui.COMMIT_COMPOSED) != 0
+        app_clear_query_preedit(mut st)
+        if st.visible && text.len() > 0 && !st.overlay.actions.recording() {
+            if st.overlay.card is PanelCard.OpenWith { .. } {
+                app_open_with_append(mut st, text)
+            } else if st.overlay.card is PanelCard.None {
+                let allow_alias_space = !had_preedit && text == " "
+                for ch: u32 in text.chars() {
+                    app_handle_text_input(mut st, mut vs, host, ch.to_i32(), allow_alias_space, latest_t)
+                }
+            }
+        }
+        return ()
+    }
+    if text.len() > 0 && app_query_ime_target(st) {
+        let cur = if ev.b > 0 { ev.b.to_u64() } else if ev.a > 0 { ev.a.to_u64() } else { 0 }
+        app_set_query_preedit(mut st, host, text, cur)
+    } else {
+        app_clear_query_preedit(mut st)
+    }
+}
+
+/// Anchor the native IME cursor at the caret of a single-line input well.
+priv fn ime_field_cursor(field: ui.Rect, pad_x: f32, text: str, cursor: u64, anchor: u64, size_pt: f32) -> ui.ImeCursor needs { TextMeasure } {
+    let inner_w = std.num.max(field.w - pad_x * 2.0, 1.0)
+    let (lo, hi) = ti_sel_range(text, cursor, anchor)
+    let cur = ti_clamp(text, cursor)
+    let full_w = if text.len() == 0 { 0.0 } else { view_text_w(text, size_pt, 0) }
+    let caret_x = if cur == 0 { 0.0 } else if cur == text.len() { full_w } else { view_text_w(text[0..cur], size_pt, 0) }
+    let sc_x = ti_scroll_x(full_w, caret_x, inner_w)
+    let cx = field.x + pad_x + std.num.clamp(caret_x - sc_x, 0.0, inner_w)
+    let h = std.num.min(20.0, field.h)
+    let y = field.y + (field.h - h) * 0.5
+    let start = tr_utf16_len(text[0..lo])
+    let end = start + tr_utf16_len(text[lo..hi])
+    ui.ImeCursor.at(ui.Rect { x: cx, y, w: 1.5, h }, start, end)
+}
+
+/// Anchor the native IME cursor at the ⌘K Actions popover's search footer caret.
+priv fn ime_actions_cursor(actions: ActionsMenuState, panel_w: f32, panel_h: f32) -> ui.ImeCursor {
+    let shell = actions_popover_rect_in(actions, panel_w, panel_h)
+    let field = actions_search_rect_in(actions, panel_w, panel_h)
+    let max_qw = POP_W - POP_SPINE_X * 2.0
+    let qw = std.num.clamp(actions.query_w, 0.0, max_qw)
+    let cx = shell.x + POP_SPINE_X + (if actions.query.len() > 0 && !actions.query_sel_all { qw } else { 0.0 })
+    let len16 = tr_utf16_len(actions.query)
+    let start = if actions.query_sel_all { 0 } else { len16 }
+    ui.ImeCursor.at(ui.Rect { x: cx, y: field.y + 7.5, w: 1.5, h: 20.0 }, start, len16)
+}
+
+/// Anchor the native IME cursor at the focused field in the Snippet editor, including multiline Content.
+priv fn ime_snip_ed_cursor(ed: SnippetEditorState) -> ui.ImeCursor needs { TextMeasure } {
+    let r = snip_ed_field_rect(ed.field)
+    match ed.field {
+        SnippetField.Name => ime_field_cursor(r, QL_FORM_PAD_X, ed.name.text, ed.name.cursor, ed.name.anchor, TYPE_LABEL)
+        SnippetField.Keyword => ime_field_cursor(r, QL_FORM_PAD_X, ed.keyword.text, ed.keyword.cursor, ed.keyword.anchor, TYPE_LABEL)
+        SnippetField.Symbol => ime_field_cursor(r, QL_FORM_PAD_X, ed.symbol.text, ed.symbol.cursor, ed.symbol.anchor, TYPE_LABEL)
+        SnippetField.Content => {
+            let text = ed.content.text
+            let inner_w = std.num.max(r.w - QL_FORM_PAD_X * 2.0, 1.0)
+            let (lo, hi) = ti_sel_range(text, ed.content.cursor, ed.content.anchor)
+            let cur = ti_clamp(text, ed.content.cursor)
+            let (caret_line, caret_start) = snip_line_of(text, cur)
+            let line_end = find_byte_at(text, '\n', caret_start) ?? text.len()
+            let caret_x = if cur == caret_start { 0.0 } else { view_text_w(text[caret_start..cur], TYPE_LABEL, 0) }
+            let line_w = if line_end == caret_start { 0.0 } else { view_text_w(text[caret_start..line_end], TYPE_LABEL, 0) }
+            let sx = ti_scroll_x(line_w, caret_x, inner_w)
+            let first = snip_ed_first_line(caret_line)
+            let cx = r.x + QL_FORM_PAD_X + std.num.clamp(caret_x - sx, 0.0, inner_w)
+            let cy = r.y + SNIP_ED_PAD_Y + 1.5 + (caret_line - first).to_f32() * SNIP_ED_LINE_H
+            let start = tr_utf16_len(text[0..lo])
+            let end = start + tr_utf16_len(text[lo..hi])
+            ui.ImeCursor.at(ui.Rect { x: cx, y: cy, w: 1.5, h: 17.0 }, start, end)
+        }
+    }
+}
+
+/// Name shown in Root's leading scope pill, or empty when Root renders the plain search bar.
+priv fn ime_root_scope_pill_name(st: LauncherState) -> str {
+    if screenshots_is_active(st) { return SCREENSHOTS_PILL_TITLE }
+    match st.input.active_arg {
+        .Some(StagedRootArg.Quicklink { ql }) => ql.name.clone()
+        .Some(StagedRootArg.Script { sc }) => sc.title.clone()
+        .Some(StagedRootArg.Ext { cmd }) => cmd.title.clone()
+        .Some(StagedRootArg.CreateEvent { .. }) => "Create Event"
+        .None => if st.scope is SearchScope.Files { "Files" } else { "" }
+    }
+}
+
+/// Compute the native IME cursor snapshot for non-Translate modes. Follows the topmost focused
+/// overlay, editor, or sub-page field; in the shared search bar, anchors at the visible start of
+/// any marked span while UTF-16 selection offsets stay at `st.query`'s original replacement range.
+priv fn app_ime_cursor_for(st: LauncherState) -> ui.ImeCursor needs { TextMeasure } {
+    if st.visible && !st.overlay.actions.recording() && st.overlay.card is PanelCard.OpenWith { shown } {
+        return app_open_with_ime_cursor(st.overlay.open_with, shown)
+    }
+    let no_text = !st.overlay.actions.open && (
+        (st.mode is ViewMode.Camera | ViewMode.AppIcon | ViewMode.SystemMonitor | ViewMode.Speedtest | ViewMode.Uninstall)
+        || (st.mode is ViewMode.Onboarding && !(st.onb_step() is OnbStep.TryIt))
+        || (st.mode is ViewMode.Clipboard && st.overlay.paste_deck.open)
+        || (st.mode is ViewMode.Settings && (st.panel.settings.page is SettingsPage.Hyperkey { .. } | SettingsPage.Aliases { .. } | SettingsPage.Fallbacks { .. } | SettingsPage.Group { .. }))
+    )
+    if !st.visible || st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None) || no_text {
+        return ui.ImeCursor.inactive()
+    }
+    if alias_editor_open(st) {
+        let ed = st.overlay.actions.alias_ed
+        let r = alias_input_rect(PopLayout.of(actions_popover_rect(st.overlay.actions)))
+        return ime_field_cursor(r, SETTINGS_FIELD_PAD_X, ed.draft, ed.cursor, ed.anchor, TYPE_LABEL)
+    }
+    if st.overlay.actions.open {
+        let (pw, ph) = app_panel_size(st)
+        return ime_actions_cursor(st.overlay.actions, pw, ph)
+    }
+    if template_form_open(st) {
+        let form = st.overlay.tpl_form
+        if form.active < form.inputs.len() {
+            let inp = form.inputs[form.active]
+            return ime_field_cursor(tpl_field_rect(form.active), QL_FORM_PAD_X, inp.text, inp.cursor, inp.anchor, TYPE_LABEL)
+        }
+    }
+    if emoji_combo_editor_open(st) {
+        let ed = st.overlay.combo_ed
+        return ime_field_cursor(emoji_combo_input_rect(ed.current.len() > 0), SETTINGS_FIELD_PAD_X, ed.draft, ed.draft.len(), ed.draft.len(), TYPE_LABEL)
+    }
+    if snip_editor_open(st) {
+        return ime_snip_ed_cursor(st.overlay.snip_ed)
+    }
+    if win_layout_editor_open(st) {
+        let ed = st.live.windows.layout_ed
+        let anchor = if ed.sel_all { 0 } else { ed.draft.len() }
+        return ime_field_cursor(win_layout_input_rect(), SETTINGS_FIELD_PAD_X, ed.draft, ed.draft.len(), anchor, TYPE_LABEL)
+    }
+    if ql_picker_open(st) {
+        let p = st.overlay.ql_editor.picker
+        return ime_field_cursor(mode_header_search_rect(0.0), 0.0, p.query, p.cursor, p.anchor, TYPE_SEARCH)
+    }
+    if st.mode is ViewMode.Quicklinks && st.overlay.ql_editor.editing {
+        let ed = st.overlay.ql_editor
+        let r = ql_editor_field_rect(ed.active_field)
+        return match ed.active_field {
+            QuicklinkField.Keyword => ime_field_cursor(r, QL_FORM_PAD_X, ed.keyword, ed.kw_cursor, ed.kw_anchor, TYPE_LABEL)
+            QuicklinkField.Name => ime_field_cursor(r, QL_FORM_PAD_X, ed.name, ed.name_cursor, ed.name_anchor, TYPE_LABEL)
+            QuicklinkField.Url => ime_field_cursor(r, QL_FORM_PAD_X, ed.url, ed.url_cursor, ed.url_anchor, TYPE_LABEL)
+            QuicklinkField.App => ui.ImeCursor.inactive()
+            QuicklinkField.Label => ime_field_cursor(r, QL_FORM_PAD_X, ed.label, ed.label_cursor, ed.label_anchor, TYPE_LABEL)
+        }
+    }
+    if st.mode is ViewMode.Onboarding {
+        let q = st.onboarding.query
+        return ime_field_cursor(onb_field_rect(), SETTINGS_FIELD_PAD_X, q, q.len(), q.len(), TYPE_LABEL)
+    }
+    if st.mode is ViewMode.Settings {
+        match st.panel.settings.page {
+            SettingsPage.IgnoredApps { draft, caret, anchor, .. }
+            | SettingsPage.IgnoredPatterns { draft, caret, anchor, .. }
+            | SettingsPage.FileIncludeFolders { draft, caret, anchor, .. }
+            | SettingsPage.FileIgnorePatterns { draft, caret, anchor, .. } => {
+                return ime_field_cursor(settings_page_input_rect(), SETTINGS_FIELD_PAD_X, draft, caret, anchor, TYPE_LABEL)
+            }
+            SettingsPage.Applications { query, caret, anchor, hidden_n, .. } | SettingsPage.Commands { query, caret, anchor, hidden_n, .. } => {
+                let reserved = if hidden_n > 0 { SETTINGS_MATCH_W + SPINE_X - HEADER_INSET_X } else { 0.0 }
+                return ime_field_cursor(mode_header_search_rect(reserved), 0.0, query, caret, anchor, TYPE_SEARCH)
+            }
+            SettingsPage.Currency { query, caret, anchor, .. } => {
+                return ime_field_cursor(mode_header_search_rect(0.0), 0.0, query, caret, anchor, TYPE_SEARCH)
+            }
+            _ => ()
+        }
+    }
+    let (base_x, input_w): (f32, f32) = if st.mode is ViewMode.Root {
+        let pill = ime_root_scope_pill_name(st)
+        if pill.len() > 0 {
+            let x = SCOPE_PILL_RECT.x + scope_pill_width(pill) + 10.0
+            let right = if screenshots_is_active(st) { screenshots_search_right() } else { PANEL_W - SPINE_X }
+            (x, std.num.max(right - x, 40.0))
+        } else {
+            (SPINE_X, PANEL_W - SPINE_X * 2.0)
+        }
+    } else {
+        (MODE_SEARCH_X, PANEL_W - MODE_SEARCH_X - SPINE_X)
+    }
+    let has_pre = st.input.preedit.marked.len() > 0 && app_query_ime_target(st)
+    let total_w = if has_pre { st.input.preedit.preview_w } else { st.input.query_w }
+    let caret_x = if has_pre { st.input.preedit.caret_x } else { st.input.query_caret_x }
+    let sc_x = ti_scroll_x(total_w, caret_x, input_w)
+    let anchor_x = if has_pre { st.input.preedit.x0 } else { caret_x }
+    let cx = base_x + std.num.clamp(anchor_x - sc_x, 0.0, input_w)
+    let rect = ui.Rect { x: cx, y: 16.0, w: 1.5, h: 24.0 }
+    let (lo, hi) = ti_sel_range(st.query, st.input.query_cursor, st.input.query_anchor)
+    let start = tr_utf16_len(st.query[0..lo])
+    let end = start + tr_utf16_len(st.query[lo..hi])
+    ui.ImeCursor.at(rect, start, end)
+}
+
+/// Keep the native IME context (macOS NSTextInputClient, Windows IMM32, Linux Wayland text-input-v3)
+/// active and anchored at the focused field's caret in text-accepting modes.
+priv fn app_ime_cursor(st: LauncherState, host: HostHandle) needs { Panel, TextMeasure } {
+    host_tr_ime_cursor(host, app_ime_cursor_for(st))
+}
+
+/// Sync the per-frame native IME cursor, handing focus from Translate or Scratchpad to the
+/// Actions popover (or its hotkey recorder) while that overlay is open.
+priv fn app_sync_ime_cursor(mut st: LauncherState, host: HostHandle) needs { AppServices } {
+    if st.mode is ViewMode.Translate {
+        app_tr_ime_cursor(mut st, host)
+        if st.overlay.actions.open { app_ime_cursor(st, host) }
+    } else if st.mode is ViewMode.Scratchpad {
+        app_scratchpad_ime_cursor(mut st, host)
+        if st.overlay.actions.open { app_ime_cursor(st, host) }
+    } else {
+        app_ime_cursor(st, host)
+    }
+}

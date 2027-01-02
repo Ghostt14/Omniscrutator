@@ -1,0 +1,473 @@
+/// Persistent quick-note scratchpad: state, private 0600 autosave, multiline editing, IME, and actions.
+/// Reuses the measured UTF-8 line-wrapping and undo-snapshot helpers from `translator_editor.blood`.
+namespace switchblade
+
+priv const SCRATCHPAD_FILE: str = "scratchpad.md"
+priv const SCRATCHPAD_SYMBOL: str = "square.and.pencil"
+priv const SCRATCHPAD_UNDO_MAX: u64 = 64
+priv const SP_TOP_PAD: f32 = 6.0
+priv const SP_BOT_PAD: f32 = 8.0
+
+/// Runtime state for `ViewMode.Scratchpad`.
+pub struct ScratchpadState {
+    /// Last synced note buffer (mirrors `st.query` while `ViewMode.Scratchpad` is active).
+    pub text: str = ""
+    /// Remembered caret and selection anchor when leaving and returning to Scratchpad.
+    pub cursor: u64 = 0
+    pub anchor: u64 = 0
+    /// True once initialized for this session (demo sample, headless empty, or live load).
+    pub loaded: bool = false
+    /// True when `text` has unsaved edits relative to `scratchpad.md` (live runs only).
+    pub dirty: bool = false
+    /// True when the most recent live write failed; cleared on the next successful write.
+    pub save_failed: bool = false
+    /// True when `scratchpad.md` exists but could not be read safely (I/O, non-file, size, or UTF-8).
+    /// Prevents autosave from overwriting the user's file.
+    pub read_failed: bool = false
+    /// True while `st.query` temporarily holds a synthetic query (such as `ctl run`) instead of the note.
+    pub query_detached: bool = false
+    pub pane: TrPane = TrPane {}
+    pub upstream: bool = false
+    pub goal_x: f32 = -1.0
+    pub marked: str = ""
+    pub ime_active: bool = false
+    pub undo: Vec<TrEdit> = []
+    pub redo: Vec<TrEdit> = []
+}
+
+/// Tiny sample note shown in `--demo` runs; never written to disk.
+priv fn scratchpad_demo_text() -> str {
+    "Quick notes\n\n- Pick up coffee beans on the way home\n- Confirm Thursday standup time\n- Ship the keyboard shortcut tweak"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_text_rect() -> ui.Rect {
+    let y = HEADER_H + SP_TOP_PAD
+    ui.Rect { x: SPINE_X, y, w: PANEL_W - SPINE_X * 2.0, h: PANEL_H - FOOTER_H - y - SP_BOT_PAD }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_wrap_width() -> f32 {
+    sp_text_rect().w - 2.0
+}
+
+priv fn sp_layout(text: str) -> TrPane needs { TextMeasure } {
+    let width = sp_wrap_width()
+    TrPane { lines: tr_wrap(text, width), counts: tr_counts(text), key_text: text.clone(), key_width: width }
+}
+
+priv fn sp_pane_matches(p: TrPane, text: str) -> bool {
+    p.key_width == sp_wrap_width() && p.key_text == text
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_max_scroll(p: TrPane) -> f32 {
+    std.num.max(0.0, p.lines.len().to_f32() * TR_LINE_H - sp_text_rect().h)
+}
+
+priv fn sp_ensure_layout(mut st: LauncherState) needs { TextMeasure } {
+    if !sp_pane_matches(st.live.scratchpad.pane, st.query) {
+        let scroll = st.live.scratchpad.pane.scroll
+        st.live.scratchpad.pane = sp_layout(st.query)
+        st.live.scratchpad.pane.scroll = std.num.min(scroll, sp_max_scroll(st.live.scratchpad.pane))
+    }
+}
+
+priv fn sp_reveal(mut sp: ScratchpadState, cursor: u64, upstream: bool) {
+    sp.upstream = upstream
+    sp.goal_x = -1.0
+    let top = sp.pane.row(cursor, upstream).to_f32() * TR_LINE_H
+    let min_y = std.num.max(0.0, top + TR_LINE_H - sp_text_rect().h)
+    sp.pane.scroll = std.num.clamp(sp.pane.scroll, min_y, top)
+}
+
+priv fn sp_place(mut st: LauncherState, target: u64, options: TrPlaceOptions) {
+    let (c, a) = ti_move(st.query, st.input.query_cursor, st.input.query_anchor, target, options.extend)
+    st.input.query_cursor = c
+    st.input.query_anchor = a
+    st.input.query_sel_all = false
+    st.live.scratchpad.cursor = c
+    st.live.scratchpad.anchor = a
+    sp_reveal(mut st.live.scratchpad, c, options.upstream)
+    st.dirty = true
+}
+
+priv fn sp_apply_selection(mut st: LauncherState, cursor: u64, anchor: u64, upstream: bool) {
+    st.input.query_cursor = cursor
+    st.input.query_anchor = anchor
+    st.input.query_sel_all = ti_spans_all(st.query.len(), cursor, anchor)
+    st.live.scratchpad.cursor = cursor
+    st.live.scratchpad.anchor = anchor
+    sp_reveal(mut st.live.scratchpad, cursor, upstream)
+    st.dirty = true
+}
+
+priv fn sp_pointer_pos(mut st: LauncherState, px: f32, py: f32) -> (u64, bool) needs { TextMeasure } {
+    sp_ensure_layout(mut st)
+    let r = sp_text_rect()
+    let y = std.num.max(0.0, py - r.y + st.live.scratchpad.pane.first_line().to_f32() * TR_LINE_H)
+    let last = st.live.scratchpad.pane.lines.len() - 1
+    let i = std.num.min((y / TR_LINE_H).floor().to_u64(), last)
+    let line = st.live.scratchpad.pane.lines[i]
+    let pos = if y >= (i + 1).to_f32() * TR_LINE_H { st.query.len() } else { line.nearest(st.query, px - r.x) }
+    (pos, pos == line.end)
+}
+
+priv fn sp_move_vertical(mut st: LauncherState, key: u32, m: KeyMods) needs { TextMeasure } {
+    sp_ensure_layout(mut st)
+    let down = key == KEY_DOWN || key == KEY_PAGEDOWN
+    let row = st.live.scratchpad.pane.row(st.input.query_cursor, st.live.scratchpad.upstream)
+    let last = st.live.scratchpad.pane.lines.len() - 1
+    if m.cmd || (down && row == last) || (!down && row == 0) {
+        sp_place(mut st, if down { st.query.len() } else { 0 }, extend: m.shift)
+        return ()
+    }
+    let step: u64 = if key == KEY_PAGEUP || key == KEY_PAGEDOWN {
+        std.num.max(1, (sp_text_rect().h / TR_LINE_H).floor().to_u64())
+    } else {
+        1
+    }
+    let next = if down { std.num.min(last, row + step) } else { row - std.num.min(row, step) }
+    let x = st.live.scratchpad.goal_x
+    if x < 0.0 { x = st.live.scratchpad.pane.lines[row].width_to(st.query, st.input.query_cursor) }
+    let line = st.live.scratchpad.pane.lines[next]
+    let pos = line.nearest(st.query, x)
+    sp_place(mut st, pos, extend: m.shift, upstream: pos == line.end)
+    st.live.scratchpad.goal_x = x
+}
+
+/// Record the current `st.query` and selection before a Scratchpad edit.
+priv fn sp_push_undo(mut st: LauncherState) {
+    if st.live.scratchpad.undo.len() >= SCRATCHPAD_UNDO_MAX {
+        let _ = (try st.live.scratchpad.undo.remove(0)).ok()
+    }
+    st.live.scratchpad.undo.push(tr_snapshot(st))
+    st.live.scratchpad.redo.clear()
+}
+
+priv fn sp_history(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, redo: bool) needs { AppServices, std.sys.Clock } {
+    if st.live.scratchpad.read_failed { return () }
+    let current = tr_snapshot(st)
+    let edit = if redo {
+        let next = st.live.scratchpad.redo.pop() ?? return ()
+        st.live.scratchpad.undo.push(current)
+        next
+    } else {
+        let previous = st.live.scratchpad.undo.pop() ?? return ()
+        st.live.scratchpad.redo.push(current)
+        previous
+    }
+    st.query = edit.text
+    st.input.query_cursor = edit.cursor
+    st.input.query_anchor = edit.anchor
+    st.input.query_sel_all = ti_spans_all(st.query.len(), edit.cursor, edit.anchor)
+    app_clear_toast(mut st)
+    app_refresh_results(mut st, mut vs, host)
+}
+
+/// Flush pending edits to `~/.local/share/switchblade/scratchpad.md` (mode `0600`) in live runs only.
+/// Never touches disk in `--demo` or `--headless`, or when the existing file failed to read.
+priv fn app_scratchpad_flush(mut st: LauncherState) -> bool needs { Store } {
+    if !st.is_live() || st.home.len() == 0 { return true }
+    if st.live.scratchpad.read_failed { return false }
+    if !st.live.scratchpad.dirty { return true }
+    if host_write_private_data(st.home, SCRATCHPAD_FILE, st.live.scratchpad.text) {
+        st.live.scratchpad.dirty = false
+        st.live.scratchpad.save_failed = false
+        true
+    } else {
+        st.live.scratchpad.save_failed = true
+        false
+    }
+}
+
+/// Sync `st.query` into `st.live.scratchpad`, refresh line wrapping, and autosave on change.
+priv fn app_scratchpad_sync(mut st: LauncherState) needs { Store, TextMeasure } {
+    if st.live.scratchpad.query_detached { return () }
+    st.live.scratchpad.cursor = ti_clamp(st.query, st.input.query_cursor)
+    st.live.scratchpad.anchor = ti_clamp(st.query, st.input.query_anchor)
+    if st.live.scratchpad.read_failed || st.live.scratchpad.text == st.query {
+        sp_ensure_layout(mut st)
+        return ()
+    }
+    st.live.scratchpad.text = st.query.clone()
+    st.live.scratchpad.loaded = true
+    sp_ensure_layout(mut st)
+    sp_reveal(mut st.live.scratchpad, st.input.query_cursor, false)
+    if st.is_live() {
+        st.live.scratchpad.dirty = true
+        let _ = app_scratchpad_flush(mut st)
+    }
+}
+
+/// Load the note when entering `ViewMode.Scratchpad` and stage it into `st.query` without selecting all.
+/// `--demo` seeds a small sample note once; `--headless` starts empty; neither reads or writes disk.
+priv fn app_scratchpad_on_enter(mut st: LauncherState, now_ns: u64) needs { Store, TextMeasure } {
+    st.live.scratchpad.query_detached = false
+    if !st.is_live() {
+        if !st.live.scratchpad.loaded {
+            let seed = if st.demo { scratchpad_demo_text() } else { "" }
+            st.live.scratchpad.cursor = seed.len()
+            st.live.scratchpad.anchor = seed.len()
+            st.live.scratchpad.text = seed
+            st.live.scratchpad.loaded = true
+            st.live.scratchpad.dirty = false
+            st.live.scratchpad.read_failed = false
+            st.live.scratchpad.save_failed = false
+        }
+    } else if st.home.len() > 0 && (!st.live.scratchpad.dirty || st.live.scratchpad.read_failed) {
+        match Store.read_private_checked(host_data_path(st.home, SCRATCHPAD_FILE)) {
+            ConfigRead.Text { text } => {
+                let norm = tr_normalize(text)
+                st.live.scratchpad.read_failed = false
+                st.live.scratchpad.dirty = false
+                if !st.live.scratchpad.loaded || norm != st.live.scratchpad.text {
+                    st.live.scratchpad.cursor = norm.len()
+                    st.live.scratchpad.anchor = norm.len()
+                    st.live.scratchpad.text = norm
+                    st.live.scratchpad.undo.clear()
+                    st.live.scratchpad.redo.clear()
+                }
+                st.live.scratchpad.loaded = true
+            }
+            ConfigRead.Missing => {
+                st.live.scratchpad.read_failed = false
+                st.live.scratchpad.dirty = false
+                if !st.live.scratchpad.loaded {
+                    st.live.scratchpad.text = ""
+                    st.live.scratchpad.cursor = 0
+                    st.live.scratchpad.anchor = 0
+                    st.live.scratchpad.loaded = true
+                }
+            }
+            ConfigRead.Failed => {
+                st.live.scratchpad.read_failed = true
+                if !st.live.scratchpad.loaded {
+                    st.live.scratchpad.text = ""
+                    st.live.scratchpad.cursor = 0
+                    st.live.scratchpad.anchor = 0
+                    st.live.scratchpad.loaded = true
+                }
+                app_set_toast(mut st, "Scratchpad file unreadable · changes won't overwrite it", now_ns)
+            }
+        }
+    } else if !st.live.scratchpad.loaded {
+        st.live.scratchpad.loaded = true
+    }
+
+    st.live.scratchpad.marked = ""
+    st.live.scratchpad.upstream = false
+    st.live.scratchpad.goal_x = -1.0
+    let text = st.live.scratchpad.text.clone()
+    app_set_query_plain(mut st, text)
+    let c = ti_clamp(st.query, st.live.scratchpad.cursor)
+    st.input.query_cursor = c
+    st.input.query_anchor = c
+    st.input.query_sel_all = false
+    st.live.scratchpad.cursor = c
+    st.live.scratchpad.anchor = c
+    sp_ensure_layout(mut st)
+    sp_reveal(mut st.live.scratchpad, c, false)
+}
+
+priv fn sp_ime_off(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    if st.live.scratchpad.ime_active { host_tr_ime_cursor(host, ui.ImeCursor.inactive()) }
+    st.live.scratchpad.ime_active = false
+    st.live.scratchpad.marked = ""
+}
+
+/// Save any pending edits, remember the caret, and deactivate IME when leaving, hiding, or quitting.
+priv fn app_scratchpad_leave(mut st: LauncherState, host: HostHandle) needs { Store, Panel } {
+    if st.mode is ViewMode.Scratchpad && !st.live.scratchpad.query_detached {
+        st.live.scratchpad.cursor = ti_clamp(st.query, st.input.query_cursor)
+        st.live.scratchpad.anchor = ti_clamp(st.query, st.input.query_anchor)
+        if !st.live.scratchpad.read_failed && st.live.scratchpad.text != st.query {
+            st.live.scratchpad.text = st.query.clone()
+            if st.is_live() { st.live.scratchpad.dirty = true }
+        }
+    }
+    sp_ime_off(mut st, host)
+    let _ = app_scratchpad_flush(mut st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_scratchpad_editing(st: LauncherState) -> bool {
+    st.visible && st.mode is ViewMode.Scratchpad && !st.live.scratchpad.read_failed && !st.overlay.actions.open && st.overlay.card is PanelCard.None
+}
+
+priv fn app_scratchpad_ime(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, commit: bool, text: str) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if st.live.scratchpad.read_failed {
+        st.live.scratchpad.marked = ""
+        return ()
+    }
+    st.live.scratchpad.marked = if commit { "" } else { text.clone() }
+    st.dirty = true
+    if commit && text.len() > 0 {
+        app_commit_query_edit(mut st, mut vs, host, ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, tr_normalize(text)))
+    }
+}
+
+/// Position the native IME candidate window at the measured Scratchpad caret.
+priv fn app_scratchpad_ime_cursor(mut st: LauncherState, host: HostHandle) needs { Panel, TextMeasure } {
+    if !app_scratchpad_editing(st) { return sp_ime_off(mut st, host) }
+    sp_ensure_layout(mut st)
+    let r = sp_text_rect()
+    let pos = st.input.query_cursor
+    let i = st.live.scratchpad.pane.row(pos, st.live.scratchpad.upstream)
+    let x = st.live.scratchpad.pane.lines[i].width_to(st.query, pos)
+    let y = (i.to_f32() - st.live.scratchpad.pane.first_line().to_f32()) * TR_LINE_H
+    let rect = ui.Rect { x: r.x + x, y: r.y + std.num.clamp(y, 0.0, r.h - TR_LINE_H), w: 1.5, h: TR_LINE_H }
+    let (lo, hi) = ti_sel_range(st.query, pos, st.input.query_anchor)
+    let start = tr_utf16_len(st.query[0..lo])
+    let end = start + tr_utf16_len(st.query[lo..hi])
+    host_tr_ime_cursor(host, ui.ImeCursor.at(rect, start, end))
+    st.live.scratchpad.ime_active = true
+}
+
+priv fn app_scratchpad_scroll(mut st: LauncherState, dy: f32, now_ns: u64) {
+    let max_s = sp_max_scroll(st.live.scratchpad.pane)
+    st.live.scratchpad.pane.scroll = std.num.clamp(st.live.scratchpad.pane.scroll - dy, 0.0, max_s)
+    if max_s > 0.0 { st.input.scroll_last_ns = now_ns }
+    st.dirty = true
+}
+
+priv fn app_scratchpad_handle_click(mut st: LauncherState, mut vs: LauncherViewState, px: f32, py: f32, mods: u32, now_ns: u64) needs { TextMeasure } {
+    if hit_test_rect(sp_text_rect(), 0.0, px, py) && !st.live.scratchpad.read_failed {
+        if st.query.len() == 0 {
+            sp_ensure_layout(mut st)
+            sp_place(mut st, 0, extend: false)
+        } else {
+            let (pos, upstream) = sp_pointer_pos(mut st, px, py)
+            let (nc, na) = app_text_click(st, mut vs, TextDragTarget.Scratchpad, st.query, st.input.query_cursor, st.input.query_anchor, pos, px, py, mods, now_ns)
+            sp_apply_selection(mut st, nc, na, nc == pos && upstream)
+        }
+    }
+}
+
+/// Intercept multiline editing keys and Escape before the single-line query handler sees them.
+/// Escape always saves and closes instead of clearing `st.query`.
+priv fn app_scratchpad_editor_key(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    key: u32,
+    m: KeyMods,
+    now_ns: u64,
+) -> bool needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if st.live.scratchpad.marked.len() > 0 { return true }
+    let win = st.platform.is_windows()
+    let emacs_ctrl = !win && m.ctrl && !m.cmd && !m.alt
+    if key == KEY_ESCAPE {
+        let _ = app_scratchpad_flush(mut st)
+        app_escape_step(mut st, mut vs, host)
+    } else if emacs_ctrl && key == 'c' {
+        let _ = app_scratchpad_flush(mut st)
+        app_escape_step(mut st, mut vs, host)
+    } else if m.cmd && !m.alt && !m.ctrl && key == 'z' {
+        sp_history(mut st, mut vs, host, m.shift)
+    } else if m.only_cmd() && key == 'e' {
+        app_exec_scratchpad_action(mut st, mut vs, host, RowActionKind.OpenInEditor, now_ns)
+    } else if key == KEY_UP || key == KEY_DOWN || key == KEY_PAGEUP || key == KEY_PAGEDOWN {
+        sp_move_vertical(mut st, key, m)
+    } else if (key == KEY_HOME || key == KEY_END) && m.cmd && !m.alt && !m.ctrl && !st.platform.is_macos() {
+        sp_ensure_layout(mut st)
+        sp_place(mut st, if key == KEY_END { st.query.len() } else { 0 }, extend: m.shift)
+    } else if key == KEY_HOME || key == KEY_END || (emacs_ctrl && (key == 'a' || key == 'e' || key == 'u'))
+        || (m.cmd && !win && (key == KEY_LEFT || key == KEY_RIGHT || key == KEY_BACKSPACE)) {
+        sp_ensure_layout(mut st)
+        let row = st.live.scratchpad.pane.row(st.input.query_cursor, st.live.scratchpad.upstream)
+        let line = st.live.scratchpad.pane.lines[row]
+        if key == KEY_BACKSPACE || key == 'u' {
+            if ti_has_sel(st.query, st.input.query_cursor, st.input.query_anchor) { return false }
+            if line.start < st.input.query_cursor {
+                app_commit_query_edit(mut st, mut vs, host, ti_delete_range(st.query, line.start, st.input.query_cursor))
+            }
+        } else {
+            let end = key == KEY_END || key == KEY_RIGHT || key == 'e'
+            sp_place(mut st, if end { line.end } else { line.start }, extend: m.shift, upstream: end)
+        }
+    } else if key == KEY_RETURN && !m.cmd && !m.ctrl {
+        app_commit_query_edit(mut st, mut vs, host, ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, "\n"))
+    } else if key == KEY_TAB && !m.cmd && !m.ctrl && !m.alt && !m.shift {
+        app_commit_query_edit(mut st, mut vs, host, ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, "  "))
+    } else if m.only_cmd() && key == 'v' {
+        let text = if !st.is_live() { app_demo_clip_text(st) } else { host_read_paste_text(host) }
+        if text.len() > 0 {
+            app_commit_query_edit(mut st, mut vs, host, ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, tr_normalize(text)))
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+/// The ⌘K action list for Scratchpad.
+priv fn build_scratchpad_actions(sp: ScratchpadState, query: str, can_open_editor: bool) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if query.len() > 0 {
+        out.push(act_make(RowActionKind.ScratchpadCopyAll, "Copy All", "doc.on.doc", "⌘⇧C"))
+    }
+    if can_open_editor {
+        out.push(act_make(RowActionKind.OpenInEditor, "Open in Editor", "arrow.up.forward.square", "⌘E"))
+    }
+    if !sp.read_failed && sp.undo.len() > 0 {
+        out.push(act_make(RowActionKind.ScratchpadUndo, "Undo", "arrow.uturn.backward", "⌘Z"))
+    }
+    if !sp.read_failed && query.len() > 0 {
+        let g = out.len()
+        out.push(act_make(RowActionKind.ScratchpadClear, "Clear Note", "trash", ""))
+        if g > 0 { act_mark_group(mut out, g) }
+    }
+    out
+}
+
+/// Execute one Scratchpad ⌘K or shortcut action.
+priv fn app_exec_scratchpad_action(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    act: RowActionKind,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    match act {
+        RowActionKind.ScratchpadCopyAll => if st.query.len() > 0 {
+            let text = st.query.clone()
+            app_copy_to_clipboard(mut st, host, text, "Copied note", now_ns)
+            host_haptic(host, HapticKind.Alignment)
+        }
+        RowActionKind.ScratchpadUndo => sp_history(mut st, mut vs, host, false)
+        RowActionKind.ScratchpadClear => if !st.live.scratchpad.read_failed && st.query.len() > 0 {
+            sp_push_undo(mut st)
+            st.query = ""
+            st.input.query_cursor = 0
+            st.input.query_anchor = 0
+            st.input.query_sel_all = false
+            app_refresh_results(mut st, mut vs, host)
+            app_set_toast(mut st, "Cleared note · ${st.platform.mod_symbol()}Z to undo", now_ns)
+        }
+        RowActionKind.OpenInEditor => {
+            if !st.is_live() || st.home.len() == 0 {
+                app_set_toast(mut st, "Unavailable in preview", now_ns)
+                return ()
+            }
+            let path = host_data_path(st.home, SCRATCHPAD_FILE)
+            if !st.live.scratchpad.read_failed {
+                if st.live.scratchpad.dirty {
+                    if !app_scratchpad_flush(mut st) {
+                        app_set_toast(mut st, "Could not save note", now_ns)
+                        return ()
+                    }
+                } else if Store.read_private_checked(path) is ConfigRead.Missing {
+                    if !host_write_private_data(st.home, SCRATCHPAD_FILE, st.live.scratchpad.text) {
+                        st.live.scratchpad.save_failed = true
+                        app_set_toast(mut st, "Could not save note", now_ns)
+                        return ()
+                    }
+                }
+            }
+            open_in_editor(path)
+            app_hide(mut st, host)
+        }
+        _ => ()
+    }
+}

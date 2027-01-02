@@ -1,0 +1,490 @@
+/// App-layer runtime controller for opt-in `schema = 2` WASM plugin panel lifecycle hooks
+/// (`[hooks]` `on_show` and `on_hide`).
+///
+/// Hooks run strictly inside the existing fuel-metered WASM sandbox with tightened budgets and
+/// stripped grants: no query, no selection, no clipboard read/write, no URL opening, no HTTP,
+/// no secrets, no notifications, and no ability to close or block the launcher panel.
+namespace switchblade
+
+priv const PLUGIN_HOOK_MAX_PLUGINS: u64 = 8
+priv const PLUGIN_HOOK_EVENT_FUEL: u64 = 500_000
+priv const PLUGIN_HOOK_TOTAL_BUDGET_NS: u64 = 10_000_000
+priv const PLUGIN_HOOK_MAX_EFFECT_DEPTH: u32 = 2
+
+/// True when at least one registered pack declares a `[hooks]` callback and has a resolved `.wasm` path.
+@budget(max_heap_allocs: 0)
+priv fn plugin_has_any_hook_pack(exts: ExtRegistry) -> bool {
+    for i: u64 in 0..exts.packs.len() {
+        let p = exts.packs[i]
+        if p.hooks.any() && p.wasm_path.len() > 0 { return true }
+    }
+    false
+}
+
+/// Restrict a plugin's manifest grants for automatic lifecycle hook turns.
+/// HTTP, secrets, notifications, clipboard, selection, and outbound URL opening
+/// are always withheld without a user gesture.
+priv fn plugin_hook_grants(grants: plugin.Grants) -> plugin.Grants {
+    plugin.Grants {
+        http: [],
+        clipboard: .None,
+        store: grants.store,
+        secrets: false,
+        notify: false,
+        open_schemes: [],
+        selection: false,
+        sensitive: grants.sensitive,
+        memory_mb: grants.memory_mb,
+    }
+}
+
+/// Tighter per-turn fuel cap for automatic show/hide hooks so a runaway plugin cannot stall summon/hide.
+@budget(max_heap_allocs: 0)
+priv fn plugin_hook_config() -> plugin.host.Config {
+    plugin.host.Config {
+        event_fuel: PLUGIN_HOOK_EVENT_FUEL,
+    }
+}
+
+/// Build a `TurnInput` for a lifecycle hook without ever reading the user's clipboard.
+priv fn plugin_hook_make_turn(now_ns: u64) -> plugin.host.TurnInput needs { std.sys.Clock } {
+    plugin.host.TurnInput {
+        now_ms: now_epoch_ms(),
+        mono_ms: now_ns / 1_000_000,
+        clipboard_text: "",
+        clipboard_html: "",
+    }
+}
+
+priv fn plugin_hook_budget_expired(start_ns: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    now >= start_ns && now - start_ns >= PLUGIN_HOOK_TOTAL_BUDGET_NS
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_min_wait_ms(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+/// Earliest wakeup delay in milliseconds for live lifecycle hook yields or timers, or `.None`.
+@budget(max_heap_allocs: 0)
+priv fn plugin_hooks_next_wait_ms(st: LauncherState, now_ns: u64) -> Option<u64> {
+    if !st.visible { return .None }
+    let best: Option<u64> = .None
+    let mono_ms = now_ns / 1_000_000
+    for i: u64 in 0..st.live.plugin_root.hook_plugins.len() {
+        let e = st.live.plugin_root.hook_plugins[i]
+        if e.trapped || e.inst is .None { continue }
+        if e.yield_pending { return .Some(1) }
+        if e.next_timer_ms is .Some(deadline_ms) {
+            let w = if mono_ms >= deadline_ms { 1 } else { deadline_ms - mono_ms }
+            best = plugin_min_wait_ms(best, .Some(w))
+        }
+    }
+    best
+}
+
+priv fn plugin_hook_close_raw(
+    mut st: LauncherState,
+    host: HostHandle,
+    slug: str,
+    mut req_map: Vec<(u64, u64)>,
+    move inst: plugin.host.PluginInstance,
+) needs { Http, Store } {
+    plugin_cancel_req_map(mut st.live.http, host, mut req_map)
+    plugin_flush_logs(st.home, slug, inst)
+    inst.close()
+}
+
+priv fn plugin_hook_close_entry(mut st: LauncherState, host: HostHandle, mut e: PluginHookEntry) needs { Http, Store } {
+    plugin_cancel_req_map(mut st.live.http, host, mut e.req_map)
+    e.instance_id = 0
+    e.yield_pending = false
+    e.next_timer_ms = .None
+    let taken = std.mem.replace(mut e.inst, Option<plugin.host.PluginInstance>.None)
+    if taken is .Some(inst) {
+        plugin_flush_logs(st.home, e.slug, inst)
+        inst.close()
+    }
+}
+
+priv fn plugin_hook_spawn(
+    mut st: LauncherState,
+    pack: ExtPackSummary,
+    now_ns: u64,
+) -> Option<(plugin.host.PluginInstance, plugin.host.TurnOutcome)> needs { AppServices, std.sys.Clock } {
+    if pack.wasm_path.len() == 0 { return .None }
+    let bytes = Extensions.read_wasm(pack.wasm_path)
+    if bytes.len() == 0 { return .None }
+    let grants = plugin_hook_grants(pack.wasm_grants)
+    let kv = if grants.store { plugin_load_kv(plugin_kv_path(st.home, pack.slug)) } else { plugin.host.PluginKv.new() }
+    let secrets = plugin.host.PluginKv.new()
+    let turn = plugin_hook_make_turn(now_ns)
+    let init_ctx = plugin.InitContext {
+        trigger: .Lifecycle,
+        plugin: plugin.Info { slug: pack.slug.clone(), version: pack.version.clone() },
+        selection: .None,
+        env: plugin_abi_env(st),
+        now_ms: turn.now_ms,
+        mono_ms: turn.mono_ms,
+        last_trap: .None,
+    }
+    match plugin.host.PluginInstance.spawn(bytes.view_of(), grants, plugin_hook_config(), kv, secrets, init_ctx, turn) {
+        .Ok(pair) => .Some(pair)
+        .Err(trap) => {
+            host_log(mut st.logs, "switchblade: plugin hook '${pack.slug}' init trapped: ${trap.reason}")
+            .None
+        }
+    }
+}
+
+/// Apply allowed effects from a lifecycle hook turn. HTTP, secret writes, toasts, clipboard
+/// writes/pastes, URL opens, and `ClosePanel` are ignored so a passive hook cannot talk to the
+/// network, touch secrets, notify, or hijack panel transitions. Returns `(ok, want_yield)`.
+priv fn plugin_hook_drain_outcome(
+    mut st: LauncherState,
+    ctx: PluginRootEffectContext,
+    mut inst: plugin.host.PluginInstance,
+    outcome: plugin.host.TurnOutcome,
+    now_ns: u64,
+    depth: u32,
+) -> (bool, bool) needs { Store, plugin.host.Entropy, std.sys.Clock } {
+    let follow_ups: Vec<plugin.Event> = []
+    let want_yield = false
+    for eff in outcome.effects {
+        match eff {
+            .StoreDirty => { let _ = plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, inst, false) }
+            .YieldRequested => want_yield = true
+            .HttpSend(_) | .HttpCancel(_) | .Toast { .. } | .SecretsDirty
+            | .ClipWrite { .. } | .ClipPaste { .. } | .OpenUrl { .. } | .ClosePanel => ()
+        }
+    }
+    for ev in outcome.pending_events {
+        follow_ups.push(ev.clone())
+    }
+    if depth < PLUGIN_HOOK_MAX_EFFECT_DEPTH {
+        for ev in follow_ups {
+            let turn = plugin_hook_make_turn(now_ns)
+            match inst.send_event(ev, turn) {
+                .Ok(next_out) => {
+                    let (ok, sub_yield) = plugin_hook_drain_outcome(mut st, ctx, mut inst, next_out, now_ns, depth + 1)
+                    if sub_yield { want_yield = true }
+                    if !ok { return (false, want_yield) }
+                }
+                .Err(trap) => {
+                    host_log(mut st.logs, "switchblade: plugin hook '${ctx.slug}' trapped: ${trap.reason}")
+                    return (false, want_yield)
+                }
+            }
+        }
+    }
+    (true, want_yield)
+}
+
+priv fn plugin_hook_collect_packs(exts: ExtRegistry, overrides: OverrideStore, want_show: bool, limit: u64) -> Vec<ExtPackSummary> {
+    let out: Vec<ExtPackSummary> = []
+    for i: u64 in 0..exts.packs.len() {
+        if out.len() >= limit { break () }
+        let p = exts.packs[i]
+        if p.wasm_path.len() == 0 { continue }
+        let matches = if want_show { p.hooks.on_show } else { p.hooks.on_hide && !p.hooks.on_show }
+        if !matches { continue }
+        if !OverrideStore.ext_allows(overrides, ext_pack_key(p.slug)) { continue }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Dispatch `Event.PanelShow { mode }` once per visible panel session to enabled plugins opting in
+/// to `[hooks] on_show = true`. Zero-allocation no-op when no pack declares `[hooks]`.
+priv fn app_plugin_hooks_on_show(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.plugin_root.hooks_shown { return () }
+    st.live.plugin_root.hooks_shown = true
+    if !plugin_has_any_hook_pack(st.catalog.exts) { return () }
+    let packs = plugin_hook_collect_packs(st.catalog.exts, st.overrides, true, PLUGIN_HOOK_MAX_PLUGINS)
+    if packs.is_empty() { return () }
+    let mode = ctl_mode_name(st.mode)
+    let start_ns = std.sys.Clock.now()
+    for pack in packs {
+        if plugin_hook_budget_expired(start_ns) {
+            host_log(mut st.logs, "switchblade: plugin hook show budget reached; skipped remaining hooks")
+            break ()
+        }
+        let .Some((inst, init_out)) = plugin_hook_spawn(mut st, pack, now_ns) else { continue }
+        let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+        let grants = plugin_hook_grants(pack.wasm_grants)
+        let ctx = PluginRootEffectContext {
+            slug: pack.slug.clone(),
+            title: pack.title.clone(),
+            instance_id,
+            grants: grants.clone(),
+        }
+        let req_map: Vec<(u64, u64)> = []
+        let (init_ok, init_yield) = plugin_hook_drain_outcome(mut st, ctx, mut inst, init_out, now_ns, 0)
+        if !init_ok {
+            plugin_hook_close_raw(mut st, host, pack.slug, mut req_map, move inst)
+            continue
+        }
+        let turn = plugin_hook_make_turn(now_ns)
+        let show_res = inst.send_event(.PanelShow { mode: mode.clone() }, turn)
+        let .Ok(show_out) = show_res else {
+            if show_res is .Err(trap) {
+                host_log(mut st.logs, "switchblade: plugin hook '${pack.slug}' on_show trapped: ${trap.reason}")
+            }
+            plugin_hook_close_raw(mut st, host, pack.slug, mut req_map, move inst)
+            continue
+        }
+        let (show_ok, show_yield) = plugin_hook_drain_outcome(mut st, ctx, mut inst, show_out, now_ns, 0)
+        if !show_ok {
+            plugin_hook_close_raw(mut st, host, pack.slug, mut req_map, move inst)
+            continue
+        }
+        let want_yield = init_yield || show_yield
+        let next_timer = inst.next_timer_ms()
+        let keep = pack.hooks.on_hide || next_timer is .Some || want_yield
+        if !keep {
+            plugin_hook_close_raw(mut st, host, pack.slug, mut req_map, move inst)
+            continue
+        }
+        st.live.plugin_root.hook_plugins.push(PluginHookEntry {
+            slug: pack.slug.clone(),
+            pack_title: pack.title.clone(),
+            wasm_path: pack.wasm_path.clone(),
+            version: pack.version.clone(),
+            hooks: pack.hooks,
+            grants,
+            inst: .Some(move inst),
+            instance_id,
+            req_map,
+            yield_pending: want_yield,
+            next_timer_ms: next_timer,
+            trapped: false,
+        })
+    }
+}
+
+priv fn plugin_hook_run_hide_only(mut st: LauncherState, host: HostHandle, pack: ExtPackSummary, mode: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let .Some((inst, init_out)) = plugin_hook_spawn(mut st, pack, now_ns) else { return () }
+    let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+    let ctx = PluginRootEffectContext {
+        slug: pack.slug.clone(),
+        title: pack.title.clone(),
+        instance_id,
+        grants: plugin_hook_grants(pack.wasm_grants),
+    }
+    let req_map: Vec<(u64, u64)> = []
+    let (init_ok, _) = plugin_hook_drain_outcome(mut st, ctx, mut inst, init_out, now_ns, 0)
+    if init_ok {
+        let turn = plugin_hook_make_turn(now_ns)
+        match inst.send_event(.PanelHide { mode: mode.clone() }, turn) {
+            .Ok(hide_out) => {
+                let _ = plugin_hook_drain_outcome(mut st, ctx, mut inst, hide_out, now_ns, 0)
+            }
+            .Err(trap) => {
+                host_log(mut st.logs, "switchblade: plugin hook '${pack.slug}' on_hide trapped: ${trap.reason}")
+            }
+        }
+    }
+    plugin_hook_close_raw(mut st, host, pack.slug, mut req_map, move inst)
+}
+
+/// Dispatch `Event.PanelHide { mode }` before the panel hides, reusing each live `on_show` instance
+/// so plugin state persists across the show/hide pair, then close and zero all hook instances.
+priv fn app_plugin_hooks_on_hide(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let was_shown = st.live.plugin_root.hooks_shown
+    st.live.plugin_root.hooks_shown = false
+    let had_live = !st.live.plugin_root.hook_plugins.is_empty()
+    if !was_shown && !had_live { return () }
+    if !had_live && !plugin_has_any_hook_pack(st.catalog.exts) { return () }
+    let mode = ctl_mode_name(st.mode)
+    let start_ns = std.sys.Clock.now()
+    let old = std.mem.replace(mut st.live.plugin_root.hook_plugins, [])
+    let dispatched: u64 = 0
+    let budget_hit = false
+    for i: u64 in 0..old.len() {
+        let entry = std.mem.replace(mut old[i], PluginHookEntry {})
+        let eligible = was_shown
+            && !entry.trapped
+            && entry.hooks.on_hide
+            && OverrideStore.ext_allows(st.overrides, ext_pack_key(entry.slug))
+        if eligible {
+            if !budget_hit && plugin_hook_budget_expired(start_ns) { budget_hit = true }
+            if !budget_hit && dispatched < PLUGIN_HOOK_MAX_PLUGINS {
+                let taken = std.mem.replace(mut entry.inst, Option<plugin.host.PluginInstance>.None)
+                if taken is .Some(inst) {
+                    let ctx = PluginRootEffectContext {
+                        slug: entry.slug.clone(),
+                        title: entry.pack_title.clone(),
+                        instance_id: entry.instance_id,
+                        grants: entry.grants.clone(),
+                    }
+                    let req_map = std.mem.replace(mut entry.req_map, [])
+                    let turn = plugin_hook_make_turn(now_ns)
+                    match inst.send_event(.PanelHide { mode: mode.clone() }, turn) {
+                        .Ok(hide_out) => {
+                            let _ = plugin_hook_drain_outcome(mut st, ctx, mut inst, hide_out, now_ns, 0)
+                        }
+                        .Err(trap) => {
+                            host_log(mut st.logs, "switchblade: plugin hook '${entry.slug}' on_hide trapped: ${trap.reason}")
+                        }
+                    }
+                    entry.req_map = move req_map
+                    entry.inst = .Some(move inst)
+                    dispatched = dispatched + 1
+                }
+            }
+        }
+        plugin_hook_close_entry(mut st, host, mut entry)
+    }
+    if was_shown && !budget_hit && dispatched < PLUGIN_HOOK_MAX_PLUGINS {
+        let hide_only = plugin_hook_collect_packs(st.catalog.exts, st.overrides, false, PLUGIN_HOOK_MAX_PLUGINS - dispatched)
+        for pack in hide_only {
+            if plugin_hook_budget_expired(start_ns) {
+                budget_hit = true
+                break ()
+            }
+            plugin_hook_run_hide_only(mut st, host, pack, mode, now_ns)
+            dispatched = dispatched + 1
+        }
+    }
+    if budget_hit {
+        host_log(mut st.logs, "switchblade: plugin hook hide budget reached; skipped remaining hooks")
+    }
+}
+
+/// Close and zero live hook instances whose pack was disabled, removed, or changed on disk.
+priv fn app_plugin_hooks_prune(mut st: LauncherState, host: HostHandle) needs { Http, Store } {
+    if st.live.plugin_root.hook_plugins.is_empty() { return () }
+    let old = std.mem.replace(mut st.live.plugin_root.hook_plugins, [])
+    let kept: Vec<PluginHookEntry> = []
+    for i: u64 in 0..old.len() {
+        let entry = std.mem.replace(mut old[i], PluginHookEntry {})
+        let still_valid = false
+        if !entry.trapped && OverrideStore.ext_allows(st.overrides, ext_pack_key(entry.slug)) {
+            for p in st.catalog.exts.packs {
+                if p.slug == entry.slug
+                    && p.wasm_path == entry.wasm_path
+                    && p.version == entry.version
+                    && plugin_hook_grants(p.wasm_grants) == entry.grants
+                    && p.hooks.any()
+                {
+                    entry.hooks = p.hooks
+                    still_valid = true
+                    break ()
+                }
+            }
+        }
+        if still_valid {
+            kept.push(move entry)
+        } else {
+            plugin_hook_close_entry(mut st, host, mut entry)
+        }
+    }
+    st.live.plugin_root.hook_plugins = move kept
+}
+
+/// Close and zero all live hook instances during shutdown without dispatching new events.
+priv fn app_plugin_hooks_close_all(mut st: LauncherState, host: HostHandle) needs { Http, Store } {
+    st.live.plugin_root.hooks_shown = false
+    if st.live.plugin_root.hook_plugins.is_empty() { return () }
+    let old = std.mem.replace(mut st.live.plugin_root.hook_plugins, [])
+    for i: u64 in 0..old.len() {
+        let entry = std.mem.replace(mut old[i], PluginHookEntry {})
+        plugin_hook_close_entry(mut st, host, mut entry)
+    }
+}
+
+priv fn app_plugin_hook_send_event(
+    mut st: LauncherState,
+    host: HostHandle,
+    idx: u64,
+    event: plugin.Event,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if idx >= st.live.plugin_root.hook_plugins.len() { return () }
+    let instance_id = st.live.plugin_root.hook_plugins[idx].instance_id
+    let slug = st.live.plugin_root.hook_plugins[idx].slug.clone()
+    let title = st.live.plugin_root.hook_plugins[idx].pack_title.clone()
+    let grants = st.live.plugin_root.hook_plugins[idx].grants.clone()
+    let req_map = std.mem.replace(mut st.live.plugin_root.hook_plugins[idx].req_map, [])
+    let taken = std.mem.replace(mut st.live.plugin_root.hook_plugins[idx].inst, Option<plugin.host.PluginInstance>.None)
+    let .Some(inst) = taken else {
+        st.live.plugin_root.hook_plugins[idx].req_map = move req_map
+        return ()
+    }
+    let ctx = PluginRootEffectContext { slug: slug.clone(), title, instance_id, grants }
+    let turn = plugin_hook_make_turn(now_ns)
+    let want_yield = false
+    let ok = match inst.send_event(event, turn) {
+        .Ok(out) => {
+            let (ev_ok, ev_yield) = plugin_hook_drain_outcome(mut st, ctx, mut inst, out, now_ns, 0)
+            want_yield = ev_yield
+            ev_ok
+        }
+        .Err(trap) => {
+            host_log(mut st.logs, "switchblade: plugin hook '$slug' trapped: ${trap.reason}")
+            false
+        }
+    }
+    let still_there = idx < st.live.plugin_root.hook_plugins.len()
+        && st.live.plugin_root.hook_plugins[idx].instance_id == instance_id
+    if !ok || !still_there {
+        plugin_hook_close_raw(mut st, host, slug, mut req_map, move inst)
+        if still_there {
+            st.live.plugin_root.hook_plugins[idx].instance_id = 0
+            st.live.plugin_root.hook_plugins[idx].yield_pending = false
+            st.live.plugin_root.hook_plugins[idx].next_timer_ms = .None
+            st.live.plugin_root.hook_plugins[idx].trapped = true
+        }
+        return ()
+    }
+    if want_yield { st.live.plugin_root.hook_plugins[idx].yield_pending = true }
+    let next_timer = inst.next_timer_ms()
+    let keep = st.live.plugin_root.hook_plugins[idx].hooks.on_hide
+        || next_timer is .Some
+        || st.live.plugin_root.hook_plugins[idx].yield_pending
+    if !keep {
+        plugin_hook_close_raw(mut st, host, slug, mut req_map, move inst)
+        st.live.plugin_root.hook_plugins[idx].instance_id = 0
+        st.live.plugin_root.hook_plugins[idx].next_timer_ms = .None
+        return ()
+    }
+    st.live.plugin_root.hook_plugins[idx].next_timer_ms = next_timer
+    st.live.plugin_root.hook_plugins[idx].req_map = move req_map
+    st.live.plugin_root.hook_plugins[idx].inst = .Some(move inst)
+}
+
+
+/// Drain pending yields and due timers for live lifecycle hook instances while the panel is visible.
+priv fn app_plugin_hooks_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.visible || st.live.plugin_root.hook_plugins.is_empty() { return () }
+    let mono_ms = now_ns / 1_000_000
+    let now_ms: i64 = now_epoch_ms()
+    let count = st.live.plugin_root.hook_plugins.len()
+    for i: u64 in 0..count {
+        if !st.visible || i >= st.live.plugin_root.hook_plugins.len() { return () }
+        if st.live.plugin_root.hook_plugins[i].trapped || st.live.plugin_root.hook_plugins[i].inst is .None { continue }
+        let instance_id = st.live.plugin_root.hook_plugins[i].instance_id
+        if st.live.plugin_root.hook_plugins[i].yield_pending {
+            st.live.plugin_root.hook_plugins[i].yield_pending = false
+            app_plugin_hook_send_event(mut st, host, i, .Continue, now_ns)
+        }
+        let fired: u64 = 0
+        while fired < plugin.host.MAX_ACTIVE_TIMERS {
+            if !st.visible || i >= st.live.plugin_root.hook_plugins.len() { return () }
+            if st.live.plugin_root.hook_plugins[i].instance_id != instance_id || st.live.plugin_root.hook_plugins[i].trapped { break () }
+            let .Some(due_ms) = st.live.plugin_root.hook_plugins[i].next_timer_ms else { break () }
+            if mono_ms < due_ms { break () }
+            let (popped, next) = plugin_pop_due_timer(mut st.live.plugin_root.hook_plugins[i].inst, mono_ms)
+            st.live.plugin_root.hook_plugins[i].next_timer_ms = next
+            let .Some((timer_id, dt_ms)) = popped else { break () }
+            fired = fired + 1
+            app_plugin_hook_send_event(mut st, host, i, .Tick { id: timer_id, now_ms, mono_ms, dt_ms }, now_ns)
+        }
+    }
+}

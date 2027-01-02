@@ -1,0 +1,774 @@
+/// Per-mode action execution for Clipboard, Processes, Emoji, Camera, Weather and Schedule, clipboard
+/// polling and recording, and toggling and reordering Root widgets.
+namespace switchblade
+
+/// Index into `st.clipboard.items` for the currently selected Clipboard row, if any.
+@budget(max_heap_allocs: 0)
+priv fn clip_selected_item_idx(st: LauncherState) -> Option<u64> {
+    if st.selected < st.input.clip_indices.len() { .Some(st.input.clip_indices[st.selected]) } else { .None }
+}
+
+priv const CLIP_SAVE_FAILED_TOAST: str = "Could not save clipboard history"
+
+priv fn app_after_clip_used(mut st: LauncherState, cid: ClipId, toast: str, now_ns: u64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let _ = ClipboardHistory.promote(mut st.clipboard, cid, now_epoch_s())
+    let _ = app_save_clipboard(st)
+    app_refresh_clip_keep(mut st, .Some(cid))
+    if toast.len() > 0 { app_set_toast(mut st, toast, now_ns) }
+}
+
+/// Toggle pin on the selected Clipboard row and glide the list to its new order.
+priv fn app_clamp_clip_selection(mut st: LauncherState) {
+    let n = st.input.clip_indices.len()
+    if n == 0 {
+        st.selected = 0
+        st.scroll_y = 0.0
+    } else {
+        if st.selected >= n { st.selected = n - 1 }
+        app_reveal_clip_selection(mut st)
+    }
+}
+
+priv fn app_exec_clip_pin(mut st: LauncherState, host: HostHandle, cid: ClipId, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.overlay.confirm_clear_clips is .Some {
+        let _ = app_clear_system_confirm(mut st)
+    }
+    if clip_find_id(st.clipboard.items, cid) is .None { return () }
+    let prev = st.clipboard.clone()
+    if !ClipboardHistory.toggle_pin(mut st.clipboard, cid) { return () }
+    let now_pin = ClipboardHistory.is_pinned(st.clipboard, cid)
+    let evicted = if !now_pin { ClipboardHistory.enforce_limits(mut st.clipboard) } else { 0 }
+    if !app_save_clipboard(st) {
+        st.clipboard = prev
+        app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns)
+        return ()
+    }
+    if evicted > 0 {
+        app_unlink_evicted_clip_files(mut st)
+        paste_deck_sync_stack(mut st.overlay.paste_deck, st.clipboard.paste_stack)
+    }
+    host_haptic(host, HapticKind.Alignment)
+    if !now_pin && (st.input.clip_filter == ClipFilter.Pinned || clip_find_id(st.clipboard.items, cid) is .None) {
+        app_refresh_clip_keep(mut st, .None)
+        app_clamp_clip_selection(mut st)
+    } else {
+        app_refresh_clip_keep(mut st, .Some(cid))
+    }
+    app_set_toast(mut st, if now_pin { "Pinned" } else { "Unpinned" }, now_ns)
+}
+
+priv fn app_toggle_clip_pin_id(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, cid: ClipId, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ci = clip_find_id(st.clipboard.items, cid) ?? return ()
+    let was_pin = st.clipboard.items[ci].pinned
+    let animate = !st.panel.reduced_motion
+    let snap = if animate {
+        capture_clip_flip(clip_list_viewport(st.input.clip_indices.len()), st.clipboard, st.input.clip_indices, st.scroll_y, vs.row_flip, now_ns)
+    } else {
+        FlipSnapshot {}
+    }
+    app_exec_clip_pin(mut st, host, cid, now_ns)
+    if ClipboardHistory.is_pinned(st.clipboard, cid) == was_pin { return () }
+    if animate {
+        let hero = clip_flip_hero(st.clipboard, st.input.clip_indices, cid)
+        vs.row_flip = start_clip_flip(snap, clip_list_viewport(st.input.clip_indices.len()), st.clipboard, st.input.clip_indices, st.scroll_y, hero, now_ns)
+    } else {
+        vs.row_flip = RootRowFlip {}
+    }
+}
+
+priv fn app_toggle_clip_pin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ci = clip_selected_item_idx(st) ?? return ()
+    app_toggle_clip_pin_id(mut st, mut vs, host, st.clipboard.items[ci].id, now_ns)
+}
+
+priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_exec_clip_action_for(mut st, host, action, .None, now_ns)
+}
+
+priv fn app_exec_clip_action_for(mut st: LauncherState, host: HostHandle, action: RowActionKind, target: Option<ClipId>, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let live_io = st.is_live()
+    if !(action is RowActionKind.ClearClips) && (st.overlay.confirm_clear_clips is .Some) {
+        let _ = app_clear_system_confirm(mut st)
+    }
+    match action {
+        RowActionKind.ClearClips => {
+            let unpinned = ClipboardHistory.unpinned_count(st.clipboard)
+            if unpinned == 0 {
+                let _ = app_clear_system_confirm(mut st)
+                app_set_toast(mut st, "No unpinned clips to clear", now_ns)
+                return ()
+            }
+            let fp = ClipboardHistory.unpinned_fingerprint(st.clipboard)
+            if app_try_arm_clear_clips_confirm(mut st, unpinned, fp, now_ns) { return () }
+            let prev = st.clipboard.clone()
+            ClipboardHistory.clear_unpinned(mut st.clipboard)
+            if !app_save_clipboard(st) {
+                st.clipboard = prev
+                app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns)
+                return ()
+            }
+            app_unlink_evicted_clip_files(mut st)
+            app_refresh_clip_keep(mut st, .None)
+            st.selected = 0
+            st.scroll_y = 0.0
+            app_set_toast(mut st, "Cleared unpinned", now_ns)
+            return ()
+        }
+        RowActionKind.StackPasteNext | RowActionKind.StackClear | RowActionKind.DeckOpen
+        | RowActionKind.DeckSinkTop | RowActionKind.DeckDropTop | RowActionKind.DeckQueueTop5
+        | RowActionKind.DeckClose | RowActionKind.DeckPasteTogetherLines
+        | RowActionKind.DeckPasteTogetherMarkdown | RowActionKind.DeckPasteTogetherConfirm
+        | RowActionKind.DeckPasteTogetherCancel => {
+            let _ = app_exec_deck_action(mut st, host, action, now_ns)
+            return ()
+        }
+        _ => ()
+    }
+    let ci = match target {
+        .Some(tid) => clip_find_id(st.clipboard.items, tid) ?? return ()
+        .None => clip_selected_item_idx(st) ?? return ()
+    }
+    let cid = st.clipboard.items[ci].id
+    let ckind = st.clipboard.items[ci].kind
+    match action {
+        RowActionKind.PasteClip | RowActionKind.PastePlainClip => {
+            let plain = action is RowActionKind.PastePlainClip
+            if plain && (ckind is ClipKind.Image) { return () }
+            let style = if plain { ClipPasteStyle.Plain } else { ClipPasteStyle.Rich }
+            if app_paste_clip(mut st, host, ci, style, if plain { "plain text" } else { "clip" }, now_ns) {
+                host_haptic(host, HapticKind.Alignment)
+                app_after_clip_used(mut st, cid, "", now_ns)
+            } else if ckind is ClipKind.Image && !(st.overlay.card is PanelCard.AxPrimer { .. }) {
+                app_set_toast(mut st, "Image file missing", now_ns)
+            }
+        }
+        RowActionKind.CopyResult => app_copy_clip(mut st, host, ci, false, now_ns)
+        RowActionKind.QuickLook => {
+            if live_io && (ckind is ClipKind.Image) {
+                if clip_encrypt_active(st) {
+                    app_set_toast(mut st, "Quick Look is unavailable while clipboard encryption is on", now_ns)
+                } else if !app_quicklook_toggle(mut st, host, st.clipboard.items[ci].image_path) {
+                    app_set_toast(mut st, "Image file missing", now_ns)
+                }
+            }
+        }
+        RowActionKind.CopyOcrText => if ckind is ClipKind.Image {
+            let otxt = st.clipboard.items[ci].ocr_text.clone()
+            if otxt.len() > 0 {
+                app_copy_to_clipboard(mut st, host, otxt, "Copied image text", now_ns)
+                host_haptic(host, HapticKind.Alignment)
+            } else {
+                app_set_toast(mut st, "No text found in image", now_ns)
+            }
+        }
+        RowActionKind.OpenUrl => if ckind is ClipKind.Link {
+            let url = std.text.trim(st.clipboard.items[ci].text)
+            app_hide(mut st, host)
+            open_url(url)
+        }
+        RowActionKind.CopyMarkdownLink => if ckind is ClipKind.Link {
+            let clip = st.clipboard.items[ci]
+            let clean_u = clip_strip_tracking_url(clip.text) ?? std.text.trim(clip.text)
+            let md = link_format_markdown(clean_u, clip_link_meta_or(clip, CLIP_NO_LINK_META))
+            app_copy_to_clipboard(mut st, host, md, "Copied Markdown link", now_ns)
+            host_haptic(host, HapticKind.Alignment)
+        }
+        RowActionKind.CopyLinkBody => if ckind is ClipKind.Link {
+            let meta = clip_link_meta_or(st.clipboard.items[ci], CLIP_NO_LINK_META)
+            let txt = if meta.body.len() > 0 { meta.body.clone() } else { meta.title.clone() }
+            if txt.len() > 0 {
+                app_copy_to_clipboard(mut st, host, txt, "Copied preview text", now_ns)
+                host_haptic(host, HapticKind.Alignment)
+            }
+        }
+        RowActionKind.PinClip => app_exec_clip_pin(mut st, host, cid, now_ns)
+        RowActionKind.DeleteClip => {
+            let prev = st.clipboard.clone()
+            if !ClipboardHistory.delete(mut st.clipboard, cid) { return () }
+            if !app_save_clipboard(st) {
+                st.clipboard = prev
+                app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns)
+                return ()
+            }
+            app_unlink_evicted_clip_files(mut st)
+            app_refresh_clip_keep(mut st, .None)
+            app_clamp_clip_selection(mut st)
+            app_set_toast(mut st, "Deleted", now_ns)
+        }
+        RowActionKind.SaveClipSnippet => app_clip_save_snippet(mut st, ci, now_ns)
+        RowActionKind.StackEnqueue => {
+            let _ = clip_stack_push(mut st.clipboard, cid)
+            let pos = clip_stack_pos(st.clipboard, cid)
+            host_haptic(host, HapticKind.Alignment)
+            app_set_toast(mut st, "Paste Stack: #$pos (⇧↵ to paste next)", now_ns)
+        }
+        RowActionKind.ClipStripUrl | RowActionKind.ClipPrettyJson | RowActionKind.ClipSingleLine | RowActionKind.ClipTrim | RowActionKind.ClipTitleCase | RowActionKind.ClipUpper | RowActionKind.ClipLower => {
+            let raw = st.clipboard.items[ci].text.clone()
+            let out: Option<str> = match action {
+                RowActionKind.ClipStripUrl => clip_strip_tracking_url(raw)
+                RowActionKind.ClipPrettyJson => clip_pretty_json(raw)
+                RowActionKind.ClipSingleLine => .Some(clip_single_line(raw))
+                RowActionKind.ClipTrim => .Some(clip_trim_clean(raw))
+                RowActionKind.ClipTitleCase => .Some(clip_title_case(raw))
+                RowActionKind.ClipUpper => .Some(clip_upper(raw))
+                RowActionKind.ClipLower => .Some(std.text.lower(raw))
+                _ => .None
+            }
+            if out is .Some(transformed) {
+                if transformed.len() > 0 { app_paste_back_text(mut st, host, transformed, "transform", false, now_ns) }
+            } else {
+                app_set_toast(mut st, "Nothing to transform", now_ns)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn app_proc_protected_reason(procs: Vec<ProcessEntry>, pid: u32) -> Option<str> {
+    for p in procs {
+        if p.pid == pid && proc_is_protected(p) {
+            return .Some(proc_protected_toast(p))
+        }
+    }
+    if pid <= 1 {
+        return .Some("Protected system process")
+    }
+    .None
+}
+
+priv fn app_kill_pid(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, pid: u32, force: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if app_proc_protected_reason(st.live.procs, pid) is .Some(reason) {
+        app_set_toast(mut st, reason, now_ns)
+        return ()
+    }
+    let ok = if st.demo { true } else { host_kill_process(host, pid, force) }
+    let prev_sel: u64 = st.selected
+    let prev_scroll: f32 = st.scroll_y
+    app_ensure_processes(mut st, host, now_ns, ProcFetch.Force)
+    app_refresh_results(mut st, mut vs, host)
+    if st.mode is ViewMode.Processes {
+        let new_len: u64 = st.live.proc_indices.len()
+        if new_len > 0 {
+            let lv = root_list_viewport(new_len)
+            st.selected = if prev_sel < new_len { prev_sel } else { new_len - 1 }
+            st.scroll_y = lv.reveal(lv.clamp(prev_scroll), st.selected)
+        }
+    }
+    let msg = if ok {
+        if force { "Force killed PID $pid" } else { "Sent SIGTERM to PID $pid" }
+    } else {
+        "Could not signal PID $pid"
+    }
+    app_set_toast(mut st, msg, now_ns)
+}
+
+priv fn app_request_kill_pid(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, pid: u32, port: u16, force: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if app_proc_protected_reason(st.live.procs, pid) is .Some(reason) {
+        let _ = app_clear_system_confirm(mut st)
+        app_set_toast(mut st, reason, now_ns)
+        return ()
+    }
+    if port > 0 {
+        if app_try_arm_port_kill_confirm(mut st, pid, port, force, now_ns) { return () }
+    } else {
+        let _ = app_clear_system_confirm(mut st)
+    }
+    app_kill_pid(mut st, mut vs, host, pid, force, now_ns)
+}
+
+priv fn app_exec_pid_port_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, pid: u32, port: u16, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match action {
+        RowActionKind.OpenPortUrl => if port > 0 {
+            app_hide(mut st, host)
+            open_url("http://localhost:$port")
+        }
+        RowActionKind.CopyCurl => if port > 0 {
+            let _ = app_clear_system_confirm(mut st)
+            let c = "curl -s http://localhost:$port"
+            app_copy_to_clipboard(mut st, host, c, "Copied $c", now_ns)
+        }
+        RowActionKind.KillTerm => app_request_kill_pid(mut st, mut vs, host, pid, port, false, now_ns)
+        RowActionKind.KillForce => app_request_kill_pid(mut st, mut vs, host, pid, port, true, now_ns)
+        RowActionKind.CopyPid => {
+            let _ = app_clear_system_confirm(mut st)
+            app_copy_to_clipboard(mut st, host, "$pid", "Copied PID $pid", now_ns)
+        }
+        _ => ()
+    }
+}
+
+priv fn build_process_view_actions(st: LauncherState) -> Vec<RowAction> {
+    let out: Vec<RowAction> = if st.selected < st.live.proc_indices.len() {
+        build_process_port_actions(proc_matched_port(st.live.procs[st.live.proc_indices[st.selected]], st.query))
+    } else { [] }
+    act_push_refresh(mut out, RowActionKind.ProcessRefresh, "Refresh Processes")
+    if st.query.len() == 0 && st.live.proc_indices.len() > 1 {
+        out.push(act_make(RowActionKind.ProcessToggleSort, process_sort_label(st.live.proc_by_memory), "arrow.up.arrow.down", "⇥"))
+    }
+    out
+}
+
+priv fn app_toggle_process_sort(mut st: LauncherState, mut vs: LauncherViewState) {
+    if st.query.len() > 0 || st.live.proc_indices.len() < 2 { return () }
+    let _ = app_clear_system_confirm(mut st)
+    st.live.proc_by_memory = !st.live.proc_by_memory
+    st.live.proc_indices = process_view_indices(st.live.procs, st.query, st.live.proc_by_memory)
+    st.selected = 0
+    st.scroll_y = 0.0
+    vs.hover_row = .None
+    st.dirty = true
+}
+
+priv fn app_exec_proc_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if action is RowActionKind.ProcessToggleSort {
+        app_toggle_process_sort(mut st, mut vs)
+    } else if action is RowActionKind.ProcessRefresh {
+        app_refresh_processes(mut st, mut vs, host, now_ns)
+    } else if st.selected < st.live.proc_indices.len() {
+        let proc = st.live.procs[st.live.proc_indices[st.selected]]
+        app_exec_pid_port_action(mut st, mut vs, host, proc.pid, proc_matched_port(proc, st.query), action, now_ns)
+    }
+}
+
+/// Rebuild Emoji grid hits: the offline keyword and vibe ranking first. Live macOS asks NLEmbedding
+/// when a query finds fewer than `EMOJI_SEMANTIC_MIN_HITS`; Windows uses the pure-Blood concept
+/// expansion in `emoji_semantic.blood` (also in demo/headless, where it is a local proof).
+priv fn app_rebuild_emoji_rows(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Lookup } {
+    let trimmed = std.text.trim(st.query)
+    let emoji_limit: u64 = if trimmed.len() == 0 { st.catalog.emojis.len() } else { 200 }
+    let hits = search_emojis(st.catalog.emojis, st.query, st.catalog.usage, now_s, emoji_limit)
+    if trimmed.len() == 0 {
+        let (ordered, fav_cnt) = emoji_apply_favorites(st.catalog.emojis, move hits, st.catalog.emoji_favorites)
+        st.catalog.emoji_hits = ordered
+        st.catalog.emoji_fav_count = fav_cnt
+    } else {
+        st.catalog.emoji_hits = hits
+        st.catalog.emoji_fav_count = 0
+    }
+    if emoji_semantic_wanted(trimmed, st.catalog.emoji_hits.len()) {
+        if st.is_live() && st.platform.is_macos() {
+            if !st.catalog.emoji_sem_inited {
+                st.catalog.emoji_sem_inited = true
+                let _ = host_emoji_semantic_init(host, emoji_semantic_tsv(st.catalog.emojis))
+            }
+            emoji_merge_semantic_indices(mut st.catalog.emoji_hits, host_emoji_semantic_query(host, trimmed), st.catalog.emojis.len())
+        } else if st.platform.is_windows() {
+            let _ = emoji_semantic_expand(mut st.catalog.emoji_hits, st.catalog.emojis, trimmed)
+        }
+    }
+}
+
+/// The semantic matcher finished warming: re-rank an open Emoji grid that is still short on hits.
+/// Keyword hits stay on top, so the current selection survives the merge.
+priv fn app_emoji_semantic_on_ready(mut st: LauncherState, host: HostHandle) needs { Lookup, std.sys.Clock } {
+    if (st.mode is ViewMode.Emoji) && emoji_semantic_wanted(std.text.trim(st.query), st.catalog.emoji_hits.len()) {
+        app_rebuild_emoji_rows(mut st, host, now_epoch_s())
+        let cnt = st.catalog.emoji_hits.len()
+        if cnt > 0 && st.selected >= cnt { st.selected = cnt - 1 }
+        st.dirty = true
+    }
+}
+
+priv fn app_exec_emoji_action(mut st: LauncherState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if app_try_exec_emoji_combo_action(mut st, host, action, now_ns) {
+        ()
+    } else if st.selected < st.catalog.emoji_hits.len() {
+        let idx = st.catalog.emoji_hits[st.selected].emoji_idx
+        match action {
+            RowActionKind.ToggleFavorite => if !emoji_draft_active(st) {
+                app_toggle_emoji_favorite(mut st, host, now_ns)
+            }
+            RowActionKind.CopyName => {
+                let name = st.catalog.emojis[idx].name.clone()
+                app_copy_to_clipboard(mut st, host, name, "Copied $name", now_ns)
+                host_haptic(host, HapticKind.Alignment)
+            }
+            RowActionKind.CopyEmoji => {
+                let glyph = emoji_entry_glyph(st.catalog.emojis[idx], st.overrides.emoji_skin_tone)
+                app_copy_to_clipboard(mut st, host, glyph, "Copied $glyph", now_ns)
+                host_haptic(host, HapticKind.Alignment)
+            }
+            RowActionKind.CopyResult => {
+                let ukey = st.catalog.emojis[idx].usage_key.clone()
+                let glyph = emoji_entry_glyph(st.catalog.emojis[idx], st.overrides.emoji_skin_tone)
+                let name = st.catalog.emojis[idx].name.clone()
+                UsageStore.record_launch(mut st.catalog.usage, ukey, st.query, now_epoch_s())
+                save_usage_store(st.home, st.catalog.usage)
+                host_haptic(host, HapticKind.Alignment)
+                app_paste_back_text(mut st, host, glyph, "$glyph $name", true, now_ns)
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn app_snap_camera(mut st: LauncherState, host: HostHandle, snap_mode: CameraSnapMode, now_ns: u64) needs { Devices } {
+    if st.demo {
+        app_set_toast(mut st, "Camera disabled in demo", now_ns)
+    } else if st.live.cam.status is CameraStatus.Live {
+        let save_to_disk = snap_mode is CameraSnapMode.SaveAndCopy
+        let dir = if save_to_disk { camera_save_dir(st.home, st.platform) } else { "" }
+        if host_camera_snap(host, dir) is .Some(saved) {
+            CameraState.trigger_shutter(mut st.live.cam, saved, now_ns)
+            app_set_toast(mut st, if save_to_disk { "Photo saved & copied" } else { "Photo copied" }, now_ns)
+        } else {
+            app_set_toast(mut st, "Waiting for frame…", now_ns)
+        }
+    } else {
+        let _ = host_camera_start(host)
+        let (status, name) = host_camera_status(host)
+        CameraState.set_status(mut st.live.cam, status, name)
+        st.dirty = true
+    }
+}
+
+/// The permission primer's one action: ask macOS when access is undetermined, or open Camera settings
+/// once denied. True when the primer handled it, so ↵ never snaps or restarts behind the primer.
+priv fn app_camera_perm_action(mut st: LauncherState, host: HostHandle) -> bool needs { Devices } {
+    if st.live.cam.status is CameraStatus.NeedsPermission {
+        if st.is_live() {
+            host_camera_request_permission(host)
+            let (status, name) = host_camera_status(host)
+            CameraState.set_status(mut st.live.cam, status, name)
+        }
+        st.dirty = true
+        true
+    } else if st.live.cam.status is CameraStatus.Denied {
+        host_open_camera_settings()
+        true
+    } else {
+        false
+    }
+}
+
+/// Copy the currently detected Camera QR/barcode payload to the clipboard with toast and haptic feedback.
+priv fn app_camera_copy_scan(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if !CameraState.has_scan(st.live.cam) { return () }
+    let payload = st.live.cam.scan_payload.clone()
+    let kind = if st.live.cam.scan_kind.len() > 0 { st.live.cam.scan_kind.clone() } else { "Code" }
+    if !host_write_clipboard(host, payload) {
+        return app_set_toast(mut st, "Couldn’t copy to clipboard", now_ns)
+    }
+    st.live.cam.scan_last_copied = payload.clone()
+    host_haptic(host, HapticKind.Generic)
+    app_set_copy_toast(mut st, "Copied $kind", now_ns)
+    st.dirty = true
+}
+
+/// Primary `↵` / pill action on a detected Camera QR/barcode: open HTTP(S) URLs, else copy payload.
+priv fn app_camera_activate_scan(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if !CameraState.has_scan(st.live.cam) { return () }
+    if camera_scan_is_http_url(st.live.cam.scan_payload) {
+        let url = std.text.trim(st.live.cam.scan_payload)
+        open_url(url)
+        host_haptic(host, HapticKind.Generic)
+        app_set_toast(mut st, "Opened scanned URL", now_ns)
+        st.dirty = true
+    } else {
+        app_camera_copy_scan(mut st, host, now_ns)
+    }
+}
+
+priv fn app_exec_camera_action(mut st: LauncherState, host: HostHandle, act_kind: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices } {
+    match act_kind {
+        RowActionKind.CameraOpenScanUrl => app_camera_activate_scan(mut st, host, now_ns)
+        RowActionKind.CameraCopyScan => app_camera_copy_scan(mut st, host, now_ns)
+        RowActionKind.CameraSnapCopy => app_snap_camera(mut st, host, CameraSnapMode.CopyOnly, now_ns)
+        RowActionKind.CameraSnapSave => app_snap_camera(mut st, host, CameraSnapMode.SaveAndCopy, now_ns)
+        RowActionKind.CameraToggleMirror => {
+            CameraState.toggle_mirror(mut st.live.cam)
+            let mlbl = camera_mirror_label(st.live.cam.mirrored)
+            app_set_toast(mut st, "$mlbl preview", now_ns)
+        }
+        RowActionKind.CameraSelectDevice => {
+            if st.uses_camera_host() {
+                let _ = host_camera_select(host, payload_idx)
+                let (status, name) = host_camera_status(host)
+                CameraState.set_status(mut st.live.cam, status, name)
+                CameraState.set_devices(mut st.live.cam, host_camera_devices(host))
+                CameraState.clear_scan(mut st.live.cam)
+                app_set_toast(mut st, if name.len() > 0 { name } else { "Switched camera" }, now_ns)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn app_weather_select_city(mut st: LauncherState, host: HostHandle, city: str) needs { AppServices, std.sys.Clock } {
+    if st.is_live() && std.text.trim(city).len() > 0 {
+        if weather_exact_known_place(st.suggest, city) is .Some(place) {
+            app_weather_select_place(mut st, host, place)
+            return
+        }
+    }
+    weather_suggest_reset(mut st, host)
+    app_set_query_plain(mut st, "")
+    st.input.query_w = 0.0
+    st.scenery.wheel_ns = 0
+    st.scenery.wheel_residual = 0.0
+    st.scenery.hour = 0
+    st.scenery.gpu.dirty = true
+    app_request_weather(mut st, host, city)
+    let _ = save_weather_prefs(st.home, st.weather)
+}
+
+priv fn app_exec_weather_action(mut st: LauncherState, host: HostHandle, act_kind: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match act_kind {
+        RowActionKind.WeatherToggleUnits => {
+            WeatherState.convert_units(mut st.weather)
+            st.weather.units_picked = true
+            let saved = !st.is_live() || save_weather_prefs(st.home, st.weather)
+            st.dirty = true
+            let ok_msg = if st.weather.units is WeatherUnits.Imperial { "Switched to °F" } else { "Switched to °C" }
+            app_set_toast(mut st, if saved { ok_msg } else { "Couldn't save settings" }, now_ns)
+        }
+        RowActionKind.WeatherUseCurrentLocation => {
+            app_weather_select_city(mut st, host, "")
+            app_set_toast(mut st, "Using current location…", now_ns)
+        }
+        RowActionKind.WeatherRefresh => {
+            let city = st.weather.query_city.clone()
+            app_request_weather(mut st, host, city)
+            app_set_toast(mut st, "Refreshing forecast…", now_ns)
+        }
+        RowActionKind.WeatherCopySummary => {
+            let s = WeatherState.summary_text(st.weather)
+            if s.len() > 0 { app_copy_to_clipboard(mut st, host, s, "Copied weather summary", now_ns) }
+        }
+        _ => ()
+    }
+}
+
+priv fn app_exec_schedule_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, act_kind: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let live_io = st.is_live()
+    let has_sel = st.selected < st.live.schedule.rows.len()
+    match act_kind {
+        RowActionKind.ScheduleJoinMeeting => if has_sel {
+            let vurl = st.live.schedule.events[st.live.schedule.rows[st.selected].event_idx].video_url.clone()
+            if live_io {
+                if vurl.len() > 0 {
+                    app_hide(mut st, host)
+                    open_url(vurl)
+                } else if host_open_calendar_app() {
+                    app_hide(mut st, host)
+                } else {
+                    app_set_toast(mut st, "Couldn't open calendar", now_ns)
+                }
+            }
+        }
+        RowActionKind.ScheduleCopyLink => if has_sel {
+            let vurl = st.live.schedule.events[st.live.schedule.rows[st.selected].event_idx].video_url.clone()
+            if vurl.len() > 0 { app_copy_to_clipboard(mut st, host, vurl, "Copied meeting link", now_ns) }
+        }
+        RowActionKind.ScheduleCopyLate => if has_sel {
+            let ev = st.live.schedule.events[st.live.schedule.rows[st.selected].event_idx]
+            if !ev.all_day { app_copy_to_clipboard(mut st, host, schedule_late_message_in(ev, st.rt.tz_offset_s, st.rt.locale), "Copied message", now_ns) }
+        }
+        RowActionKind.ScheduleCopyDetails => if has_sel {
+            let ev = st.live.schedule.events[st.live.schedule.rows[st.selected].event_idx]
+            let det = "${ev.title} (${schedule_time_range_in(ev, st.rt.tz_offset_s, st.rt.locale)})"
+            app_copy_to_clipboard(mut st, host, det, "Copied event details", now_ns)
+        }
+        RowActionKind.ScheduleCreateEvent => if st.live.schedule.can_create_event(st.platform) {
+            app_stage_create_event(mut st, mut vs, host, now_ns)
+        }
+        RowActionKind.ScheduleRefresh => {
+            app_request_schedule(mut st, host, ScheduleRequestOptions { ask_perm: true, allow_launch: true })
+            app_set_toast(mut st, "Refreshing schedule…", now_ns)
+        }
+        RowActionKind.ScheduleOpenCalendar => if live_io {
+            if host_open_calendar_app() {
+                app_hide(mut st, host)
+            } else {
+                app_set_toast(mut st, "Couldn't open calendar", now_ns)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn app_toggle_widget(mut st: LauncherState, idx: u64, now_ns: u64) needs { Store, std.sys.Fs, std.sys.Clock } {
+    let slot_i = widget_visible_slot_at(st, idx) ?? return ()
+    let now_on = WidgetConfig.toggle(mut st.live.widgets_cfg, slot_i)
+    st.live.widget_checked_s = 0
+    let saved = !st.is_live() || save_widget_config(st.home, st.live.widgets_cfg)
+    if st.is_live() && st.live.widgets_cfg.slots[slot_i].kind is WidgetKind.Price {
+        st.live.price.loading = false
+        if now_on && widgets_follow_stock(st.live.widgets_cfg) && st.live.price.symbol != st.live.widgets_cfg.price_symbol {
+            st.live.price = load_price_cache(st.home, st.live.widgets_cfg.price_symbol)
+        }
+    }
+    app_sync_live_widgets(mut st, now_epoch_s())
+    let name = widget_slot_title(st, slot_i)
+    let msg = if !saved {
+        "Couldn't save settings"
+    } else if !now_on {
+        "Hidden $name widget"
+    } else if st.live.widgets_cfg.slots[slot_i].kind is WidgetKind.NowPlaying && now_playing_needs_perm_hint(st) {
+        "Enabled $name · Allow in Settings › Permissions"
+    } else if widget_slot_overflowed(st, slot_i) {
+        "Enabled $name · Move up to show"
+    } else {
+        "Enabled $name widget"
+    }
+    app_set_toast(mut st, msg, now_ns)
+}
+
+priv fn app_move_widget(mut st: LauncherState, idx: u64, up: bool, now_ns: u64) needs { Store, std.sys.Clock } {
+    let vis = widget_visible_slot_indices(st)
+    let next = if up && idx > 0 && idx < vis.len() { idx - 1 }
+        else if !up && idx + 1 < vis.len() { idx + 1 }
+        else { return () }
+    WidgetConfig.swap_slots(mut st.live.widgets_cfg, vis[idx], vis[next])
+    st.selected = next
+    st.scroll_y = widgets_list_viewport(vis.len()).reveal(st.scroll_y, next)
+    let saved = !st.is_live() || save_widget_config(st.home, st.live.widgets_cfg)
+    app_sync_live_widgets(mut st, now_epoch_s())
+    let name = widget_slot_title(st, vis[next])
+    app_set_toast(mut st, if saved { "Moved $name" } else { "Couldn't save settings" }, now_ns)
+}
+
+priv fn app_ensure_processes(mut st: LauncherState, host: HostHandle, now_ns: u64, fetch: ProcFetch) needs { System } {
+    if !st.is_live() {
+        if st.live.procs.len() == 0 { st.live.procs = demo_processes() }
+    } else if fetch is ProcFetch.Force || st.live.procs.len() == 0 || now_ns >= st.live.procs_fetched_ns + PROC_CACHE_TTL_NS {
+        let raw = host_list_processes_raw(host)
+        st.live.procs = parse_processes_tsv(raw, 0)
+        st.live.procs_fetched_ns = now_ns
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_command_row_ix(rows: Vec<DisplayRow>, uri_key: str) -> Option<u64> {
+    for i: u64 in 0..rows.len() {
+        if (rows[i].kind is DisplayRowKind.Command) && rows[i].uri_key == uri_key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Apply live Weather & Schedule preview subtitles onto Root rows and rebuild the customizable
+/// Root widget strip (shown on empty Root and as a live preview inside ViewMode.Widgets).
+priv fn app_sync_live_widgets(mut st: LauncherState, now_s: i64) {
+    WidgetConfig.sync_plugins(mut st.live.widgets_cfg, st.live.plugin_root.plugin_widgets)
+    if st.is_live() {
+        WeatherState.relabel_for_now(mut st.weather, now_s)
+    }
+    let empty_root = root_is_empty(st)
+    let show_strip = empty_root || st.mode is ViewMode.Widgets
+    // A result can insert a card ahead of the one under keyboard focus.
+    let focused = if st.live.strip_sel is .Some(i) && i < st.live.root_widgets.len() {
+        let fw = st.live.root_widgets[i]
+        Option<(WidgetKind, str)>.Some((fw.kind, fw.plugin_key.clone()))
+    } else { Option<(WidgetKind, str)>.None }
+    st.live.root_widgets = if show_strip {
+        if !st.is_live() && st.live.widgets_cfg.is_enabled(WidgetKind.Price) {
+            price_demo(mut st.live, now_s)
+        }
+        build_active_root_widgets(st.live, st.weather, st.clipboard, st.catalog.cat, st.overrides, now_s, st.rt.tz_offset_s)
+    } else {
+        []
+    }
+    let strip_focusable = empty_root && !focused_compact(st)
+    st.live.strip_sel = if strip_focusable { clamp_strip_sel(st.live.strip_sel, st.live.root_widgets.len()) } else { Option<u64>.None }
+    if strip_focusable && focused is .Some((kind, pkey)) {
+        for i: u64 in 0..st.live.root_widgets.len() {
+            let aw = st.live.root_widgets[i]
+            if aw.kind == kind && aw.plugin_key == pkey { st.live.strip_sel = .Some(i); break () }
+        }
+    }
+    if st.mode is ViewMode.Widgets {
+        let cnt = widget_row_count(st)
+        st.selected = if cnt == 0 { 0 } else { std.num.min(st.selected, cnt - 1) }
+        st.scroll_y = widgets_list_viewport(cnt).clamp(st.scroll_y)
+    }
+    if st.mode is ViewMode.Root {
+        if empty_root && st.live.root_widgets.len() > 0 {
+            st.rows = filter_root_widget_duplicates(st.rows, st.live.root_widgets)
+            if st.rows.len() == 0 {
+                st.selected = 0
+            } else if st.selected >= st.rows.len() {
+                st.selected = st.rows.len() - 1
+            }
+        }
+        if !root_widgets_shows(st.live.root_widgets, WidgetKind.Weather) {
+            if find_command_row_ix(st.rows, "cmd:weather") is .Some(i) {
+                let w_sub = WeatherState.root_preview(st.weather)
+                if w_sub.len() > 0 { st.rows[i].subtitle = w_sub }
+            }
+        }
+        if !root_widgets_shows(st.live.root_widgets, WidgetKind.Schedule) {
+            if find_command_row_ix(st.rows, "cmd:schedule") is .Some(i) {
+                let s_sub = ScheduleState.root_preview(st.live.schedule, now_s, st.rt.tz_offset_s)
+                if s_sub.len() > 0 { st.rows[i].subtitle = s_sub }
+            }
+        }
+        if find_command_row_ix(st.rows, "cmd:join_next_meeting") is .Some(i) {
+            if ScheduleState.next_meeting(st.live.schedule, now_s) is .Some(ev) {
+                let ev_tz = if ev.has_tz_offset { ev.tz_offset_s } else { st.rt.tz_offset_s }
+                st.rows[i].subtitle = "${video_provider_join_label(ev.video_provider)} · ${ev.title} (${sched_fmt_clock(ev.start_s, ev_tz, st.rt.locale)})"
+            }
+        }
+        if find_command_row_ix(st.rows, "cmd:audio") is .Some(i) {
+            let a_sub = AudioState.root_preview(st.live.audio)
+            if a_sub.len() > 0 { st.rows[i].subtitle = a_sub }
+        }
+        if find_command_row_ix(st.rows, "cmd:bluetooth") is .Some(i) {
+            let b_sub = BluetoothState.root_preview(st.live.bt)
+            if b_sub.len() > 0 { st.rows[i].subtitle = b_sub }
+        }
+    }
+}
+
+/// Silently prefetch Weather and Schedule in the background when stale so Root row previews and
+/// the upcoming-meeting banner stay live without prompting for Calendar permission or IP geolocation.
+priv fn app_prefetch_live_widgets(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if st.is_live() && !(st.mode is ViewMode.Onboarding) {
+        let now_s = now_epoch_s()
+        app_rates_prefetch_daily(mut st, host, now_s)
+        app_refresh_widget_data(mut st, host, now_s, true)
+        let bt_denied = st.live.bt.status is BluetoothStatus.Denied || st.live.bt.status is BluetoothStatus.NeedsPermission
+        let bt_stale = !(st.live.bt.status is BluetoothStatus.Ready) || now_s >= st.live.bt.last_fetched_s + 30
+        if st.platform.supports_bluetooth() && !bt_denied && bt_stale {
+            let _ = host_bluetooth_request(host, false)
+        }
+        if st.platform.is_macos() {
+            // A grant may have changed while hidden. Recheck blocked and limited snapshots silently.
+            if !(st.live.contacts.status is ContactsStatus.Ready) || st.live.contacts.limited || now_s >= st.live.contacts.fetched_s + 300 { let _ = host_contacts_request(host, false) }
+        }
+    }
+}
+
+priv fn app_request_schedule(mut st: LauncherState, host: HostHandle, options: ScheduleRequestOptions) needs { Calendar, std.sys.Clock } {
+    let now_s = now_epoch_s()
+    if !st.is_live() {
+        st.live.schedule = app_demo_schedule(st, now_s)
+        app_merge_contacts_birthdays(mut st, now_s)
+    } else {
+        ScheduleState.note_request(mut st.live.schedule, options.allow_launch)
+        if !(st.live.schedule.status is ScheduleStatus.Ready) {
+            st.live.schedule.status = ScheduleStatus.Loading
+        }
+        st.live.schedule.refresh_asked_s = now_s
+        st.live.schedule.extending = false
+        st.live.schedule.preserve_pos = false
+        let days = if st.live.schedule.horizon_days > 0 { st.live.schedule.horizon_days } else { SCHED_INITIAL_DAYS }
+        host_schedule_request(host, days, options)
+    }
+    st.dirty = true
+}
+
+priv fn app_maybe_extend_schedule(mut st: LauncherState, host: HostHandle) needs { Calendar } {
+    if !st.is_live() || !(st.mode is ViewMode.Schedule) { return () }
+    let lv = sched_viewport(st.live.schedule)
+    if !ScheduleState.should_extend(st.live.schedule, st.scroll_y, lv.max_scroll(), st.selected) { return () }
+    if ScheduleState.next_horizon_days(st.live.schedule) is .Some(next_days) {
+        ScheduleState.note_request(mut st.live.schedule, true)
+        st.live.schedule.horizon_days = next_days
+        st.live.schedule.extending = true
+        st.live.schedule.preserve_pos = true
+        host_schedule_request(host, next_days, ScheduleRequestOptions { allow_launch: true })
+        st.dirty = true
+    }
+}

@@ -1,0 +1,179 @@
+/// Stable entry ABI. Only LauncherState survives a generation boundary. Scratch
+/// view state is destroyed by its originating image BEFORE entering the next one.
+namespace switchblade_hot
+
+const HOT_BUF_CAP: u64 = 4096
+const HOT_MSG_CAP: u64 = 8192
+const HOT_LOAD_SCHEMA_RESET: i32 = 2
+
+const HOT_IMAGE_ACTIVE: u64 = 0
+const HOT_IMAGE_PREVIOUS: u64 = 1
+
+const HOT_TICK_NORMAL: u64 = 0
+const HOT_TICK_RELOADED: u64 = 1
+const HOT_TICK_RELEASE_SCRATCH: u64 = 2
+const HOT_TICK_SCHEMA_RESET: u64 = 3
+const HOT_TICK_ERROR: u64 = 4
+
+struct HotState {
+    st: switchblade.LauncherState
+    scratch: u64
+}
+
+extern service Loader {
+    fn load(path: [u8], abi: [u8], mut err: [u8]) -> i32 = "switchblade_hot_load"
+    fn prepare(path: [u8], abi: [u8], mut err: [u8]) -> i32 = "switchblade_hot_prepare"
+    fn finish(mut err: [u8]) -> i32 = "switchblade_hot_finish"
+    fn load_us() -> u64 = "switchblade_hot_load_us"
+    fn init(host: u64, reuse: u64) -> u64 = "switchblade_hot_call_init"
+    fn tick(raw: u64, host: u64, flags: u64, old: u64) -> u64 = "switchblade_hot_call_tick"
+    fn export_session(raw: u64, host: u64, old: u64) = "switchblade_hot_call_export_session"
+    fn shutdown(raw: u64, host: u64, close_host: u64, old: u64) = "switchblade_hot_call_shutdown"
+    fn generation() -> u64 = "switchblade_hot_active_gen"
+    fn take_request(mut path: [u8]) -> u64 = "switchblade_hot_take_request"
+    fn set_message(text: [u8]) = "switchblade_hot_set_message"
+    fn get_message(mut text: [u8]) -> u64 = "switchblade_hot_get_message"
+}
+
+/// Shared argv filtering; the normal CLI never needs to understand hot-host flags.
+fn hot_args(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--hot-current" || args[i] == "--hot-dylib" {
+            i = i + 2
+        } else {
+            out.push(args[i].clone())
+            i = i + 1
+        }
+    }
+    out
+}
+
+@export("sb_hot_init")
+fn hot_init(host: u64, reuse: u64) -> u64 {
+    // Each exported C entry owns its host wiring.
+    provide { std.os.Libc, std.sys.Host, std.os.Argv, ui.WindowHost, switchblade_host.DesktopHost, switchblade.DarwinIoPolicy, switchblade.AppLive, Loader } {
+        let args = hot_args(std.os.args())
+        let opts = switchblade.parse_cli(args)
+        let (st, vs) = if opts.demo || opts.headless {
+            provide { switchblade.AppDemo } {
+                switchblade.app_boot(switchblade.HostHandle { raw: host }, args, opts, reuse != 0)
+            }
+        } else {
+            switchblade.app_boot(switchblade.HostHandle { raw: host }, args, opts, reuse != 0)
+        }
+        if opts.synthetic_catalog && (opts.demo || opts.headless) {
+            let entries: Vec<switchblade.FileEntry> = Vec.with_capacity(40000)
+            for i in 0..40000 {
+                let name = "item$i.txt"
+                entries.push(switchblade.new_entry_prelowered(name, name, switchblade.IndexDir { path: "/fixture", lower: "/fixture", disp: "/fixture" }, false, 1))
+            }
+            st.idx = switchblade.SearchIndex.from_entries(entries)
+            st.weather = switchblade.WeatherState.demo()
+        }
+        let scratch = std.hot.box_new<switchblade.LauncherViewState>(move vs)
+        std.hot.box_new<HotState>(move HotState { st, scratch })
+    }
+}
+
+/// Dispatches `HOT_TICK_*` frame actions; message text lives in the permanent host.
+@export("sb_hot_tick")
+fn hot_tick(raw: u64, host_raw: u64, flags: u64) -> u64 {
+    let hs = std.hot.box_take<HotState>(raw)
+    defer std.hot.box_put<HotState>(raw, move hs)
+    if flags == HOT_TICK_RELEASE_SCRATCH {
+        if hs.scratch != 0 { std.hot.box_drop<switchblade.LauncherViewState>(hs.scratch) }
+        hs.scratch = 0
+        return 1
+    }
+    if hs.scratch == 0 {
+        hs.scratch = std.hot.box_new<switchblade.LauncherViewState>(move switchblade.LauncherViewState.new())
+    }
+    let vs = std.hot.box_take<switchblade.LauncherViewState>(hs.scratch)
+    defer std.hot.box_put<switchblade.LauncherViewState>(hs.scratch, move vs)
+    provide { Arena, std.os.Libc, std.sys.Host, ui.WindowHost, switchblade_host.DesktopHost, switchblade.DarwinIoPolicy, switchblade.AppLive, std.tasks.PoolTasks, Loader } {
+        let host = switchblade.HostHandle { raw: host_raw }
+        if flags != HOT_TICK_NORMAL {
+            let text: [u8] = std.slice.new<u8>(HOT_MSG_CAP, 0)
+            let n = Loader.get_message(mut text)
+            let msg = switchblade.host_bytes_to_str(text, n, false)
+            switchblade.app_log(mut hs.st.logs, msg)
+            switchblade.app_set_toast(mut hs.st, msg, std.perf.now_ns())
+            hs.st.dirty = true
+            if flags == HOT_TICK_RELOADED { switchblade.LauncherViewState.settle_motion(mut vs) }
+        }
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(170, switchblade.host_event_zero())
+        let clip: [u8] = std.slice.new<u8>(switchblade.CLIP_POLL_CAP, 0)
+        let wait_ms: u64 = if flags == HOT_TICK_NORMAL { 8 } else { 0 }
+        if hs.st.demo || hs.st.headless {
+            provide { switchblade.AppDemo } {
+                switchblade.app_step_frame(host, mut hs.st, mut vs, wait_ms, mut events, mut clip)
+            }
+        } else {
+            switchblade.app_step_frame(host, mut hs.st, mut vs, wait_ms, mut events, mut clip)
+        }
+        if hs.st.should_quit { 0 } else { 1 }
+    }
+}
+
+@export("sb_hot_export_session")
+fn hot_export_session(raw: u64, host_raw: u64) {
+    let hs = std.hot.box_take<HotState>(raw)
+    defer std.hot.box_put<HotState>(raw, move hs)
+    let vs = std.hot.box_take<switchblade.LauncherViewState>(hs.scratch)
+    defer std.hot.box_put<switchblade.LauncherViewState>(hs.scratch, move vs)
+    provide { std.os.Libc, std.sys.Host, std.os.Argv, ui.WindowHost, switchblade_host.DesktopHost, switchblade.AppLive, Loader } {
+        if hs.st.demo || hs.st.headless {
+            provide { switchblade.AppDemo } {
+                switchblade.app_dev_session_flush(mut hs.st, vs, switchblade.HostHandle { raw: host_raw })
+            }
+        } else {
+            switchblade.app_dev_session_flush(mut hs.st, vs, switchblade.HostHandle { raw: host_raw })
+        }
+    }
+}
+
+@export("sb_hot_shutdown")
+fn hot_shutdown(raw: u64, host_raw: u64, close_host: u64) {
+    {
+        let hs = std.hot.box_take<HotState>(raw)
+        defer std.hot.box_put<HotState>(raw, move hs)
+        let vs = std.hot.box_take<switchblade.LauncherViewState>(hs.scratch)
+        defer std.hot.box_put<switchblade.LauncherViewState>(hs.scratch, move vs)
+        provide { std.os.Libc, std.sys.Host, std.os.Argv, ui.WindowHost, switchblade_host.DesktopHost, switchblade.AppLive, Loader } {
+            if hs.st.demo || hs.st.headless {
+                provide { switchblade.AppDemo } {
+                    switchblade.app_shutdown(switchblade.HostHandle { raw: host_raw }, mut hs.st, vs, close_host != 0)
+                }
+            } else {
+                switchblade.app_shutdown(switchblade.HostHandle { raw: host_raw }, mut hs.st, vs, close_host != 0)
+            }
+        }
+    }
+    let hs = std.hot.box_take<HotState>(raw)
+    std.hot.box_drop<switchblade.LauncherViewState>(hs.scratch)
+    std.hot.box_put<HotState>(raw, move hs)
+    std.hot.box_drop<HotState>(raw)
+}
+
+/// A dylib closes over one named entry. Refer to the four C addresses the
+/// resident host looks up without calling any of the exported roots from Blood.
+priv extern service HotSymbols {
+    @c_symbol("sb_hot_init")
+    fn init() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("sb_hot_tick")
+    fn tick() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("sb_hot_export_session")
+    fn export_session() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("sb_hot_shutdown")
+    fn shutdown() -> std.ffi.CFn<fn(u64, u64, u64)>
+}
+
+fn hot_abi_entry() -> u8 needs { HotSymbols } {
+    let _ = HotSymbols.init()
+    let _ = HotSymbols.tick()
+    let _ = HotSymbols.export_session()
+    let _ = HotSymbols.shutdown()
+    0
+}

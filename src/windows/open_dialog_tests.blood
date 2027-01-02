@@ -1,0 +1,160 @@
+/// Unit tests for macOS Open-dialog wire decoding, path validation, ⌘K injection, and fail-closed
+/// controller paths (zero live OS app access, zero real clipboard mutations).
+namespace switchblade
+
+test "open_dialog_decode_target unpacks generation and kind and rejects zero or unknown codes" {
+    assert open_dialog_decode_target(0) == OpenDialogTarget {}
+    assert open_dialog_decode_target(1) == OpenDialogTarget {}
+    assert open_dialog_decode_target(2) == OpenDialogTarget {}
+    assert open_dialog_decode_target(3) == OpenDialogTarget {}
+    assert open_dialog_decode_target(4) == OpenDialogTarget {}
+    assert open_dialog_decode_target((9 << 2) | 3) == OpenDialogTarget {}
+    assert open_dialog_decode_target((9 << 2) | 1) == OpenDialogTarget { kind: OpenDialogKind.Panel, seq: 9 }
+    assert open_dialog_decode_target((42 << 2) | 2) == OpenDialogTarget { kind: OpenDialogKind.GoToSheet, seq: 42 }
+}
+
+test "open_dialog_path_valid accepts clean POSIX paths and rejects controls, traversal, and overflow" {
+    assert open_dialog_path_valid("/")
+    assert open_dialog_path_valid("/Users/demo/notes.txt")
+    assert open_dialog_path_valid("/Users/demo/a..b/file name.pdf")
+    assert !open_dialog_path_valid("")
+    assert !open_dialog_path_valid("relative/file.txt")
+    assert !open_dialog_path_valid("/tmp/../etc/passwd")
+    assert !open_dialog_path_valid("/tmp/..")
+    assert !open_dialog_path_valid("/tmp/a\nb")
+    assert !open_dialog_path_valid("/tmp/a\tb")
+    assert !open_dialog_path_valid("/tmp/a\rb")
+
+    let nul_buf = std.bytes.Bytes.with_capacity(4)
+    nul_buf.push_byte('/')
+    nul_buf.push_byte('a')
+    nul_buf.push_byte(0)
+    assert !open_dialog_path_valid(bytes_into_str(nul_buf))
+
+    let del_buf = std.bytes.Bytes.with_capacity(4)
+    del_buf.push_byte('/')
+    del_buf.push_byte(127)
+    assert !open_dialog_path_valid(bytes_into_str(del_buf))
+
+    let long_buf = std.bytes.Bytes.with_capacity(4100)
+    long_buf.push_byte('/')
+    let n: u64 = 0
+    while n < 4097 { long_buf.push_byte('a'); n = n + 1 }
+    assert !open_dialog_path_valid(bytes_into_str(long_buf))
+}
+
+test "open dialog ⌘K actions keep Open primary, stay non-destructive, and match filter queries" {
+    assert open_dialog_action_for(OpenDialogKind.None) is .None
+    assert !action_is_destructive(RowActionKind.UseInOpenDialog)
+    assert !action_is_destructive(RowActionKind.CopyForOpenDialog)
+
+    let use_act = open_dialog_action_for(OpenDialogKind.GoToSheet) ?? act_make(RowActionKind.Open, "", "", "")
+    assert (use_act.kind is RowActionKind.UseInOpenDialog) && use_act.title == "Use in Open Dialog" && use_act.shortcut == ""
+
+    let copy_act = open_dialog_action_for(OpenDialogKind.Panel) ?? act_make(RowActionKind.Open, "", "", "")
+    assert (copy_act.kind is RowActionKind.CopyForOpenDialog) && copy_act.title == "Copy for Open Dialog" && copy_act.shortcut == ""
+
+    let file_acts = open_dialog_insert_action(build_entry_actions(EntryKind.Code), use_act)
+    assert file_acts[0].kind is RowActionKind.Open
+    assert file_acts[1].kind is RowActionKind.OpenWith
+    assert file_acts[2].kind is RowActionKind.UseInOpenDialog
+    assert file_acts[3].kind is RowActionKind.QuickLook && file_acts[3].divider_before
+
+    let dir_acts = open_dialog_insert_action(build_entry_actions(EntryKind.Dir), copy_act)
+    assert dir_acts[0].kind is RowActionKind.Open
+    assert dir_acts[1].kind is RowActionKind.CopyForOpenDialog
+    assert dir_acts[2].kind is RowActionKind.QuickLook && dir_acts[2].divider_before
+
+    let only = open_dialog_insert_action([], use_act)
+    assert only.len() == 1 && (only[0].kind is RowActionKind.UseInOpenDialog)
+    assert filter_actions(file_acts, "open dialog").len() >= 1
+    assert filter_actions(file_acts, "attach")[0].kind is RowActionKind.UseInOpenDialog
+}
+
+test "open dialog controller and host guards fail closed without touching apps or clipboard" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        assert host_open_dialog_target(host) == OpenDialogTarget {}
+        assert !host_open_dialog_use(host, 1, "/tmp/demo.txt")
+        assert !host_open_dialog_use(host, 0, "/tmp/demo.txt")
+        assert !host_open_dialog_use(host, 1, "/tmp/../escape")
+
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        st.idx = SearchIndex.from_entries(demo_file_entries())
+        st.scope = SearchScope.Files
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows.len() > 0 && (st.rows[0].kind is DisplayRowKind.Entry)
+
+        // Demo mode never injects open-dialog rows or leaves stale target state.
+        app_open_actions(mut st, host)
+        assert st.overlay.actions.open_dialog == OpenDialogTarget {}
+        for a in st.overlay.actions.all_items {
+            assert !(a.kind is RowActionKind.UseInOpenDialog) && !(a.kind is RowActionKind.CopyForOpenDialog)
+        }
+
+        // UseInOpenDialog fails closed in demo mode without hiding and consumes the stored target.
+        st.overlay.actions.open_dialog = OpenDialogTarget { kind: OpenDialogKind.GoToSheet, seq: 5 }
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.UseInOpenDialog, 100)
+        assert st.visible && st.overlay.actions.open_dialog == OpenDialogTarget {}
+        assert st.overlay.toast == open_dialog_toast(OpenDialogOutcome.Unavailable)
+
+        // CopyForOpenDialog surfaces the ⇧⌘G + ⌘V hint in demo mode without touching the clipboard.
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyForOpenDialog, 200)
+        assert st.visible && st.overlay.toast == open_dialog_toast(OpenDialogOutcome.Copied)
+
+        // Non-macOS fails closed with Unavailable.
+        st.platform = Platform.Linux
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyForOpenDialog, 300)
+        assert st.overlay.toast == open_dialog_toast(OpenDialogOutcome.Unavailable)
+
+        // Invalid path fails closed with MissingFile.
+        st.platform = Platform.MacOS
+        let ei = st.rows[0].entry_id.raw.to_u64()
+        let base = idx_materialize(st.idx, ei)
+        idxt_replace(mut st.idx, ei, FileEntry { path: "relative/bad.txt", ..base.clone() })
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyForOpenDialog, 400)
+        assert st.overlay.toast == open_dialog_toast(OpenDialogOutcome.MissingFile)
+
+        // App entries are never treated as files or folders.
+        idxt_replace(mut st.idx, ei, FileEntry { kind: EntryKind.App, path: "/Applications/Demo.app", ..base.clone() })
+        app_set_toast(mut st, "", 450)
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.UseInOpenDialog, 460)
+        assert st.overlay.toast == ""
+
+        // Live macOS with null host fails closed on missing files and Panel/null-host UseInOpenDialog.
+        let live = test_launcher(ViewMode.Root, false)
+        live.visible = true
+        let missing = FileEntry { path: "/nonexistent-switchblade-od/missing.txt", ..base.clone() }
+        let root_dir = FileEntry { path: "/", kind: EntryKind.Dir, ..base }
+        live.idx = SearchIndex.from_entries([missing.clone(), root_dir.clone()])
+        live.rows = [
+            row_from_entry_rc(missing, EntryId { raw: 0 }, "file:missing", false, RankReceipt {}),
+            row_from_entry_rc(root_dir, EntryId { raw: 1 }, "file:root", false, RankReceipt {}),
+        ]
+        app_exec_root_action(mut live, mut vs, host, 0, RowActionKind.CopyForOpenDialog, 500)
+        assert live.visible && live.overlay.toast == open_dialog_toast(OpenDialogOutcome.MissingFile)
+        if !std.os.windows() {
+            live.overlay.actions.open_dialog = OpenDialogTarget { kind: OpenDialogKind.Panel, seq: 3 }
+            app_exec_root_action(mut live, mut vs, host, 1, RowActionKind.UseInOpenDialog, 510)
+            assert live.visible && live.overlay.toast == open_dialog_toast(OpenDialogOutcome.Unavailable)
+            live.overlay.actions.open_dialog = OpenDialogTarget { kind: OpenDialogKind.GoToSheet, seq: 3 }
+            app_exec_root_action(mut live, mut vs, host, 1, RowActionKind.UseInOpenDialog, 520)
+            assert live.visible && live.overlay.toast == open_dialog_toast(OpenDialogOutcome.Unavailable)
+        }
+    }
+}
+
+test "open_dialog.h never synthesizes keystrokes, presses buttons, or touches the pasteboard" {
+    provide { std.sys.Host } {
+        let hdr = std.sys.Fs.read_text("libs/switchblade_host/mac/open_dialog.h")?
+        let dom = std.sys.Fs.read_text("src/windows/open_dialog.blood")?
+        let banned = ["CGEventPost", "desktop_post_synth_key", "NSPasteboard", "kAXPressAction", "activateIgnoringOtherApps", "[win makeKeyWindow];"]
+        for sym in banned {
+            assert !hdr.contains(sym) && !dom.contains(sym)
+        }
+        assert hdr.contains("od_same_target") && hdr.contains("od_apply_path")
+        assert hdr.contains("open-panel") && !hdr.contains("save-panel")
+    }
+}

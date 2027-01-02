@@ -1,0 +1,763 @@
+/// Pure Contacts domain model: lossless CNContactStore TSV parsing, multi-field search & ranking,
+/// synthetic demo fixtures, the "opened once" + 2-character Root gate, and pure action URL builders.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum ContactsStatus {
+    Loading,
+    Ready,
+    NeedsPermission,
+    Denied,
+    Restricted,
+    Error,
+    Unsupported,
+}
+
+pub struct LabeledContactValue {
+    pub label: str
+    pub value: str
+}
+
+@derive(Copy)
+pub struct ContactBirthday {
+    pub year: i64 = 0
+    pub month: u64 = 0
+    pub day: u64 = 0
+}
+
+pub fn ContactBirthday.has_date(b: ContactBirthday) -> bool {
+    b.month >= 1 && b.month <= 12 && b.day >= 1 && b.day <= 31
+}
+
+pub struct ContactEntry {
+    pub id: str = ""
+    /// Opaque snapshot token, never a contact identifier, path or image payload.
+    pub photo: str = ""
+    pub full_name: str = ""
+    pub given: str = ""
+    pub family: str = ""
+    pub nickname: str = ""
+    pub organization: str = ""
+    pub job_title: str = ""
+    pub birthday: ContactBirthday = ContactBirthday {}
+    pub emails: Vec<LabeledContactValue> = []
+    pub phones: Vec<LabeledContactValue> = []
+    pub addresses: Vec<LabeledContactValue> = []
+    /// Local card file on Windows (`.vcf`/`.contact`), used to open the contact; empty elsewhere.
+    pub open_path: str = ""
+}
+
+/// Pre-lowercased and phone-normalized search fields for one contact, cached on `ContactsState`.
+pub struct ContactSearchKey {
+    pub name_low: str = ""
+    pub given_low: str = ""
+    pub family_low: str = ""
+    pub nickname_low: str = ""
+    pub org_low: str = ""
+    pub job_low: str = ""
+    pub emails_low: Vec<str> = []
+    pub phones_low: Vec<str> = []
+    pub phones_digits: Vec<str> = []
+}
+
+pub struct ContactsState {
+    pub status: ContactsStatus = ContactsStatus.Loading
+    pub limited: bool = false
+    /// True when the host stopped reading at its byte or file-count cap (`TRUNCATED\t1`).
+    pub truncated: bool = false
+    pub items: Vec<ContactEntry> = []
+    pub search_keys: Vec<ContactSearchKey> = []
+    pub filtered: Vec<u64> = []
+    pub fetched_s: i64 = 0
+    /// Set only while the first Contacts-mode open needs its CO override flag persisted once.
+    pub opened_dirty: bool = false
+}
+
+pub fn ContactsState.new() -> ContactsState {
+    ContactsState {}
+}
+
+/// First non-empty of full name, trimmed "given family", organization, nickname, first email, first phone.
+priv fn contact_display_name(c: ContactEntry) -> str {
+    if c.full_name.len() > 0 { return c.full_name.clone() }
+    let combo = "${c.given} ${c.family}"
+    let g = std.text.trim(combo)
+    if g.len() > 0 { return g.clone() }
+    if c.organization.len() > 0 { return c.organization.clone() }
+    if c.nickname.len() > 0 { return c.nickname.clone() }
+    if c.emails.len() > 0 { return c.emails[0].value.clone() }
+    if c.phones.len() > 0 { return c.phones[0].value.clone() }
+    "(No Name)"
+}
+
+/// Company/role line: "job · organization", or whichever is non-empty.
+priv fn contact_company_line(c: ContactEntry) -> str {
+    let has_job = c.job_title.len() > 0
+    let has_org = c.organization.len() > 0
+    if has_job && has_org {
+        "${c.job_title} · ${c.organization}"
+    } else if has_job {
+        c.job_title.clone()
+    } else if has_org {
+        c.organization.clone()
+    } else {
+        ""
+    }
+}
+
+/// Row subtitle when `name` (`contact_display_name(c)`) is already computed.
+priv fn contact_row_subtitle_named(c: ContactEntry, name: str) -> str {
+    let line = contact_company_line(c)
+    if line.len() > 0 && line != name { return line }
+    if c.emails.len() > 0 && c.emails[0].value != name { return c.emails[0].value.clone() }
+    if c.phones.len() > 0 && c.phones[0].value != name { return c.phones[0].value.clone() }
+    ""
+}
+
+/// Row subtitle: first non-empty of company line, email, and phone that is not the display name.
+priv fn contact_row_subtitle(c: ContactEntry) -> str {
+    contact_row_subtitle_named(c, contact_display_name(c))
+}
+
+/// "June 3, 1992" for a real year, "June 3" for a yearless birthday, empty without a date.
+priv fn contact_birthday_label(b: ContactBirthday) -> str {
+    contact_birthday_label_in(b, LocaleFormat {})
+}
+
+/// Format a birthday with `fmt.date_order` ("June 3, 1992", "3 June 1992", "1992 June 3"),
+/// omitting the year when `b.year <= 0` ("June 3" or "3 June"). Empty without a date.
+priv fn contact_birthday_label_in(b: ContactBirthday, fmt: LocaleFormat) -> str {
+    if !b.has_date() { return "" }
+    if b.year > 0 { return locale_month_day_year(b.year, b.month, b.day, fmt) }
+    let mo = month_long_name(b.month)
+    match fmt.date_order {
+        DateOrder.Dmy => "${b.day} ${mo}"
+        DateOrder.Mdy | DateOrder.Ymd => "${mo} ${b.day}"
+    }
+}
+
+/// Format a contact field label for display, title-casing all-lowercase ASCII labels
+/// ("home" -> "Home", "home fax" -> "Home Fax") while preserving mixed-case labels
+/// such as "iPhone" and "iCloud".
+priv fn contact_field_label(raw: str, fallback: str) -> str {
+    if raw.len() == 0 { return fallback.clone() }
+    for i: u64 in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' { return raw.clone() }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let word_start = true
+    for i: u64 in 0..raw.len() {
+        let b = raw.byte(i)
+        if word_start && b >= 'a' && b <= 'z' {
+            out.push_byte(b - 0x20)
+        } else {
+            out.push_byte(b)
+        }
+        word_start = b == ' ' || b == '\t' || b == '-' || b == '/'
+    }
+    bytes_into_str(out)
+}
+
+/// Parse the Contacts host TSV feed (macOS CNContactStore):
+/// STATUS (ok/limited/prompt/denied/restricted/error/unsupported), optional TRUNCATED\t1, C rows, then attached E/P/A rows.
+/// The optional 12th C column carries a local card path; the 13th is an optional macOS thumbnail token.
+pub fn ContactsState.parse_tsv(mut cs: ContactsState, raw: str, now_s: i64) {
+    let items: Vec<ContactEntry> = []
+    let st = ContactsStatus.Error
+    cs.limited = false
+    cs.truncated = false
+    let cur = ContactEntry {}
+    let have_cur = false
+    for line in std.text.split(raw, "\n") {
+        if line.len() == 0 { continue }
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols.len() >= 2 && cols[0] == "STATUS" {
+            cs.limited = cols[1] == "limited"
+            st = match cols[1] {
+                "ok" | "limited" => ContactsStatus.Ready
+                "prompt" => ContactsStatus.NeedsPermission
+                "denied" => ContactsStatus.Denied
+                "restricted" => ContactsStatus.Restricted
+                "unsupported" => ContactsStatus.Unsupported
+                _ => ContactsStatus.Error
+            }
+            if !(st is ContactsStatus.Ready) { break () }
+        } else if cols.len() >= 2 && cols[0] == "TRUNCATED" {
+            cs.truncated = cols[1] == "1"
+        } else if cols.len() >= 11 && cols[0] == "C" {
+            if have_cur { items.push(cur) }
+            let year = std.num.parse_i64(cols[8]) ?? 0
+            let month = std.num.parse_u64(cols[9]) ?? 0
+            let day = std.num.parse_u64(cols[10]) ?? 0
+            let open_path = if cols.len() >= 12 { tsv_unescape(cols[11]) } else { "" }
+            cur = ContactEntry {
+                id: tsv_unescape(cols[1]),
+                photo: if cols.len() >= 13 && cols[12] != "0" { cols[12].clone() } else { "" },
+                full_name: tsv_unescape(cols[2]),
+                given: tsv_unescape(cols[3]),
+                family: tsv_unescape(cols[4]),
+                nickname: tsv_unescape(cols[5]),
+                organization: tsv_unescape(cols[6]),
+                job_title: tsv_unescape(cols[7]),
+                birthday: ContactBirthday { year, month, day },
+                emails: [], phones: [], addresses: [],
+                open_path,
+            }
+            have_cur = true
+        } else if have_cur && cols.len() >= 3 {
+            if cols[0] == "E" {
+                cur.emails.push(LabeledContactValue { label: tsv_unescape(cols[1]), value: tsv_unescape(cols[2]) })
+            } else if cols[0] == "P" {
+                cur.phones.push(LabeledContactValue { label: tsv_unescape(cols[1]), value: tsv_unescape(cols[2]) })
+            } else if cols[0] == "A" {
+                cur.addresses.push(LabeledContactValue { label: tsv_unescape(cols[1]), value: tsv_unescape(cols[2]) })
+            }
+        }
+    }
+    if have_cur { items.push(cur) }
+    cs.status = st
+    if !(st is ContactsStatus.Ready) { cs.truncated = false }
+    cs.items = if st is ContactsStatus.Ready { items } else { [] }
+    cs.search_keys = if st is ContactsStatus.Ready { contact_build_search_keys(cs.items) } else { [] }
+    cs.filtered = []
+    cs.fetched_s = now_s
+}
+
+priv const FULLWIDTH_HASH: u32 = 0xff03
+priv const FULLWIDTH_PLUS: u32 = 0xff0b
+priv const FULLWIDTH_COMMA: u32 = 0xff0c
+priv const FULLWIDTH_DIGIT_ZERO: u32 = 0xff10
+priv const FULLWIDTH_DIGIT_NINE: u32 = 0xff19
+priv const FULLWIDTH_SEMICOLON: u32 = 0xff1b
+priv const FULLWIDTH_UPPER_X: u32 = 0xff38
+priv const FULLWIDTH_LOWER_X: u32 = 0xff58
+
+priv fn contact_match_ascii_ci(raw: str, at: u64, lower: str) -> bool {
+    if at + lower.len() > raw.len() { return false }
+    for i: u64 in 0..lower.len() {
+        let b = raw.byte(at + i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 0x20 } else { b }
+        if lb != lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn contact_ext_has_digit_after(raw: str, from: u64) -> bool {
+    let i = from
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' || b == '\t' || b == '.' || b == ':' || b == '=' {
+            i = i + 1
+        } else {
+            break ()
+        }
+    }
+    if i >= raw.len() { return false }
+    if std.text.is_ascii_digit(raw.byte(i)) { return true }
+    // UTF-8 encoding of fullwidth digits U+FF10..U+FF19 is EF BC 90..99.
+    i + 2 < raw.len() && raw.byte(i) == 0xef && raw.byte(i + 1) == 0xbc
+        && raw.byte(i + 2) >= 0x90 && raw.byte(i + 2) <= 0x99
+}
+
+priv fn contact_starts_phone_ext(raw: str, at: u64) -> bool {
+    for kw in ["extension", "extn", "ext"] {
+        if contact_match_ascii_ci(raw, at, kw) {
+            let after = at + kw.len()
+            return after == raw.len() || !std.text.is_ascii_alpha(raw.byte(after))
+        }
+    }
+    for kw in ["ex", "x"] {
+        if contact_match_ascii_ci(raw, at, kw) {
+            return contact_ext_has_digit_after(raw, at + kw.len())
+        }
+    }
+    false
+}
+
+priv fn contact_is_rparen_at(raw: str, at: u64) -> bool {
+    if at >= raw.len() { return false }
+    if raw.byte(at) == ')' { return true }
+    // UTF-8 encoding of fullwidth right parenthesis U+FF09 is EF BC 89.
+    at + 2 < raw.len() && raw.byte(at) == 0xef && raw.byte(at + 1) == 0xbc && raw.byte(at + 2) == 0x89
+}
+
+/// Normalize a phone recipient to an optional leading '+' and ASCII digits, folding
+/// fullwidth digits and '+', dropping a single parenthesized domestic trunk `(0)` after
+/// a 1-to-3-digit country code, and stopping at pause/wait separators (',' or ';'), '#'
+/// (ASCII or fullwidth), or written extension markers (such as `x42`, `ext. 42`, or `#42`)
+/// so post-dial extension digits are not appended. Requires at least one digit.
+priv fn contact_normalize_phone(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let emitted: u64 = 0
+    let digit_count: u64 = 0
+    let has_plus = false
+    let dropped_trunk_zero = false
+    let byte_pos: u64 = 0
+    let prev_alpha = false
+    let prev_lparen = false
+    for ch: u32 in raw.chars() {
+        let ch_len: u64 = if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
+        if ch == ';' || ch == ',' || ch == '#'
+            || ch == FULLWIDTH_SEMICOLON || ch == FULLWIDTH_COMMA || ch == FULLWIDTH_HASH {
+            break ()
+        } else if !prev_alpha && (ch == 'x' || ch == 'X' || ch == 'e' || ch == 'E')
+            && contact_starts_phone_ext(raw, byte_pos) {
+            break ()
+        } else if !prev_alpha && (ch == FULLWIDTH_LOWER_X || ch == FULLWIDTH_UPPER_X)
+            && contact_ext_has_digit_after(raw, byte_pos + ch_len) {
+            break ()
+        } else if (ch >= '0' && ch <= '9') || (ch >= FULLWIDTH_DIGIT_ZERO && ch <= FULLWIDTH_DIGIT_NINE) {
+            let d: u8 = if ch <= '9' { ch.to_u8() } else { '0' + (ch - FULLWIDTH_DIGIT_ZERO).to_u8() }
+            if d == '0' && has_plus && !dropped_trunk_zero && digit_count >= 1 && digit_count <= 3
+                && prev_lparen && contact_is_rparen_at(raw, byte_pos + ch_len) {
+                dropped_trunk_zero = true
+            } else {
+                out.push_byte(d)
+                emitted = emitted + 1
+                digit_count = digit_count + 1
+            }
+        } else if (ch == '+' || ch == FULLWIDTH_PLUS) && emitted == 0 {
+            out.push_byte('+')
+            emitted = emitted + 1
+            has_plus = true
+        }
+        prev_alpha = ch < 0x80 && std.text.is_ascii_alpha(ch.to_u8())
+        prev_lparen = ch == '(' || ch == FULLWIDTH_LPAREN
+        byte_pos = byte_pos + ch_len
+    }
+    if digit_count == 0 { return "" }
+    bytes_into_str(out)
+}
+
+/// Percent-encode for a URL path component, preserving @ + : - . _ and ASCII alphanumerics.
+priv fn contact_percent_path(raw: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, raw, std.enc.PercentSet.Path)
+    out
+}
+
+/// mailto: URL when the trimmed email contains an @, else None.
+priv fn contact_mailto_url(email: str) -> Option<str> {
+    let trimmed = std.text.trim(email)
+    if trimmed.contains("@") { return .Some("mailto:${contact_percent_path(trimmed)}") }
+    .None
+}
+
+/// facetime-audio:// or facetime:// for a phone (normalized) or email handle.
+priv fn contact_facetime_url(handle: str, audio: bool) -> Option<str> {
+    let trimmed = std.text.trim(handle)
+    let h = if trimmed.contains("@") { contact_percent_path(trimmed) } else { contact_normalize_phone(trimmed) }
+    if h.len() == 0 { return .None }
+    if audio { .Some("facetime-audio://$h") } else { .Some("facetime://$h") }
+}
+
+/// sms: for a phone, else imessage: for an email; None when neither holds.
+priv fn contact_messages_url(phone: str, email: str) -> Option<str> {
+    let digits = contact_normalize_phone(phone)
+    if digits.len() > 0 { return .Some("sms:$digits") }
+    let trimmed = std.text.trim(email)
+    if trimmed.contains("@") { return .Some("imessage:${contact_percent_path(trimmed)}") }
+    .None
+}
+
+/// addressbook:// URL for a contact identifier (bare scheme when empty).
+priv fn contact_addressbook_url(identifier: str) -> str {
+    let trimmed = std.text.trim(identifier)
+    if trimmed.len() == 0 { "addressbook://" } else { "addressbook://${contact_percent_path(trimmed)}" }
+}
+
+/// The local card path Windows should open for a contact (falling back to its id).
+priv fn contact_open_target(c: ContactEntry) -> str {
+    if c.open_path.len() > 0 { c.open_path.clone() } else { c.id.clone() }
+}
+
+/// Whether term begins a word in hay (string start counts as word start zero).
+@budget(max_heap_allocs: 0)
+priv fn contact_word_start(hay: str, term: str) -> bool {
+    loop (from: u64 = 0) {
+        match find_sub_from(hay, term, from) {
+            .None => break false,
+            .Some(at) => {
+                if at == 0 || is_word_sep(hay.byte(at - 1)) { break true } else { continue(at + 1) }
+            },
+        }
+    }
+}
+
+priv fn contact_search_key(c: ContactEntry) -> ContactSearchKey {
+    let emails_low: Vec<str> = []
+    for em in c.emails { emails_low.push(idx_lower(em.value)) }
+    let phones_low: Vec<str> = []
+    let phones_digits: Vec<str> = []
+    for ph in c.phones {
+        phones_low.push(idx_lower(ph.value))
+        phones_digits.push(contact_normalize_phone(ph.value))
+    }
+    ContactSearchKey {
+        name_low: idx_lower(contact_display_name(c)),
+        given_low: idx_lower(c.given),
+        family_low: idx_lower(c.family),
+        nickname_low: idx_lower(c.nickname),
+        org_low: idx_lower(c.organization),
+        job_low: idx_lower(c.job_title),
+        emails_low,
+        phones_low,
+        phones_digits,
+    }
+}
+
+priv fn contact_build_search_keys(items: Vec<ContactEntry>) -> Vec<ContactSearchKey> {
+    let keys: Vec<ContactSearchKey> = []
+    for c in items { keys.push(contact_search_key(c)) }
+    keys
+}
+
+priv fn contacts_all_indices(n: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..n { all.push(i) }
+    all
+}
+
+priv const FULLWIDTH_LPAREN: u32 = 0xff08
+priv const FULLWIDTH_RPAREN: u32 = 0xff09
+priv const FULLWIDTH_HYPHEN: u32 = 0xff0d
+priv const UNICODE_HYPHEN: u32 = 0x2010
+priv const UNICODE_EN_DASH: u32 = 0x2013
+priv const UNICODE_NBSP: u32 = 0x00a0
+
+/// Whether a single search term is shaped like a phone number or fragment (digits, an optional
+/// leading `+`, and phone punctuation only), so words like `1password` or `mp4` are never stripped
+/// down to bare digits for phone matching.
+priv fn contact_is_phone_query_term(term: str) -> bool {
+    let first = true
+    let saw_digit = false
+    for ch: u32 in term.chars() {
+        let is_digit = (ch >= '0' && ch <= '9') || (ch >= FULLWIDTH_DIGIT_ZERO && ch <= FULLWIDTH_DIGIT_NINE)
+        let is_lead_plus = first && (ch == '+' || ch == FULLWIDTH_PLUS)
+        let is_sep = ch == '-' || ch == '(' || ch == ')' || ch == '.' || ch == '/' || ch == ' '
+            || ch == FULLWIDTH_LPAREN || ch == FULLWIDTH_RPAREN || ch == FULLWIDTH_HYPHEN
+            || (ch >= UNICODE_HYPHEN && ch <= UNICODE_EN_DASH) || ch == UNICODE_NBSP
+        if is_digit {
+            saw_digit = true
+        } else if !is_lead_plus && !is_sep {
+            return false
+        }
+        first = false
+    }
+    saw_digit
+}
+
+priv fn contacts_term_digits(terms: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in terms {
+        if contact_is_phone_query_term(t) {
+            out.push(contact_normalize_phone(t))
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+/// One pre-indexed contact's best tier score for one lowercased term, 0 when nothing matches.
+priv fn contact_score_term_key(k: ContactSearchKey, term: str, term_digits: str) -> i64 {
+    if k.name_low == term || k.given_low == term || k.family_low == term { return 4000 }
+    if std.text.starts_with(k.name_low, term) { return 3000 }
+    if contact_word_start(k.name_low, term) || (k.nickname_low.len() > 0 && contact_word_start(k.nickname_low, term)) { return 2200 }
+    if std.text.starts_with(k.org_low, term) { return 1600 }
+    for em in k.emails_low {
+        if std.text.starts_with(em, term) { return 1600 }
+    }
+    if find_sub_from(k.name_low, term, 0) is .Some { return 1000 }
+    if k.org_low.len() > 0 && find_sub_from(k.org_low, term, 0) is .Some { return 1000 }
+    for em in k.emails_low {
+        if find_sub_from(em, term, 0) is .Some { return 1000 }
+    }
+    for pi in 0..k.phones_low.len() {
+        if find_sub_from(k.phones_low[pi], term, 0) is .Some { return 1000 }
+        if term_digits.len() > 0 && find_sub_from(k.phones_digits[pi], term_digits, 0) is .Some { return 1000 }
+    }
+    if k.job_low.len() > 0 && find_sub_from(k.job_low, term, 0) is .Some { return 1000 }
+    0
+}
+
+priv fn contact_score_key(k: ContactSearchKey, terms: Vec<str>, digits: Vec<str>) -> i64 {
+    let tot: i64 = 0
+    for ti in 0..terms.len() {
+        let sc = contact_score_term_key(k, terms[ti], digits[ti])
+        if sc <= 0 { return 0 }
+        tot = tot + sc
+    }
+    tot
+}
+
+priv fn contacts_filter_with_keys(keys: Vec<ContactSearchKey>, query: str) -> Vec<u64> {
+    let trimmed = std.text.trim(query)
+    if trimmed.len() == 0 { return contacts_all_indices(keys.len()) }
+    let terms = split_query_terms(trimmed)
+    if terms.len() == 0 { return [] }
+    let digits = contacts_term_digits(terms)
+    let scored: Vec<(i64, u64)> = []
+    for i in 0..keys.len() {
+        let tot = contact_score_key(keys[i], terms, digits)
+        if tot > 0 { scored.push((tot, i)) }
+    }
+    scored.sort_by(|a: (i64, u64), b: (i64, u64)| -> std.Ordering {
+        if a.0 != b.0 {
+            if a.0 > b.0 { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            keys[a.1].name_low.cmp(keys[b.1].name_low)
+        }
+    })
+    let out: Vec<u64> = []
+    for s in scored { out.push(s.1) }
+    out
+}
+
+/// Rank contacts in `cs` using cached `search_keys` when synchronized with `items`.
+priv fn contacts_filter_state(cs: ContactsState, query: str) -> Vec<u64> {
+    if cs.search_keys.len() == cs.items.len() {
+        contacts_filter_with_keys(cs.search_keys, query)
+    } else {
+        contacts_filter(cs.items, query)
+    }
+}
+
+/// Rank contacts for a query; blank returns all in order, otherwise every term must match somewhere.
+priv fn contacts_filter(items: Vec<ContactEntry>, query: str) -> Vec<u64> {
+    let trimmed = std.text.trim(query)
+    if trimmed.len() == 0 { return contacts_all_indices(items.len()) }
+    let terms = split_query_terms(trimmed)
+    if terms.len() == 0 { return [] }
+    let digits = contacts_term_digits(terms)
+    let names: Vec<str> = []
+    let scored: Vec<(i64, u64, u64)> = []
+    for i in 0..items.len() {
+        let key = contact_search_key(items[i])
+        let tot = contact_score_key(key, terms, digits)
+        if tot > 0 {
+            let ni = names.len()
+            names.push(key.name_low)
+            scored.push((tot, ni, i))
+        }
+    }
+    scored.sort_by(|a: (i64, u64, u64), b: (i64, u64, u64)| -> std.Ordering {
+        if a.0 != b.0 {
+            if a.0 > b.0 { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            names[a.1].cmp(names[b.1])
+        }
+    })
+    let out: Vec<u64> = []
+    for s in scored { out.push(s.2) }
+    out
+}
+
+@derive(Eq, Copy)
+pub enum ContactCapability {
+    None,
+    EmailOnly,
+    PhoneOnly,
+    EmailAndPhone,
+}
+
+@derive(Copy)
+pub struct ContactPresence {
+    pub email: bool
+    pub phone: bool
+}
+
+/// Combine email/phone presence into one capability so action builders never transpose positional booleans.
+priv fn contact_capability(p: ContactPresence) -> ContactCapability {
+    let has_email = p.email
+    let has_phone = p.phone
+    if has_email && has_phone {
+        ContactCapability.EmailAndPhone
+    } else if has_email {
+        ContactCapability.EmailOnly
+    } else if has_phone {
+        ContactCapability.PhoneOnly
+    } else {
+        ContactCapability.None
+    }
+}
+
+/// Which copy chord (@cmd-C) the selection offers: email first, else phone; @cmd-shift-C copies phone.
+priv fn contact_copy_chord(cap: ContactCapability, shift: bool) -> Option<RowActionKind> {
+    if shift {
+        if cap is ContactCapability.EmailAndPhone { .Some(RowActionKind.ContactCopyPhone) } else { .None }
+    } else if cap is ContactCapability.EmailOnly || cap is ContactCapability.EmailAndPhone {
+        .Some(RowActionKind.ContactCopyEmail)
+    } else if cap is ContactCapability.PhoneOnly {
+        .Some(RowActionKind.ContactCopyPhone)
+    } else {
+        .None
+    }
+}
+
+/// Whether the platform has a native Contacts source (macOS CNContactStore or the Windows
+/// Contacts folder). Linux keeps the honest Unsupported state.
+@budget(max_heap_allocs: 0)
+priv fn contacts_platform_supported(platform: Platform) -> bool {
+    platform.is_macos() || platform.is_windows()
+}
+
+/// The Contacts permission value: macOS asks TCC, Windows reports whether its Contacts folder was
+/// readable on the last fetch (there is no grant to request for local card files).
+@budget(max_heap_allocs: 0)
+priv fn settings_contacts_perm(st: LauncherState) -> PermState {
+    if st.platform.is_windows() {
+        if st.live.contacts.status is ContactsStatus.Ready { PermState.Granted }
+        else if st.live.contacts.status is ContactsStatus.Denied { PermState.Denied }
+        else { PermState.NotAsked }
+    } else {
+        // Contacts is the last field, three bits starting at bit 6 (contacts_mac.m).
+        match (st.panel.perm_bits >> 6) & 7 {
+            0 => PermState.NotAsked
+            1 => PermState.Granted
+            2 => PermState.Denied
+            3 => PermState.Restricted
+            4 => PermState.Limited
+            _ => PermState.Unavailable
+        }
+    }
+}
+
+/// The label the Contacts setting shows: folder availability on Windows, TCC status on macOS.
+@budget(max_heap_allocs: 0)
+priv fn contacts_perm_label(state: PermState, platform: Platform) -> str {
+    if platform.is_windows() && state is PermState.Granted { "Ready" }
+    else if platform.is_windows() && state is PermState.NotAsked { "Check" }
+    else { state.label() }
+}
+
+/// One action label for the inline button, footer, actions menu and inspection tree.
+@budget(max_heap_allocs: 0)
+priv fn contacts_access_label(status: ContactsStatus, platform: Platform) -> str {
+    match status {
+        ContactsStatus.NeedsPermission => "Allow Contacts"
+        ContactsStatus.Denied => if platform.is_windows() { "Open Folder" } else { "Open System Settings" }
+        ContactsStatus.Error => "Load Contacts"
+        _ => ""
+    }
+}
+
+/// Contacts inject into Root search only after Contacts mode opened once, on a supported platform,
+/// with 2+ typed characters.
+@budget(max_heap_allocs: 0)
+priv fn contacts_root_eligible(opened_once: bool, status: ContactsStatus, query_trimmed_len: u64, platform: Platform) -> bool {
+    contacts_platform_supported(platform) && opened_once && (status is ContactsStatus.Ready) && query_trimmed_len >= 2
+}
+
+/// A row from a previous enumeration must not resolve to a new occupant of the same index.
+priv fn contact_row_matches(row: DisplayRow, cs: ContactsState) -> bool {
+    let i = row.contact_idx.to_u64()
+    row.kind is DisplayRowKind.Contact && i < cs.items.len() && row.uri_key == "contact:${cs.items[i].id}"
+}
+
+priv fn root_has_contact(st: LauncherState) -> bool {
+    if !(st.mode is ViewMode.Root) { return false }
+    for r in st.rows { if r.kind is DisplayRowKind.Contact { return true } }
+    false
+}
+
+/// Insert up to 3 ranked contact hits into Root's list, in memory only.
+priv fn inject_root_contact_hits(mut rows: Vec<DisplayRow>, cs: ContactsState, opened_once: bool, platform: Platform, query: str, limit: u64) {
+    let trimmed = std.text.trim(query)
+    if !contacts_root_eligible(opened_once, cs.status, trimmed.len(), platform) { return () }
+    let hits = contacts_filter_state(cs, trimmed)
+    let added: u64 = 0
+    for hi in 0..hits.len() {
+        if added >= 3 { break () }
+        let idx = hits[hi]
+        let c = cs.items[idx]
+        let uri = "contact:${c.id}"
+        let name = contact_display_name(c)
+        let sub_c = contact_row_subtitle_named(c, name)
+        let sub = if sub_c.len() > 0 { sub_c } else { "Contact" }
+        let rk = pack_rank_key(2, 940, 940, 0, 1000 - added)
+        res_insert_ranked(mut rows, DisplayRow {
+            kind: DisplayRowKind.Contact,
+            title: name.clone(),
+            subtitle: sub,
+            kind_label: "Contact",
+            copy_text: name.clone(),
+            uri_key: uri,
+            rank_key: rk,
+            receipt: RankReceipt { rank_key: rk, stratum: 2 },
+            sf_symbol: "person.crop.circle",
+            contact_idx: idx.to_u32(),
+            contact_has_email: c.emails.len() > 0,
+            contact_has_phone: c.phones.len() > 0,
+        }, limit)
+        added = added + 1
+    }
+}
+
+/// Synthetic RFC 2606 (@example.com/@example.org) + NANP fictional +1 (555) demo contacts with
+/// birthdays landing today and 3 days out regardless of the calendar date.
+pub fn ContactsState.demo(now_s: i64, tz_offset_s: i64) -> ContactsState {
+    let cs = ContactsState { status: ContactsStatus.Ready, items: [], fetched_s: now_s }
+    let today_z = dt_floor_div(now_s + tz_offset_s, DT_DAY_S)
+    let (_, tm, td) = civil_from_days(today_z)
+    let (_, gm, gd) = civil_from_days(today_z + 3)
+    cs.items = [
+        ContactEntry {
+            id: "410FE041-5C4E-48DA-B4DE-04C15EA3DBAC:ABPerson",
+            full_name: "Ada Example", photo: "1",
+            given: "Ada", family: "Example", nickname: "", organization: "Analytical Engines", job_title: "Principal Engineer",
+            birthday: ContactBirthday { year: 1992, month: tm, day: td },
+            emails: [LabeledContactValue { label: "home", value: "ada@example.com" }, LabeledContactValue { label: "work", value: "ada.work@example.org" }],
+            phones: [LabeledContactValue { label: "mobile", value: "+1 (555) 010-0100" }, LabeledContactValue { label: "work", value: "+1 (555) 010-0101" }],
+            addresses: [LabeledContactValue { label: "home", value: "100 Difference Way\nSan Francisco, CA 94107" }],
+        },
+        ContactEntry {
+            id: "8B7C1000-0000-4000-8000-000000000001:ABPerson",
+            full_name: "Grace Sample",
+            given: "Grace", family: "Sample", nickname: "", organization: "Example Labs", job_title: "Compiler Architect",
+            birthday: ContactBirthday { year: 0, month: gm, day: gd },
+            emails: [LabeledContactValue { label: "home", value: "grace@example.com" }],
+            phones: [LabeledContactValue { label: "mobile", value: "+1 (555) 010-0112" }],
+            addresses: [],
+        },
+        ContactEntry {
+            id: "8B7C1000-0000-4000-8000-000000000002:ABPerson",
+            full_name: "Alan Placeholder",
+            given: "Alan", family: "Placeholder", nickname: "", organization: "Bletchley Institute", job_title: "Research Fellow",
+            birthday: ContactBirthday { year: 1988, month: 6, day: 23 },
+            emails: [LabeledContactValue { label: "work", value: "alan@example.org" }],
+            phones: [LabeledContactValue { label: "mobile", value: "+1 (555) 010-0124" }],
+            addresses: [LabeledContactValue { label: "work", value: "42 Enigma Ave\nCambridge, MA 02139" }],
+        },
+        ContactEntry {
+            id: "8B7C1000-0000-4000-8000-000000000003:ABPerson",
+            full_name: "Margaret Mock",
+            given: "Margaret", family: "Mock", nickname: "", organization: "Apollo Systems", job_title: "Director of Flight Software",
+            birthday: ContactBirthday {},
+            emails: [LabeledContactValue { label: "work", value: "margaret@example.com" }],
+            phones: [],
+            addresses: [],
+        },
+        ContactEntry {
+            id: "8B7C1000-0000-4000-8000-000000000004:ABPerson",
+            full_name: "Claude Synthetic",
+            given: "Claude", family: "Synthetic", nickname: "", organization: "Information Theory", job_title: "",
+            birthday: ContactBirthday {},
+            emails: [],
+            phones: [LabeledContactValue { label: "mobile", value: "+1 (555) 010-0148" }],
+            addresses: [],
+        },
+        ContactEntry {
+            id: "8B7C1000-0000-4000-8000-000000000005:ABPerson",
+            full_name: "",
+            given: "", family: "", nickname: "", organization: "Example Hardware Co.", job_title: "",
+            birthday: ContactBirthday {},
+            emails: [LabeledContactValue { label: "support", value: "support@example.com" }],
+            phones: [LabeledContactValue { label: "main", value: "+1 (555) 010-0199" }],
+            addresses: [],
+        },
+    ]
+    cs.search_keys = contact_build_search_keys(cs.items)
+    cs
+}

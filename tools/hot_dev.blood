@@ -1,0 +1,606 @@
+/// Resident Blood watcher plus permanent host; native edits rebuild the host.
+namespace sb_hot_dev
+
+priv const NS_PER_SEC: u64 = 1_000_000_000
+priv const SIGTERM: i32 = 15
+
+priv struct ToolError {
+    priv msg: str,
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let b = std.bytes.of_str(line)
+    let _ = std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+priv fn parent_dir(path: str) -> str {
+    if path.len() <= 1 { return path.clone() }
+    let end: u64 = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i: u64 = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 { return "/" }
+            return path[0..i].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn find_root() -> str needs { std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let env_root = std.os.env("SWITCHBLADE_ROOT") ?? ""
+    let start = if env_root.len() > 0 { env_root } else { "." }
+    let cur = try {
+        std.sys.Fs.resolve(start)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_dev: cannot resolve repo root from $start" }
+    }
+    loop (steps: u64 = 0) {
+        let marker = "$cur/scripts/toolchain.sh"
+        if std.sys.Fs.exists(marker) ?? false {
+            return cur
+        }
+        let up = parent_dir(cur)
+        if up == cur || steps >= 64 {
+            fail ToolError { msg: "hot_dev: could not locate repo root (scripts/toolchain.sh)" }
+        }
+        cur = up
+        continue(steps + 1)
+    }
+}
+
+priv fn build_env(sb_home: str) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 1)
+    let replaced = false
+    for i in 0..vars.len() {
+        let k = vars[i].0.clone()
+        let v = vars[i].1.clone()
+        if k == "SWITCHBLADE_HOME" {
+            out.push("SWITCHBLADE_HOME=$sb_home")
+            replaced = true
+        } else {
+            out.push("$k=$v")
+        }
+    }
+    if !replaced {
+        out.push("SWITCHBLADE_HOME=$sb_home")
+    }
+    out
+}
+
+priv fn read_blood_tag(root: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = "$root/scripts/toolchain.sh"
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_dev: cannot read $path" }
+        std.Malformed { .. } => fail ToolError { msg: "hot_dev: $path is not valid UTF-8" }
+    }
+    let prefix = "BLOOD_TAG=\""
+    for line in text.lines() {
+        if line.starts_with(prefix) {
+            let i: u64 = prefix.len()
+            while i < line.len() {
+                if line.byte(i) == '"' {
+                    if i > prefix.len() {
+                        return line[prefix.len()..i].clone()
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+    }
+    fail ToolError { msg: "hot_dev: missing BLOOD_TAG in $path" }
+}
+
+priv fn resolve_blood(root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let hot_blood = std.os.env("SWITCHBLADE_HOT_BLOOD") ?? ""
+    if hot_blood.len() > 0 { return hot_blood }
+    let sb_blood = std.os.env("SWITCHBLADE_BLOOD") ?? ""
+    if sb_blood.len() > 0 { return sb_blood }
+    let tag = read_blood_tag(root)?
+    "$root/.toolchain/$tag/blood"
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn starts_at(s: str, pos: u64, pat: str) -> bool {
+    if pos + pat.len() > s.len() { return false }
+    for i in 0..pat.len() {
+        if s.byte(pos + i) != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn match_braced_decl(abi: str, pos: u64, head: str) -> u64 {
+    if !starts_at(abi, pos, head) { return 0 }
+    let i: u64 = pos + head.len()
+    while i < abi.len() && is_ascii_ws(abi.byte(i)) {
+        i += 1
+    }
+    if i >= abi.len() || abi.byte(i) != '{' { return 0 }
+    i += 1
+    while i < abi.len() && abi.byte(i) != '}' {
+        i += 1
+    }
+    if i >= abi.len() { return 0 }
+    i + 1
+}
+
+priv fn match_export_fn(abi: str, pos: u64) -> u64 {
+    let head = "@export("
+    if !starts_at(abi, pos, head) { return 0 }
+    let i: u64 = pos + head.len()
+    let last_paren: u64 = 0
+    let found_paren = false
+    while i < abi.len() && abi.byte(i) != '\n' {
+        if abi.byte(i) == ')' {
+            last_paren = i
+            found_paren = true
+        }
+        i += 1
+    }
+    if !found_paren { return 0 }
+    let k: u64 = last_paren + 1
+    let last_was_nl = false
+    while k < abi.len() && is_ascii_ws(abi.byte(k)) {
+        last_was_nl = abi.byte(k) == '\n'
+        k += 1
+    }
+    if !last_was_nl || !starts_at(abi, k, "fn ") { return 0 }
+    let sig_start: u64 = k + 3
+    let j: u64 = sig_start
+    while j < abi.len() && abi.byte(j) != '{' {
+        j += 1
+    }
+    if j >= abi.len() || j == sig_start { return 0 }
+    j + 1
+}
+
+/// Extracts the host-protocol declarations from `dev/hot_abi.blood`:
+/// `struct HotState { ... }`, `extern service Loader { ... }`, and `@export(...)\nfn ... {`.
+priv fn extract_hot_abi_protocol(abi: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < abi.len() {
+        let end = match_braced_decl(abi, i, "struct HotState")
+        if end == 0 {
+            end = match_braced_decl(abi, i, "extern service Loader")
+        }
+        if end == 0 {
+            end = match_export_fn(abi, i)
+        }
+        if end > i {
+            out.push(abi[i..end].clone())
+            out.push("\n---\n")
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn is_native_file(name: str, include_blood: bool) -> bool {
+    if (name.ends_with(".m") || name.ends_with(".c") || name.ends_with(".h"))
+        && !name.ends_with("_msl.h") {
+        return true
+    }
+    if include_blood {
+        name.ends_with(".blood")
+    } else {
+        name == "package.blood"
+    }
+}
+
+priv fn collect_dir(base: str, include_blood: bool, mut paths: Vec<str>) needs { std.sys.Fs } {
+    let stack: Vec<str> = [base.clone()]
+    while stack.len() > 0 {
+        let dir = match (try stack.pop()).ok() {
+            .Some(d) => d
+            .None => break
+        }
+        let entries = match (try std.sys.Fs.list(dir)).ok() {
+            .Some(xs) => xs
+            .None => continue
+        }
+        for e in entries {
+            let full = "$dir/${e.name}"
+            if e.kind is std.sys.FileKind.Dir {
+                stack.push(full)
+            } else if is_native_file(e.name, include_blood) {
+                paths.push(full)
+            }
+        }
+    }
+}
+
+priv fn native_snapshot(root: str, include_blood: bool) -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = [
+        "$root/dev/dev_host.blood",
+        "$root/scripts/hot-build.sh",
+    ]
+    collect_dir("$root/libs", include_blood, mut paths)
+    collect_dir("$root/dev", include_blood, mut paths)
+    collect_dir("$root/src", include_blood, mut paths)
+    paths.sort()
+    let out = ""
+    let prev = ""
+    for p in paths {
+        if p == prev { continue }
+        prev = p.clone()
+        // An editor may replace a source between traversal and stat.
+        if (try std.sys.Fs.stat(p)).ok() is .Some(st) {
+            out.push("$p\t${st.modified.ns}\t${st.len}\n")
+        }
+    }
+    // LauncherState is hashed by Blood. The small handle wrapper and C signatures
+    // belong to the host protocol: changing those requires rebuilding the host.
+    let abi = std.sys.Fs.read_text("$root/dev/hot_abi.blood") ?? ""
+    out.push("===hot-abi-protocol===\n")
+    out.push(extract_hot_abi_protocol(abi))
+    out
+}
+
+priv fn chmod_700(path: str) needs { std.sys.Process } fails { ToolError } {
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "0700")
+    std.sys.arg(mut cmd, path)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_dev: chmod 0700 failed for $path" }
+    }
+    if out.timed_out || !(out.status == std.sys.Exit.Code { code: 0 }) {
+        fail ToolError { msg: "hot_dev: chmod 0700 exited non-zero for $path" }
+    }
+}
+
+priv fn run_build(root: str, env: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("$root/scripts/hot-build.sh")
+    std.sys.in_dir(mut cmd, root)
+    cmd.env = .Some(env.clone())
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        !out.timed_out && (out.status == std.sys.Exit.Code { code: 0 })
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn start_watcher(root: str, hot: str, watch_log: str, env: Vec<str>) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    try {
+        std.sys.Fs.make_dir_all(hot)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_dev: cannot create $hot" }
+    }
+    // The watcher owns this store until it exits. Never edit it from another process.
+    let blood = resolve_blood(root)?
+    let cmd = std.sys.command(blood)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, "$root/.blood/hot-store")
+    std.sys.arg(mut cmd, "watch")
+    std.sys.arg(mut cmd, "switchblade_hot.hot_abi_entry")
+    std.sys.arg(mut cmd, "--dylib")
+    std.sys.arg(mut cmd, "--out-dir")
+    std.sys.arg(mut cmd, hot)
+    std.sys.arg(mut cmd, "--state-type")
+    std.sys.arg(mut cmd, "switchblade.LauncherState")
+    std.sys.arg(mut cmd, "--watch")
+    std.sys.arg(mut cmd, "src")
+    std.sys.arg(mut cmd, "--watch")
+    std.sys.arg(mut cmd, "libs")
+    std.sys.arg(mut cmd, "--watch")
+    std.sys.arg(mut cmd, "dev")
+    std.sys.arg(mut cmd, "--json")
+    std.sys.in_dir(mut cmd, root)
+    cmd.env = .Some(env.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: watch_log.clone(), append: false },
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_dev: failed to spawn Blood watcher ($blood)" }
+    }
+}
+
+priv fn start_app(root: str, hot: str, bin: str, sb_home: str, extra_args: Vec<str>, env: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { ToolError } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--dev")
+    std.sys.arg(mut cmd, "--hotkey")
+    std.sys.arg(mut cmd, "opt+space")
+    std.sys.arg(mut cmd, "--pin-dev")
+    std.sys.arg(mut cmd, "--dev-session")
+    std.sys.arg(mut cmd, "$sb_home/dev-session.tsv")
+    std.sys.arg(mut cmd, "--shader-dir")
+    std.sys.arg(mut cmd, "$root/libs/ui/mac")
+    std.sys.arg(mut cmd, "--hot-current")
+    std.sys.arg(mut cmd, "$hot/current")
+    for a in extra_args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, root)
+    cmd.env = .Some(env.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_dev: failed to spawn host ($bin)" }
+    }
+}
+
+priv fn tail_lines(path: str, mut off: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let bytes = match (try std.sys.Fs.read(path)).ok() {
+        .Some(b) => b
+        .None => return out
+    }
+    if bytes.len() <= off { return out }
+    let start: u64 = off
+    let i: u64 = off
+    while i < bytes.len() {
+        if bytes[i] == '\n' {
+            let chunk = bytes.slice(start, i)
+            out.push(std.text.from_utf8_lossy(chunk.view_of()))
+            start = i + 1
+        }
+        i += 1
+    }
+    off = start
+    out
+}
+
+priv fn publish_status(hot: str, line: str) -> bool needs { std.sys.Fs } fails { ToolError } {
+    let b = std.bytes.of_str(line)
+    let ok_opt: Option<bool> = try {
+        let cur = std.json.Cursor.new(b.view_of())
+        let kind = cur.kind()?
+        if kind == std.json.Kind.Object {
+            let _ = cur.raw()?
+            .Some(cur.bool_or("ok", false)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => fail ToolError { msg: "hot_dev: invalid watcher JSON: $line" }
+    }
+    let ok = match ok_opt {
+        .Some(v) => v
+        .None => fail ToolError { msg: "hot_dev: watcher emitted non-object JSON: $line" }
+    }
+    let tmp = "$hot/current.status.tmp"
+    let dst = "$hot/current.status"
+    let payload = "$line\n"
+    try {
+        std.sys.Fs.write(tmp, std.bytes.of_str(payload))?
+        std.sys.Fs.rename(tmp, dst)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_dev: failed to publish $dst" }
+    }
+    ok
+}
+
+priv fn exit_to_u8(ex: std.sys.Exit) -> u8 {
+    match ex {
+        std.sys.Exit.Code { code } => code
+        std.sys.Exit.Signal { number } => if number < 128 { 128 + number } else { 255 }
+        std.sys.Exit.Unknown => 1
+    }
+}
+
+priv fn try_wait_opt(mut c: std.sys.IoChild) -> Option<std.sys.Exit> {
+    try {
+        std.sys.IoChild.try_wait(mut c)?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn stop_child(move c: std.sys.IoChild, timeout_s: u64) needs { std.sys.Process, std.sys.Clock } {
+    let exited = try_wait_opt(mut c) is .Some
+    if !exited {
+        let _ = std.sys.Process.kill(c.pid().to_u64(), SIGTERM) ?? ()
+        let deadline = std.sys.Clock.now() + timeout_s * NS_PER_SEC
+        while std.sys.Clock.now() < deadline {
+            if try_wait_opt(mut c) is .Some {
+                exited = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+    if exited {
+        let _ = std.sys.IoChild.wait(move c) ?? std.sys.Exit.Unknown
+    } else {
+        std.sys.IoChild.abort(move c)
+    }
+}
+
+priv fn stop_slot(mut slot: Vec<std.sys.IoChild>, timeout_s: u64) needs { std.sys.Process, std.sys.Clock } {
+    let rem = slot.len_linear()
+    for _ in 0..rem {
+        let _ = try {
+            let c = slot.pop_linear()?
+            stop_child(move c, timeout_s)
+            true
+        } catch {
+            NotFound {} => false
+        }
+    }
+}
+
+priv fn poll_slot(mut slot: Vec<std.sys.IoChild>) -> Option<std.sys.Exit> {
+    if slot.is_empty_linear() { return .None }
+    try {
+        let c = slot.pop_linear()?
+        let status = try_wait_opt(mut c)
+        slot.push_linear(move c)
+        status
+    } catch {
+        NotFound {} => .None
+    }
+}
+
+priv fn got_stop_signal(sw: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let sig: Option<std.sys.Signal> = try {
+        std.sys.Signals.try_recv(sw)?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    sig is .Some
+}
+
+priv fn run_loop(
+    root: str,
+    hot: str,
+    bin: str,
+    sb_home: str,
+    watch_log: str,
+    extra_args: Vec<str>,
+    env: Vec<str>,
+    sw: std.sys.SignalWatcher,
+    mut watcher: Vec<std.sys.IoChild>,
+    mut app: Vec<std.sys.IoChild>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { ToolError } {
+    if !run_build(root, env) {
+        fail ToolError { msg: "hot_dev: initial host build failed" }
+    }
+    let native = native_snapshot(root, false)
+    let watch_off: u64 = 0
+    let w0 = start_watcher(root, hot, watch_log, env)?
+    watcher.push_linear(move w0)
+
+    while !got_stop_signal(sw) {
+        if !watcher.is_empty_linear() {
+            let lines = tail_lines(watch_log, mut watch_off)
+            for line in lines {
+                println(line)
+                if publish_status(hot, line)? && app.is_empty_linear() {
+                    let a = start_app(root, hot, bin, sb_home, extra_args, env)?
+                    app.push_linear(move a)
+                }
+            }
+            if poll_slot(mut watcher) is .Some(w_exit) {
+                let tail = tail_lines(watch_log, mut watch_off)
+                for line in tail {
+                    println(line)
+                }
+                fail ToolError { msg: "Blood watcher exited ($w_exit)" }
+            }
+        }
+        if poll_slot(mut app) is .Some(a_exit) {
+            return exit_to_u8(a_exit)
+        }
+        let changed = native_snapshot(root, watcher.is_empty_linear())
+        if changed != native {
+            native = changed
+            // Stop the watcher first, flushing its store before the host build reads it.
+            stop_slot(mut watcher, 15)
+            if run_build(root, env) {
+                stop_slot(mut app, 15)
+                watch_off = 0
+                let w_next = start_watcher(root, hot, watch_log, env)?
+                watcher.push_linear(move w_next)
+                native = native_snapshot(root, false)
+            } else {
+                std.sys.Stdio.eprintln("[dev] host build failed; retaining host and pausing dylib publication")
+                native = native_snapshot(root, true)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    0
+}
+
+priv fn run_with_signals(sw: std.sys.SignalWatcher) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let setup: Result<(str, str), str> = try {
+        let root = find_root()?
+        let env_home = std.os.env("SWITCHBLADE_HOME") ?? ""
+        let sb_home = if env_home.len() > 0 {
+            env_home
+        } else {
+            let user_home = std.os.env("HOME") ?? ""
+            if user_home.len() == 0 {
+                fail ToolError { msg: "hot_dev: neither SWITCHBLADE_HOME nor HOME is set" }
+            }
+            "$user_home/.switchblade-dev"
+        }
+        try {
+            std.sys.Fs.make_dir_all("$sb_home/config")?
+            std.sys.Fs.make_dir_all("$sb_home/share")?
+            std.sys.Fs.make_dir_all("$sb_home/cache")?
+        } catch {
+            std.sys.IoError { .. } => fail ToolError { msg: "hot_dev: failed to create $sb_home directories" }
+        }
+        chmod_700(sb_home)?
+        chmod_700("$sb_home/share")?
+        .Ok((root, sb_home))
+    } catch {
+        ToolError { msg } => .Err(msg)
+    }
+    let (root, sb_home) = match setup {
+        .Ok(pair) => pair
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let hot = "$root/.build/hot"
+    let bin = "$root/.build/Switchblade Dev.app/Contents/MacOS/switchblade-dev"
+    let watch_log = "$hot/watcher.log"
+    let extra_args = std.os.args()
+    let env = build_env(sb_home)
+    let watcher: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    let app: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    let code: u8 = try {
+        run_loop(root, hot, bin, sb_home, watch_log, extra_args, env, sw, mut watcher, mut app)?
+    } catch {
+        ToolError { msg } => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+    for c in move watcher {
+        stop_child(move c, 15)
+    }
+    for c in move app {
+        stop_child(move c, 15)
+    }
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let sigs: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+        try {
+            let sw = std.sys.Signals.open(sigs)?
+            let code = run_with_signals(sw)
+            let _ = std.sys.Signals.close(move sw) ?? ()
+            code
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("hot_dev: failed to open signal watcher")
+                1
+            }
+        }
+    }
+}

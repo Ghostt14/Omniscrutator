@@ -1,0 +1,241 @@
+namespace switchblade
+
+priv const XDG_USER_DIRS_MAX_BYTES: u64 = 65536
+
+priv fn is_incomplete_download_name(name: str) -> bool {
+    let low = std.text.lower(name)
+    if low == "desktop.ini" || low == "thumbs.db" { return true }
+    for ext in [".crdownload", ".download", ".part", ".tmp", ".opdownload", ".partial"] {
+        if low.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv fn download_ext(low: str) -> str {
+    let dot = (try std.text.rfind(low, ".")).ok() ?? return ""
+    if dot == 0 || dot + 1 >= low.len() { return "" }
+    low[dot..low.len()].clone()
+}
+
+/// True when a 0-byte file `name` matches an active `.part` file in the same directory:
+/// either an exact `<name>.part` companion or a Firefox-salted `<random><ext>.part` file.
+priv fn has_part_companion(name: str, part_stems: Vec<str>) -> bool {
+    if part_stems.is_empty() { return false }
+    let low = std.text.lower(name)
+    let ext = download_ext(low)
+    for stem in part_stems {
+        if stem == low || download_ext(stem) == ext { return true }
+    }
+    false
+}
+
+priv fn xdg_has_control_byte(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b == 0x7f { return true }
+    }
+    false
+}
+
+/// Decode a double-quoted `user-dirs.dirs` value body starting right after the opening `"`.
+priv fn xdg_unescape_quoted(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '"' {
+            let rest = std.text.trim(raw[(i + 1)..raw.len()])
+            if rest.len() > 0 && rest.byte(0) != '#' { return .None }
+            let decoded = out.to_str() ?? return .None
+            if xdg_has_control_byte(decoded) { return .None }
+            return .Some(decoded)
+        }
+        if b == '\\' {
+            if i + 1 >= raw.len() { return .None }
+            out.push_byte(raw.byte(i + 1))
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Captured XDG user-directory environment variables for Linux indexing and download lookup.
+pub struct XdgDirsEnv {
+    pub config_home: str = ""
+    pub desktop_dir: str = ""
+    pub download_dir: str = ""
+    pub documents_dir: str = ""
+}
+
+/// Parse the last valid `key="..."` entry from a freedesktop `user-dirs.dirs` file.
+/// Entries pointing at `/` or `$HOME` (how `xdg-user-dirs` disables a folder) return `.None`.
+priv fn xdg_parse_user_dir(text: str, key: str, user_home: str) -> Option<str> {
+    let home = trim_trailing_slash(user_home)
+    let home_slash = "\u{24}HOME/"
+    let braced_slash = "\u{24}{HOME}/"
+    let home_end = "\u{24}HOME\""
+    let braced_end = "\u{24}{HOME}\""
+    let found: Option<str> = .None
+    for line in text.lines() {
+        let trimmed = std.text.trim(line)
+        if trimmed.is_empty() || trimmed.byte(0) == '#' { continue }
+        let eq = (try trimmed.find("=")).ok() ?? continue
+        if std.text.trim(trimmed[0..eq]) != key { continue }
+        let rhs = std.text.trim(trimmed[(eq + 1)..trimmed.len()])
+        if rhs.is_empty() || rhs.byte(0) != '"' { continue }
+        let after = rhs[1..rhs.len()]
+        let (is_home_rel, body_start): (bool, u64) = if after.starts_with(home_slash) {
+            (true, home_slash.len())
+        } else if after.starts_with(braced_slash) {
+            (true, braced_slash.len())
+        } else if after.starts_with(home_end) {
+            (true, home_end.len() - 1)
+        } else if after.starts_with(braced_end) {
+            (true, braced_end.len() - 1)
+        } else if after.len() > 0 && after.byte(0) == '/' {
+            (false, 0)
+        } else {
+            continue
+        }
+        let .Some(decoded) = xdg_unescape_quoted(after[body_start..after.len()]) else { continue }
+        let resolved = if is_home_rel {
+            if home.is_empty() { continue }
+            if decoded.is_empty() { home.clone() } else { trim_trailing_slash(path_join_child(home, decoded)) }
+        } else {
+            trim_trailing_slash(decoded)
+        }
+        if resolved.is_empty() || resolved == "/" || (home.len() > 0 && resolved == home) {
+            found = .None
+        } else {
+            found = .Some(resolved)
+        }
+    }
+    found
+}
+
+priv fn xdg_parse_download_dir(text: str, user_home: str) -> Option<str> {
+    xdg_parse_user_dir(text, "XDG_DOWNLOAD_DIR", user_home)
+}
+
+priv fn xdg_valid_env_dir(raw: str, home: str) -> Option<str> {
+    let dir = trim_trailing_slash(raw)
+    if dir.len() > 0 && dir.byte(0) == '/' && dir != "/" && !xdg_has_control_byte(dir) && (home.is_empty() || dir != home) {
+        .Some(dir)
+    } else {
+        .None
+    }
+}
+
+priv fn xdg_read_user_dirs(home: str, xdg_config_home: str) -> Option<str> needs { std.sys.Fs } {
+    let cfg = trim_trailing_slash(xdg_config_home)
+    let cfg_base = if cfg.len() > 0 && cfg.byte(0) == '/' && !xdg_has_control_byte(cfg) {
+        cfg
+    } else if home.len() > 0 {
+        path_join_child(home, ".config")
+    } else {
+        return .None
+    }
+    let dirs_path = path_join_child(cfg_base, "user-dirs.dirs")
+    let meta = (try std.sys.Fs.stat(dirs_path)).ok() ?? return .None
+    if !(meta.kind is std.sys.FileKind.File) || meta.len > XDG_USER_DIRS_MAX_BYTES { return .None }
+    (try std.sys.Fs.read_text(dirs_path)).ok()
+}
+
+/// Resolve configured Linux Desktop, Downloads, and Documents directories from `XDG_*_DIR`
+/// environment overrides and `${XDG_CONFIG_HOME:-~/.config}/user-dirs.dirs`, deduplicated in order.
+priv fn xdg_priority_dirs(user_home: str, env: XdgDirsEnv) -> Vec<str> needs { std.sys.Fs } {
+    let home = trim_trailing_slash(user_home)
+    let out: Vec<str> = []
+    let specs: [(str, str); 3] = [
+        ("XDG_DESKTOP_DIR", env.desktop_dir.clone()),
+        ("XDG_DOWNLOAD_DIR", env.download_dir.clone()),
+        ("XDG_DOCUMENTS_DIR", env.documents_dir.clone()),
+    ]
+    let loaded = false
+    let file_text: Option<str> = .None
+    for spec in specs {
+        let resolved = match xdg_valid_env_dir(spec.1, home) {
+            .Some(d) => Option<str>.Some(d)
+            .None => {
+                if !loaded {
+                    file_text = xdg_read_user_dirs(home, env.config_home)
+                    loaded = true
+                }
+                match file_text {
+                    .Some(text) => xdg_parse_user_dir(text, spec.0, home)
+                    .None => Option<str>.None
+                }
+            }
+        }
+        if resolved is .Some(dir) {
+            let dup = for cur in out { if cur == dir { break true } } else { false }
+            if !dup { out.push(dir) }
+        }
+    }
+    out
+}
+
+/// Resolve the user's Downloads directory on Linux via `$XDG_DOWNLOAD_DIR`,
+/// `${XDG_CONFIG_HOME:-~/.config}/user-dirs.dirs`, and finally `~/Downloads`.
+priv fn linux_downloads_dir(user_home: str, xdg_config_home: str, xdg_download_dir: str) -> str needs { std.sys.Fs } {
+    let home = trim_trailing_slash(user_home)
+    if xdg_valid_env_dir(xdg_download_dir, home) is .Some(env_dir) { return env_dir }
+    if xdg_read_user_dirs(home, xdg_config_home) is .Some(text) {
+        if xdg_parse_download_dir(text, home) is .Some(dir) { return dir }
+    }
+    if home.len() > 0 { path_join_child(home, "Downloads") } else { "" }
+}
+
+/// Resolve the user's Downloads directory for the active platform.
+priv fn resolve_downloads_dir(platform: Platform, user_home: str, rt: HostRuntimeState) -> str needs { std.sys.Fs } {
+    if platform.is_windows() {
+        win_downloads_dir(user_home, rt.win_env)
+    } else if platform.is_linux() {
+        linux_downloads_dir(user_home, rt.xdg_config_home, rt.xdg_download_dir)
+    } else if user_home.len() > 0 {
+        "${trim_trailing_slash(user_home)}/Downloads"
+    } else {
+        ""
+    }
+}
+
+/// Return `(full_path, filename)` of the newest completed regular file in `dir` (`~/Downloads`),
+/// skipping dotfiles, directories, and in-progress browser downloads, and breaking ties by name.
+priv fn latest_download_in_dir(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if dir.len() == 0 { return .None }
+    let entries = std.sys.Fs.list(dir) ?? return .None
+    let part_stems: Vec<str> = []
+    for e in entries {
+        if e.hidden || e.name.len() <= 5 || e.name.byte(0) == '.' { continue }
+        let low = std.text.lower(e.name)
+        if low.ends_with(".part") {
+            part_stems.push(low[0..(low.len() - 5)].clone())
+        }
+    }
+    let base = trim_trailing_slash(dir)
+    let has_best = false
+    let best_ns: i64 = 0
+    let best_name = ""
+    let best_path = ""
+    for e in entries {
+        if e.hidden || e.name.len() == 0 || e.name.byte(0) == '.' || is_incomplete_download_name(e.name) { continue }
+        let full = path_join_child(base, e.name)
+        let meta = match (try std.sys.Fs.stat(full)).ok() {
+            .Some(m) => m
+            .None => continue
+        }
+        if !(meta.kind is std.sys.FileKind.File) { continue }
+        if meta.len == 0 && has_part_companion(e.name, part_stems) { continue }
+        let mtime_ns = meta.modified.ns
+        if !has_best || mtime_ns > best_ns || (mtime_ns == best_ns && (e.name.cmp(best_name) is std.Ordering.Greater)) {
+            has_best = true
+            best_ns = mtime_ns
+            best_name = e.name.clone()
+            best_path = full
+        }
+    }
+    if has_best { .Some((best_path, best_name)) } else { .None }
+}

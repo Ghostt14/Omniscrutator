@@ -1,0 +1,619 @@
+/// Bounded Contrastive Log-Timestamp Frecency & Query Affinity (usage.tsv v2):
+/// - Global frecency U: 10-day half-life, smooth log2 centibits (never saturates at 5 uses)
+/// - Full-query affinity A: 30-day half-life, capped at S_max = 8.0, zero 1..16 prefix write fan-out
+/// - Contrastive override: picking a different result multiplies exact-query rivals by 2^-1.5 (0.354)
+///   so a 50-launch veteran survives 1 misclick (2.80 > 1.00) and always flips on the 2nd pick (0.99 < 2.00);
+///   longer or shorter prefix rivals decay symmetrically by 2^(-1.5 * 2^-diff_chars)
+/// - Conditional Reset Ranking: per-item, per-query, and global (auto-migrates legacy v1 TSV).
+namespace switchblade
+
+priv const USAGE_H_GLOBAL_S: f64 = 864000.0
+priv const USAGE_H_AFF_S: f64 = 2592000.0
+priv const USAGE_AFF_MAX_SCORE: f64 = 8.0
+priv const USAGE_LATCH_THRESHOLD: f64 = 1.85
+priv const USAGE_CONTRASTIVE_HALF_LIVES: f64 = 1.5
+priv const USAGE_MIN_QUERY_LEN: u64 = 2
+priv const USAGE_MAX_QUERY_LEN: u64 = 32
+/// Cap prefix-length decay at 5 extra characters (weight 1/64, max 0.125 at S_max = 8.0) so
+/// multi-word recorded queries like "empty trash" keep a small, non-latching signal on "em".
+priv const USAGE_PREFIX_MAX_DIFF: u64 = 5
+priv const USAGE_RECENT_THRESHOLD: f64 = 0.05
+priv const USAGE_SUGGESTION_SCALE: f64 = 1000.0
+priv const USAGE_MAX_GLOBAL_ROWS: u64 = 1024
+priv const USAGE_MAX_AFF_ROWS: u64 = 2048
+/// In-memory compaction thresholds (2x persisted cap) so `record_launch` stays amortized fast.
+priv const USAGE_PRUNE_GLOBAL_ROWS: u64 = USAGE_MAX_GLOBAL_ROWS * 2
+priv const USAGE_PRUNE_AFF_ROWS: u64 = USAGE_MAX_AFF_ROWS * 2
+
+/// Global decayed frequency stored as one future rank timestamp: score(now) = 2^((rank_ts - now) / H).
+pub struct UsageStat {
+    pub key: str
+    pub rank_ts: f64
+}
+
+/// Decayed per-full-query affinity stored as one rank timestamp (capped at S_max = 8.0).
+pub struct QueryAffinity {
+    pub query: str
+    pub key: str
+    pub rank_ts: f64
+}
+
+/// Everything learned from launches (isolated from OverrideStore).
+pub struct UsageStore {
+    pub stats: Vec<UsageStat>
+    pub affs: Vec<QueryAffinity>
+    pub stat_keys: Map<str, Vec<u64>>
+    pub aff_keys: Map<str, Vec<u64>>
+    /// True when an existing `usage.tsv` could not be read (blocks saves until reloaded).
+    pub read_failed: bool = false
+}
+
+pub fn UsageStore.new() -> UsageStore {
+    UsageStore { stats: Vec.new(), affs: Vec.new(), stat_keys: Map.new(), aff_keys: Map.new() }
+}
+
+priv fn usage_index_add(mut keys: Map<str, Vec<u64>>, key: str, i: u64) {
+    let ids = keys.get(key) ?? []
+    ids.push(i)
+    keys.insert(key.clone(), ids)
+}
+
+priv fn usage_reindex(mut u: UsageStore) {
+    u.stat_keys = Map.new()
+    u.aff_keys = Map.new()
+    for i: u64 in 0..u.stats.len() { usage_index_add(mut u.stat_keys, u.stats[i].key, i) }
+    for i: u64 in 0..u.affs.len() { usage_index_add(mut u.aff_keys, u.affs[i].key, i) }
+}
+
+priv fn usage_cmp_ranked(a: (u64, f64), b: (u64, f64)) -> std.Ordering {
+    if a.1 > b.1 { std.Ordering.Less }
+    else if a.1 < b.1 { std.Ordering.Greater }
+    else { std.Ord.cmp(a.0, b.0) }
+}
+
+/// Retain the top `USAGE_MAX_GLOBAL_ROWS` global stats by `rank_ts` and rebuild `stat_keys`.
+priv fn usage_prune_stats(mut u: UsageStore) {
+    let n = u.stats.len()
+    if n <= USAGE_MAX_GLOBAL_ROWS { return () }
+    let order: Vec<(u64, f64)> = Vec.with_capacity(n)
+    for i: u64 in 0..n { order.push((i, u.stats[i].rank_ts)) }
+    order.sort_by(|a: (u64, f64), b: (u64, f64)| -> std.Ordering { usage_cmp_ranked(a, b) })
+    let kept: Vec<UsageStat> = Vec.with_capacity(USAGE_MAX_GLOBAL_ROWS)
+    for k: u64 in 0..USAGE_MAX_GLOBAL_ROWS { kept.push(u.stats[order[k].0].clone()) }
+    u.stats = kept
+    u.stat_keys = Map.new()
+    for i: u64 in 0..u.stats.len() { usage_index_add(mut u.stat_keys, u.stats[i].key, i) }
+}
+
+/// Retain the top `USAGE_MAX_AFF_ROWS` query affinities by `rank_ts` and rebuild `aff_keys`.
+priv fn usage_prune_affs(mut u: UsageStore) {
+    let n = u.affs.len()
+    if n <= USAGE_MAX_AFF_ROWS { return () }
+    let order: Vec<(u64, f64)> = Vec.with_capacity(n)
+    for i: u64 in 0..n { order.push((i, u.affs[i].rank_ts)) }
+    order.sort_by(|a: (u64, f64), b: (u64, f64)| -> std.Ordering { usage_cmp_ranked(a, b) })
+    let kept: Vec<QueryAffinity> = Vec.with_capacity(USAGE_MAX_AFF_ROWS)
+    for k: u64 in 0..USAGE_MAX_AFF_ROWS { kept.push(u.affs[order[k].0].clone()) }
+    u.affs = kept
+    u.aff_keys = Map.new()
+    for i: u64 in 0..u.affs.len() { usage_index_add(mut u.aff_keys, u.affs[i].key, i) }
+}
+
+/// Pure Blood exp2(x) for any finite x via integer power + degree-8 Horner series on [0, ln 2) (no libm, 0 divisions).
+priv fn usage_pow2(x: f64) -> f64 {
+    if x <= -64.0 {
+        0.0
+    } else if x >= 60.0 {
+        1_152_921_504_606_846_976.0
+    } else {
+        let tr: i64 = x.to_i64()
+        let whole: i64 = if x < tr.to_f64() { tr - 1 } else { tr }
+        let frac: f64 = x - whole.to_f64()
+        let sum: f64 = if frac == 0.0 {
+            1.0
+        } else {
+            let y: f64 = frac * 0.693_147_180_559_945_3
+            1.0 + y * (1.0 + y * (0.5 + y * (0.166_666_666_666_666_66 + y * (0.041_666_666_666_666_664 + y * (0.008_333_333_333_333_333 + y * (0.001_388_888_888_888_889 + y * (0.000_198_412_698_412_698_4 + y * 0.000_024_801_587_301_587_3)))))))
+        }
+        if whole == 0 {
+            sum
+        } else if whole > 0 {
+            (sum * (1u64 << whole.to_u64()).to_f64())
+        } else {
+            let neg_w = (0 - whole).to_u64()
+            if neg_w < 64 { sum / (1u64 << neg_w).to_f64() } else { sum * 0.5 / (1u64 << 63).to_f64() }
+        }
+    }
+}
+
+/// Pure Blood log2(x) for x > 0 via range reduction to [1, 2) and atanh series (no libm).
+priv fn usage_log2(x: f64) -> f64 {
+    if x <= 0.0 {
+        -64.0
+    } else {
+        let m: f64 = x
+        let e: i64 = 0
+        while m >= 2.0 { m = m * 0.5; e = e + 1 }
+        while m < 1.0 { m = m * 2.0; e = e - 1 }
+        let z: f64 = (m - 1.0) / (m + 1.0)
+        let z2: f64 = z * z
+        let pow_z: f64 = z
+        let sum: f64 = 0.0
+        let k: u64 = 0
+        while k < 10 {
+            sum = sum + pow_z / (2 * k + 1).to_f64()
+            pow_z = pow_z * z2
+            k = k + 1
+        }
+        let ln_m: f64 = 2.0 * sum
+        e.to_f64() + ln_m * 1.442_695_040_888_963_4
+    }
+}
+
+@inline
+priv fn usage_score_at(rank_ts: f64, now_s: i64, half_life_s: f64) -> f64 {
+    let dt = rank_ts - now_s.to_f64()
+    usage_pow2(dt / half_life_s)
+}
+
+priv fn usage_key_is_canonical(raw_key: str) -> bool {
+    std.text.starts_with(raw_key, "app:")
+        || std.text.starts_with(raw_key, "file:")
+        || std.text.starts_with(raw_key, "cmd:")
+        || std.text.starts_with(raw_key, "ql:")
+        || std.text.starts_with(raw_key, "emoji:")
+        || std.text.starts_with(raw_key, "ext:")
+        || std.text.starts_with(raw_key, "script:")
+        || std.text.starts_with(raw_key, "snip:")
+}
+
+priv fn usage_key_needs_legacy_norm(raw_key: str) -> bool {
+    !usage_key_is_canonical(raw_key) && (std.text.starts_with(raw_key, "quicklink:") || std.text.starts_with(raw_key, "/"))
+}
+
+/// Canonicalize raw filesystem paths from legacy v1 usage keys into app: or file: namespaces.
+priv fn normalize_usage_key(raw_key: str) -> str {
+    if usage_key_is_canonical(raw_key) {
+        raw_key.clone()
+    } else if std.text.starts_with(raw_key, "quicklink:") {
+        let rest = raw_key[10..raw_key.len()]
+        "ql:$rest"
+    } else if std.text.starts_with(raw_key, "/") {
+        if std.text.ends_with(std.text.lower(raw_key), ".app") { "app:$raw_key" } else { "file:$raw_key" }
+    } else {
+        raw_key.clone()
+    }
+}
+
+/// Contrastive inhibition (in affinity half-lives) when `ql` is launched for a rival of `a_q`.
+/// Exact peers lose 1.5 half-lives (x0.354); strictly longer or shorter prefix peers lose
+/// `1.5 * 2^(-diff_chars)` using UTF-8 scalar counts (no byte slicing) so adjacent queries
+/// (`cl` <-> `cli`) recover from mis-launches while distant ones (`cl` <-> `clipboard`) barely move.
+priv fn usage_contrastive_decay_hl(a_q: str, ql: str, ql_chars: u64) -> f64 {
+    if a_q == ql {
+        USAGE_CONTRASTIVE_HALF_LIVES
+    } else if a_q.len() > ql.len() && std.text.starts_with(a_q, ql) {
+        let diff = a_q.char_count() - ql_chars
+        USAGE_CONTRASTIVE_HALF_LIVES * usage_pow2(0.0 - diff.to_f64())
+    } else if ql.len() > a_q.len() && std.text.starts_with(ql, a_q) {
+        let a_chars = a_q.char_count()
+        if a_chars < USAGE_MIN_QUERY_LEN { return 0.0 }
+        let diff = ql_chars - a_chars
+        USAGE_CONTRASTIVE_HALF_LIVES * usage_pow2(0.0 - diff.to_f64())
+    } else {
+        0.0
+    }
+}
+
+/// Records one launch of key under query: updates global U, inhibits competing exact/prefix query
+/// peers (1.5 half-lives exact, `1.5 * 2^-diff_chars` on prefix peers), and updates A[ql, key] capped at S_max = 8.0.
+pub fn UsageStore.record_launch(mut u: UsageStore, raw_key: str, query: str, now_s: i64) {
+    let key = normalize_usage_key(raw_key)
+    let now_f = now_s.to_f64()
+    let ids = u.stat_keys.get(key) ?? []
+    let found_u = if ids.len() > 0 { Option<u64>.Some(ids[0]) } else { Option<u64>.None }
+    match found_u {
+        .Some(i) => {
+            let cur_s = usage_score_at(u.stats[i].rank_ts, now_s, USAGE_H_GLOBAL_S)
+            let next_s = cur_s + 1.0
+            u.stats[i].rank_ts = now_f + USAGE_H_GLOBAL_S * usage_log2(next_s)
+        }
+        .None => {
+            usage_index_add(mut u.stat_keys, key, u.stats.len())
+            u.stats.push(UsageStat { key: key.clone(), rank_ts: now_f })
+            if u.stats.len() > USAGE_PRUNE_GLOBAL_ROWS { usage_prune_stats(mut u) }
+        },
+    }
+
+    let ql = idx_lower(std.text.trim(query))
+    let ql_chars = ql.char_count()
+    if ql_chars >= USAGE_MIN_QUERY_LEN && ql.len() <= USAGE_MAX_QUERY_LEN {
+        for i: u64 in 0..u.affs.len() {
+            if u.affs[i].key != key {
+                let decay_hl = usage_contrastive_decay_hl(u.affs[i].query, ql, ql_chars)
+                if decay_hl > 0.0 {
+                    u.affs[i].rank_ts = u.affs[i].rank_ts - decay_hl * USAGE_H_AFF_S
+                }
+            }
+        }
+        let found_a: Option<u64> = for i: u64 in 0..u.affs.len() {
+            if u.affs[i].query == ql && u.affs[i].key == key { break Option<u64>.Some(i) }
+        } else {
+            Option<u64>.None
+        }
+        match found_a {
+            .Some(i) => {
+                let cur_a = usage_score_at(u.affs[i].rank_ts, now_s, USAGE_H_AFF_S)
+                let raw_next = cur_a + 1.0
+                let clamped = std.num.min(raw_next, USAGE_AFF_MAX_SCORE)
+                u.affs[i].rank_ts = now_f + USAGE_H_AFF_S * usage_log2(clamped)
+            }
+            .None => {
+                usage_index_add(mut u.aff_keys, key, u.affs.len())
+                u.affs.push(QueryAffinity { query: ql, key: key.clone(), rank_ts: now_f })
+                if u.affs.len() > USAGE_PRUNE_AFF_ROWS { usage_prune_affs(mut u) }
+            },
+        }
+    }
+}
+
+priv fn usage_global_score_exact(u: UsageStore, key: str, now_s: i64) -> f64 {
+    let ids = u.stat_keys.get_view_str(key) ?? return 0.0
+    let score: f64 = 0.0
+    for k: u64 in 0..ids.len() {
+        score = score + usage_score_at(u.stats[ids[k]].rank_ts, now_s, USAGE_H_GLOBAL_S)
+    }
+    score
+}
+
+/// Decayed global frecency score (in launch-equivalents) for key at now_s.
+pub fn UsageStore.global_score(u: UsageStore, raw_key: str, now_s: i64) -> f64 {
+    if u.stats.len() == 0 { return 0.0 }
+    if !usage_key_needs_legacy_norm(raw_key) {
+        return usage_global_score_exact(u, raw_key, now_s)
+    }
+    let key = normalize_usage_key(raw_key)
+    usage_global_score_exact(u, key, now_s)
+}
+
+/// Smooth logarithmic global frecency in centibits: round(180 * log2(1 + score)), capped at 720 cb.
+pub fn UsageStore.frecency_cb(u: UsageStore, raw_key: str, now_s: i64) -> i64 {
+    if u.stats.len() == 0 { return 0 }
+    let s = UsageStore.global_score(u, raw_key, now_s)
+    if s <= 0.001 {
+        0
+    } else {
+        std.num.clamp((180.0 * usage_log2(1.0 + s) + 0.5).to_i64(), 0, 720)
+    }
+}
+
+priv fn usage_query_aff_exact(u: UsageStore, key: str, ql: str, now_s: i64) -> f64 {
+    let ql_chars = ql.char_count()
+    if ql_chars < USAGE_MIN_QUERY_LEN { return 0.0 }
+    let ids = u.aff_keys.get_view_str(key) ?? return 0.0
+    let best: f64 = 0.0
+    for k: u64 in 0..ids.len() {
+        let idx = ids[k]
+        let a_q = u.affs[idx].query
+        if u.affs[idx].key == key {
+            if a_q == ql {
+                let e = usage_score_at(u.affs[idx].rank_ts, now_s, USAGE_H_AFF_S)
+                if e > best { best = e }
+            } else if a_q.len() > ql.len() && std.text.starts_with(a_q, ql) {
+                let s = usage_score_at(u.affs[idx].rank_ts, now_s, USAGE_H_AFF_S)
+                let diff_chars = std.num.min(a_q.char_count() - ql_chars, USAGE_PREFIX_MAX_DIFF)
+                let e = s * usage_pow2(0.0 - diff_chars.to_f64()) * 0.5
+                if e > best { best = e }
+            }
+        }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn usage_query_needs_fold(q: str) -> bool {
+    for i: u64 in 0..q.len() {
+        let b = q.byte(i)
+        if b >= 128 || std.text.is_ascii_upper(b) { return true }
+    }
+    false
+}
+
+/// Effective query affinity for queries of >= 2 chars: exact match plus 0.5^min(L - l, 5) * 0.5 prefix marginalization.
+pub fn UsageStore.query_affinity_eff(u: UsageStore, raw_key: str, query_lower: str, now_s: i64) -> f64 {
+    if query_lower.len() < USAGE_MIN_QUERY_LEN || u.affs.len() == 0 { return 0.0 }
+    if usage_query_needs_fold(query_lower) {
+        let ql = idx_lower(query_lower)
+        if !usage_key_needs_legacy_norm(raw_key) {
+            return usage_query_aff_exact(u, raw_key, ql, now_s)
+        }
+        let key = normalize_usage_key(raw_key)
+        return usage_query_aff_exact(u, key, ql, now_s)
+    }
+    if !usage_key_needs_legacy_norm(raw_key) {
+        return usage_query_aff_exact(u, raw_key, query_lower, now_s)
+    }
+    let key = normalize_usage_key(raw_key)
+    usage_query_aff_exact(u, key, query_lower, now_s)
+}
+
+/// Convert effective query affinity to Stratum-3 centibits (capped at 900 cb) and Stratum-4 latch flag.
+pub fn UsageStore.affinity_cb_and_latch(u: UsageStore, raw_key: str, query_lower: str, now_s: i64) -> (i64, bool) {
+    let eff = UsageStore.query_affinity_eff(u, raw_key, query_lower, now_s)
+    if eff <= 0.01 {
+        (0, false)
+    } else {
+        let latched = eff >= USAGE_LATCH_THRESHOLD
+        let cb = std.num.clamp((550.0 * usage_log2(1.0 + eff) + 0.5).to_i64(), 0, 900)
+        (cb, latched)
+    }
+}
+
+/// Backwards-compatible unified boost (used by emoji & legacy search paths).
+pub fn UsageStore.boost_for(u: UsageStore, raw_key: str, query_lower: str, now_s: i64) -> u64 {
+    let f_cb = UsageStore.frecency_cb(u, raw_key, now_s)
+    let (a_cb, latched) = UsageStore.affinity_cb_and_latch(u, raw_key, query_lower, now_s)
+    let total = f_cb + a_cb + (if latched { 1200 } else { 0 })
+    if total <= 0 { 0 } else { total.to_u64() }
+}
+
+/// Empty-query suggestion score in milli-units; 0 below recent threshold.
+pub fn UsageStore.suggestion_score(u: UsageStore, raw_key: str, now_s: i64) -> u64 {
+    suggestion_from_score(UsageStore.global_score(u, raw_key, now_s))
+}
+
+/// Score a known group without normalizing and hashing its key again.
+pub fn UsageStore.suggestion_group(u: UsageStore, ids: Vec<u64>, now_s: i64) -> u64 {
+    let score: f64 = 0.0
+    for i in ids { score = score + usage_score_at(u.stats[i].rank_ts, now_s, USAGE_H_GLOBAL_S) }
+    suggestion_from_score(score)
+}
+
+@inline
+priv fn suggestion_from_score(score: f64) -> u64 {
+    if score >= USAGE_RECENT_THRESHOLD {
+        let scaled = score * USAGE_SUGGESTION_SCALE
+        if scaled >= 1_000_000_000.0 { 1_000_000_000 } else { scaled.to_u64() }
+    } else {
+        0
+    }
+}
+
+pub fn UsageStore.has_item(u: UsageStore, raw_key: str) -> bool {
+    if u.stats.len() == 0 && u.affs.len() == 0 { return false }
+    if !usage_key_needs_legacy_norm(raw_key) {
+        return u.stat_keys.contains_str(raw_key) || u.aff_keys.contains_str(raw_key)
+    }
+    let key = normalize_usage_key(raw_key)
+    u.stat_keys.contains_str(key) || u.aff_keys.contains_str(key)
+}
+
+pub fn UsageStore.has_query_affinity(u: UsageStore, raw_key: str, query_lower: str, now_s: i64) -> bool {
+    UsageStore.query_affinity_eff(u, raw_key, query_lower, now_s) >= 0.05
+}
+
+/// Reset all learned frecency & query affinity for one item (never touches OverrideStore).
+pub fn UsageStore.reset_item(mut u: UsageStore, raw_key: str) -> bool {
+    let key = normalize_usage_key(raw_key)
+    let removed: bool = false
+    let next_u: Vec<UsageStat> = []
+    for s in u.stats {
+        if s.key == key { removed = true } else { next_u.push(s.clone()) }
+    }
+    let next_a: Vec<QueryAffinity> = []
+    for a in u.affs {
+        if a.key == key { removed = true } else { next_a.push(a.clone()) }
+    }
+    u.stats = next_u
+    u.affs = next_a
+    usage_reindex(mut u)
+    removed
+}
+
+/// Reset only query affinity for (key, query*) while preserving global frecency U[key].
+pub fn UsageStore.reset_query(mut u: UsageStore, raw_key: str, query_lower: str) -> bool {
+    let key = normalize_usage_key(raw_key)
+    let ql = idx_lower(std.text.trim(query_lower))
+    if ql.char_count() < USAGE_MIN_QUERY_LEN {
+        false
+    } else {
+        let removed: bool = false
+        let next_a: Vec<QueryAffinity> = []
+        for a in u.affs {
+            if a.key == key && (a.query == ql || std.text.starts_with(a.query, ql)) {
+                removed = true
+            } else {
+                next_a.push(a.clone())
+            }
+        }
+        u.affs = next_a
+        usage_reindex(mut u)
+        removed
+    }
+}
+
+/// Clear all learned ranking data in UsageStore (never touches OverrideStore).
+pub fn UsageStore.reset_all(mut u: UsageStore) {
+    u.stats = []
+    u.affs = []
+    u.stat_keys = Map.new()
+    u.aff_keys = Map.new()
+}
+
+priv fn usage_lookup_migration(key: str, pairs: Vec<(str, str)>) -> Option<str> {
+    for pair in pairs {
+        let (old_k, new_k) = pair
+        if key == old_k && old_k != new_k { return .Some(new_k.clone()) }
+    }
+    .None
+}
+
+/// Rewrite `(legacy_key, canonical_key)` pairs in global frecency and query affinity rows.
+pub fn UsageStore.migrate_legacy_keys(mut u: UsageStore, pairs: Vec<(str, str)>) -> bool {
+    if pairs.len() == 0 { return false }
+    let changed = false
+    for i: u64 in 0..u.stats.len() {
+        if usage_lookup_migration(u.stats[i].key, pairs) is .Some(nk) {
+            u.stats[i].key = nk
+            changed = true
+        }
+    }
+    let merged_affs: Vec<QueryAffinity> = []
+    for i: u64 in 0..u.affs.len() {
+        let a = u.affs[i]
+        let k = match usage_lookup_migration(a.key, pairs) {
+            .Some(nk) => { changed = true; nk }
+            .None => a.key.clone()
+        }
+        let hit: Option<u64> = for j: u64 in 0..merged_affs.len() {
+            if merged_affs[j].query == a.query && merged_affs[j].key == k { break .Some(j) }
+        } else {
+            .None
+        }
+        match hit {
+            .Some(j) => {
+                if a.rank_ts > merged_affs[j].rank_ts { merged_affs[j].rank_ts = a.rank_ts }
+            }
+            .None => merged_affs.push(QueryAffinity { query: a.query.clone(), key: k, rank_ts: a.rank_ts })
+        }
+    }
+    if changed {
+        u.affs = merged_affs
+        usage_reindex(mut u)
+    }
+    changed
+}
+
+priv fn usage_parse_u64(s: str) -> Option<u64> {
+    try {
+        Option<u64>.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed {} => Option<u64>.None
+        std.Overflow {} => Option<u64>.None
+    }
+}
+
+priv fn usage_parse_i64(s: str) -> Option<i64> {
+    try {
+        Option<i64>.Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed {} => Option<i64>.None
+        std.Overflow {} => Option<i64>.None
+    }
+}
+
+priv fn usage_insert_top(mut top: Vec<(u64, f64)>, idx: u64, rank_ts: f64, limit: u64) {
+    top.insert_top_k(move (idx, rank_ts), limit, |a: (u64, f64), b: (u64, f64)| -> bool {
+        a.1 > b.1 || (a.1 == b.1 && a.0 < b.0)
+    })
+}
+
+priv fn usage_push_stat_tsv(mut buf: std.bytes.Bytes, s: UsageStat) {
+    let ts_i = (s.rank_ts + (if s.rank_ts >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+    buf.push_str("U\t")
+    tsv_push_escaped(mut buf, s.key)
+    buf.push_str("\t$ts_i\n")
+}
+
+priv fn usage_push_aff_tsv(mut buf: std.bytes.Bytes, a: QueryAffinity) {
+    let ts_i = (a.rank_ts + (if a.rank_ts >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+    buf.push_str("A\t")
+    tsv_push_escaped(mut buf, a.query)
+    buf.push_byte('\t')
+    tsv_push_escaped(mut buf, a.key)
+    buf.push_str("\t$ts_i\n")
+}
+
+/// Encode UsageStore as v2 TSV (U global rows, A query-affinity rows), retaining highest-scoring rows above caps.
+pub fn UsageStore.encode_tsv(u: UsageStore) -> str {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    buf.push_str("# switchblade-usage v2\n")
+    let nu = u.stats.len()
+    if nu <= USAGE_MAX_GLOBAL_ROWS {
+        for i: u64 in 0..nu { usage_push_stat_tsv(mut buf, u.stats[i]) }
+    } else {
+        let top_u: Vec<(u64, f64)> = Vec.with_capacity(USAGE_MAX_GLOBAL_ROWS)
+        for k: u64 in 0..nu {
+            let i = nu - 1 - k
+            usage_insert_top(mut top_u, i, u.stats[i].rank_ts, USAGE_MAX_GLOBAL_ROWS)
+        }
+        for pair in top_u { usage_push_stat_tsv(mut buf, u.stats[pair.0]) }
+    }
+    let na = u.affs.len()
+    if na <= USAGE_MAX_AFF_ROWS {
+        for i: u64 in 0..na { usage_push_aff_tsv(mut buf, u.affs[i]) }
+    } else {
+        let top_a: Vec<(u64, f64)> = Vec.with_capacity(USAGE_MAX_AFF_ROWS)
+        for k: u64 in 0..na {
+            let i = na - 1 - k
+            usage_insert_top(mut top_a, i, u.affs[i].rank_ts, USAGE_MAX_AFF_ROWS)
+        }
+        for pair in top_a { usage_push_aff_tsv(mut buf, u.affs[pair.0]) }
+    }
+    bytes_into_str(buf)
+}
+
+priv fn usage_upsert_stat(mut u: UsageStore, key: str, rank_ts: f64) {
+    let ids = u.stat_keys.get(key) ?? []
+    if ids.len() > 0 {
+        let idx = ids[0]
+        if rank_ts > u.stats[idx].rank_ts {
+            u.stats[idx].rank_ts = rank_ts
+        }
+    } else {
+        usage_index_add(mut u.stat_keys, key, u.stats.len())
+        u.stats.push(UsageStat { key: key.clone(), rank_ts })
+    }
+}
+
+priv fn usage_upsert_aff(mut u: UsageStore, query: str, key: str, rank_ts: f64) {
+    let ids = u.aff_keys.get(key) ?? []
+    let found: Option<u64> = for i in ids {
+        if u.affs[i].query == query { break Option<u64>.Some(i) }
+    } else {
+        Option<u64>.None
+    }
+    match found {
+        .Some(idx) => {
+            if rank_ts > u.affs[idx].rank_ts {
+                u.affs[idx].rank_ts = rank_ts
+            }
+        }
+        .None => {
+            usage_index_add(mut u.aff_keys, key, u.affs.len())
+            u.affs.push(QueryAffinity { query: query.clone(), key: key.clone(), rank_ts })
+        }
+    }
+}
+
+/// Apply one usage TSV row, skipping comments, blanks and malformed numbers.
+priv fn usage_decode_line(mut u: UsageStore, line: str) {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() == 0 || trimmed.byte(0) == '#' { return () }
+    let fields: Vec<str> = std.text.split(line, "\t")
+    if fields.len() == 3 && fields[0] == "U" {
+        let ts = usage_parse_i64(fields[2]) ?? return ()
+        usage_upsert_stat(mut u, normalize_usage_key(tsv_unescape(fields[1])), ts.to_f64())
+    } else if fields.len() == 4 && fields[0] == "A" {
+        let ts = usage_parse_i64(fields[3]) ?? return ()
+        let q = idx_lower(std.text.trim(tsv_unescape(fields[1])))
+        if q.char_count() >= USAGE_MIN_QUERY_LEN && q.len() <= USAGE_MAX_QUERY_LEN {
+            usage_upsert_aff(mut u, q, normalize_usage_key(tsv_unescape(fields[2])), ts.to_f64())
+        }
+    } else if fields.len() == 4 && fields[0] == "S" {
+        let milli = usage_parse_u64(fields[2]) ?? return ()
+        let at = usage_parse_i64(fields[3]) ?? return ()
+        let sc = (milli.to_f64() + 0.5) / USAGE_SUGGESTION_SCALE
+        let rts = at.to_f64() + USAGE_H_GLOBAL_S * usage_log2(if sc > 0.01 { sc } else { 0.01 })
+        usage_upsert_stat(mut u, normalize_usage_key(tsv_unescape(fields[1])), rts)
+    }
+}
+
+/// Decode v2 TSV (U/A rows) and auto-migrate legacy v1 (S rows), merging duplicates and skipping malformed lines.
+pub fn UsageStore.decode_tsv(raw: str) -> UsageStore {
+    let u = UsageStore.new()
+    for line in std.text.split(raw, "\n") {
+        usage_decode_line(mut u, line)
+    }
+    u
+}

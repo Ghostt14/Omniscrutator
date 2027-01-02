@@ -1,0 +1,424 @@
+/// Aliases' controller: the popover ⌘K › Set Alias opens over Root (and Settings › Aliases
+/// opens over Settings) with its keys, typing, paste and clicks, and the Settings › Aliases list that
+/// edits or removes each alias. Edits save to overrides.tsv; demo and headless runs keep them in memory.
+namespace switchblade
+
+/// True while the alias editor is open and takes every key.
+@budget(max_heap_allocs: 0)
+priv fn alias_editor_open(st: LauncherState) -> bool {
+    st.overlay.actions.open && st.overlay.actions.alias_ed.active
+}
+
+/// `key`'s fallback title: the key without its `kind:` prefix.
+priv fn alias_key_tail(key: str) -> str {
+    let at = (try std.text.find(key, ":")).ok() ?? return key.clone()
+    key[(at + 1)..key.len()].clone()
+}
+
+/// How item `key` reads and looks: its title, then its bundle path (apps, extensions) or SF Symbol.
+priv fn alias_item_label(st: LauncherState, key: str) -> (str, str, str) {
+    if key.starts_with("app:") {
+        for a in st.catalog.cat.apps {
+            if a.uri_key == key { return (a.title.clone(), a.path.clone(), "") }
+        }
+        return (hotkey_item_title(st.catalog.cmds, key), key[4..key.len()].clone(), "")
+    }
+    if key.starts_with("snip:") {
+        for s in st.catalog.snippets.items { if snippet_key(s) == key { return (s.name.clone(), "", s.symbol.clone()) } }
+    } else if key.starts_with("script:") {
+        for sc in st.catalog.scripts.items { if sc.uri_key == key { return (sc.title.clone(), "", sc.symbol.clone()) } }
+    } else if key.starts_with("ext:") {
+        if ExtRegistry.find_uri(st.catalog.exts, key) is .Some(c) { return (c.title.clone(), c.app_path.clone(), c.symbol.clone()) }
+    } else if key.starts_with("ql:") {
+        for q in st.catalog.quicklinks { if quicklink_key(q) == key { return (q.name.clone(), "", q.symbol.clone()) } }
+    } else {
+        for c in st.catalog.cmds { if c.slug == key { return (c.title.clone(), "", c.symbol.clone()) } }
+    }
+    (alias_key_tail(key), "", "character.cursor.ibeam")
+}
+
+/// Settings › Aliases' rows as the overrides hold them now, sorted by alias.
+priv fn alias_list_items(st: LauncherState) -> Vec<AliasListItem> {
+    let out: Vec<AliasListItem> = []
+    for p in alias_pairs_sorted(st.overrides) {
+        let (title, icon_path, symbol) = alias_item_label(st, p.key)
+        out.push(AliasListItem { alias: p.alias.clone(), key: p.key.clone(), title, icon_path, symbol })
+    }
+    out
+}
+
+/// Resolve the selected item again at dispatch: indices can change under an open menu.
+priv fn selected_bindings(st: LauncherState) -> ItemBindings {
+    if st.mode is ViewMode.Root && st.live.strip_sel is .None && st.selected < st.rows.len() {
+        return item_bindings(st.overrides, root_binding_key(st.rows[st.selected]))
+    }
+    if st.mode is ViewMode.Snippets && !snip_editor_open(st) && st.selected < st.catalog.snippet_indices.len() {
+        let i = st.catalog.snippet_indices[st.selected]
+        if i < st.catalog.snippets.items.len() { return item_bindings(st.overrides, snippet_key(st.catalog.snippets.items[i])) }
+    }
+    if st.mode is ViewMode.Quicklinks && !st.overlay.ql_editor.editing && st.selected < st.catalog.quicklink_indices.len() {
+        let i = st.catalog.quicklink_indices[st.selected]
+        if i < st.catalog.quicklinks.len() { return item_bindings(st.overrides, quicklink_key(st.catalog.quicklinks[i])) }
+    }
+    if !(st.mode is ViewMode.Settings) { return ItemBindings {} }
+    if st.panel.settings.page is SettingsPage.Aliases { items, sel, .. } {
+        if sel >= items.len() { return ItemBindings {} }
+        let it = items[sel]
+        if OverrideStore.alias_owner(st.overrides, it.alias) != it.key { return ItemBindings {} }
+        return ItemBindings { key: it.key.clone(), alias: it.alias.clone(), hotkey: OverrideStore.get_hotkey(st.overrides, it.key) }
+    }
+    item_bindings(st.overrides, settings_hotkey_selection(st))
+}
+
+/// Outside Root, manage existing bindings without taking over a list’s own delete shortcut.
+priv fn push_list_bindings(mut out: Vec<RowAction>, st: LauncherState, b: ItemBindings) {
+    let aliases = st.mode is ViewMode.Settings && st.panel.settings.page is SettingsPage.Aliases { .. }
+    let hotkeys = st.mode is ViewMode.Settings && !aliases
+    let start = out.len()
+    let has_hotkey = b.hotkey is Option.Some
+    let can_add_hotkey = st.mode is ViewMode.Quicklinks && b.key.len() > 0
+    if !hotkeys && b.alias.len() > 0 {
+        out.push(RowAction { shortcut: if aliases { "↵" } else { "" }, ..act_set_alias(true) })
+    }
+    if has_hotkey {
+        let actions = build_hotkey_actions(b.hotkey)
+        out.push(RowAction { shortcut: if hotkeys { "↵" } else { "" }, ..actions[0].clone() })
+        if hotkeys && b.alias.len() > 0 { out.push(act_set_alias(true)) }
+        out.push(RowAction { shortcut: if hotkeys { "⌘⌫" } else { "" }, ..actions[1].clone() })
+    } else if can_add_hotkey {
+        let actions = build_hotkey_actions(.None)
+        out.push(RowAction { shortcut: "", ..actions[0].clone() })
+    }
+    if b.alias.len() > 0 { out.push(RowAction { divider_before: !has_hotkey, ..act_delete_alias() }) }
+    act_mark_group(mut out, start)
+}
+
+priv fn app_exec_list_binding_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, act: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let b = selected_bindings(st)
+    if b.key.len() == 0 { return () }
+    let (title, path, symbol) = hotkey_row_label(st, b.key)
+    match act {
+        RowActionKind.ConfigureHotkey => app_open_hotkey_recorder(mut st, host, b.key, title)
+        RowActionKind.ClearHotkey => app_clear_hotkey(mut st, mut vs, host, b.key, title, now_ns)
+        RowActionKind.SetAlias => app_open_alias_editor(mut st, AliasTarget { key: b.key.clone(), title: title.clone(), icon_path: path.clone(), symbol: symbol.clone() })
+        RowActionKind.ClearAlias => if st.mode is ViewMode.Settings && st.panel.settings.page is SettingsPage.Aliases { sel, .. } {
+            app_aliases_page_remove(mut st, sel, now_ns)
+            vs.hover_row = .None
+        } else {
+            app_clear_alias(mut st, mut vs, host, b.key, title, now_ns)
+        }
+        _ => ()
+    }
+}
+
+/// Open the editor for item `key` titled `title`, its draft starting as the saved alias.
+pub struct AliasTarget { pub key: str, pub title: str, pub icon_path: str, pub symbol: str }
+
+priv fn app_open_alias_editor(mut st: LauncherState, target: AliasTarget) {
+    let cur = OverrideStore.get_alias(st.overrides, target.key)
+    ActionsMenuState.open_with(mut st.overlay.actions, [])
+    st.overlay.actions.alias_ed = AliasEditorState {
+        active: true,
+        cursor: cur.len(),
+        key: target.key.clone(),
+        title: target.title.clone(),
+        icon_path: target.icon_path.clone(),
+        symbol: if target.symbol.len() > 0 { target.symbol.clone() } else { "character.cursor.ibeam" },
+        current: cur.clone(),
+        draft: cur,
+    }
+    st.dirty = true
+}
+
+/// ⌘K › Set Alias on Root row `row_idx`.
+priv fn app_open_alias_editor_for_row(mut st: LauncherState, row_idx: u64) {
+    if row_idx >= st.rows.len() { return () }
+    let row = st.rows[row_idx].clone()
+    if !row_takes_alias(row) {
+        let key = root_binding_key(row)
+        if key.len() == 0 || OverrideStore.get_alias(st.overrides, key).len() == 0 { return () }
+        let (title, path, symbol) = alias_item_label(st, key)
+        app_open_alias_editor(mut st, AliasTarget { key: key.clone(), title: title.clone(), icon_path: path.clone(), symbol: symbol.clone() })
+        return ()
+    }
+    let path = if row.kind is DisplayRowKind.App || row.kind is DisplayRowKind.Extension { row.copy_text.clone() } else { "" }
+    app_open_alias_editor(mut st, AliasTarget { key: row.uri_key.clone(), title: row.title.clone(), icon_path: path.clone(), symbol: row.sf_symbol.clone() })
+}
+
+/// Keep the popover's content for its exit animation. The next open resets the draft.
+priv fn app_close_alias_editor(mut st: LauncherState) {
+    ActionsMenuState.close(mut st.overlay.actions)
+    st.dirty = true
+}
+
+/// Follow the same result through alias reranking, including an expanded search action.
+priv fn app_refresh_binding_results(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str) needs { AppServices, std.sys.Clock } {
+    let scroll = st.scroll_y
+    let transient = st.selected < st.rows.len() && st.rows[st.selected].uri_key.len() == 0
+    app_refresh_results(mut st, mut vs, host)
+    for i: u64 in 0..st.rows.len() {
+        if (st.rows[i].uri_key.len() == 0) == transient && root_binding_key(st.rows[i]) == key {
+            st.selected = i
+            st.scroll_y = root_viewport(st).reveal(scroll, i)
+            break
+        }
+    }
+}
+
+priv fn app_finish_alias_write(mut st: LauncherState, move original: Vec<UserAlias>, now_ns: u64) -> bool needs { Store, std.sys.Fs } {
+    if app_save_bindings(st) { return true }
+    st.overrides.aliases = original
+    if alias_editor_open(st) { st.overlay.actions.alias_ed.note = "Couldn’t save aliases" }
+    else { app_set_toast(mut st, "Couldn’t save aliases", now_ns) }
+    false
+}
+
+priv fn app_write_aliases(mut st: LauncherState, key: str, aliases: Vec<str>, now_ns: u64) -> bool needs { Store, std.sys.Fs } {
+    let original = st.overrides.aliases.clone()
+    OverrideStore.set_aliases(mut st.overrides, aliases, key)
+    app_finish_alias_write(mut st, move original, now_ns)
+}
+
+priv fn app_remove_one_alias(mut st: LauncherState, key: str, alias: str, now_ns: u64) -> bool needs { Store, std.sys.Fs } {
+    let original = st.overrides.aliases.clone()
+    if !OverrideStore.remove_alias(mut st.overrides, alias, key) { return false }
+    app_finish_alias_write(mut st, move original, now_ns)
+}
+
+/// Choose which alias row to keep selected after saving `next` over `prev` for one item.
+priv fn alias_follow_target(prev: Vec<str>, next: Vec<str>, prev_selected: str) -> str {
+    if prev_selected.len() > 0 {
+        for i: u64 in 0..prev.len() {
+            if prev[i] == prev_selected && i < next.len() && !prev.contains(next[i]) {
+                return next[i].clone()
+            }
+        }
+    }
+    for a in next {
+        if !prev.contains(a) { return a.clone() }
+    }
+    if prev_selected.len() > 0 && next.contains(prev_selected) { return prev_selected.clone() }
+    ""
+}
+
+priv fn app_after_aliases_changed(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, alias: str) needs { AppServices, std.sys.Clock } {
+    if st.mode is ViewMode.Root {
+        app_refresh_binding_results(mut st, mut vs, host, key)
+    } else if st.panel.settings.page is SettingsPage.Aliases { sel, .. } {
+        app_aliases_page_select(mut st, sel, key, alias)
+        vs.hover_row = .None
+    } else if st.panel.settings.page is SettingsPage.Applications { query, sel, .. } {
+        app_apps_page_show(mut st, query.clone(), sel, key)
+    } else if st.panel.settings.page is SettingsPage.Commands { query, sel, .. } {
+        app_cmds_page_show(mut st, query.clone(), sel, key)
+    } else if st.mode is ViewMode.Settings {
+        settings_restore_hotkey_selection(mut st, key)
+        vs.hover_row = .None
+    }
+}
+
+priv fn app_clear_alias(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, title: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if key.len() == 0 { return () }
+    let prev_n = OverrideStore.get_aliases(st.overrides, key).len()
+    if prev_n == 0 { return () }
+    if !app_write_aliases(mut st, key, [], now_ns) { return () }
+    app_close_alias_editor(mut st)
+    app_after_aliases_changed(mut st, mut vs, host, key, "")
+    let msg = if prev_n == 1 { "Removed the alias for $title" } else { "Removed aliases for $title" }
+    app_set_toast(mut st, msg, now_ns)
+}
+
+priv fn app_alias_remove(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let key = st.overlay.actions.alias_ed.key.clone()
+    let title = st.overlay.actions.alias_ed.title.clone()
+    app_clear_alias(mut st, mut vs, host, key, title, now_ns)
+}
+
+/// ↵ in the editor: save the draft, remove the alias when the draft is empty, or explain the refusal.
+priv fn app_alias_commit(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let key = st.overlay.actions.alias_ed.key.clone()
+    let title = st.overlay.actions.alias_ed.title.clone()
+    let draft = st.overlay.actions.alias_ed.draft.clone()
+    match alias_verdict(st.overrides, key, draft) {
+        AliasVerdict.Save { aliases } => {
+            let n = aliases.len()
+            let first = aliases[0].clone()
+            let prev_sel = if st.panel.settings.page is SettingsPage.Aliases { items, sel, .. } && sel < items.len() && items[sel].key == key {
+                items[sel].alias.clone()
+            } else {
+                ""
+            }
+            let follow = alias_follow_target(OverrideStore.get_aliases(st.overrides, key), aliases, prev_sel)
+            if !app_write_aliases(mut st, key, aliases, now_ns) { return () }
+            app_close_alias_editor(mut st)
+            app_after_aliases_changed(mut st, mut vs, host, key, follow)
+            let msg = if n == 1 { "Type \"$first\" to open $title" } else { "Saved $n aliases for $title" }
+            app_set_toast(mut st, msg, now_ns)
+        }
+        AliasVerdict.Clear => if st.overlay.actions.alias_ed.current.len() > 0 {
+            app_alias_remove(mut st, mut vs, host, now_ns)
+        } else {
+            st.overlay.actions.alias_ed.draft = ""
+            st.overlay.actions.alias_ed.cursor = 0
+            st.overlay.actions.alias_ed.anchor = 0
+            st.overlay.actions.alias_ed.note = "Type an alias first"
+        }
+        AliasVerdict.Unchanged => app_close_alias_editor(mut st)
+        AliasVerdict.Taken { alias, owner } => {
+            let (other, _, _) = alias_item_label(st, owner)
+            st.overlay.actions.alias_ed.note = "\"$alias\" already opens $other"
+        }
+        AliasVerdict.TooLong { alias } => {
+            st.overlay.actions.alias_ed.note = "\"$alias\" is too long (max $ALIAS_MAX bytes)"
+        }
+    }
+}
+
+/// A key while the editor shows; false (untouched) when it doesn't. ↵ saves, ⌘⌫ removes the saved
+/// alias, ⌫ trims, ⌘V pastes, Esc cancels; every other key stays in the editor (⌘Q still quits).
+priv fn app_alias_editor_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !alias_editor_open(st) || (m.cmd && key == 'q') { return false }
+    st.dirty = true
+    if key == KEY_ESCAPE || (m.cmd && key == 'k') {
+        app_close_alias_editor(mut st)
+    } else if key == KEY_RETURN {
+        app_alias_commit(mut st, mut vs, host, now_ns)
+    } else if key == KEY_BACKSPACE && m.cmd && st.overlay.actions.alias_ed.current.len() > 0 {
+        app_alias_remove(mut st, mut vs, host, now_ns)
+    } else if m.cmd && key == 'v' {
+        let pasted = std.text.trim(host_read_paste_line(host))
+        if pasted.len() > 0 { alias_insert(mut st.overlay.actions.alias_ed, pasted) }
+    } else {
+        let draft = st.overlay.actions.alias_ed.draft.clone()
+        let caret = st.overlay.actions.alias_ed.cursor
+        let anchor = st.overlay.actions.alias_ed.anchor
+        match ti_field_key(mut st, host, draft, caret, anchor, ALIAS_DRAFT_MAX, key, m, now_ns) {
+            TiKeyResult.Moved { caret: nc, anchor: na } => {
+                st.overlay.actions.alias_ed.cursor = nc
+                st.overlay.actions.alias_ed.anchor = na
+            }
+            TiKeyResult.Edited { text, caret: nc, anchor: na } => {
+                st.overlay.actions.alias_ed.draft = text
+                st.overlay.actions.alias_ed.cursor = nc
+                st.overlay.actions.alias_ed.anchor = na
+                st.overlay.actions.alias_ed.note = ""
+            }
+            TiKeyResult.Ignored | TiKeyResult.Handled => ()
+        }
+    }
+    true
+}
+
+priv fn app_alias_editor_text(mut st: LauncherState, ch: i32) -> bool {
+    if !alias_editor_open(st) { return false }
+    alias_insert(mut st.overlay.actions.alias_ed, std.text.from_scalar(ch.to_u32()))
+    st.dirty = true
+    true
+}
+
+/// Outside clicks dismiss without reaching the underlying result or Settings list.
+priv fn app_alias_editor_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let hint = if vs.actions_open { hit_test_footer_hint(vs, px, py) ?? "" } else { "" }
+    let lay = PopLayout.of(actions_popover_rect(st.overlay.actions))
+    st.dirty = true
+    if !hit_test_actions_box(px, py, st.overlay.actions) || hint == "Cancel" {
+        app_close_alias_editor(mut st)
+    } else if hint == "Remove" && st.overlay.actions.alias_ed.current.len() > 0 {
+        app_alias_remove(mut st, mut vs, host, now_ns)
+    } else if hint == "Save" {
+        app_alias_commit(mut st, mut vs, host, now_ns)
+    } else if hit_test_rect(alias_input_rect(lay), 0.0, px, py) {
+        let at = alias_cursor_at(st.overlay.actions.alias_ed.draft, st.overlay.actions.alias_ed.cursor, lay, px)
+        st.overlay.actions.alias_ed.cursor = at
+        st.overlay.actions.alias_ed.anchor = at
+    }
+}
+
+/// Show Settings › Aliases with row `sel` selected and scrolled into view.
+priv fn app_aliases_page_show(mut st: LauncherState, sel: u64) {
+    app_aliases_page_select(mut st, sel, "", "")
+}
+
+/// After a rename the list may have reordered: follow the edited alias (or its item key) when it still exists.
+priv fn app_aliases_page_select(mut st: LauncherState, sel: u64, key: str, alias: str) {
+    let items = alias_list_items(st)
+    let n = items.len()
+    let s = if n == 0 { 0 } else { std.num.min(sel, n - 1) }
+    if key.len() > 0 {
+        let first_key: Option<u64> = .None
+        let matched: Option<u64> = .None
+        for i: u64 in 0..n {
+            if items[i].key == key {
+                if first_key is .None { first_key = .Some(i) }
+                if alias.len() > 0 && items[i].alias == alias { matched = .Some(i); break () }
+            }
+        }
+        if matched is .Some(i) { s = i }
+        else if first_key is .Some(i) { s = i }
+    }
+    let prev: f32 = if st.panel.settings.page is SettingsPage.Aliases { scroll, .. } { scroll } else { 0.0 }
+    let scroll = aliases_page_viewport(n).reveal(prev, s)
+    st.panel.settings.page = SettingsPage.Aliases { items, sel: s, scroll }
+    st.dirty = true
+}
+
+/// Open Settings › Aliases on its first row.
+priv fn app_open_aliases_page(mut st: LauncherState) {
+    st.panel.settings.page = SettingsPage.Aliases { items: [], sel: 0, scroll: 0.0 }
+    app_aliases_page_show(mut st, 0)
+}
+
+/// The Settings › Aliases row at `i`, if there is one.
+priv fn aliases_page_item(st: LauncherState, i: u64) -> Option<AliasListItem> {
+    match st.panel.settings.page {
+        SettingsPage.Aliases { items, .. } => if i < items.len() { .Some(items[i].clone()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Open the editor for row `i` over the list.
+priv fn app_aliases_page_edit(mut st: LauncherState, i: u64) {
+    let it = aliases_page_item(st, i) ?? return ()
+    app_aliases_page_show(mut st, i)
+    app_open_alias_editor(mut st, AliasTarget { key: it.key.clone(), title: it.title.clone(), icon_path: it.icon_path.clone(), symbol: it.symbol.clone() })
+}
+
+/// Remove row `i`'s alias and say so.
+priv fn app_aliases_page_remove(mut st: LauncherState, i: u64, now_ns: u64) needs { Store, std.sys.Fs } {
+    let it = aliases_page_item(st, i) ?? return ()
+    if !app_remove_one_alias(mut st, it.key, it.alias, now_ns) { return () }
+    app_aliases_page_show(mut st, i)
+    app_set_toast(mut st, "Removed \"${it.alias}\" for ${it.title}", now_ns)
+}
+
+/// Keys in Settings › Aliases: arrows and paging pick a row, ↵ edits it, ⌫ removes it (ignoring
+/// key repeat), Esc returns to Settings.
+priv fn app_aliases_page_key(mut st: LauncherState, key: u32, mods: u32, now_ns: u64) needs { Store, std.sys.Fs } {
+    let sel: u64 = if st.panel.settings.page is SettingsPage.Aliases { sel, .. } { sel } else { return () }
+    let m = KeyMods.from_bits(mods)
+    if key == KEY_ESCAPE {
+        app_close_settings_page(mut st)
+    } else if key == KEY_RETURN {
+        app_aliases_page_edit(mut st, sel)
+    } else if key == KEY_BACKSPACE {
+        if (mods & MOD_REPEAT) == 0 { app_aliases_page_remove(mut st, sel, now_ns) }
+    } else if settings_page_step(st.panel.settings.page, sel, key, m, st.platform) is .Some(next) {
+        app_aliases_page_show(mut st, next)
+    }
+}
+
+/// A click in Settings › Aliases: a row's remove mark removes it, anywhere else on a row edits it.
+priv fn app_aliases_page_click(mut st: LauncherState, px: f32, py: f32, now_ns: u64) needs { Store, std.sys.Fs } {
+    let (n, scroll): (u64, f32) = match st.panel.settings.page {
+        SettingsPage.Aliases { items, scroll, .. } => (items.len(), scroll)
+        _ => return ()
+    }
+    let lv = aliases_page_viewport(n)
+    let i = alias_page_hit(lv, px, py, scroll) ?? return ()
+    if i >= n { return () }
+    if hit_test_rect(alias_row_remove_rect(lv.row_y(scroll, i)), 0.0, px, py) {
+        app_aliases_page_remove(mut st, i, now_ns)
+    } else {
+        app_aliases_page_edit(mut st, i)
+    }
+}

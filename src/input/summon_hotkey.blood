@@ -1,0 +1,767 @@
+/// Summon hotkey resolution, canonical chord parsing/formatting, `overrides.tsv` `K`-row encoding,
+/// and shared live registration with rollback (#287, #329).
+namespace switchblade
+
+/// Sentinel `HotkeyRecorderState.key` when the recorder edits the global Summon Hotkey.
+priv const SUMMON_RECORDER_KEY: str = "__summon__"
+
+priv const SUMMON_MOD_MASK: u32 = MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL
+
+/// Canonicalize a recorded layout ASCII key for `SummonHotkey.Custom.key_ascii`:
+/// 0 for special keys, unsupported keys, or when it matches the ANSI key on `mac_keycode`.
+@budget(max_heap_allocs: 0)
+priv fn summon_normalize_layout_ascii(mac_keycode: u32, key_ascii: u32) -> u32 {
+    if key_ascii == 0 || hotkey_special_by_mac(mac_keycode) is .Some { return 0 }
+    let k = if key_ascii >= 'A' && key_ascii <= 'Z' { key_ascii + ('a' - 'A') } else { key_ascii }
+    if !hotkey_supported_ascii(k) { return 0 }
+    if mac_keycode_to_ascii(mac_keycode) is .Some(ansi) && ansi == k { return 0 }
+    k
+}
+
+/// Extract the lowercase layout ASCII key from a formatted chord label (`⌘I` -> `'i'`,
+/// `⌃⌥⌘⇧V` -> `'v'`, `⌥Space` -> `' '`), or 0 for special keys (`F13`, `⌘↵`).
+priv fn summon_label_key_ascii(label: str) -> u32 {
+    let pos: u64 = 0
+    while pos < label.len() {
+        let tail = label[pos..label.len()]
+        if tail.starts_with("✦") || tail.starts_with("⌃") || tail.starts_with("⌥")
+            || tail.starts_with("⌘") || tail.starts_with("⇧") {
+            pos = pos + 3
+        } else {
+            break
+        }
+    }
+    let rest = label[pos..label.len()]
+    if rest == "Space" { return ' ' }
+    if rest.len() == 1 {
+        let b = rest.byte(0).to_u32()
+        let k = if b >= 'A' && b <= 'Z' { b + ('a' - 'A') } else { b }
+        if hotkey_supported_ascii(k) { return k }
+    }
+    0
+}
+
+/// Canonicalize a hardware `(mac_keycode, mods)` chord and recorded layout ASCII key.
+@budget(max_heap_allocs: 0)
+priv fn summon_hotkey_from_chord_key(mac_keycode: u32, mods_raw: u32, key_ascii_raw: u32) -> SummonHotkey {
+    let mods = mods_raw & SUMMON_MOD_MASK
+    if mac_keycode == SUMMON_KEY_DOUBLE_TAP.to_u32() && hotkey_is_single_mod(mods) {
+        return SummonHotkey.DoubleTap { mods }
+    }
+    let key_ascii = summon_normalize_layout_ascii(mac_keycode, key_ascii_raw)
+    if mac_keycode == KEYCODE_SPACE.to_u32() && key_ascii == 0 {
+        if mods == MOD_CMD { return SummonHotkey.CmdSpace }
+        if mods == MOD_ALT { return SummonHotkey.OptSpace }
+        if mods == MOD_CTRL { return SummonHotkey.CtrlSpace }
+    }
+    SummonHotkey.Custom { mac_keycode, mods, key_ascii }
+}
+
+/// Canonicalize a hardware `(mac_keycode, mods)` chord into a concrete `SummonHotkey`.
+@budget(max_heap_allocs: 0)
+priv fn summon_hotkey_from_chord(mac_keycode: u32, mods_raw: u32) -> SummonHotkey {
+    summon_hotkey_from_chord_key(mac_keycode, mods_raw, 0)
+}
+
+/// Non-ANSI recorded layout ASCII key for a `SummonHotkey`, or 0 when ANSI/special.
+@budget(max_heap_allocs: 0)
+priv fn summon_hotkey_layout_ascii(hk: SummonHotkey) -> u32 {
+    match hk {
+        SummonHotkey.Custom { mac_keycode, key_ascii, .. } => summon_normalize_layout_ascii(mac_keycode, key_ascii)
+        _ => 0
+    }
+}
+
+/// Hardware `(mac_keycode, mods)` for a concrete `SummonHotkey` (`Auto` yields `⌥Space`).
+@budget(max_heap_allocs: 0)
+priv fn summon_hotkey_chord(hk: SummonHotkey) -> (u32, u32) {
+    match hk {
+        SummonHotkey.CmdSpace => (KEYCODE_SPACE.to_u32(), MOD_CMD)
+        SummonHotkey.OptSpace | SummonHotkey.Auto => (KEYCODE_SPACE.to_u32(), MOD_ALT)
+        SummonHotkey.CtrlSpace => (KEYCODE_SPACE.to_u32(), MOD_CTRL)
+        SummonHotkey.Copilot => (SUMMON_KEY_COPILOT.to_u32(), MOD_CTRL | MOD_SHIFT)
+        SummonHotkey.DoubleTap { mods } => (SUMMON_KEY_DOUBLE_TAP.to_u32(), mods & SUMMON_MOD_MASK)
+        SummonHotkey.Custom { mac_keycode, mods, .. } => (mac_keycode, mods & SUMMON_MOD_MASK)
+    }
+}
+
+/// True when `platform` supports double-tapping the single portable modifier bit `mods` (#765).
+/// Windows excludes `MOD_CTRL` (Win) because bare Win taps open the Start menu; Linux cannot
+/// observe global bare modifier taps under Wayland.
+@budget(max_heap_allocs: 0)
+priv fn summon_double_tap_supported(platform: Platform, mods: u32) -> bool {
+    if platform.is_macos() {
+        hotkey_is_single_mod(mods)
+    } else if platform.is_windows() {
+        mods == MOD_CMD || mods == MOD_ALT || mods == MOD_SHIFT
+    } else {
+        false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn summon_double_tap_raw_label(mods: u32) -> str {
+    if mods == MOD_CMD { "⌘⌘" }
+    else if mods == MOD_ALT { "⌥⌥" }
+    else if mods == MOD_CTRL { "⌃⌃" }
+    else if mods == MOD_SHIFT { "⇧⇧" }
+    else { "" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn summon_double_tap_label(platform: Platform, mods: u32) -> str {
+    if platform.is_macos() { return summon_double_tap_raw_label(mods) }
+    if mods == MOD_CMD { "Double-Tap Ctrl" }
+    else if mods == MOD_ALT { "Double-Tap Alt" }
+    else if mods == MOD_SHIFT { "Double-Tap Shift" }
+    else if mods == MOD_CTRL { if platform.is_windows() { "Double-Tap Win" } else { "Double-Tap Super" } }
+    else { "" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn summon_double_tap_slug(platform: Platform, mods: u32) -> str {
+    if platform.is_macos() {
+        if mods == MOD_CMD { return "double-cmd" }
+        if mods == MOD_ALT { return "double-opt" }
+        if mods == MOD_CTRL { return "double-ctrl" }
+        if mods == MOD_SHIFT { return "double-shift" }
+        return "auto"
+    }
+    if mods == MOD_CMD { "double-ctrl" }
+    else if mods == MOD_ALT { "double-alt" }
+    else if mods == MOD_SHIFT { "double-shift" }
+    else if mods == MOD_CTRL { if platform.is_windows() { "double-win" } else { "double-super" } }
+    else { "auto" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn summon_unsupported_error(platform: Platform, hk: SummonHotkey) -> Option<str> {
+    match hk {
+        SummonHotkey.Copilot => if platform.is_windows() { .None } else { .Some("Copilot Key is only supported on Windows") }
+        SummonHotkey.DoubleTap { mods } => {
+            if summon_double_tap_supported(platform, mods) { .None }
+            else if platform.is_linux() { .Some("Double-tap modifier hotkeys are not supported on Linux") }
+            else if platform.is_windows() && mods == MOD_CTRL { .Some("Double-Tap Win is not supported on Windows") }
+            else { .Some("Invalid double-tap modifier hotkey") }
+        }
+        _ => .None
+    }
+}
+
+/// Resolve a `SummonHotkey` preference (including `Auto`) to the concrete chord to register.
+@budget(max_heap_allocs: 0)
+priv fn summon_resolve_target(platform: Platform, pref: SummonHotkey, spotlight_active: bool) -> SummonHotkey {
+    match pref {
+        SummonHotkey.Auto => if !platform.is_macos() || spotlight_active { SummonHotkey.OptSpace } else { SummonHotkey.CmdSpace }
+        _ => pref
+    }
+}
+
+/// True when `(mac_keycode, mods)` (with optional lowercase layout `key_ascii`, 0 for ANSI)
+/// may be registered as a persisted summon chord.
+@budget(max_heap_allocs: 0)
+priv fn summon_chord_valid(mac_keycode: u32, mods_raw: u32, key_ascii: u32) -> bool {
+    let mods = mods_raw & SUMMON_MOD_MASK
+    if mac_keycode >= 128 || mods != mods_raw { return false }
+    let has_primary = (mods & (MOD_CMD | MOD_ALT | MOD_CTRL)) != 0
+    if !has_primary && !hotkey_keycode_allows_bare(mac_keycode) { return false }
+    let eff = if key_ascii != 0 { Option<u32>.Some(key_ascii) } else { mac_keycode_to_ascii(mac_keycode) }
+    if mods == MOD_CMD && eff is .Some(a) && hotkey_cmd_key_reserve(a) is CmdKeyReserve.Hard {
+        return false
+    }
+    true
+}
+
+/// Portable keycap label (no space before `Space`, e.g. `⌘Space`, `⌃Space`, `⌘⇧Space`, `F13`).
+priv fn summon_hotkey_raw_label(hk: SummonHotkey) -> str {
+    if hk is SummonHotkey.Copilot { return "Copilot" }
+    if hk is SummonHotkey.DoubleTap { mods } { return summon_double_tap_raw_label(mods) }
+    let (kc, mods) = summon_hotkey_chord(hk)
+    if hotkey_special_by_mac(kc) is .Some(sp) {
+        return format_hotkey_key_label(mods, sp.label)
+    }
+    let layout = summon_hotkey_layout_ascii(hk)
+    if layout != 0 {
+        return format_hotkey_label(mods, layout)
+    }
+    if mac_keycode_to_ascii(kc) is .Some(a) {
+        return format_hotkey_label(mods, a)
+    }
+    format_hotkey_key_label(mods, "Key$kc")
+}
+
+/// Linux display label matching `shell_linux_hotkeys.h` (`MOD_CMD` -> Ctrl, `MOD_ALT` -> Alt,
+/// `MOD_CTRL` -> Super, `MOD_SHIFT` -> Shift).
+priv fn summon_hotkey_linux_label(hk: SummonHotkey) -> str {
+    shortcut_text(Platform.Linux, summon_hotkey_raw_label(hk))
+}
+
+/// True on a Linux Wayland session under Hyprland, whose GlobalShortcuts portal registers shortcuts
+/// without assigning a key from `preferred_trigger` (#917).
+priv fn summon_is_hyprland_wayland(platform: Platform, wayland_display: str, hypr_sig: str, current_desktop: str) -> bool {
+    if !platform.is_linux() || wayland_display.len() == 0 { return false }
+    if hypr_sig.len() > 0 { return true }
+    let parts: Vec<str> = std.text.split(current_desktop, ":")
+    for p in parts {
+        if std.text.lower(std.text.trim(p)) == "hyprland" { return true }
+    }
+    false
+}
+
+/// Plain fallback note shown beneath Settings › Hotkeys on Linux.
+@budget(max_heap_allocs: 0)
+priv fn summon_hotkey_linux_note(registered: bool, hyprland: bool) -> str {
+    if registered {
+        "Uses X11 or the GlobalShortcuts portal. Otherwise bind switchblade --toggle."
+    } else if hyprland {
+        "Not bound. Hyprland requires a config bind for switchblade --toggle."
+    } else {
+        "Not bound. On compositors without GlobalShortcuts, bind switchblade --toggle."
+    }
+}
+
+/// Compact platform label for toasts and command subtitles (`⌘Space`, `⌃Space`, `Ctrl+Space`).
+priv fn summon_hotkey_compact_label(platform: Platform, hk: SummonHotkey) -> str {
+    if hk is SummonHotkey.Copilot { return "Copilot Key" }
+    if hk is SummonHotkey.DoubleTap { mods } { return summon_double_tap_label(platform, mods) }
+    if platform.is_linux() { return summon_hotkey_linux_label(hk) }
+    shortcut_text(platform, summon_hotkey_raw_label(hk))
+}
+
+/// Compact summon label honoring the active macOS Hyperkey configuration.
+priv fn app_summon_hotkey_compact_label(st: LauncherState, hk: SummonHotkey) -> str {
+    if st.platform.is_macos() { return app_hotkey_label(st, summon_hotkey_raw_label(hk)) }
+    summon_hotkey_compact_label(st.platform, hk)
+}
+
+/// Display label for Settings and onboarding (`⌘ Space`, `⌥ Space`, `⌃ Space`, `⌘⇧Space`, `Alt+Space`).
+priv fn summon_hotkey_display_label(platform: Platform, hk: SummonHotkey) -> str {
+    if hk is SummonHotkey.Copilot { return "Copilot Key" }
+    if hk is SummonHotkey.DoubleTap { mods } { return summon_double_tap_label(platform, mods) }
+    if platform.is_linux() { return summon_hotkey_linux_label(hk) }
+    if platform.is_windows() {
+        return match hk {
+            SummonHotkey.CmdSpace => "Ctrl+Space"
+            SummonHotkey.OptSpace | SummonHotkey.Auto => "Alt+Space"
+            _ => shortcut_text(platform, summon_hotkey_raw_label(hk))
+        }
+    }
+    match hk {
+        SummonHotkey.CmdSpace => "⌘ Space"
+        SummonHotkey.OptSpace | SummonHotkey.Auto => "⌥ Space"
+        SummonHotkey.CtrlSpace => "⌃ Space"
+        SummonHotkey.Copilot => "Copilot Key"
+        SummonHotkey.DoubleTap { mods } => summon_double_tap_raw_label(mods)
+        SummonHotkey.Custom { .. } => summon_hotkey_raw_label(hk)
+    }
+}
+
+/// Settings › Hotkeys row value for the current launcher state.
+priv fn summon_hotkey_settings_label(st: LauncherState) -> str {
+    if !st.panel.active_hotkey_registered {
+        return if st.platform.is_linux() { "Not bound" } else { "None (unavailable)" }
+    }
+    if st.panel.assigned_summon_trigger.len() > 0 {
+        return st.panel.assigned_summon_trigger.clone()
+    }
+    let hk = st.panel.active_summon_hotkey
+    if st.platform.is_macos() && hk is SummonHotkey.Custom { .. } {
+        return app_hotkey_label(st, summon_hotkey_raw_label(hk))
+    }
+    summon_hotkey_display_label(st.platform, hk)
+}
+
+/// ASCII-friendly label for startup logs (`Cmd+Space`, `Opt+Space`, `Ctrl+Space`, `Alt+Space`, `cmd+shift+space`).
+priv fn summon_hotkey_boot_label(platform: Platform, hk: SummonHotkey) -> str {
+    if !platform.is_macos() {
+        return summon_hotkey_display_label(platform, hk)
+    }
+    match hk {
+        SummonHotkey.CmdSpace => "Cmd+Space"
+        SummonHotkey.OptSpace | SummonHotkey.Auto => "Opt+Space"
+        SummonHotkey.CtrlSpace => "Ctrl+Space"
+        SummonHotkey.Copilot => "copilot"
+        SummonHotkey.DoubleTap { mods } => summon_double_tap_slug(platform, mods)
+        SummonHotkey.Custom { .. } => summon_hotkey_slug(hk)
+    }
+}
+
+/// Canonical lowercase slug for a hardware keycode, or `.None` for unmapped/alias keycodes (e.g. keypad Enter 76).
+priv fn summon_keycode_slug(mac_keycode: u32) -> Option<str> {
+    if mac_keycode == KEYCODE_SPACE.to_u32() { return .Some("space") }
+    if mac_keycode == 76 { return .None }
+    match mac_keycode {
+        123 => return .Some("left")
+        124 => return .Some("right")
+        126 => return .Some("up")
+        125 => return .Some("down")
+        48 => return .Some("tab")
+        36 => return .Some("return")
+        51 => return .Some("backspace")
+        117 => return .Some("delete")
+        115 => return .Some("home")
+        119 => return .Some("end")
+        116 => return .Some("pageup")
+        121 => return .Some("pagedown")
+        _ => ()
+    }
+    if hotkey_special_by_mac(mac_keycode) is .Some(sp) && sp.bare_ok {
+        return .Some(std.text.lower(sp.label))
+    }
+    if mac_keycode_to_ascii(mac_keycode) is .Some(a) {
+        return .Some(std.text.from_scalar(a))
+    }
+    .None
+}
+
+/// Canonical lowercase slug for `hk` using `platform`'s modifier names so it round-trips
+/// through `parse_summon_hotkey(_, platform)` (`super+space` on Linux, `win+space` on Windows,
+/// `ctrl+space` on macOS for `CtrlSpace`).
+priv fn summon_hotkey_slug_for(hk: SummonHotkey, platform: Platform) -> str {
+    if hk is SummonHotkey.Auto { return "auto" }
+    if hk is SummonHotkey.Copilot { return "copilot" }
+    if hk is SummonHotkey.DoubleTap { mods } { return summon_double_tap_slug(platform, mods) }
+    let (mac_keycode, mods) = summon_hotkey_chord(hk)
+    let m = mods & SUMMON_MOD_MASK
+    let layout = summon_hotkey_layout_ascii(hk)
+    let key_slug = if layout == ' ' {
+        "space"
+    } else if layout != 0 {
+        std.text.from_scalar(layout)
+    } else {
+        summon_keycode_slug(mac_keycode) ?? return "custom:$m:$mac_keycode"
+    }
+    let parts: Vec<str> = []
+    if platform.is_macos() {
+        if (m & MOD_CTRL) != 0 { parts.push("ctrl") }
+        if (m & MOD_ALT) != 0 { parts.push("opt") }
+        if (m & MOD_CMD) != 0 { parts.push("cmd") }
+    } else {
+        if (m & MOD_CTRL) != 0 { parts.push(if platform.is_windows() { "win" } else { "super" }) }
+        if (m & MOD_CMD) != 0 { parts.push("ctrl") }
+        if (m & MOD_ALT) != 0 { parts.push("alt") }
+    }
+    if (m & MOD_SHIFT) != 0 { parts.push("shift") }
+    parts.push(key_slug)
+    std.text.join(parts, "+")
+}
+
+/// Live `ctl status` `summon_hotkey` value, honoring a desktop-assigned Wayland trigger when present.
+priv fn summon_hotkey_status_slug(st: LauncherState) -> str {
+    let trig = st.panel.assigned_summon_trigger
+    if st.panel.active_hotkey_registered && trig.len() > 0 {
+        if parse_summon_hotkey(trig, st.platform) is .Some(hk) && !(hk is SummonHotkey.Auto) {
+            return summon_hotkey_slug_for(hk, st.platform)
+        }
+        return trig.clone()
+    }
+    summon_hotkey_slug_for(st.panel.active_summon_hotkey, st.platform)
+}
+
+/// Portable canonical slug (`auto`, `cmd+space`, `opt+space`, `ctrl+space`, `cmd+shift+space`, `f13`)
+/// used by `overrides.tsv` and macOS startup logs.
+priv fn summon_hotkey_slug(hk: SummonHotkey) -> str {
+    summon_hotkey_slug_for(hk, Platform.MacOS)
+}
+
+/// Encode the payload after `K\t` in `overrides.tsv` (caller omits `Auto`).
+/// Non-ANSI layout chords persist `custom\t<mods>\t<keycode>\t<key>` so both the hardware
+/// keycode and the recorded layout character survive reload.
+priv fn summon_hotkey_encode_tsv(hk: SummonHotkey) -> str {
+    if hk is SummonHotkey.Custom { mac_keycode, mods, .. } {
+        let m = mods & SUMMON_MOD_MASK
+        let layout = summon_hotkey_layout_ascii(hk)
+        if layout != 0 {
+            let tok = if layout == ' ' { "space" } else { std.text.from_scalar(layout) }
+            return "custom\t$m\t$mac_keycode\t$tok"
+        }
+        if summon_keycode_slug(mac_keycode) is .None {
+            return "custom\t$m\t$mac_keycode"
+        }
+    }
+    summon_hotkey_slug(hk)
+}
+
+priv fn summon_parse_layout_token(raw: str) -> Option<u32> {
+    let tok = std.text.lower(std.text.trim(raw))
+    if tok == "space" { return .Some(' ') }
+    if tok.len() == 1 {
+        let b = tok.byte(0).to_u32()
+        if hotkey_supported_ascii(b) { return .Some(b) }
+    }
+    .None
+}
+
+priv fn summon_parse_custom_chord(mods_s: str, kc_s: str, layout_s: Option<str>, platform: Platform, check_os_reserved: bool) -> Option<SummonHotkey> {
+    let mods_u64 = std.num.parse_u64(mods_s) ?? return .None
+    let kc_u64 = std.num.parse_u64(kc_s) ?? return .None
+    if mods_u64 > SUMMON_MOD_MASK.to_u64() || kc_u64 >= 128 { return .None }
+    let raw_kc = kc_u64.to_u32()
+    let mods = mods_u64.to_u32()
+    let layout_ascii: u32 = match layout_s {
+        .Some(tok) => {
+            if hotkey_special_by_mac(raw_kc) is .Some { return .None }
+            summon_parse_layout_token(tok) ?? return .None
+        }
+        .None => 0
+    }
+    let kc = if check_os_reserved { hotkey_platform_keycode(platform, raw_kc) } else { raw_kc }
+    if !summon_chord_valid(kc, mods, layout_ascii) { return .None }
+    if check_os_reserved && hotkey_os_reserved(platform, kc, mods) { return .None }
+    .Some(summon_hotkey_from_chord_key(kc, mods, layout_ascii))
+}
+
+/// Decode a `K` row from `overrides.tsv` using the portable (macOS-bit) modifier names.
+priv fn summon_hotkey_decode_tsv(cols: Vec<str>) -> SummonHotkey {
+    if cols.len() < 2 { return SummonHotkey.Auto }
+    let c1 = std.text.lower(std.text.trim(cols[1]))
+    if c1 == "copilot" { return SummonHotkey.Copilot }
+    if c1 == "custom" && cols.len() >= 4 {
+        let layout_s: Option<str> = if cols.len() >= 5 { .Some(cols[4].clone()) } else { .None }
+        return summon_parse_custom_chord(cols[2], cols[3], layout_s, Platform.MacOS, false) ?? SummonHotkey.Auto
+    }
+    // Decode portably without macOS-only OS reservations so Windows/Linux Ctrl+Tab (stored as
+    // cmd+tab) survives reload; registration checks hotkey_os_reserved for the active platform.
+    parse_summon_hotkey_raw(c1, Platform.MacOS, false) ?? SummonHotkey.Auto
+}
+
+priv fn summon_parse_mod_token(tok: str, platform: Platform) -> Option<u32> {
+    if !platform.is_macos() {
+        return match tok {
+            "ctrl" | "control" | "cmd" | "command" => .Some(MOD_CMD)
+            "alt" | "opt" | "option" => .Some(MOD_ALT)
+            "win" | "super" | "meta" => .Some(MOD_CTRL)
+            "shift" => .Some(MOD_SHIFT)
+            "hyper" => .Some(MOD_HYPER)
+            _ => .None
+        }
+    }
+    match tok {
+        "cmd" | "command" | "super" | "meta" => .Some(MOD_CMD)
+        "opt" | "option" | "alt" => .Some(MOD_ALT)
+        "ctrl" | "control" => .Some(MOD_CTRL)
+        "shift" => .Some(MOD_SHIFT)
+        "hyper" => .Some(MOD_HYPER)
+        _ => .None
+    }
+}
+
+priv fn summon_parse_key_token(tok: str) -> Option<(u32, u32)> {
+    match tok {
+        "space" => return .Some((' ', KEYCODE_SPACE.to_u32()))
+        "left" => return .Some((KEY_LEFT, 123))
+        "right" => return .Some((KEY_RIGHT, 124))
+        "up" => return .Some((KEY_UP, 126))
+        "down" => return .Some((KEY_DOWN, 125))
+        "tab" => return .Some((KEY_TAB, 48))
+        "return" | "enter" => return .Some((KEY_RETURN, 36))
+        "backspace" => return .Some((KEY_BACKSPACE, 51))
+        "delete" | "del" => return .Some((KEY_DELETE, 117))
+        "home" => return .Some((KEY_HOME, 115))
+        "end" => return .Some((KEY_END, 119))
+        "pageup" | "pgup" => return .Some((KEY_PAGEUP, 116))
+        "pagedown" | "pgdn" => return .Some((KEY_PAGEDOWN, 121))
+        _ => ()
+    }
+    if tok.len() >= 2 && tok.len() <= 3 && tok.byte(0) == 'f' {
+        let num_s = tok[1..tok.len()]
+        let all_digits = for i: u64 in 0..num_s.len() {
+            if !std.text.is_ascii_digit(num_s.byte(i)) { break false }
+        } else { true }
+        if all_digits {
+            let n = std.num.parse_u64(num_s) ?? 0
+            if n >= 1 && n <= 20 {
+                let key = KEY_F1 + (n - 1).to_u32()
+                let kc = hotkey_special_canon_keycode(key)
+                if kc != 0 { return .Some((key, kc)) }
+            }
+        }
+        return .None
+    }
+    if tok.len() == 1 {
+        let b = tok.byte(0).to_u32()
+        for kc: u32 in 0..51 {
+            if mac_keycode_to_ascii(kc) is .Some(a) && a == b {
+                return .Some((a, kc))
+            }
+        }
+    }
+    .None
+}
+
+/// Parse `auto`, a preset (`cmd+space`, `opt+space`, `ctrl+space`, `alt+space`), or a custom chord
+/// (`cmd+shift+space`, `ctrl+opt+k`, `f13`) using `platform`'s modifier names and `hotkey_chord`'s rules.
+priv fn parse_summon_hotkey(raw: str, platform: Platform) -> Option<SummonHotkey> {
+    parse_summon_hotkey_raw(raw, platform, true)
+}
+
+priv fn parse_summon_hotkey_raw(raw: str, platform: Platform, check_os_reserved: bool) -> Option<SummonHotkey> {
+    let s = std.text.lower(std.text.trim(raw))
+    if s.len() == 0 { return .None }
+    if s == "auto" { return .Some(SummonHotkey.Auto) }
+    if s == "copilot" { return if platform.is_windows() { .Some(SummonHotkey.Copilot) } else { .None } }
+    if s.starts_with("custom:") {
+        let cols: Vec<str> = std.text.split(s, ":")
+        if cols.len() != 3 { return .None }
+        return summon_parse_custom_chord(cols[1], cols[2], .None, platform, check_os_reserved)
+    }
+    if s.starts_with("double-") {
+        let bit = summon_parse_mod_token(s[7..s.len()], platform) ?? return .None
+        return if summon_double_tap_supported(platform, bit) { .Some(SummonHotkey.DoubleTap { mods: bit }) } else { .None }
+    }
+    if platform.is_macos() {
+        let dt = match s {
+            "⌘⌘" => MOD_CMD
+            "⌥⌥" => MOD_ALT
+            "⌃⌃" => MOD_CTRL
+            "⇧⇧" => MOD_SHIFT
+            _ => 0
+        }
+        if dt != 0 { return .Some(SummonHotkey.DoubleTap { mods: dt }) }
+    }
+    let parts: Vec<str> = std.text.split(s, "+")
+    if parts.len() == 0 { return .None }
+    let mods: u32 = 0
+    for i: u64 in 0..(parts.len() - 1) {
+        let bit = summon_parse_mod_token(parts[i], platform) ?? return .None
+        if (mods & bit) == bit { return .None }
+        mods = mods | bit
+    }
+    let key_tok = parts[parts.len() - 1]
+    if platform.is_windows() && key_tok == "f23" && mods == (MOD_CTRL | MOD_SHIFT) {
+        return .Some(SummonHotkey.Copilot)
+    }
+    let (key_ascii, kc) = summon_parse_key_token(key_tok) ?? return .None
+    let chord = if check_os_reserved { hotkey_chord_for(platform, mods, key_ascii, kc) } else { hotkey_chord(mods, key_ascii, kc) }
+    match chord {
+        HotkeyChord.Bind { mac_keycode, mods: m, .. } => .Some(summon_hotkey_from_chord(mac_keycode, m))
+        HotkeyChord.Warn { mac_keycode, mods: m, .. } => .Some(summon_hotkey_from_chord(mac_keycode, m))
+        _ => .None
+    }
+}
+
+/// Register `next` as the active summon hotkey, rolling back to the previous chord on failure.
+/// Updates `st.panel` and `st.overrides.summon_hotkey` in memory; callers persist `overrides.tsv`.
+priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: SummonHotkey, open_settings_on_spotlight_fail: bool) -> Result<str, str> needs { AppServices } {
+    app_apply_summon_hotkey_ex(mut st, host, next, open_settings_on_spotlight_fail, false)
+}
+
+priv fn app_apply_summon_hotkey_ex(mut st: LauncherState, host: HostHandle, next: SummonHotkey, open_settings_on_spotlight_fail: bool, force_override: bool) -> Result<str, str> needs { AppServices } {
+    if !st.is_live() {
+        let target = summon_resolve_target(st.platform, next, st.panel.spotlight_owns_cmd_space)
+        if summon_unsupported_error(st.platform, target) is .Some(err) {
+            return .Err(err)
+        }
+        let (demo_kc, demo_mods) = summon_hotkey_chord(target)
+        if hotkey_os_reserved(st.platform, demo_kc, demo_mods) {
+            return .Err("${app_summon_hotkey_compact_label(st, target)} is reserved by ${hotkey_os_name(st.platform)}")
+        }
+        let disabled_sp = st.platform.is_macos() && target is SummonHotkey.CmdSpace && st.panel.spotlight_owns_cmd_space
+        if target is SummonHotkey.CmdSpace && st.platform.is_macos() { st.panel.spotlight_owns_cmd_space = false }
+        st.panel.active_summon_hotkey = target
+        st.panel.active_hotkey_registered = true
+        st.panel.assigned_summon_trigger = ""
+        st.overrides.summon_hotkey = next
+        st.overrides.summon_hotkey_override = force_override && !(next is SummonHotkey.Auto) && hotkey_win_can_override(st.platform, demo_kc, demo_mods)
+        app_sync_hotkey_cmds(mut st)
+        let lbl = app_summon_hotkey_compact_label(st, target)
+        let msg = if next is SummonHotkey.Auto { "Summon hotkey reset to $lbl" } else if disabled_sp { "Summon set to ⌘Space (Spotlight ⌘Space disabled)" } else { "Summon hotkey set to $lbl" }
+        return .Ok(msg)
+    }
+    let sp_active = if st.platform.is_macos() { host_spotlight_cmd_space_active() } else { false }
+    if st.platform.is_macos() { st.panel.spotlight_owns_cmd_space = sp_active }
+    let target = summon_resolve_target(st.platform, next, sp_active)
+    let (next_kc, next_mods) = summon_hotkey_chord(target)
+    let prev = st.panel.active_summon_hotkey
+    let prev_reg = st.panel.active_hotkey_registered
+    let (prev_kc, prev_mods) = summon_hotkey_chord(prev)
+    let next_lbl = app_summon_hotkey_compact_label(st, target)
+    let prev_lbl = app_summon_hotkey_compact_label(st, prev)
+    if summon_unsupported_error(st.platform, target) is .Some(err) {
+        return .Err(err)
+    }
+    if hotkey_os_reserved(st.platform, next_kc, next_mods) {
+        return .Err("$next_lbl is reserved by ${hotkey_os_name(st.platform)}")
+    }
+    if !st.platform.is_macos() {
+        let want_ov = force_override && !(next is SummonHotkey.Auto) && hotkey_win_can_override(st.platform, next_kc, next_mods)
+        let next_wire = hotkey_register_mods(st.platform, next_kc, next_mods, want_ov)
+        let prev_ov = st.overrides.summon_hotkey_override && prev == st.overrides.summon_hotkey
+        let prev_wire = hotkey_register_mods(st.platform, prev_kc, prev_mods, prev_ov)
+        if !host_register_summon_hotkey(host, next_kc.to_u64(), next_wire) {
+            let restored = prev_reg && host_register_summon_hotkey(host, prev_kc.to_u64(), prev_wire)
+            st.panel.active_hotkey_registered = restored
+            if !restored { st.panel.assigned_summon_trigger = "" }
+            if st.platform.is_linux() {
+                return .Err(if restored {
+                    "$next_lbl is unavailable — staying on $prev_lbl"
+                } else {
+                    "Couldn’t bind $next_lbl — bind switchblade --toggle in your compositor"
+                })
+            }
+            return .Err(if restored { "$next_lbl is already in use" } else { "No summon shortcut available" })
+        }
+        st.panel.active_summon_hotkey = target
+        st.panel.active_hotkey_registered = !st.panel.summon_hyprland
+        st.panel.assigned_summon_trigger = ""
+        st.overrides.summon_hotkey = next
+        st.overrides.summon_hotkey_override = want_ov
+        app_sync_hotkey_cmds(mut st)
+        if st.panel.summon_hyprland {
+            return .Ok("Saved $next_lbl — bind switchblade --toggle in Hyprland")
+        }
+        return .Ok(if next is SummonHotkey.Auto { "Summon hotkey reset to $next_lbl" } else { "Summon hotkey set to $next_lbl" })
+    }
+    let want_cmd = target is SummonHotkey.CmdSpace
+    if want_cmd && sp_active && !host_set_spotlight_cmd_space(false) {
+        st.panel.spotlight_owns_cmd_space = host_spotlight_cmd_space_active()
+        if open_settings_on_spotlight_fail { host_open_keyboard_shortcuts() }
+        app_sync_hotkey_cmds(mut st)
+        return .Err("Turn off Spotlight’s ⌘Space shortcut in System Settings")
+    }
+    if want_cmd { st.panel.spotlight_owns_cmd_space = false }
+    host_unregister_summon_hotkey(host)
+    if host_register_summon_hotkey(host, next_kc.to_u64(), next_mods) {
+        st.panel.active_summon_hotkey = target
+        st.panel.active_hotkey_registered = true
+        st.overrides.summon_hotkey = next
+        st.overrides.summon_hotkey_override = false
+        app_sync_hotkey_cmds(mut st)
+        let msg = if next is SummonHotkey.Auto { "Summon hotkey reset to $next_lbl" } else if want_cmd && sp_active { "Summon set to ⌘Space (Spotlight ⌘Space disabled)" } else { "Summon hotkey set to $next_lbl" }
+        return .Ok(msg)
+    }
+    if want_cmd && sp_active {
+        let _ = host_set_spotlight_cmd_space(true)
+        st.panel.spotlight_owns_cmd_space = host_spotlight_cmd_space_active()
+    }
+    let restored = prev_reg && host_register_summon_hotkey(host, prev_kc.to_u64(), prev_mods)
+    st.panel.active_summon_hotkey = prev
+    st.panel.active_hotkey_registered = restored
+    app_sync_hotkey_cmds(mut st)
+    .Err(if restored { "$next_lbl is held by another app — staying on $prev_lbl" } else { "$next_lbl is unavailable — no summon shortcut active" })
+}
+
+/// Apply an async host confirmation, reassignment, or refusal for the summon hotkey
+/// (e.g. Wayland GlobalShortcuts portal `BindShortcuts` response or `ShortcutsChanged`).
+priv fn app_on_summon_hotkey_status(mut st: LauncherState, bound: bool, trigger: str) {
+    let next_trig = if bound { std.text.trim(trigger) } else { "" }
+    let eff_bound = bound && (!st.panel.summon_hyprland || next_trig.len() > 0)
+    let next_hk = if next_trig.len() > 0 {
+        match parse_summon_hotkey(next_trig, st.platform) {
+            .Some(hk) => if hk is SummonHotkey.Auto { st.panel.active_summon_hotkey } else { hk }
+            .None => st.panel.active_summon_hotkey
+        }
+    } else {
+        st.panel.active_summon_hotkey
+    }
+    if st.panel.active_hotkey_registered == eff_bound
+        && st.panel.assigned_summon_trigger == next_trig
+        && st.panel.active_summon_hotkey == next_hk {
+        return ()
+    }
+    st.panel.active_hotkey_registered = eff_bound
+    st.panel.assigned_summon_trigger = next_trig
+    st.panel.active_summon_hotkey = next_hk
+    app_sync_hotkey_cmds(mut st)
+    st.dirty = true
+}
+
+/// Restore the previously active summon chord after a failed `overrides.tsv` write.
+priv fn app_rollback_summon_hotkey(mut st: LauncherState, host: HostHandle, prev_pref: SummonHotkey, prev_active: SummonHotkey, prev_reg: bool, prev_sp: bool) needs { AppServices } {
+    st.overrides.summon_hotkey = prev_pref
+    st.panel.active_summon_hotkey = prev_active
+    st.panel.assigned_summon_trigger = ""
+    st.panel.spotlight_owns_cmd_space = prev_sp
+    if st.is_live() {
+        host_unregister_summon_hotkey(host)
+        if prev_reg {
+            let (kc, mods) = summon_hotkey_chord(prev_active)
+            let wire = hotkey_register_mods(st.platform, kc, mods, st.overrides.summon_hotkey_override && prev_active == prev_pref)
+            st.panel.active_hotkey_registered = host_register_summon_hotkey(host, kc.to_u64(), wire) && !st.panel.summon_hyprland
+        } else {
+            st.panel.active_hotkey_registered = false
+        }
+    } else {
+        st.panel.active_hotkey_registered = prev_reg
+    }
+    app_sync_hotkey_cmds(mut st)
+}
+
+/// Open the Summon Hotkey recorder on every platform, including Linux (X11 and GlobalShortcuts portal).
+priv fn app_open_summon_recorder(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !st.platform.is_linux() {
+        app_open_summon_hotkey_recorder(mut st, host)
+        return ()
+    }
+    let existing = if st.panel.active_hotkey_registered { summon_hotkey_raw_label(st.panel.active_summon_hotkey) } else { "" }
+    app_open_actions(mut st, host)
+    if !st.overlay.actions.open { ActionsMenuState.open_with(mut st.overlay.actions, []) }
+    st.overlay.actions.rec = HotkeyRecorderState.for_item(HotkeyRecorderTarget { key: SUMMON_RECORDER_KEY, title: SUMMON_HOTKEY_TITLE, existing: existing.clone(), icon_path: "", symbol: "command.square" })
+    st.overlay.actions.rec.existing = if st.panel.active_hotkey_registered && st.panel.assigned_summon_trigger.len() > 0 { st.panel.assigned_summon_trigger.clone() } else { app_hotkey_label(st, existing) }
+    st.overlay.actions.rec.summon_can_reset = !(st.overrides.summon_hotkey is SummonHotkey.Auto)
+    app_suspend_custom_hotkeys(host)
+    host_hotkey_recorder(host, true)
+    st.dirty = true
+}
+
+/// Apply a summon hotkey from a preset, toggle, onboarding, or `⌘⌫` reset, rejecting custom-hotkey collisions.
+priv fn app_set_summon_hotkey(mut st: LauncherState, host: HostHandle, next: SummonHotkey, now_ns: u64) needs { AppServices } {
+    let sp = if st.platform.is_macos() && st.is_live() { host_spotlight_cmd_space_active() } else { st.panel.spotlight_owns_cmd_space }
+    let target = summon_resolve_target(st.platform, next, sp)
+    let (kc, mods) = summon_hotkey_chord(target)
+    if OverrideStore.find_hotkey_key(st.overrides, st.platform, kc, mods) is .Some(key) {
+        let (title, _, _) = hotkey_row_label(st, key)
+        let chord = app_summon_hotkey_compact_label(st, target)
+        app_set_toast(mut st, "$chord is already assigned to $title", now_ns)
+        return ()
+    }
+    let prev_pref = st.overrides.summon_hotkey
+    let prev_ov = st.overrides.summon_hotkey_override
+    let prev_active = st.panel.active_summon_hotkey
+    let prev_reg = st.panel.active_hotkey_registered
+    let prev_sp = st.panel.spotlight_owns_cmd_space
+    match app_apply_summon_hotkey(mut st, host, next, true) {
+        .Ok(msg) => {
+            if st.is_live() && !try_save_override_store(st.home, st.overrides) {
+                st.overrides.summon_hotkey_override = prev_ov
+                app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
+                app_set_toast(mut st, "Couldn’t save shortcuts", now_ns)
+                return ()
+            }
+            app_set_toast(mut st, msg, now_ns)
+        }
+        .Err(err) => app_set_toast(mut st, err, now_ns)
+    }
+}
+
+/// ⌘K actions for the Settings › Hotkeys › Summon Hotkey row.
+priv fn build_summon_hotkey_actions(st: LauncherState) -> Vec<RowAction> {
+    let out: Vec<RowAction> = [
+        act_make_kw(RowActionKind.SummonRecord, ActionSpec { title: "Record Hotkey", symbol: "keyboard", shortcut: "↵", keywords: "change record custom summon hotkey shortcut keybind" }),
+    ]
+    if st.platform.is_windows() {
+        out.push(act_with_divider(act_make(RowActionKind.SummonOptSpace, "Use Alt+Space", "command.square", "")))
+        out.push(act_make(RowActionKind.SummonCmdSpace, "Use Ctrl+Space", "command.square", ""))
+        out.push(act_make_kw(RowActionKind.SummonCopilot, ActionSpec { title: "Use Copilot Key", symbol: "command.square", shortcut: "", keywords: "copilot key win shift f23 summon hotkey" }))
+        out.push(act_with_divider(act_make_kw(RowActionKind.SummonDoubleCmd, ActionSpec { title: "Use Double-Tap Ctrl", symbol: "command.square", shortcut: "", keywords: "double tap ctrl control modifier summon hotkey" })))
+        out.push(act_make_kw(RowActionKind.SummonDoubleOpt, ActionSpec { title: "Use Double-Tap Alt", symbol: "command.square", shortcut: "", keywords: "double tap alt option modifier summon hotkey" }))
+        out.push(act_make_kw(RowActionKind.SummonDoubleShift, ActionSpec { title: "Use Double-Tap Shift", symbol: "command.square", shortcut: "", keywords: "double tap shift modifier summon hotkey" }))
+    } else if st.platform.is_linux() {
+        out.push(act_with_divider(act_make(RowActionKind.SummonOptSpace, "Use Alt+Space", "command.square", "")))
+        out.push(act_make(RowActionKind.SummonCmdSpace, "Use Ctrl+Space", "command.square", ""))
+        out.push(act_make(RowActionKind.SummonCtrlSpace, "Use Super+Space", "command.square", ""))
+    } else {
+        let cmd_title = if st.panel.spotlight_owns_cmd_space { "Use ⌘Space (Disable Spotlight)" } else { "Use ⌘Space" }
+        out.push(act_with_divider(act_make(RowActionKind.SummonCmdSpace, cmd_title, "command.square", "")))
+        out.push(act_make(RowActionKind.SummonOptSpace, "Use ⌥Space", "command.square", ""))
+        out.push(act_make(RowActionKind.SummonCtrlSpace, "Use ⌃Space", "command.square", ""))
+        out.push(act_with_divider(act_make_kw(RowActionKind.SummonDoubleCmd, ActionSpec { title: "Use Double-Tap ⌘", symbol: "command.square", shortcut: "", keywords: "double tap cmd command modifier summon hotkey" })))
+        out.push(act_make_kw(RowActionKind.SummonDoubleOpt, ActionSpec { title: "Use Double-Tap ⌥", symbol: "command.square", shortcut: "", keywords: "double tap opt option alt modifier summon hotkey" }))
+        out.push(act_make_kw(RowActionKind.SummonDoubleCtrl, ActionSpec { title: "Use Double-Tap ⌃", symbol: "command.square", shortcut: "", keywords: "double tap ctrl control modifier summon hotkey" }))
+        out.push(act_make_kw(RowActionKind.SummonDoubleShift, ActionSpec { title: "Use Double-Tap ⇧", symbol: "command.square", shortcut: "", keywords: "double tap shift modifier summon hotkey" }))
+    }
+    if !(st.overrides.summon_hotkey is SummonHotkey.Auto) {
+        out.push(act_with_divider(act_make_kw(RowActionKind.SummonReset, ActionSpec { title: "Reset to Default", symbol: "arrow.counterclockwise", shortcut: "⌘⌫", keywords: "reset default auto clear restore summon hotkey" })))
+    }
+    out
+}

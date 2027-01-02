@@ -1,0 +1,383 @@
+/// Unit tests for `translator_net.blood`: language-code validation, URL/spec encoding,
+/// generation-gated completion, cancellation, invalid-UTF-8/truncation handling, and guards.
+namespace switchblade
+
+priv fn tr_test_resp(status: u16, body_str: str, rflags: u8) -> HttpEvent {
+    let b = std.bytes.Bytes.with_capacity(body_str.len())
+    b.push_str(body_str)
+    HttpEvent { kind: HttpEventKind.Response, rflags, status, req_id: 1, meta: "", body: b }
+}
+
+test "translate_net_lang_valid accepts BCP-47 picker codes and rejects bad characters" {
+    assert translate_net_lang_valid("en")
+    assert translate_net_lang_valid("auto")
+    assert translate_net_lang_valid("zh-CN")
+    assert translate_net_lang_valid("pt-BR")
+    assert translate_net_lang_valid("a")
+    assert translate_net_lang_valid("abcd-efg")
+
+    assert !translate_net_lang_valid("")
+    assert !translate_net_lang_valid("abcd-efgh")
+    assert !translate_net_lang_valid("en_US")
+    assert !translate_net_lang_valid("en1")
+    assert !translate_net_lang_valid("en&tl=fr")
+    assert !translate_net_lang_valid("en fr")
+    assert !translate_net_lang_valid("en/fr")
+}
+
+test "translate_net_spec encodes query text with RFC 3986 and sets expected request options" {
+    let spec = translate_net_spec("Hello, world! café", "auto", "es") ?? {
+        assert false
+        HttpSpec { url: "" }
+    }
+    assert spec.method == "GET" && spec.flags == 0
+    assert spec.timeout_ms == 8_000 && spec.max_bytes == 65_536
+    assert spec.url == "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=es&dt=t&q=Hello%2C%20world%21%20caf%C3%A9"
+    assert spec.headers.len() == 1
+    assert spec.headers[0] == HttpHeader { name: "User-Agent", value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" }
+
+    let unres = translate_net_spec("A-Z_a.z~09&b=c+d#e%f", "en", "zh-CN") ?? {
+        assert false
+        HttpSpec { url: "" }
+    }
+    assert unres.url == "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=zh-CN&dt=t&q=A-Z_a.z~09%26b%3Dc%2Bd%23e%25f"
+
+    assert translate_net_spec("", "en", "es") is .None
+    assert translate_net_spec(std.text.repeat("a", 6_001), "en", "es") is .None
+    assert translate_net_spec("hi", "bad_code", "es") is .None
+    assert translate_net_spec("hi", "en", "too-long-code") is .None
+}
+
+test "translate_net_on_event delivers 2xx UTF-8 bodies, empties failures, and ignores stale gens" {
+    let http = HttpRouter {}
+    let reply = "[[[\"Hola\",\"Hello\",null,null,10]],null,\"en\"]"
+    let ok_ev = tr_test_resp(200, reply, 0)
+
+    // Inactive router ignores events.
+    assert translate_net_on_event(mut http, 0, ok_ev) is .None
+
+    // Headers and Chunk are ignored without clearing active state; wrong gen is ignored.
+    http.tr = TranslateNetState { gen: 2, caller_seq: 4, req_id: 7, active: true }
+    assert translate_net_on_event(mut http, 1, ok_ev) is .None
+    assert translate_net_on_event(mut http, 2, HttpEvent { kind: HttpEventKind.Headers }) is .None
+    assert translate_net_on_event(mut http, 2, HttpEvent { kind: HttpEventKind.Chunk }) is .None
+    assert http.tr.active && http.tr.req_id == 7
+
+    // Matching gen returns TrGoogleReply.Body, clears active state, and round-trips apply_google.
+    let rec = translate_net_on_event(mut http, 2, ok_ev) ?? {
+        assert false
+        TrGoogleReply.Failed { seq: 0 }
+    }
+    assert rec == TrGoogleReply.Body { seq: 4, body: reply.clone() }
+    assert !http.tr.active && http.tr.req_id == 0
+    // Replaying the same gen is ignored once completed.
+    assert translate_net_on_event(mut http, 2, ok_ev) is .None
+
+    let tr = TranslatorState { status: TrStatus.Translating, engine: TrEngine.Google, seq: 4 }
+    tr.pending = TrRequest { text: "Hello", src: TR_LANG_DETECT, dst: 2 }
+    assert TranslatorState.apply_google(mut tr, rec, 0, "⌘")
+    assert tr.status == TrStatus.Ready && tr.result == "Hola" && tr.detected == "en"
+
+    // HTTP 429 always emits RateLimited, even when the body is empty, truncated, or non-UTF-8.
+    let bad_429 = std.bytes.Bytes.with_capacity(2)
+    bad_429.push_byte(0xff)
+    bad_429.push_byte(0xfe)
+    let rate_limits: Vec<HttpEvent> = [
+        tr_test_resp(429, "your computer or network may be sending automated queries", 0),
+        tr_test_resp(429, "", 0),
+        tr_test_resp(429, "<html>", HTTP_RFLAG_TRUNCATED),
+        HttpEvent { kind: HttpEventKind.Response, status: 429, body: bad_429 },
+    ]
+    for i in 0..rate_limits.len() {
+        let g = 40 + i
+        http.tr = TranslateNetState { gen: g, caller_seq: 9, req_id: 60 + i, active: true }
+        let out = translate_net_on_event(mut http, g, rate_limits[i])
+        assert out == Option<TrGoogleReply>.Some(TrGoogleReply.RateLimited { seq: 9 })
+        assert !http.tr.active && http.tr.req_id == 0
+    }
+
+    // Other non-2xx, truncated, empty, invalid UTF-8, Error, and Done all emit Failed.
+    let bad_utf8 = std.bytes.Bytes.with_capacity(2)
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_byte(0xfe)
+    let failures: Vec<HttpEvent> = [
+        tr_test_resp(199, reply, 0),
+        tr_test_resp(300, reply, 0),
+        tr_test_resp(500, "", 0),
+        tr_test_resp(200, reply, HTTP_RFLAG_TRUNCATED),
+        tr_test_resp(200, "", 0),
+        HttpEvent { kind: HttpEventKind.Response, status: 200, body: bad_utf8 },
+        HttpEvent { kind: HttpEventKind.Error, meta: "timeout" },
+        HttpEvent { kind: HttpEventKind.Done },
+    ]
+    for i in 0..failures.len() {
+        let g = 10 + i
+        http.tr = TranslateNetState { gen: g, caller_seq: 9, req_id: 20 + i, active: true }
+        let out = translate_net_on_event(mut http, g, failures[i])
+        assert out == Option<TrGoogleReply>.Some(TrGoogleReply.Failed { seq: 9 })
+        assert !http.tr.active && http.tr.req_id == 0
+    }
+
+    // Reusing the same caller_seq with a bumped gen rejects events for the superseded gen.
+    http.tr = TranslateNetState { gen: 30, caller_seq: 4, req_id: 50, active: true }
+    assert translate_net_on_event(mut http, 29, tr_test_resp(200, "[[[\"Viejo\"]]]", 0)) is .None
+    assert http.tr.active
+    assert translate_net_on_event(mut http, 30, ok_ev) == Option<TrGoogleReply>.Some(TrGoogleReply.Body { seq: 4, body: reply.clone() })
+    assert !http.tr.active
+}
+
+test "translate_net_request and translate_net_cancel enforce bounds, URL cap, and cancellation" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, Http.Live } {
+        let http = HttpRouter {}
+        let null_host = HostHandle { raw: 0 }
+        let fake_host = HostHandle { raw: 1 }
+
+        // Null host rejects without disturbing an existing active request.
+        let rid = HttpRouter.alloc_id(mut http)
+        HttpRouter.register(mut http, rid, HttpOwner.Translate { seq: 1 })
+        http.tr = TranslateNetState { gen: 1, caller_seq: 5, req_id: rid, active: true }
+        assert !translate_net_request(mut http, null_host, 6, "hi", "en", "es")
+        assert http.tr.active && http.tr.req_id == rid && HttpRouter.find(http, rid) is .Some
+
+        // Overlong source text (> 6000 bytes) rejects before cancelling.
+        assert !translate_net_request(mut http, fake_host, 6, std.text.repeat("a", 6_001), "en", "es")
+        assert http.tr.active && http.tr.req_id == rid
+
+        // Cancel clears router entry and active flag so late events are dropped.
+        translate_net_cancel(mut http, null_host)
+        assert !http.tr.active && http.tr.req_id == 0 && HttpRouter.find(http, rid) is .None
+        assert translate_net_on_event(mut http, 1, tr_test_resp(200, "[[[\"Hola\"]]]", 0)) is .None
+
+        // Empty text and invalid language codes return false with req_id == 0 (no host call).
+        assert !translate_net_request(mut http, fake_host, 7, "", "en", "es")
+        assert !translate_net_request(mut http, fake_host, 7, "hi", "en_US", "es")
+        assert !translate_net_request(mut http, fake_host, 7, "hi", "en", "es2")
+        assert !http.tr.active && http.tr.req_id == 0
+
+        // Source <= 6000 bytes whose percent-encoded URL exceeds HTTP_MAX_URL_LEN (8192) returns false cleanly.
+        let wide = std.text.repeat(" ", 3_000)
+        assert !translate_net_request(mut http, fake_host, 8, wide, "en", "es")
+        assert !http.tr.active && http.tr.req_id == 0 && http.active.len() == 0
+    }
+}
+
+priv fn tr_test_swap_after_google(text: str, dst: u64, reply: str) -> str needs { AppServices, HttpSimControl, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    HttpSimControl.reset()
+    let host = HostHandle { raw: 1 }
+    let vs = LauncherViewState.new()
+    let st = test_launcher(ViewMode.Translate, false)
+    st.home = ""
+    st.live.translator.src_lang = TR_LANG_DETECT
+    st.live.translator.dst_lang = dst
+    st.live.translator.pending = TrRequest { text: text.clone(), src: TR_LANG_DETECT, dst }
+    app_set_query_plain(mut st, text)
+    app_tr_google(mut st, host, 0)
+    let id = HttpSimControl.requests()[0].req_id
+    HttpSimControl.push_event(sim_http_resp(id, 200, reply, 0), false)
+    app_http_on_ready(mut st, mut vs, host, 100)
+    let label = tr_source_label(st.live.translator)
+    app_tr_swap(mut st, host, 200)
+    "$label; ${tr_lang_name(st.live.translator.src_lang)} -> ${tr_lang_name(st.live.translator.dst_lang)}"
+}
+
+test "Google fallback maps legacy iw detection to Hebrew for the label and Swap" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let fr = tr_test_swap_after_google("Bonjour le monde", TR_LANG_ENGLISH, "[[[\"hello world\",\"Bonjour le monde\"]],null,\"fr\"]")
+        assert fr == "French (Detected); English -> French"
+        let he = tr_test_swap_after_google("שלום עולם", TR_LANG_ENGLISH, "[[[\"hello world\",\"שלום עולם\"]],null,\"iw\"]")
+        assert he == "Hebrew (Detected); English -> Hebrew"
+        let fr_idx = tr_lang_find("fr") ?? TR_DEFAULT_TARGET
+        let he_fr = tr_test_swap_after_google("שלום עולם", fr_idx, "[[[\"bonjour le monde\",\"שלום עולם\"]],null,\"iw\"]")
+        assert he_fr == "Hebrew (Detected); French -> Hebrew"
+    } }
+}
+
+/// Test-only `Shell` layer that refuses URL opens so browser-fallback error handling is exercised.
+priv layer Shell.TrOpenFail: Shell {
+    fn open_url(url: str) -> bool { let _ = url; false }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args.len(); false }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments.len(); let _ = timeout_ms; false }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; OpenDialogTarget {} }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; false }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool { let _ = host; let _ = req_id; let _ = data.len(); let _ = max_w; let _ = max_h; let _ = dest_path; false }
+}
+
+test "Google fallback reports overlong non-Latin text and failed browser opens honestly" {
+    let prefix = "https://example.com/"
+    let u4095 = "$prefix${std.text.repeat("a", 4075)}"
+    let u4096 = "$prefix${std.text.repeat("a", 4076)}"
+    assert u4095.len() == 4095 && open_url_allowed(u4095)
+    assert u4096.len() == 4096 && !open_url_allowed(u4096)
+
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let host = HostHandle { raw: 1 }
+        // Texts whose percent-encoded GET URL fits within HTTP_MAX_URL_LEN are still sent.
+        for (unit, times) in [("Hello, big world. ", 261u64), ("駅で会いましょう。", 88), ("Привет, мир. ", 109)] {
+            HttpSimControl.reset()
+            let text = std.text.repeat(unit, times)
+            let st = test_launcher(ViewMode.Translate, false)
+            st.home = ""
+            st.live.translator.pending = TrRequest { text, src: TR_LANG_DETECT, dst: 2 }
+            app_tr_google(mut st, host, 0)
+            assert HttpSimControl.requests().len() == 1
+            assert st.live.translator.status == TrStatus.Translating && st.live.translator.error == ""
+        }
+
+        // Non-Latin texts under TR_MAX_SOURCE whose encoded URL exceeds HTTP_MAX_URL_LEN cannot
+        // be fetched or opened in the browser (>= 4096 bytes), so report that they are too long.
+        for (unit, times) in [("駅で会いましょう。", 107u64), ("Привет, мир. ", 131)] {
+            for automatic in [false, true] {
+                HttpSimControl.reset()
+                let text = std.text.repeat(unit, times)
+                assert text.len() < TR_MAX_SOURCE
+                assert tr_google_url(TR_LANG_DETECT, 2, text).len() >= OPEN_URL_MAX_BYTES
+                let st = test_launcher(ViewMode.Translate, false)
+                st.home = ""
+                st.live.translator.automatic = automatic
+                st.live.translator.pending = TrRequest { text, src: TR_LANG_DETECT, dst: 2 }
+                app_tr_google(mut st, host, 0)
+                assert HttpSimControl.requests().len() == 0
+                assert st.live.translator.status == TrStatus.Failed
+                assert st.live.translator.error.contains("too long")
+                assert !st.live.translator.error.contains("opened in the browser")
+            }
+        }
+    } }
+
+    // When HTTP cannot send, short text reports opened only if Shell.open_url succeeds, and
+    // text whose browser URL reaches OPEN_URL_MAX_BYTES reports too long.
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 1 }
+        let ok_st = test_launcher(ViewMode.Translate, false)
+        ok_st.home = ""
+        ok_st.live.translator.pending = TrRequest { text: "Hello", src: TR_LANG_DETECT, dst: 2 }
+        app_tr_google(mut ok_st, host, 0)
+        assert ok_st.live.translator.status == TrStatus.Failed
+        assert ok_st.live.translator.error == "Google Translate opened in the browser"
+
+        let long_en = std.text.repeat("Hello, big world. ", 261)
+        assert tr_google_url(TR_LANG_DETECT, 2, long_en).len() >= OPEN_URL_MAX_BYTES
+        let long_st = test_launcher(ViewMode.Translate, false)
+        long_st.home = ""
+        long_st.live.translator.pending = TrRequest { text: long_en, src: TR_LANG_DETECT, dst: 2 }
+        app_tr_google(mut long_st, host, 0)
+        assert long_st.live.translator.status == TrStatus.Failed
+        assert long_st.live.translator.error.contains("too long")
+        assert !long_st.live.translator.error.contains("opened in the browser")
+
+        provide { Shell.TrOpenFail } {
+            let fail_st = test_launcher(ViewMode.Translate, false)
+            fail_st.home = ""
+            fail_st.live.translator.pending = TrRequest { text: "Hello", src: TR_LANG_DETECT, dst: 2 }
+            app_tr_google(mut fail_st, host, 0)
+            assert fail_st.live.translator.status == TrStatus.Failed
+            assert fail_st.live.translator.error == "Google Translate couldn't open in the browser."
+            assert !fail_st.live.translator.error.contains("opened in the browser")
+        }
+    }
+}
+
+test "Google fallback reports HTTP 429 honestly, cools down automatic retries, and offers Open in Browser" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        HttpSimControl.reset()
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Translate, false)
+        st.home = ""
+        st.platform = Platform.MacOS
+        st.visible = true
+        let tr_idx = tr_lang_find("tr") ?? TR_DEFAULT_TARGET
+        st.live.translator.src_lang = TR_LANG_ENGLISH
+        st.live.translator.dst_lang = tr_idx
+        st.live.translator.seq = 1
+        st.live.translator.automatic = true
+        st.live.translator.pending = TrRequest { text: "test", src: TR_LANG_ENGLISH, dst: tr_idx }
+        app_set_query_plain(mut st, "test")
+        st.live.translator.source = "test"
+
+        // Request still uses client=gtx unchanged.
+        app_tr_google(mut st, host, 1_000)
+        let reqs = HttpSimControl.requests()
+        assert reqs.len() == 1 && reqs[0].url.contains("client=gtx")
+
+        // A stale 429 is ignored and does not arm the cooldown.
+        assert !TranslatorState.apply_google(mut st.live.translator, TrGoogleReply.RateLimited { seq: 99 }, 1_500, "⌘")
+        assert st.live.translator.google_cooldown_until_ns == 0
+
+        // HTTP 429 reports rate limiting, suggests Open in Browser, and arms cooldown.
+        let t_429: u64 = 2_000
+        HttpSimControl.push_event(sim_http_resp(reqs[0].req_id, 429, "automated queries", 0), false)
+        app_http_on_ready(mut st, mut vs, host, t_429)
+        assert st.live.translator.status == TrStatus.Failed
+        assert st.live.translator.error == "Google Translate rate-limited this request. Press ⌘K for Open in Browser."
+        assert st.live.translator.due_ns == 0
+        assert st.live.translator.google_cooldown_until_ns == t_429 + TR_GOOGLE_COOLDOWN_NS
+
+        // Ticking and subsequent automatic runs during cooldown do not send more Google requests.
+        app_tr_tick(mut st, host, t_429 + TR_PAUSE_NS)
+        assert HttpSimControl.requests().len() == 1
+        st.live.translator.seq = 2
+        st.live.translator.automatic = true
+        st.live.translator.pending = TrRequest { text: "testing", src: TR_LANG_ENGLISH, dst: tr_idx }
+        app_tr_google(mut st, host, t_429 + TR_GOOGLE_COOLDOWN_NS - 1)
+        assert HttpSimControl.requests().len() == 1
+        assert st.live.translator.status == TrStatus.Failed
+        assert st.live.translator.error == "Google Translate rate-limited this request. Press ⌘K for Open in Browser."
+
+        // Failed Google runs expose Open in Browser (⌘O).
+        let acts = build_translator_actions(st.live.translator, st.query)
+        assert acts.len() >= 2 && acts[0].kind == RowActionKind.TranslateRun
+        assert acts[1].kind == RowActionKind.OpenUrl && acts[1].title == "Open in Browser" && acts[1].shortcut == "⌘O"
+
+        // Open in Browser handles failed opens, overlong URLs, and successful opens (hiding the panel).
+        provide { Shell.TrOpenFail } {
+            app_exec_translator_action(mut st, host, RowActionKind.OpenUrl, 0, t_429 + 10)
+            assert st.visible && st.overlay.toast == "Couldn't open Google Translate in the browser"
+        }
+        app_set_query_plain(mut st, std.text.repeat("Hello, big world. ", 261))
+        app_exec_translator_action(mut st, host, RowActionKind.OpenUrl, 0, t_429 + 20)
+        assert st.visible && st.overlay.toast == "Text is too long to open in the browser"
+        app_set_query_plain(mut st, "test")
+        app_tr_handle_key(mut st, host, 'o', KeyMods.from_bits(MOD_CMD), t_429 + 30)
+        assert !st.visible
+        st.visible = true
+
+        // Once the cooldown expires, an automatic run sends again (and Linux uses Ctrl+K copy).
+        st.platform = Platform.Linux
+        st.live.translator.seq = 3
+        st.live.translator.automatic = true
+        st.live.translator.pending = TrRequest { text: "test", src: TR_LANG_ENGLISH, dst: tr_idx }
+        let t_after = t_429 + TR_GOOGLE_COOLDOWN_NS
+        app_tr_google(mut st, host, t_after)
+        assert HttpSimControl.requests().len() == 2
+        HttpSimControl.push_event(sim_http_resp(HttpSimControl.requests()[1].req_id, 429, "", 0), false)
+        app_http_on_ready(mut st, mut vs, host, t_after + 10)
+        assert st.live.translator.error == "Google Translate rate-limited this request. Press Ctrl+K for Open in Browser."
+
+        // An explicit retry is still allowed during cooldown, and a 200 clears the cooldown.
+        st.live.translator.seq = 4
+        st.live.translator.automatic = false
+        app_tr_google(mut st, host, t_after + 20)
+        assert HttpSimControl.requests().len() == 3
+        HttpSimControl.push_event(sim_http_resp(HttpSimControl.requests()[2].req_id, 200, "[[[\"deneme\",\"test\"]],null,\"en\"]", 0), false)
+        app_http_on_ready(mut st, mut vs, host, t_after + 30)
+        assert st.live.translator.status == TrStatus.Ready && st.live.translator.result == "deneme"
+        assert st.live.translator.google_cooldown_until_ns == 0
+
+        // Non-429 failures keep the generic unreachable message and do not arm cooldown.
+        st.live.translator.seq = 5
+        app_tr_google(mut st, host, t_after + 40)
+        HttpSimControl.push_event(sim_http_resp(HttpSimControl.requests()[3].req_id, 500, "", 0), false)
+        app_http_on_ready(mut st, mut vs, host, t_after + 50)
+        assert st.live.translator.status == TrStatus.Failed
+        assert st.live.translator.error == "Couldn't reach Google Translate"
+        assert st.live.translator.google_cooldown_until_ns == 0
+    } }
+}

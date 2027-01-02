@@ -1,0 +1,77 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct ConfettiParticle {
+    float x0;
+    float y0;
+    float vx;
+    float vy;
+    float radius_pt;
+    float span_s;
+    float shape;
+    float amp;
+    float film;
+    float delay_s;
+    float life_s;
+    uint kind_seed;
+};
+static_assert(sizeof(ConfettiParticle) == 48, "ConfettiParticle: size");
+static_assert(alignof(ConfettiParticle) == 4, "ConfettiParticle: align");
+static_assert(__builtin_offsetof(ConfettiParticle, x0) == 0, "ConfettiParticle.x0: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, y0) == 4, "ConfettiParticle.y0: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, vx) == 8, "ConfettiParticle.vx: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, vy) == 12, "ConfettiParticle.vy: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, radius_pt) == 16, "ConfettiParticle.radius_pt: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, span_s) == 20, "ConfettiParticle.span_s: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, shape) == 24, "ConfettiParticle.shape: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, amp) == 28, "ConfettiParticle.amp: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, film) == 32, "ConfettiParticle.film: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, delay_s) == 36, "ConfettiParticle.delay_s: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, life_s) == 40, "ConfettiParticle.life_s: offset");
+static_assert(__builtin_offsetof(ConfettiParticle, kind_seed) == 44, "ConfettiParticle.kind_seed: offset");
+
+struct ConfettiUniforms {
+    float viewport_w;
+    float viewport_h;
+    float elapsed_s;
+    float gravity;
+    float drag;
+    float total_s;
+    float scale;
+    float spec_strength;
+    float bg_r;
+    float bg_g;
+    float bg_b;
+    uint flags;
+    float rest_r;
+    float rest_g;
+    float rest_b;
+    float field_du;
+    float peak_r;
+    float peak_g;
+    float peak_b;
+    float field_dv;
+};
+static_assert(sizeof(ConfettiUniforms) == 80, "ConfettiUniforms: size");
+static_assert(alignof(ConfettiUniforms) == 4, "ConfettiUniforms: align");
+static_assert(__builtin_offsetof(ConfettiUniforms, viewport_w) == 0, "ConfettiUniforms.viewport_w: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, viewport_h) == 4, "ConfettiUniforms.viewport_h: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, elapsed_s) == 8, "ConfettiUniforms.elapsed_s: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, gravity) == 12, "ConfettiUniforms.gravity: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, drag) == 16, "ConfettiUniforms.drag: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, total_s) == 20, "ConfettiUniforms.total_s: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, scale) == 24, "ConfettiUniforms.scale: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, spec_strength) == 28, "ConfettiUniforms.spec_strength: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, bg_r) == 32, "ConfettiUniforms.bg_r: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, bg_g) == 36, "ConfettiUniforms.bg_g: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, bg_b) == 40, "ConfettiUniforms.bg_b: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, flags) == 44, "ConfettiUniforms.flags: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, rest_r) == 48, "ConfettiUniforms.rest_r: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, rest_g) == 52, "ConfettiUniforms.rest_g: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, rest_b) == 56, "ConfettiUniforms.rest_b: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, field_du) == 60, "ConfettiUniforms.field_du: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, peak_r) == 64, "ConfettiUniforms.peak_r: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, peak_g) == 68, "ConfettiUniforms.peak_g: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, peak_b) == 72, "ConfettiUniforms.peak_b: offset");
+static_assert(__builtin_offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.field_dv: offset");
+

@@ -1,0 +1,701 @@
+/// Async rich link-preview state machine over the shared HTTP transport (`host_http.blood`).
+/// Drives provider cascade, bounded redirect following (cap 3), SSRF metrics verification,
+/// optional `api.github.com`-pinned bearer auth with 401-clear-and-retry, and PNG thumbnail saving.
+namespace switchblade
+
+priv const LP_MAX_CONCURRENT: u64 = 16
+priv const LP_MAX_REDIRECTS: u8 = 3
+priv const LP_TIMEOUT_MS: u64 = 5_500
+priv const LP_TIMEOUT_NS: u64 = 5_500_000_000
+priv const LP_MAX_JSON_BYTES: u64 = 262_144
+priv const LP_MAX_CRATES_BYTES: u64 = 1_048_576
+priv const LP_MAX_HTML_BYTES: u64 = 65_536
+priv const LP_MAX_IMG_BYTES: u64 = 4_194_304
+priv const LP_GH_TOKEN_TAG: str = "lp:gh-token"
+priv const LP_GH_COOLDOWN_S: i64 = 60
+priv const LP_THUMB_MAX_W: u64 = 480
+priv const LP_THUMB_MAX_H: u64 = 270
+priv const LP_AVATAR_MAX_W: u64 = 96
+priv const LP_AVATAR_MAX_H: u64 = 96
+priv const LP_USER_AGENT: str = "Switchblade/0.2 (+https://github.com/anomalyco/switchblade)"
+priv const LP_ACCEPT_LANG: str = "en-US,en;q=0.9"
+priv const LP_GH_HOST: str = "api.github.com"
+
+/// Current phase of one in-flight link-preview job.
+@derive(Copy, Eq)
+pub enum LpPhase {
+    WaitGhToken,
+    FetchPrimary,
+    FetchFallback,
+    FetchOgFallback,
+    FetchThumb,
+    DecodeThumb,
+    FetchAvatar,
+    DecodeAvatar,
+}
+
+/// One active async link-preview fetch tracked by `LinkPreviewNetState`.
+pub struct LpJob {
+    pub id: u64
+    pub url: str
+    pub cache_dir: str
+    pub key_hex: str
+    pub dom: str
+    pub provider: LpProvider
+    pub phase: LpPhase
+    pub req_id: u64
+    pub current_url: str
+    pub started_ns: u64 = 0
+    pub redirects_left: u8 = LP_MAX_REDIRECTS
+    pub used_auth: bool = false
+    pub pending_dest: str = ""
+    pub meta: LpMeta = LpMeta {}
+}
+
+/// Link-preview scheduler state embedded on `HttpRouter`.
+pub struct LinkPreviewNetState {
+    pub next_job_id: u64 = 1
+    pub jobs: Vec<LpJob> = []
+    /// Queued `ERR\t...` wire records for jobs evicted at `LP_MAX_CONCURRENT`.
+    pub pending_errs: Vec<str> = []
+    pub gh_loaded: bool = false
+    pub gh_in_flight: bool = false
+    pub gh_failed_at_s: i64 = 0
+    /// Optional GitHub bearer token strictly pinned to `https://api.github.com/` (never logged).
+    pub gh_token: str = ""
+    /// True while clipboard encryption is active so plaintext preview PNGs are never written to disk.
+    pub skip_media: bool = false
+}
+
+/// Pure transition result produced by `lp_net_decide` and executed by `lp_net_on_event`.
+pub enum LpAction {
+    Send { spec: HttpSpec },
+    StartMedia,
+    SaveThumbAndAdvance { dest: str },
+    SaveAvatarAndFinish { dest: str },
+    AdvanceMedia,
+    FinishOk,
+    FinishError,
+    Ignore,
+}
+
+/// Set or clear the cached GitHub bearer token (rejecting whitespace, CR/LF, NUL, or control bytes).
+pub fn LinkPreviewNetState.set_gh_token(mut s: LinkPreviewNetState, tok: str) {
+    if tok.len() == 0 || tok.len() > 255 {
+        s.gh_token = ""
+        return ()
+    }
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b <= ' ' || b == 0x7f {
+            s.gh_token = ""
+            return ()
+        }
+    }
+    s.gh_token = tok.clone()
+}
+
+priv fn LinkPreviewNetState.alloc_job_id(mut s: LinkPreviewNetState) -> u64 {
+    if s.next_job_id == 0 { s.next_job_id = 1 }
+    let id = s.next_job_id
+    s.next_job_id = s.next_job_id + 1
+    if s.next_job_id == 0 { s.next_job_id = 1 }
+    id
+}
+
+/// True when `key_hex` is strictly 1..=128 ASCII hex digits (no `/` or `..`).
+priv fn lp_key_hex_is_valid(key_hex: str) -> bool {
+    if key_hex.len() == 0 || key_hex.len() > 128 { return false }
+    for i in 0..key_hex.len() {
+        if hex_nibble(key_hex.byte(i)) is .None { return false }
+    }
+    true
+}
+
+priv fn lp_cache_dir_is_valid(dir: str) -> bool {
+    if dir.len() == 0 || dir.len() > 512 || std.text.contains(dir, "..") { return false }
+    for i in 0..dir.len() {
+        let b = dir.byte(i)
+        if b == 0 || b == '\r' || b == '\n' || b == '\t' { return false }
+    }
+    true
+}
+
+priv fn lp_media_dest(cache_dir: str, key_hex: str, suffix: str) -> str {
+    let base = if std.text.ends_with(cache_dir, "/") { cache_dir[0..(cache_dir.len() - 1)] } else { cache_dir }
+    "$base/$key_hex-$suffix.png"
+}
+
+priv fn lp_is_redirect(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+priv fn lp_html_ct_ok(ct_lower: str) -> bool {
+    ct_lower.len() == 0 || std.text.contains(ct_lower, "html") || std.text.contains(ct_lower, "xhtml")
+}
+
+/// Allowlist raster image Content-Types (rejecting SVG, PDF, HTML, and XML). Empty allows magic-byte check.
+priv fn lp_image_ct_ok(ct_lower: str) -> bool {
+    ct_lower.len() == 0
+        || std.text.contains(ct_lower, "image/png")
+        || std.text.contains(ct_lower, "image/jpeg")
+        || std.text.contains(ct_lower, "image/jpg")
+        || std.text.contains(ct_lower, "image/webp")
+        || std.text.contains(ct_lower, "image/gif")
+}
+
+priv fn lp_provider_primary_url(provider: LpProvider, orig_url: str) -> (str, bool, u64) {
+    match provider {
+        LpProvider.X { tid } => ("https://api.fxtwitter.com/i/status/$tid", false, LP_MAX_JSON_BYTES)
+        LpProvider.GitHub { owner, repo, kind, ref_str } => {
+            let api = if kind == LP_CARD_GH_PR {
+                "https://api.github.com/repos/$owner/$repo/pulls/$ref_str"
+            } else if kind == LP_CARD_GH_ISSUE {
+                "https://api.github.com/repos/$owner/$repo/issues/$ref_str"
+            } else if kind == LP_CARD_GH_COMMIT {
+                "https://api.github.com/repos/$owner/$repo/commits/$ref_str"
+            } else {
+                "https://api.github.com/repos/$owner/$repo"
+            }
+            (api, false, LP_MAX_JSON_BYTES)
+        }
+        LpProvider.YouTube { vid } => (
+            "https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D$vid&format=json",
+            false,
+            LP_MAX_JSON_BYTES,
+        )
+        LpProvider.HackerNews { id } => ("https://hacker-news.firebaseio.com/v0/item/$id.json", false, LP_MAX_JSON_BYTES)
+        LpProvider.Npm { pkg } => ("https://registry.npmjs.org/$pkg/latest", false, LP_MAX_JSON_BYTES)
+        LpProvider.Crates { name } => ("https://crates.io/api/v1/crates/$name", false, LP_MAX_CRATES_BYTES)
+        LpProvider.GenericOg => (orig_url.clone(), true, LP_MAX_HTML_BYTES)
+    }
+}
+
+/// Build the primary `HttpSpec` for `(provider, url)`, attaching `Bearer` only for `api.github.com`
+/// when `gh_token` is populated and `SWITCHBLADE_GITHUB_TOKEN` is not disabled.
+priv fn lp_net_primary_spec(http: HttpRouter, provider: LpProvider, url: str) -> Option<(bool, HttpSpec)> {
+    let (target_url, is_og, max_bytes) = lp_provider_primary_url(provider, url)
+    if !lp_url_is_safe(target_url) { return .None }
+    let target_host = lp_url_extract_host(target_url) ?? return .None
+    let use_auth = target_host == LP_GH_HOST && !http.gh_token_disabled && http.lp.gh_token.len() > 0
+    let spec = if use_auth {
+        lp_net_spec(target_url, max_bytes, is_og, http.lp.gh_token)
+    } else {
+        lp_net_spec(target_url, max_bytes, is_og, "")
+    }
+    .Some((use_auth, spec))
+}
+
+/// Build an SSRF-hardened `HttpSpec` for link-preview fetches.
+/// Pins `Authorization: Bearer` strictly to `https://api.github.com/` and never sets `Referer`/`Cookie`.
+priv fn lp_net_spec(url: str, max_bytes: u64, is_og: bool, auth_token: str) -> HttpSpec {
+    let base_flags = HTTP_NO_REDIRECT | HTTP_PUBLIC_ONLY | HTTP_RETAIN_METRICS
+    let flags = if is_og { base_flags | HTTP_STOP_HEAD } else { base_flags }
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "User-Agent", value: LP_USER_AGENT },
+        HttpHeader { name: "Accept-Language", value: LP_ACCEPT_LANG },
+    ]
+    let host = lp_url_extract_host(url) ?? ""
+    if host == LP_GH_HOST {
+        headers.push(HttpHeader { name: "Accept", value: "application/vnd.github+json" })
+        headers.push(HttpHeader { name: "X-GitHub-Api-Version", value: "2022-11-28" })
+        if auth_token.len() > 0 {
+            headers.push(HttpHeader { name: "Authorization", value: "Bearer $auth_token" })
+        }
+    }
+    HttpSpec { method: "GET", url: url.clone(), flags, timeout_ms: LP_TIMEOUT_MS, max_bytes, headers }
+}
+
+/// Remaining milliseconds in the single `LP_TIMEOUT_MS` budget since `started_ns`, or `0` when expired.
+priv fn lp_remaining_timeout_ms(started_ns: u64, now_ns: u64) -> u64 {
+    if now_ns <= started_ns { return LP_TIMEOUT_MS }
+    let elapsed_ns = now_ns - started_ns
+    if elapsed_ns >= LP_TIMEOUT_NS { return 0 }
+    (LP_TIMEOUT_NS - elapsed_ns) / 1_000_000
+}
+
+priv fn lp_spec_with_budget(url: str, max_bytes: u64, is_og: bool, auth_token: str, rem_ms: u64) -> HttpSpec {
+    let spec = lp_net_spec(url, max_bytes, is_og, auth_token)
+    spec.timeout_ms = std.num.min(spec.timeout_ms, rem_ms)
+    spec
+}
+
+priv fn lp_deadline_action(phase: LpPhase) -> LpAction {
+    match phase {
+        LpPhase.FetchThumb => LpAction.AdvanceMedia
+        LpPhase.FetchAvatar => LpAction.FinishOk
+        _ => LpAction.FinishError
+    }
+}
+
+priv fn lp_phase_limits(job: LpJob) -> (bool, u64) {
+    match job.phase {
+        LpPhase.WaitGhToken => (false, LP_MAX_JSON_BYTES)
+        LpPhase.FetchPrimary => {
+            match job.provider {
+                LpProvider.GenericOg => (true, LP_MAX_HTML_BYTES)
+                LpProvider.Crates { .. } => (false, LP_MAX_CRATES_BYTES)
+                _ => (false, LP_MAX_JSON_BYTES)
+            }
+        }
+        LpPhase.FetchFallback => (false, LP_MAX_JSON_BYTES)
+        LpPhase.FetchOgFallback => (true, LP_MAX_HTML_BYTES)
+        LpPhase.FetchThumb | LpPhase.DecodeThumb | LpPhase.FetchAvatar | LpPhase.DecodeAvatar => (false, LP_MAX_IMG_BYTES)
+    }
+}
+
+priv fn lp_try_redirect(mut job: LpJob, lp: LinkPreviewNetState, ev: HttpEvent, now_ns: u64) -> Option<LpAction> {
+    if !lp_is_redirect(ev.status) || job.redirects_left == 0 { return .None }
+    let rem = lp_remaining_timeout_ms(job.started_ns, now_ns)
+    if rem == 0 { return .Some(lp_deadline_action(job.phase)) }
+    let loc = http_meta_get(ev.meta, "location")
+    let next_url = lp_resolve_redirect(job.current_url, loc) ?? return .None
+    let next_host = lp_url_extract_host(next_url) ?? return .None
+    let next_auth = job.used_auth && next_host == LP_GH_HOST && lp.gh_token.len() > 0
+    let (is_og, max_bytes) = lp_phase_limits(job)
+    let spec = if next_auth {
+        lp_spec_with_budget(next_url, max_bytes, is_og, lp.gh_token, rem)
+    } else {
+        lp_spec_with_budget(next_url, max_bytes, is_og, "", rem)
+    }
+    job.redirects_left = job.redirects_left - 1
+    job.current_url = next_url
+    job.used_auth = next_auth
+    .Some(LpAction.Send { spec })
+}
+
+priv fn lp_enter_og_fallback(mut job: LpJob, now_ns: u64) -> LpAction {
+    if job.provider is LpProvider.GenericOg || !lp_url_is_safe(job.url) { return LpAction.FinishError }
+    let rem = lp_remaining_timeout_ms(job.started_ns, now_ns)
+    if rem == 0 { return LpAction.FinishError }
+    job.phase = LpPhase.FetchOgFallback
+    job.current_url = job.url.clone()
+    job.redirects_left = LP_MAX_REDIRECTS
+    job.used_auth = false
+    LpAction.Send { spec: lp_spec_with_budget(job.url, LP_MAX_HTML_BYTES, true, "", rem) }
+}
+
+priv fn lp_job_page_host(job: LpJob) -> str {
+    lp_url_extract_host(job.current_url) ?? job.dom.clone()
+}
+
+priv fn lp_parse_primary(job: LpJob, ev: HttpEvent, ct_lower: str) -> Option<LpMeta> {
+    if job.provider is LpProvider.GenericOg {
+        if !lp_html_ct_ok(ct_lower) { return .None }
+        let html = lp_decode_html_bytes(ev.body.view_of(), ct_lower)
+        return lp_parse_og_html(html, lp_job_page_host(job))
+    }
+    if (ev.rflags & HTTP_RFLAG_TRUNCATED) != 0 { return .None }
+    let raw = (try std.bytes.to_str(ev.body.view_of())).ok() ?? return .None
+    match job.provider {
+        LpProvider.X { .. } => lp_parse_x_fxtwitter_json(raw)
+        LpProvider.GitHub { owner, repo, kind, ref_str } => lp_parse_github_json(raw, owner, repo, kind, ref_str)
+        LpProvider.YouTube { vid } => lp_parse_youtube_json(raw, vid)
+        LpProvider.HackerNews { .. } => lp_parse_hn_json(raw)
+        LpProvider.Npm { .. } => lp_parse_npm_json(raw)
+        LpProvider.Crates { .. } => lp_parse_crates_json(raw)
+        LpProvider.GenericOg => .None
+    }
+}
+
+/// Pure transition for one routed `HttpEvent` against `job` and `lp`.
+/// Enforces `HTTP_RFLAG_METRICS_PRESENT` and `!HTTP_RFLAG_FROM_CACHE` on every completed response.
+priv fn lp_net_decide(mut job: LpJob, mut lp: LinkPreviewNetState, ev: HttpEvent, now_ns: u64, now_s: i64) -> LpAction {
+    let is_resp = match ev.kind {
+        HttpEventKind.Response => true
+        HttpEventKind.Error => false
+        _ => return LpAction.Ignore
+    }
+    let verified = is_resp && (ev.rflags & HTTP_RFLAG_METRICS_PRESENT) != 0 && (ev.rflags & HTTP_RFLAG_FROM_CACHE) == 0
+    let ct_lower = if verified { std.text.lower(http_meta_get(ev.meta, "content-type")) } else { "" }
+
+    match job.phase {
+        LpPhase.WaitGhToken => LpAction.Ignore
+        LpPhase.FetchPrimary => {
+            if verified {
+                if lp_try_redirect(mut job, lp, ev, now_ns) is .Some(act) { return act }
+                if ev.status == 401 && job.used_auth {
+                    LinkPreviewNetState.set_gh_token(mut lp, "")
+                    lp.gh_loaded = false
+                    lp.gh_failed_at_s = now_s
+                    let rem = lp_remaining_timeout_ms(job.started_ns, now_ns)
+                    if rem == 0 { return LpAction.FinishError }
+                    let (api, _, max_bytes) = lp_provider_primary_url(job.provider, job.url)
+                    job.phase = LpPhase.FetchFallback
+                    let spec = lp_spec_with_budget(api, max_bytes, false, "", rem)
+                    job.current_url = api
+                    job.redirects_left = LP_MAX_REDIRECTS
+                    job.used_auth = false
+                    return LpAction.Send { spec }
+                }
+                if ev.status == 200 {
+                    if lp_parse_primary(job, ev, ct_lower) is .Some(meta) {
+                        job.meta = meta
+                        return LpAction.StartMedia
+                    }
+                }
+            }
+            match job.provider {
+                LpProvider.X { tid } => {
+                    let rem = lp_remaining_timeout_ms(job.started_ns, now_ns)
+                    if rem == 0 { return LpAction.FinishError }
+                    let fb = "https://cdn.syndication.twimg.com/tweet-result?id=$tid&token=switchblade&lang=en"
+                    job.phase = LpPhase.FetchFallback
+                    let spec = lp_spec_with_budget(fb, LP_MAX_JSON_BYTES, false, "", rem)
+                    job.current_url = fb
+                    job.redirects_left = LP_MAX_REDIRECTS
+                    job.used_auth = false
+                    LpAction.Send { spec }
+                }
+                LpProvider.GenericOg => LpAction.FinishError
+                _ => lp_enter_og_fallback(mut job, now_ns)
+            }
+        }
+        LpPhase.FetchFallback => {
+            if verified {
+                if lp_try_redirect(mut job, lp, ev, now_ns) is .Some(act) { return act }
+                if ev.status == 200 && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0 {
+                    if (try std.bytes.to_str(ev.body.view_of())).ok() is .Some(raw) {
+                        let parsed: Option<LpMeta> = match job.provider {
+                            LpProvider.X { .. } => if std.text.contains(ct_lower, "json") { lp_parse_x_syndication_json(raw) } else { .None }
+                            LpProvider.GitHub { owner, repo, kind, ref_str } => lp_parse_github_json(raw, owner, repo, kind, ref_str)
+                            _ => .None
+                        }
+                        if parsed is .Some(meta) {
+                            job.meta = meta
+                            return LpAction.StartMedia
+                        }
+                    }
+                }
+            }
+            lp_enter_og_fallback(mut job, now_ns)
+        }
+        LpPhase.FetchOgFallback => {
+            if verified {
+                if lp_try_redirect(mut job, lp, ev, now_ns) is .Some(act) { return act }
+                if ev.status == 200 && lp_html_ct_ok(ct_lower) {
+                    let html = lp_decode_html_bytes(ev.body.view_of(), ct_lower)
+                    if lp_parse_og_html(html, lp_job_page_host(job)) is .Some(meta) {
+                        job.meta = meta
+                        return LpAction.StartMedia
+                    }
+                }
+            }
+            LpAction.FinishError
+        }
+        LpPhase.FetchThumb => {
+            if verified {
+                if lp_try_redirect(mut job, lp, ev, now_ns) is .Some(act) { return act }
+                if ev.status == 200 && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0 && ev.body.len() > 0 && lp_image_ct_ok(ct_lower) {
+                    return LpAction.SaveThumbAndAdvance { dest: lp_media_dest(job.cache_dir, job.key_hex, "thumb") }
+                }
+            }
+            LpAction.AdvanceMedia
+        }
+        LpPhase.DecodeThumb => {
+            if is_resp && ev.status == 200 && job.pending_dest.len() > 0 {
+                job.meta.thumb_path = job.pending_dest.clone()
+            }
+            job.pending_dest = ""
+            LpAction.AdvanceMedia
+        }
+        LpPhase.FetchAvatar => {
+            if verified {
+                if lp_try_redirect(mut job, lp, ev, now_ns) is .Some(act) { return act }
+                if ev.status == 200 && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0 && ev.body.len() > 0 && lp_image_ct_ok(ct_lower) {
+                    return LpAction.SaveAvatarAndFinish { dest: lp_media_dest(job.cache_dir, job.key_hex, "avatar") }
+                }
+            }
+            LpAction.FinishOk
+        }
+        LpPhase.DecodeAvatar => {
+            if is_resp && ev.status == 200 && job.pending_dest.len() > 0 {
+                job.meta.avatar_path = job.pending_dest.clone()
+            }
+            job.pending_dest = ""
+            LpAction.FinishOk
+        }
+    }
+}
+
+priv fn lp_net_send(mut http: HttpRouter, host: HostHandle, job_id: u64, spec: HttpSpec) -> u64 needs { Http } {
+    let req_id = HttpRouter.alloc_id(mut http)
+    let empty: Vec<u8> = []
+    if !host_http_send(host, req_id, spec, empty.view_of()) { return 0 }
+    HttpRouter.register(mut http, req_id, HttpOwner.LinkPreview { job_id })
+    req_id
+}
+
+/// True when `gh auth token` should be launched (or awaited if already in flight) for a GitHub job.
+priv fn lp_should_fetch_gh_token(http: HttpRouter, now_s: i64) -> bool {
+    if http.gh_token_disabled || http.lp.gh_token.len() > 0 || http.lp.gh_loaded {
+        return false
+    }
+    http.lp.gh_in_flight
+        || http.lp.gh_failed_at_s == 0
+        || (now_s >= http.lp.gh_failed_at_s && now_s - http.lp.gh_failed_at_s >= LP_GH_COOLDOWN_S)
+}
+
+/// Cancel and drop all in-flight link-preview HTTP jobs when Link Previews is disabled.
+priv fn lp_net_cancel_all(mut http: HttpRouter, host: HostHandle) needs { Http } {
+    let jobs = std.mem.take(mut http.lp.jobs)
+    for j in jobs {
+        if j.req_id != 0 {
+            HttpRouter.remove(mut http, j.req_id)
+            let _ = host_http_cancel(host, j.req_id)
+        }
+    }
+    http.lp.pending_errs.clear()
+}
+
+/// Take and clear queued `ERR\t...` wire records accumulated by evictions.
+priv fn lp_net_drain_pending_errs(mut http: HttpRouter) -> Vec<str> {
+    if http.lp.pending_errs.len() == 0 { return [] }
+    std.mem.take(mut http.lp.pending_errs)
+}
+
+/// Evict and cancel the oldest in-flight link-preview job when at `LP_MAX_CONCURRENT`.
+/// Queues `ERR\t<url>` in `http.lp.pending_errs` and returns the evicted URL (or `None` below cap).
+priv fn lp_net_evict_oldest(mut http: HttpRouter, host: HostHandle) -> Option<str> needs { Http } {
+    if http.lp.jobs.len() < LP_MAX_CONCURRENT { return .None }
+    let best: u64 = 0
+    for i in 1..http.lp.jobs.len() {
+        let cur = http.lp.jobs[i]
+        let ref_j = http.lp.jobs[best]
+        if cur.started_ns < ref_j.started_ns || (cur.started_ns == ref_j.started_ns && cur.id < ref_j.id) {
+            best = i
+        }
+    }
+    let old = (try http.lp.jobs.remove(best)).ok() ?? return .None
+    if old.req_id != 0 {
+        HttpRouter.remove(mut http, old.req_id)
+        let _ = host_http_cancel(host, old.req_id)
+    }
+    let evicted_url = old.url.clone()
+    http.lp.pending_errs.push(lp_format_wire_err(evicted_url))
+    .Some(evicted_url)
+}
+
+priv fn lp_take_job(mut jobs: Vec<LpJob>, job_id: u64) -> Option<LpJob> {
+    for i in 0..jobs.len() {
+        if jobs[i].id == job_id {
+            return (try jobs.remove(i)).ok()
+        }
+    }
+    .None
+}
+
+priv fn lp_start_media(mut http: HttpRouter, host: HostHandle, move job: LpJob, try_thumb: bool, now_ns: u64) -> Option<str> needs { Http } {
+    let rem = lp_remaining_timeout_ms(job.started_ns, now_ns)
+    if rem == 0 { return .Some(lp_format_wire_ok(job.url, job.meta)) }
+    if try_thumb && job.meta.thumb_url.len() > 0 && lp_url_is_safe(job.meta.thumb_url) {
+        let tu = job.meta.thumb_url.clone()
+        let rid = lp_net_send(mut http, host, job.id, lp_spec_with_budget(tu, LP_MAX_IMG_BYTES, false, "", rem))
+        if rid != 0 {
+            job.phase = LpPhase.FetchThumb
+            job.req_id = rid
+            job.current_url = tu
+            job.redirects_left = LP_MAX_REDIRECTS
+            job.used_auth = false
+            http.lp.jobs.push(move job)
+            return .None
+        }
+    }
+    if job.meta.avatar_url.len() > 0 && lp_url_is_safe(job.meta.avatar_url) {
+        let au = job.meta.avatar_url.clone()
+        let rid = lp_net_send(mut http, host, job.id, lp_spec_with_budget(au, LP_MAX_IMG_BYTES, false, "", rem))
+        if rid != 0 {
+            job.phase = LpPhase.FetchAvatar
+            job.req_id = rid
+            job.current_url = au
+            job.redirects_left = LP_MAX_REDIRECTS
+            job.used_auth = false
+            http.lp.jobs.push(move job)
+            return .None
+        }
+    }
+    .Some(lp_format_wire_ok(job.url, job.meta))
+}
+
+/// Queue an async rich link-preview fetch over `http`, deduplicating active `url`/`key_hex` jobs.
+priv fn lp_net_fetch(mut http: HttpRouter, host: HostHandle, url: str, cache_dir: str, key_hex: str, now_ns: u64, now_s: i64) -> bool needs { AppServices } {
+    if host.raw == 0 || !lp_url_is_safe(url) || !lp_cache_dir_is_valid(cache_dir) || !lp_key_hex_is_valid(key_hex) {
+        return false
+    }
+    for i in 0..http.lp.jobs.len() {
+        if http.lp.jobs[i].url == url || http.lp.jobs[i].key_hex == key_hex { return false }
+    }
+    let (dom, provider) = lp_classify_url(url)
+    let (use_auth, spec) = lp_net_primary_spec(http, provider, url) ?? return false
+    let target_url = spec.url.clone()
+    let target_host = lp_url_extract_host(target_url) ?? return false
+    let _ = lp_net_evict_oldest(mut http, host)
+    let job_id = LinkPreviewNetState.alloc_job_id(mut http.lp)
+    let is_gh = (provider is LpProvider.GitHub { .. }) && target_host == LP_GH_HOST
+    if is_gh && lp_should_fetch_gh_token(http, now_s) {
+        let waiting = if http.lp.gh_in_flight {
+            true
+        } else {
+            let argv: Vec<str> = ["gh", "auth", "token"]
+            let started = host_ext_run_argv(host, LP_GH_TOKEN_TAG, argv, script_mode_code(ScriptMode.Silent), ExtRunContext { stdin_text: "", cwd: "", selection: "", app_path: "" })
+            if started { http.lp.gh_in_flight = true }
+            started
+        }
+        if waiting {
+            http.lp.jobs.push(LpJob {
+                id: job_id,
+                url: url.clone(),
+                cache_dir: cache_dir.clone(),
+                key_hex: key_hex.clone(),
+                dom,
+                provider,
+                phase: LpPhase.WaitGhToken,
+                req_id: 0,
+                current_url: target_url,
+                started_ns: now_ns,
+                used_auth: false,
+            })
+            return true
+        }
+    }
+    let req_id = lp_net_send(mut http, host, job_id, spec)
+    if req_id == 0 { return false }
+    http.lp.jobs.push(LpJob {
+        id: job_id,
+        url: url.clone(),
+        cache_dir: cache_dir.clone(),
+        key_hex: key_hex.clone(),
+        dom,
+        provider,
+        phase: LpPhase.FetchPrimary,
+        req_id,
+        current_url: target_url,
+        started_ns: now_ns,
+        used_auth: use_auth,
+    })
+    true
+}
+
+/// Finish an async `gh auth token` lookup (never logging `stdout`), update cache/cooldown state,
+/// and dispatch every waiting `LpPhase.WaitGhToken` job. Returns immediate `ERR\t...` records for
+/// waiting jobs whose send fails.
+priv fn lp_net_on_gh_token(mut http: HttpRouter, host: HostHandle, ok: bool, stdout: str, now_s: i64, now_ns: u64) -> Vec<str> needs { Http } {
+    http.lp.gh_in_flight = false
+    let trimmed = std.text.trim(stdout)
+    if !http.gh_token_disabled && ok && trimmed.len() > 0
+        && !std.text.contains(trimmed, "\n") && !std.text.contains(trimmed, "\r") {
+        LinkPreviewNetState.set_gh_token(mut http.lp, trimmed)
+    } else {
+        LinkPreviewNetState.set_gh_token(mut http.lp, "")
+    }
+    if http.lp.gh_token.len() > 0 {
+        http.lp.gh_loaded = true
+        http.lp.gh_failed_at_s = 0
+    } else {
+        http.lp.gh_loaded = false
+        http.lp.gh_failed_at_s = now_s
+    }
+    let errs: Vec<str> = []
+    let old_jobs = std.mem.take(mut http.lp.jobs)
+    let rev: Vec<LpJob> = []
+    while old_jobs.len() > 0 {
+        let j = old_jobs.pop() ?? break ()
+        rev.push(move j)
+    }
+    while rev.len() > 0 {
+        let job = rev.pop() ?? break ()
+        if !(job.phase is LpPhase.WaitGhToken) {
+            http.lp.jobs.push(move job)
+            continue
+        }
+        let built = lp_net_primary_spec(http, job.provider, job.url)
+        if built is .Some((use_auth, spec)) {
+            let target_url = spec.url.clone()
+            let rid = lp_net_send(mut http, host, job.id, spec)
+            if rid == 0 {
+                errs.push(lp_format_wire_err(job.url))
+            } else {
+                job.phase = LpPhase.FetchPrimary
+                job.req_id = rid
+                job.current_url = target_url
+                job.started_ns = now_ns
+                job.redirects_left = LP_MAX_REDIRECTS
+                job.used_auth = use_auth
+                http.lp.jobs.push(move job)
+            }
+        } else {
+            errs.push(lp_format_wire_err(job.url))
+        }
+    }
+    errs
+}
+
+priv fn lp_start_decode(
+    mut http: HttpRouter,
+    host: HostHandle,
+    move job: LpJob,
+    data: [u8],
+    max_w: u64,
+    max_h: u64,
+    dest: str,
+    is_thumb: bool,
+    now_ns: u64,
+) -> Option<str> needs { AppServices } {
+    if lp_remaining_timeout_ms(job.started_ns, now_ns) == 0 {
+        return .Some(lp_format_wire_ok(job.url, job.meta))
+    }
+    let req_id = HttpRouter.alloc_id(mut http)
+    if host_image_to_png(host, req_id, data, max_w, max_h, dest) {
+        HttpRouter.register(mut http, req_id, HttpOwner.LinkPreview { job_id: job.id })
+        job.phase = if is_thumb { LpPhase.DecodeThumb } else { LpPhase.DecodeAvatar }
+        job.req_id = req_id
+        job.pending_dest = dest.clone()
+        http.lp.jobs.push(move job)
+        return .None
+    }
+    if is_thumb {
+        lp_start_media(mut http, host, move job, false, now_ns)
+    } else {
+        .Some(lp_format_wire_ok(job.url, job.meta))
+    }
+}
+
+/// Advance the link-preview job owning `job_id` on an incoming `HttpEvent`.
+/// Returns `Some(wire_record)` (`OK\t...` or `ERR\t...`) when the job reaches a terminal state.
+priv fn lp_net_on_event(mut http: HttpRouter, host: HostHandle, job_id: u64, ev: HttpEvent, now_ns: u64, now_s: i64) -> Option<str> needs { AppServices } {
+    let job = lp_take_job(mut http.lp.jobs, job_id) ?? return .None
+    let action = lp_net_decide(mut job, mut http.lp, ev, now_ns, now_s)
+    match action {
+        LpAction.Ignore => {
+            http.lp.jobs.push(move job)
+            .None
+        }
+        LpAction.Send { spec } => {
+            let rid = lp_net_send(mut http, host, job.id, spec)
+            if rid != 0 {
+                job.req_id = rid
+                http.lp.jobs.push(move job)
+                return .None
+            }
+            match job.phase {
+                LpPhase.FetchThumb => lp_start_media(mut http, host, move job, false, now_ns)
+                LpPhase.FetchAvatar => .Some(lp_format_wire_ok(job.url, job.meta))
+                _ => .Some(lp_format_wire_err(job.url))
+            }
+        }
+        LpAction.StartMedia => if http.lp.skip_media { .Some(lp_format_wire_ok(job.url, job.meta)) } else { lp_start_media(mut http, host, move job, true, now_ns) }
+        LpAction.SaveThumbAndAdvance { dest } => if http.lp.skip_media {
+            .Some(lp_format_wire_ok(job.url, job.meta))
+        } else {
+            lp_start_decode(mut http, host, move job, ev.body.view_of(), LP_THUMB_MAX_W, LP_THUMB_MAX_H, dest, true, now_ns)
+        }
+        LpAction.AdvanceMedia => if http.lp.skip_media { .Some(lp_format_wire_ok(job.url, job.meta)) } else { lp_start_media(mut http, host, move job, false, now_ns) }
+        LpAction.SaveAvatarAndFinish { dest } => if http.lp.skip_media {
+            .Some(lp_format_wire_ok(job.url, job.meta))
+        } else {
+            lp_start_decode(mut http, host, move job, ev.body.view_of(), LP_AVATAR_MAX_W, LP_AVATAR_MAX_H, dest, false, now_ns)
+        }
+        LpAction.FinishOk => .Some(lp_format_wire_ok(job.url, job.meta))
+        LpAction.FinishError => .Some(lp_format_wire_err(job.url))
+    }
+}

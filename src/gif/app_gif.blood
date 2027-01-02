@@ -1,0 +1,787 @@
+/// GIF mode wiring: loads the library folder, turns a pasted link or file into a GIF by running
+/// `GifJob` steps off the main thread through `host_ext_run_argv` (results return as `gif:` script
+/// records), imports the result into the library and copies it to the clipboard as a file. The
+/// `switchblade gif` CLI runs the same steps in turn.
+namespace switchblade
+
+priv const GIF_TAG_PREFIX: str = "gif:"
+
+pub struct GifState {
+    pub items: Vec<GifItem> = []
+    pub hits: Vec<u64> = []
+    pub layout: GifMasonryLayout = GifMasonryLayout {}
+    pub anim: GifAnimPool = GifAnimPool {}
+    pub filter: GifFilter = GifFilter.All
+    pub online: GifOnlineState = GifOnlineState {}
+    pub loaded: bool = false
+    pub root: str = ""
+    pub repo_layout: bool = false
+    /// True when an existing `gifs.tsv` could not be read (cleared on a later clean reload).
+    pub index_read_failed: bool = false
+    pub config: GifConfig = GifConfig {}
+    /// What the current query asks to convert, if it names a video instead of a search.
+    pub request: Option<GifRequest> = Option<GifRequest>.None
+    /// Last query resolved against the filesystem in `app_gif_tick` (for unquoted spaced local paths).
+    pub resolved_query: str = ""
+    /// User home used to expand `~/` when comparing `request` against `job.req`.
+    pub user_home: str = ""
+    pub job: GifJob = GifJob {}
+    pub gen: u64 = 0
+    /// The tag of the step in flight; results under any other tag are stale.
+    pub running: str = ""
+    /// Demo/headless proof scenario (`gif-empty`, `gif-long`, `gif-converting`, `gif-failed`).
+    pub scenario: str = ""
+}
+
+/// Item at display index `hit_idx` (local library items first, then online results).
+pub fn GifState.item_at(g: GifState, hit_idx: u64) -> Option<GifItem> {
+    if hit_idx >= g.hits.len() { return .None }
+    let raw = g.hits[hit_idx]
+    let local_n = g.items.len()
+    if raw < local_n {
+        .Some(g.items[raw].clone())
+    } else if raw - local_n < g.online.items.len() {
+        .Some(g.online.items[raw - local_n].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn GifState.selected_item(g: GifState, selected: u64) -> Option<GifItem> {
+    GifState.item_at(g, selected)
+}
+
+/// The library folder: the configured one (with `~` expanded) or `~/.config/switchblade/gifs`.
+priv fn gif_library_root(config: GifConfig, home: str, user_home: str) -> str {
+    if config.library.len() > 0 { trim_trailing_slash(script_expand_cwd(config.library, user_home)) } else { host_config_path(home, "gifs") }
+}
+
+priv fn gif_list_gif_names(dir: str) -> (Vec<str>, bool) needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? return (out, false)
+    for e in entries {
+        if e.kind is std.sys.FileKind.File && std.text.lower(e.name).ends_with(".gif") { out.push(e.name.clone()) }
+    }
+    (out, true)
+}
+
+priv fn gif_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() {
+        .Some(m) => if m.kind is std.sys.FileKind.File { m.len } else { 0 }
+        .None => 0
+    }
+}
+
+/// Probe a GIF file's 10-byte header for `(width, height)` without reading the body.
+priv fn gif_file_dims(path: str) -> (u32, u32) needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        let head = std.bytes.Bytes.with_capacity(10)
+        let _: u64 = std.sys.Fs.read_at(fd, 0, 10, mut head) ?? 0
+        let _ = std.sys.Fs.close(move fd) ?? ()
+        gif_probe_dims(head.view_of()) ?? (0, 0)
+    } catch {
+        std.sys.IoError { .. } => (0, 0)
+    }
+}
+
+/// The saved GIF's logical screen width in pixels, or 0 if the header can't be read.
+priv fn gif_file_width(path: str) -> u64 needs { std.sys.Fs } {
+    gif_file_dims(path).0.to_u64()
+}
+
+/// Read the settings and list the library: flat `*.gif`, plus `gifs/*.gif` and `gifs.tsv` when present.
+priv fn gif_load_library(mut g: GifState, home: str, user_home: str) needs { std.sys.Fs } {
+    g.config = gif_config_parse(host_read_config_text(home, GIF_CONFIG_FILE))
+    g.root = gif_library_root(g.config, home, user_home)
+    let (top, _) = gif_list_gif_names(g.root)
+    let (sub, has_sub) = gif_list_gif_names("${g.root}/gifs")
+    let index = match store_read_private_checked("${g.root}/$GIF_INDEX_FILE") {
+        ConfigRead.Text { text } => { g.index_read_failed = false; text }
+        ConfigRead.Missing => { g.index_read_failed = false; "" }
+        ConfigRead.Failed => { g.index_read_failed = true; "" }
+    }
+    g.repo_layout = has_sub || index.len() > 0 || g.index_read_failed
+    let items = gif_library_merge(g.root, top, sub, gif_index_parse(index))
+    for i in 0..items.len() {
+        let (w, h) = gif_file_dims(items[i].path)
+        items[i].width = w
+        items[i].height = h
+    }
+    g.items = items
+    g.loaded = true
+}
+
+/// Whether an import takes the file (a finished conversion) or copies it (the user's own GIF).
+@derive(Eq, Copy)
+pub enum GifImportHow {
+    Move,
+    Copy,
+}
+
+/// Put the GIF at `src` into the library under `base` (deduplicated), add its `gifs.tsv` row in a
+/// repo-style library, and return its path, or why it failed.
+pub struct GifImportSpec { pub base: str, pub src: str, pub tags: str, pub source: str }
+
+priv fn gif_import_file(root: str, repo_layout: bool, spec: GifImportSpec, how: GifImportHow) -> (str, str) needs { Store, std.sys.Fs } {
+    let index_path = "$root/$GIF_INDEX_FILE"
+    let prev = if repo_layout {
+        match store_read_private_checked(index_path) {
+            ConfigRead.Text { text } => text
+            ConfigRead.Missing => ""
+            ConfigRead.Failed => return ("", "Couldn’t read $GIF_INDEX_FILE")
+        }
+    } else {
+        ""
+    }
+    let dir = if repo_layout { "$root/gifs" } else { root.clone() }
+    if !(try std.sys.Fs.make_dir_all(dir)).is_ok() { return ("", "Couldn’t create $dir") }
+    let (names, _) = gif_list_gif_names(dir)
+    let taken: Vec<str> = []
+    for n in names { taken.push(std.text.lower(n)) }
+    let name = gif_unique_name(spec.base, taken)
+    let rel = gif_library_rel(repo_layout, name)
+    let dest = "$root/$rel"
+    let moved = how is GifImportHow.Move && (try std.sys.Fs.rename(spec.src, dest)).is_ok()
+    if !moved {
+        let bytes = (try std.sys.Fs.read(spec.src)).ok() ?? return ("", "Couldn’t read the GIF")
+        if !(try std.sys.Fs.write(dest, bytes)).is_ok() { return ("", "Couldn’t write $dest") }
+    }
+    if repo_layout {
+        let head = if prev.len() == 0 { "$GIF_INDEX_HEADER\n" } else if prev.ends_with("\n") { prev } else { "$prev\n" }
+        // Index entry is best-effort metadata; the GIF file is already written at dest.
+        let _ = host_write_private_path(index_path, "$head${gif_index_line(rel, spec.tags, spec.source)}")
+    }
+    (dest, "")
+}
+
+/// Where a request's source link is recorded in `gifs.tsv`; local files stay private.
+priv fn gif_source_link(req: GifRequest) -> str {
+    match req.source {
+        GifSource.XPost { user, id, media } => if media > 1 { "https://x.com/$user/status/$id/video/$media" } else { "https://x.com/$user/status/$id" }
+        GifSource.Direct { url } | GifSource.Site { url } => url.clone()
+        GifSource.Local { .. } => ""
+    }
+}
+
+/// A local `.gif` with no trim or caption that already fits is imported as it is.
+priv fn gif_import_as_is(req: GifRequest, size: u64, target: u64) -> bool {
+    let plain = req.start_ms == 0 && req.end_ms == 0 && req.caption.len() == 0 && size > 0 && size <= target
+    match req.source {
+        GifSource.Local { path } => plain && std.text.lower(path).ends_with(".gif")
+        GifSource.XPost { .. } | GifSource.Direct { .. } | GifSource.Site { .. } => false
+    }
+}
+
+/// The request in `query`: an unquoted local path with spaces counts when that file exists.
+priv fn gif_request_for(query: str, user_home: str) -> Option<GifRequest> needs { std.sys.Fs } {
+    let t = std.text.trim(query)
+    if (t.starts_with("/") || t.starts_with("~/") || windows_path_absolute(t)) && t.contains(" ") && gif_file_size(script_expand_cwd(t, user_home)) > 0 {
+        return .Some(GifRequest { source: GifSource.Local { path: t.clone() } })
+    }
+    gif_parse_request(t)
+}
+
+/// Read only face 0's `cmap` table from a scalable outline font file (skipping color bitmap fonts).
+priv fn gif_read_font_cmap(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.with_capacity(16)
+    let _: u64 = std.sys.Fs.read_at(fd, 0, 16, mut head) ?? return .None
+    let sfnt_off = gif_sfnt_face0_offset(head.view_of()) ?? return .None
+    let hdr = std.bytes.Bytes.with_capacity(12)
+    let _: u64 = std.sys.Fs.read_at(fd, sfnt_off, 12, mut hdr) ?? return .None
+    let num_tables = gif_sfnt_table_count(hdr.view_of()) ?? return .None
+    let rec_len = num_tables * 16
+    let recs = std.bytes.Bytes.with_capacity(rec_len)
+    let _: u64 = std.sys.Fs.read_at(fd, sfnt_off + 12, rec_len, mut recs) ?? return .None
+    let (cmap_off, cmap_len) = gif_sfnt_cmap_span(recs.view_of(), num_tables) ?? return .None
+    let cmap = std.bytes.Bytes.with_capacity(cmap_len)
+    let done: u64 = 0
+    while done < cmap_len {
+        let want = std.num.min(65_536, cmap_len - done)
+        let got: u64 = std.sys.Fs.read_at(fd, cmap_off + done, want, mut cmap) ?? return .None
+        if got == 0 { return .None }
+        done += got
+    }
+    .Some(cmap)
+}
+
+/// Pick the first candidate font covering every visible character of `caption`, or `( "", error )`.
+priv fn gif_select_caption_font_from(candidates: Vec<str>, caption: str) -> (str, str) needs { std.sys.Fs } {
+    if caption.len() == 0 { return ("", "") }
+    if gif_caption_is_ascii(caption) {
+        let font = for f in candidates { if gif_file_size(f) > 0 { break f.clone() } } else { "" }
+        return (font, "")
+    }
+    let saw_font = false
+    let checked: u64 = 0
+    let best_count: u64 = 0
+    let best_cp: u32 = 0
+    for f in candidates {
+        if gif_file_size(f) == 0 { continue }
+        saw_font = true
+        let .Some(cmap) = gif_read_font_cmap(f) else { continue }
+        let (miss, cp) = gif_cmap_missing(cmap.view_of(), caption)
+        if miss == 0 { return (f.clone(), "") }
+        if checked == 0 || miss < best_count { best_count = miss; best_cp = cp }
+        checked += 1
+    }
+    if checked > 0 { return ("", gif_caption_missing_error(best_cp)) }
+    if saw_font { return ("", gif_caption_missing_error(gif_first_non_ascii_cp(caption))) }
+    ("", "")
+}
+
+priv fn gif_select_caption_font(platform: Platform, caption: str) -> (str, str) needs { std.sys.Fs } {
+    if caption.len() == 0 { return ("", "") }
+    gif_select_caption_font_from(gif_caption_fonts_for(platform, caption), caption)
+}
+
+/// Fresh private scratch space for one conversion, with the caption written out for drawtext.
+/// Returns the work folder, the caption file (empty without a caption) and the font to use.
+priv fn gif_prepare_work(home: str, req: GifRequest, stamp: u64, font: str) -> (str, str, str) needs { std.sys.Fs } {
+    let root = host_cache_dir(home, "gif-work")
+    if !gif_cache_ensure_dir(root) { return ("", "", "") }
+    let work = "$root/job-$stamp"
+    let _ = (try std.sys.Fs.remove_tree(work)).ok()
+    if !(try std.sys.Fs.create_dir_mode(work, GIF_CACHE_DIR_MODE)).is_ok() { return ("", "", "") }
+    if req.caption.len() == 0 { return (work, "", "") }
+    let cap = "$work/caption.txt"
+    let bytes = std.bytes.of_str(req.caption)
+    let wrote = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(cap), std.sys.OpenHow.CreateNew, GIF_CACHE_FILE_MODE)?
+        let wr = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let cl = (try std.sys.Fs.close(move fd)).is_ok()
+        wr && cl
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        let _ = (try std.sys.Fs.remove(cap)).ok()
+        return (work, "", "")
+    }
+    (work, cap, font.clone())
+}
+
+/// The inputs `GifJob.advance` reads from disk after the running step: the fxtwitter answer and the GIF's size.
+priv fn gif_step_inputs(j: GifJob) -> (str, u64) needs { std.sys.Fs } {
+    let json_read: Option<str> = if j.stage is GifStage.Fetching { try std.sys.Fs.read_text(j.post_json()) } else { Option<str>.None }
+    let json = json_read ?? ""
+    let size = if j.stage is GifStage.Encoding { gif_file_size(j.out) } else { 0 }
+    (json, size)
+}
+
+priv fn gif_expand_request(req: GifRequest, user_home: str) -> GifRequest {
+    let r = req.clone()
+    if r.source is GifSource.Local { path } { r.source = GifSource.Local { path: script_expand_cwd(path, user_home) } }
+    r
+}
+
+/// True when `a` and `b` name the same conversion once leading `~/` is expanded against `user_home`.
+priv fn gif_request_matches(a: GifRequest, b: GifRequest, user_home: str) -> bool {
+    gif_expand_request(a, user_home) == gif_expand_request(b, user_home)
+}
+
+priv fn gif_opt_request_eq(a: Option<GifRequest>, b: Option<GifRequest>) -> bool {
+    match a {
+        .Some(ra) => if b is .Some(rb) { ra == rb } else { false }
+        .None => b is .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Panel
+// ---------------------------------------------------------------------------------------------
+
+/// Entering GIF mode: a live library is (re)listed on the next tick, where file access is held.
+priv fn app_gif_on_enter(mut st: LauncherState) {
+    if st.is_live() {
+        st.live.gif.loaded = false
+    } else if !st.live.gif.loaded {
+        st.live.gif.items = gif_demo_library(st.live.gif.scenario)
+        st.live.gif.root = "~/.config/switchblade/gifs"
+        st.live.gif.loaded = true
+    }
+    if st.live.gif.job.stage is GifStage.Failed | GifStage.Done { st.live.gif.job = GifJob {} }
+    gif_online_clear_error(mut st.live.gif.online)
+}
+
+/// Demo/headless proofs: `gif-empty` and `gif-long` libraries, and a conversion caught
+/// `gif-converting` or `gif-failed` for the query typed with `--headless-query`.
+priv fn app_gif_proof(mut st: LauncherState, card: str) {
+    st.live.gif.scenario = card.clone()
+    st.live.gif.items = gif_demo_library(card)
+    let fallback = if card == "gif-failed" { "~/Movies/standup.mov" } else { "https://x.com/anomaly/status/1866000000000000000" }
+    if card == "gif-failed" && st.query.len() == 0 { app_set_query_plain(mut st, fallback) }
+    let req = gif_parse_request(st.query) ?? gif_parse_request(fallback) ?? return ()
+    if card == "gif-converting" || card == "gif-failed" {
+        let _ = GifJob.begin(mut st.live.gif.job, req, "/demo", GIF_DEFAULT_MAX_BYTES, "", "")
+        let replies: Vec<(u32, u64)> = if card == "gif-failed" { [(127, 0)] } else { [(0, 0), (0, 0), (0, 5_400_000)] }
+        for r in replies {
+            let (code, size) = r
+            let _ = GifJob.advance(mut st.live.gif.job, code, "", GIF_DEMO_POST, size, st.platform)
+        }
+    }
+    app_gif_rebuild(mut st)
+}
+
+priv const GIF_DEMO_POST: str = "{\"code\":200,\"tweet\":{\"media\":{\"all\":[{\"type\":\"gif\",\"url\":\"https://video.twimg.com/tweet_video/demo.mp4\"},{\"type\":\"video\",\"url\":\"https://video.twimg.com/ext_tw_video/demo2.mp4\"}]}}}"
+
+/// Recompute `g.hits` and the 4-column masonry layout from `g.filter`, local `items`, and `online.items`.
+priv fn app_gif_rebuild_hits(mut g: GifState, query: str) {
+    if g.request is .Some {
+        g.hits = []
+        g.layout = GifMasonryLayout {}
+        return ()
+    }
+    let hits: Vec<u64> = if g.filter is GifFilter.Online { [] } else { gif_library_filter(g.items, query) }
+    if gif_online_matches(g, query) {
+        let base = g.items.len()
+        for j in 0..g.online.items.len() { hits.push(base + j) }
+    }
+    g.layout = gif_build_layout(g.items, g.online.items, hits)
+    g.hits = hits
+}
+
+priv fn app_gif_rebuild(mut st: LauncherState) {
+    let user_home = st_user_home(st)
+    st.live.gif.user_home = user_home.clone()
+    st.live.gif.request = gif_parse_request(st.query)
+    st.live.gif.resolved_query = ""
+    if st.live.gif.job.stage is GifStage.Failed | GifStage.Done {
+        let matches_job = if st.live.gif.request is .Some(req) {
+            gif_request_matches(req, st.live.gif.job.req, user_home)
+        } else {
+            false
+        }
+        if !matches_job { st.live.gif.job = GifJob {} }
+    }
+    app_gif_rebuild_hits(mut st.live.gif, st.query)
+}
+
+/// Rebuild GIF mode after a query edit, cancelling any pending download-then-paste/copy/save.
+priv fn app_gif_on_query(mut st: LauncherState, host: HostHandle) needs { Http } {
+    if st.live.gif.online.last_query != st.query {
+        st.live.gif.online.last_query = st.query.clone()
+        let _ = app_gif_cancel_pending_action(mut st, host)
+    }
+    app_gif_rebuild(mut st)
+}
+
+/// Switch the `All | Library | Online` header filter pill.
+priv fn app_gif_set_filter(mut st: LauncherState, host: HostHandle, next: GifFilter) needs { Http } {
+    if st.live.gif.filter == next { return () }
+    let _ = app_gif_cancel_pending_action(mut st, host)
+    st.live.gif.filter = next
+    gif_online_clear_error(mut st.live.gif.online)
+    app_gif_rebuild_hits(mut st.live.gif, st.query)
+    st.selected = 0
+    st.scroll_y = 0.0
+    st.dirty = true
+}
+
+/// List a live library the first frame GIF mode shows (or after Reload), and resolve unquoted
+/// local paths with spaces against the filesystem when the query changes.
+priv fn app_gif_tick(mut st: LauncherState) needs { std.sys.Fs } {
+    if !st.is_live() || !(st.mode is ViewMode.Gif) { return () }
+    let user_home = st_user_home(st)
+    if !st.live.gif.loaded {
+        gif_load_library(mut st.live.gif, st.home, user_home)
+        app_gif_rebuild(mut st)
+        st.dirty = true
+    }
+    if st.live.gif.resolved_query != st.query {
+        st.live.gif.resolved_query = st.query.clone()
+        let resolved = gif_request_for(st.query, user_home)
+        if !gif_opt_request_eq(resolved, st.live.gif.request) {
+            st.live.gif.request = resolved
+            app_gif_rebuild_hits(mut st.live.gif, st.query)
+            st.dirty = true
+        }
+    }
+}
+
+priv fn app_gif_run(mut st: LauncherState, host: HostHandle, step: GifStep) needs { Extensions } {
+    let tag = "$GIF_TAG_PREFIX${st.live.gif.gen}"
+    if host_ext_run_argv(host, tag, step.argv, script_mode_code(ScriptMode.Silent), ExtRunContext { stdin_text: "", cwd: "", selection: "", app_path: "" }) {
+        st.live.gif.running = tag
+    } else {
+        st.live.gif.running = ""
+        st.live.gif.job.stage = .Failed
+        st.live.gif.job.error = "Couldn’t start ${step.tool.name()}. ${gif_install_hint(step.tool, st.platform)}"
+    }
+}
+
+/// Start converting the query's request in the background.
+priv fn app_gif_convert(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    let req = (if st.is_live() { gif_request_for(st.query, st_user_home(st)) } else { st.live.gif.request.clone() }) ?? return ()
+    if st.live.gif.job.busy() { app_set_toast(mut st, "Still converting the last one…", now_ns); return () }
+    if !st.is_live() { app_set_toast(mut st, "Preview: would convert ${req.source.label()} into a GIF", now_ns); return () }
+    let user_home = st_user_home(st)
+    st.live.gif.user_home = user_home.clone()
+    st.live.gif.request = .Some(req.clone())
+    st.live.gif.resolved_query = st.query.clone()
+    let full = gif_expand_request(req, user_home)
+    if full.source is GifSource.Local { path } {
+        let size = gif_file_size(path)
+        if size == 0 { app_set_toast(mut st, "No file at ${gif_file_leaf(path)}", now_ns); return () }
+        if gif_import_as_is(full, size, st.live.gif.config.max_bytes) {
+            let (dest, err) = gif_import_file(st.live.gif.root, st.live.gif.repo_layout, GifImportSpec { base: gif_base_name(full), src: path.clone(), tags: "", source: "" }, GifImportHow.Copy)
+            app_gif_imported(mut st, host, full, dest, err, gif_size_label(size), now_ns)
+            return ()
+        }
+    }
+    let (picked_font, cap_err) = gif_select_caption_font(st.platform, full.caption)
+    if cap_err.len() > 0 {
+        st.live.gif.job = GifJob { stage: GifStage.Failed, req: full, error: cap_err }
+        app_clear_toast(mut st)
+        st.dirty = true
+        return ()
+    }
+    st.live.gif.gen = st.live.gif.gen + 1
+    let (work, cap, font) = gif_prepare_work(st.home, full, now_ns, picked_font)
+    if work.len() == 0 { app_set_toast(mut st, "Couldn’t create a scratch folder", now_ns); return () }
+    let step = GifJob.begin(mut st.live.gif.job, full, work, st.live.gif.config.max_bytes, cap, font) ?? return ()
+    app_gif_run(mut st, host, step)
+    app_clear_toast(mut st)
+    st.dirty = true
+}
+
+priv fn app_gif_imported(mut st: LauncherState, host: HostHandle, done_req: GifRequest, dest: str, err: str, detail: str, now_ns: u64) needs { Clipboard, std.sys.Fs } {
+    if dest.len() == 0 {
+        app_set_toast(mut st, err, now_ns)
+        return ()
+    }
+    let copied = host_write_clipboard_file(host, dest)
+    let user_home = st_user_home(st)
+    let prev_path = if GifState.selected_item(st.live.gif, st.selected) is .Some(it) { it.path.clone() } else { "" }
+    gif_load_library(mut st.live.gif, st.home, user_home)
+    if st.mode is ViewMode.Gif {
+        let cur_req = if st.is_live() { gif_request_for(st.query, user_home) } else { st.live.gif.request.clone() }
+        let same_req = if cur_req is .Some(req) { gif_request_matches(req, done_req, user_home) } else { false }
+        if same_req {
+            app_set_query_plain(mut st, "")
+            app_gif_rebuild(mut st)
+            st.selected = for i: u64 in 0..st.live.gif.hits.len() { if gif_hit_path(st.live.gif, st.live.gif.hits[i]) == dest { break i } } else { 0 }
+        } else {
+            app_gif_rebuild(mut st)
+            if st.is_live() {
+                st.live.gif.request = cur_req
+                st.live.gif.resolved_query = st.query.clone()
+                app_gif_rebuild_hits(mut st.live.gif, st.query)
+            }
+            st.selected = gif_restore_selection(st.live.gif, st.selected, prev_path)
+        }
+    }
+    let leaf = gif_file_leaf(dest)
+    app_set_toast(mut st, if copied { "Copied $leaf · $detail" } else { "Saved $leaf · $detail" }, now_ns)
+}
+
+/// Take a `gif:` step result: run the next step, or import, copy and report. Stale tags are dropped.
+priv fn app_gif_result(mut st: LauncherState, host: HostHandle, res: ScriptRunResult, now_ns: u64) -> bool needs { AppServices, std.sys.Fs } {
+    if !res.path.starts_with(GIF_TAG_PREFIX) { return false }
+    if res.path != st.live.gif.running || st.live.gif.running.len() == 0 { return true }
+    st.live.gif.running = ""
+    let (json, size) = gif_step_inputs(st.live.gif.job)
+    match GifJob.advance(mut st.live.gif.job, res.exit_code, res.output, json, size, st.platform) {
+        .Some(step) => app_gif_run(mut st, host, step)
+        .None => {
+            if st.live.gif.job.stage is GifStage.Done {
+                st.live.gif.job.width = gif_file_width(st.live.gif.job.out)
+            }
+            let j = st.live.gif.job.clone()
+            if j.stage is GifStage.Done {
+                let (dest, err) = gif_import_file(st.live.gif.root, st.live.gif.repo_layout, GifImportSpec { base: gif_base_name(j.req), src: j.out.clone(), tags: std.text.lower(j.req.caption), source: gif_source_link(j.req) }, GifImportHow.Move)
+                app_gif_imported(mut st, host, j.req, dest, err, j.summary(), now_ns)
+            } else if j.stage is GifStage.Failed {
+                let stale_fail = if st.live.gif.request is .Some(cur) { !gif_request_matches(cur, j.req, st_user_home(st)) } else { false }
+                if stale_fail {
+                    app_set_toast(mut st, "Couldn’t make the GIF: ${j.error}", now_ns)
+                    st.live.gif.job = GifJob {}
+                }
+            }
+            let _ = (try std.sys.Fs.remove_tree(j.work_dir)).ok()
+        }
+    }
+    st.dirty = true
+    true
+}
+
+/// Copy shortcut (`⌘C` / `⌘⇧C`) for the currently selected GIF.
+priv fn gif_copy_shortcut_action(st: LauncherState, shift: bool) -> Option<RowActionKind> {
+    if st.live.gif.request is .Some { return .None }
+    let it = GifState.selected_item(st.live.gif, st.selected) ?? return .None
+    if !shift { .Some(RowActionKind.CopyFile) }
+    else if it.is_online() { .Some(RowActionKind.CopyUrl) }
+    else { .Some(RowActionKind.CopyPath) }
+}
+
+/// Seed `gif.tsv` with mode `0600` when missing/empty, then open it in the default editor.
+priv fn app_gif_edit_config(home: str) needs { AppServices, std.sys.Fs } {
+    if home.len() == 0 { return () }
+    match host_read_config(home, GIF_CONFIG_FILE) {
+        ConfigRead.Missing => { let _ = host_write_private_config(home, GIF_CONFIG_FILE, GIF_CONFIG_SEED) }
+        ConfigRead.Text { text } => if text.len() == 0 { let _ = host_write_private_config(home, GIF_CONFIG_FILE, GIF_CONFIG_SEED) }
+        ConfigRead.Failed => ()
+    }
+    open_in_editor(host_config_path(home, GIF_CONFIG_FILE))
+}
+
+priv fn build_gif_actions(st: LauncherState) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if st.live.gif.request is .Some(req) {
+        if !st.live.gif.job.busy() { out.push(act_make(RowActionKind.GifConvert, "Convert to GIF · ${req.source.label()}", "play.rectangle.on.rectangle", "↵")) }
+    } else if GifState.selected_item(st.live.gif, st.selected) is .Some(it) {
+        out.push(act_make(RowActionKind.PasteFile, "Paste GIF", "doc.on.clipboard", "↵"))
+        out.push(act_make(RowActionKind.CopyFile, "Copy GIF", "doc.on.doc", "⌘↵"))
+        if it.is_online() {
+            out.push(act_make(RowActionKind.CopyUrl, "Copy Link", "link", "⌘⇧C"))
+            out.push(act_make(RowActionKind.GifSaveToLibrary, "Save to Library", "square.and.arrow.down", "⌘S"))
+        } else {
+            out.push(act_make(RowActionKind.CopyPath, "Copy Path", "link", "⌘⇧C"))
+            if it.source.starts_with("https://") { out.push(act_make(RowActionKind.CopyUrl, "Copy Source Link", "link", "")) }
+            out.push(act_make(RowActionKind.RevealInFinder, if st.platform.is_macos() { "Show in Finder" } else { "Show in Folder" }, "folder", "⌘⇧↵"))
+        }
+    }
+    act_push_refresh(mut out, RowActionKind.GifRefresh, "Reload Library")
+    out.push(act_make(RowActionKind.OpenInEditor, "Configure Online GIFs", "gearshape", ""))
+    out
+}
+
+priv fn gif_restore_selection(g: GifState, prev_sel: u64, prev_path: str) -> u64 {
+    let n = g.hits.len()
+    if n == 0 { return 0 }
+    if prev_path.len() > 0 {
+        for i: u64 in 0..n {
+            if gif_hit_path(g, g.hits[i]) == prev_path { return i }
+        }
+    }
+    std.num.min(prev_sel, n - 1)
+}
+
+priv fn app_gif_action(mut st: LauncherState, host: HostHandle, kind: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    st.dirty = true
+    match kind {
+        RowActionKind.GifConvert => return app_gif_convert(mut st, host, now_ns)
+        RowActionKind.GifRefresh => {
+            let prev_path = if GifState.selected_item(st.live.gif, st.selected) is .Some(it) { it.path.clone() } else { "" }
+            app_gif_leave(mut st, host)
+            app_gif_online_reset(mut st, host)
+            st.live.gif.loaded = false
+            app_gif_on_enter(mut st)
+            app_gif_rebuild(mut st)
+            app_gif_tick(mut st)
+            st.selected = gif_restore_selection(st.live.gif, st.selected, prev_path)
+            let n = st.live.gif.items.len()
+            app_set_toast(mut st, if n == 1 { "1 GIF" } else { "$n GIFs" }, now_ns)
+            return ()
+        }
+        RowActionKind.OpenInEditor => {
+            if !st.is_live() { app_set_toast(mut st, "Editing disabled in demo", now_ns); return () }
+            st.panel.reset_to_root_on_show = true
+            app_hide(mut st, host)
+            app_gif_edit_config(st.home)
+            return ()
+        }
+        _ => ()
+    }
+    if st.live.gif.request is .Some {
+        if kind is RowActionKind.PasteFile | RowActionKind.CopyFile | RowActionKind.CopyResult { app_gif_convert(mut st, host, now_ns) }
+        return ()
+    }
+    let it = match GifState.selected_item(st.live.gif, st.selected) {
+        .Some(v) => v
+        .None => {
+            if kind is RowActionKind.PasteFile && st.live.gif.filter is GifFilter.Online && !st.live.gif.config.online_ready() {
+                app_gif_action(mut st, host, RowActionKind.OpenInEditor, now_ns)
+            }
+            return ()
+        }
+    }
+    if it.is_online() {
+        match kind {
+            RowActionKind.PasteFile => app_gif_run_online_action(mut st, host, GifPendingActionKind.Paste, it, now_ns)
+            RowActionKind.CopyFile | RowActionKind.CopyResult => app_gif_run_online_action(mut st, host, GifPendingActionKind.Copy, it, now_ns)
+            RowActionKind.GifSaveToLibrary => app_gif_run_online_action(mut st, host, GifPendingActionKind.Save, it, now_ns)
+            RowActionKind.CopyUrl => app_copy_to_clipboard(mut st, host, it.link_url(), "Copied link", now_ns)
+            _ => ()
+        }
+        return ()
+    }
+    match kind {
+        RowActionKind.PasteFile => {
+            if !app_paste_back_file(mut st, host, it.path, it.name, true, now_ns) { app_set_toast(mut st, "Couldn’t paste ${it.name}", now_ns) }
+        }
+        RowActionKind.CopyFile | RowActionKind.CopyResult => {
+            if !host_write_clipboard_file(host, it.path) { app_set_toast(mut st, "Couldn’t copy ${it.name}", now_ns) }
+            else { app_set_copy_toast(mut st, "Copied ${it.name}", now_ns) }
+        }
+        RowActionKind.CopyPath => app_copy_to_clipboard(mut st, host, it.path, "Copied path", now_ns)
+        RowActionKind.CopyUrl => app_copy_to_clipboard(mut st, host, it.source, "Copied source link", now_ns)
+        RowActionKind.RevealInFinder => if !open_path_ok(it.path, true) { app_set_toast(mut st, "Couldn’t open the folder", now_ns) }
+        _ => ()
+    }
+}
+
+priv fn app_gif_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if mods.only_cmd() && key == 'r' {
+        app_gif_action(mut st, host, RowActionKind.GifRefresh, now_ns)
+    } else if mods.only_cmd() && key == 's' {
+        app_gif_action(mut st, host, RowActionKind.GifSaveToLibrary, now_ns)
+    } else if key == KEY_RETURN && mods.cmd && mods.shift && !mods.alt && !mods.ctrl {
+        app_gif_action(mut st, host, RowActionKind.RevealInFinder, now_ns)
+    } else if key == KEY_RETURN && mods.only_cmd() {
+        app_gif_action(mut st, host, RowActionKind.CopyFile, now_ns)
+    } else if key == KEY_RETURN {
+        app_gif_action(mut st, host, RowActionKind.PasteFile, now_ns)
+    } else {
+        let lv = gif_grid_viewport(st.live.gif.layout.content_h)
+        let next = gif_nav_step(st.live.gif.layout, st.selected, lv.h, key, mods, st.platform)
+        if next != st.selected && next < st.live.gif.layout.tiles.len() {
+            let _ = app_clear_system_confirm(mut st)
+            let _ = app_gif_cancel_pending_action(mut st, host)
+            st.selected = next
+            let new_sy = gif_reveal_tile(lv, st.scroll_y, st.live.gif.layout.tiles[next])
+            if (new_sy - st.scroll_y).abs() > 0.1 { st.input.scroll_last_ns = now_ns }
+            st.scroll_y = new_sy
+            vs.hover_row = .None
+            st.dirty = true
+        }
+    }
+}
+
+priv fn app_gif_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if hit_test_gif_filter_pill(px, py) is .Some(f) {
+        app_gif_set_filter(mut st, host, f)
+    } else if hit_test_footer_actions(px, py) {
+        app_open_actions(mut st, host)
+    } else if hit_test_gif_tile(px, py, st.scroll_y, st.live.gif.layout) is .Some(i) {
+        if i != st.selected { let _ = app_gif_cancel_pending_action(mut st, host) }
+        st.selected = i
+        app_gif_action(mut st, host, RowActionKind.PasteFile, now_ns)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CLI: `switchblade gif <link or file> [start-end] [caption]`
+// ---------------------------------------------------------------------------------------------
+
+priv const GIF_CLI_USAGE: str = "usage: switchblade gif <x.com post | video URL | file> [start-end] [caption…]
+  Converts to a looping GIF under the size target, saves it in the GIF library and prints its path.
+  --max-kb N    size target in KB, 64 to 1048576 (default from gif.tsv, else 2048)
+"
+
+priv fn gif_cli_run_step(step: GifStep) -> (u32, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(step.argv[0])
+    for i: u64 in 1..step.argv.len() { std.sys.arg(mut cmd, step.argv[i]) }
+    std.sys.timeout(mut cmd, 600_000_000_000)
+    match (try std.sys.Process.run_status(cmd)).ok() {
+        .None => (127, "Command not found: ${step.argv[0]}")
+        .Some(out) => {
+            let code: u32 = match out.status {
+                std.sys.Exit.Code { code } => code.to_u32()
+                std.sys.Exit.Signal { .. } | std.sys.Exit.Unknown => if out.timed_out { EXT_EXIT_TIMED_OUT } else { 1 }
+            }
+            (code, "${out.stderr}${out.stdout}")
+        }
+    }
+}
+
+/// Resolve the CLI's `<source> [start-end] [caption…]` words: unlike the panel (where bare words
+/// search the library), relative file paths such as `./clip.mp4` and existing `clip.mp4` count.
+priv fn gif_cli_request(words: Vec<str>, user_home: str) -> Option<GifRequest> needs { std.sys.Fs } {
+    if words.len() == 0 { return .None }
+    let first = words[0].clone()
+    let quoted = if first.contains(" ") && !first.starts_with("\"") { "\"$first\"" } else { first.clone() }
+    let tail_words: Vec<str> = []
+    for i: u64 in 1..words.len() { tail_words.push(words[i].clone()) }
+    let rest = std.text.join(tail_words, " ")
+    let query = if rest.len() > 0 { "$quoted $rest" } else { quoted }
+    if gif_request_for(query, user_home) is .Some(req) { return .Some(req) }
+    let path = std.text.trim(first)
+    if path.len() == 0 || path.contains("\n") || path.contains("\x00") { return .None }
+    let explicit_rel = path.starts_with("./") || path.starts_with("../") || path.starts_with(".\\") || path.starts_with("..\\")
+    if explicit_rel || gif_file_size(path) > 0 {
+        return .Some(gif_request_with_tail(GifSource.Local { path }, std.text.trim(rest)))
+    }
+    .None
+}
+
+/// `switchblade gif …`: convert and import without the panel, for scripts and smoke tests.
+priv fn cli_try_gif_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { Store, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if args.len() == 0 || args[0] != "gif" { return .None }
+    let words: Vec<str> = []
+    let max_kb: u64 = 0
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--max-kb" || args[i].starts_with("--max-kb=") {
+            let (raw, step): (str, u64) = if args[i] == "--max-kb" {
+                if i + 1 >= args.len() { let _ = std.os.eprint("switchblade gif: --max-kb requires a value\n") ?? (); return .Some(2) }
+                (args[i + 1].clone(), 2)
+            } else {
+                (args[i][9..args[i].len()].clone(), 1)
+            }
+            match gif_parse_max_kb(raw) {
+                .Ok(kb) => max_kb = kb
+                .Err(msg) => { let _ = std.os.eprint("switchblade gif: $msg\n") ?? (); return .Some(2) }
+            }
+            i = i + step
+            continue
+        }
+        if args[i] == "--help" || args[i] == "-h" { let _ = std.os.print(GIF_CLI_USAGE) ?? (); return .Some(0) }
+        words.push(args[i].clone())
+        i = i + 1
+    }
+    let user_home = get_home_dir()
+    let g = GifState {}
+    gif_load_library(mut g, home, user_home)
+    if max_kb >= GIF_MIN_MAX_KB { g.config.max_bytes = max_kb * 1024 }
+    let query = std.text.join(words, " ")
+    let req = gif_expand_request(gif_cli_request(words, user_home) ?? {
+        let _ = std.os.eprint(if query.len() == 0 { GIF_CLI_USAGE } else { "switchblade gif: not a link or file: $query\n" }) ?? ()
+        return .Some(2)
+    }, user_home)
+    if req.source is GifSource.Local { path } {
+        let size = gif_file_size(path)
+        if size == 0 { let _ = std.os.eprint("switchblade gif: no file at $path\n") ?? (); return .Some(1) }
+        if gif_import_as_is(req, size, g.config.max_bytes) {
+            let (dest, err) = gif_import_file(g.root, g.repo_layout, GifImportSpec { base: gif_base_name(req), src: path.clone(), tags: "", source: "" }, GifImportHow.Copy)
+            if dest.len() > 0 {
+                let _ = std.os.print("$dest\t${gif_size_label(size)}\n") ?? ()
+                return .Some(0)
+            }
+            let _ = std.os.eprint("switchblade gif: $err\n") ?? ()
+            return .Some(1)
+        }
+    }
+    let platform = Platform.detect()
+    let (picked_font, cap_err) = gif_select_caption_font(platform, req.caption)
+    if cap_err.len() > 0 { let _ = std.os.eprint("switchblade gif: $cap_err\n") ?? (); return .Some(1) }
+    let (work, cap, font) = gif_prepare_work(home, req, std.sys.Clock.now(), picked_font)
+    if work.len() == 0 { let _ = std.os.eprint("switchblade gif: couldn’t create a scratch folder\n") ?? (); return .Some(1) }
+    let job = GifJob {}
+    let next = GifJob.begin(mut job, req, work, g.config.max_bytes, cap, font)
+    while next is .Some(step) {
+        let _ = std.os.eprint("· ${job.status()}\n") ?? ()
+        let (code, output) = gif_cli_run_step(step)
+        let (json, size) = gif_step_inputs(job)
+        if job.stage is GifStage.Encoding && size > 0 { let _ = std.os.eprint("  ${gif_size_label(size)}\n") ?? () }
+        next = GifJob.advance(mut job, code, output, json, size, platform)
+    }
+    let code: u8 = if job.stage is GifStage.Done {
+        job.width = gif_file_width(job.out)
+        let (dest, err) = gif_import_file(g.root, g.repo_layout, GifImportSpec { base: gif_base_name(job.req), src: job.out.clone(), tags: std.text.lower(job.req.caption), source: gif_source_link(job.req) }, GifImportHow.Move)
+        if dest.len() > 0 {
+            let _ = std.os.print("$dest\t${job.summary()}\n") ?? ()
+            0
+        } else {
+            let _ = std.os.eprint("switchblade gif: $err\n") ?? ()
+            1
+        }
+    } else {
+        let _ = std.os.eprint("switchblade gif: ${job.error}\n") ?? ()
+        1
+    }
+    let _ = (try std.sys.Fs.remove_tree(work)).ok()
+    .Some(code)
+}

@@ -1,0 +1,279 @@
+/// `switchblade.toml` `schema = 2` (WASM plugin) parsing and validation helpers.
+namespace switchblade
+
+priv const EXT_WASM_MIN_MEM_MB: u64 = 16
+priv const EXT_WASM_MAX_MEM_MB: u64 = 64
+priv const EXT_WIDGET_MIN_REFRESH_S: u64 = 60
+
+/// Tracks `schema = 2`-only keys seen during parsing so validation is independent of key order.
+priv struct ExtV2Seen {
+    has_schema: bool = false
+    has_legacy_ext: bool = false
+    has_abi: bool = false
+    abi_line: u32 = 1
+    has_wasm: bool = false
+    wasm_line: u32 = 1
+    has_budget: bool = false
+    budget_line: u32 = 1
+    has_hooks: bool = false
+    hooks_line: u32 = 1
+    v2_caps: Vec<(u32, str)> = []
+    widget_diags: Vec<ExtDiagnostic> = []
+}
+
+/// True when `rel` is a safe relative `.wasm` path (no leading slash, `\`, `:`, NUL, empty, or `..` segment).
+priv fn ext_wasm_rel_valid(rel: str) -> bool {
+    if rel.len() <= 5 || rel.len() > 512 { return false }
+    if !rel.ends_with(".wasm") { return false }
+    let first = rel.byte(0)
+    if first == '/' || first == '\\' { return false }
+    for i: u64 in 0..rel.len() {
+        let b = rel.byte(i)
+        if b == 0 || b == '\\' || b == ':' { return false }
+    }
+    for seg in std.text.split(rel, "/") {
+        if seg.len() == 0 || seg == ".." || ext_is_win_reserved_segment(seg) { return false }
+    }
+    true
+}
+
+/// Resolve a manifest's relative `wasm` path against `manifest_path`'s parent directory.
+/// Only file-backed `UserExt` and `AppBundle` manifests may load a `.wasm` module.
+priv fn ext_resolve_wasm_path(manifest_path: str, rel: str, source: ExtSourceKind) -> str {
+    if !(source is ExtSourceKind.UserExt | ExtSourceKind.AppBundle) { return "" }
+    if manifest_path.len() == 0 || manifest_path.starts_with("bundled:") { return "" }
+    if !ext_wasm_rel_valid(rel) { return "" }
+    let found = false
+    let last_sep: u64 = 0
+    for i: u64 in 0..manifest_path.len() {
+        let b = manifest_path.byte(i)
+        if b == '/' || b == '\\' {
+            found = true
+            last_sep = i
+        }
+    }
+    if !found { return "" }
+    if last_sep == 0 {
+        "/$rel"
+    } else {
+        let parent = manifest_path[0..last_sep]
+        "$parent/$rel"
+    }
+}
+
+/// Apply a `schema = 2` root key (`abi`, `wasm`). Returns true when `key` was recognized.
+priv fn ext_apply_v2_root_kv(
+    mut m: ExtManifest,
+    mut seen: ExtV2Seen,
+    key: str,
+    val: TomlVal,
+    line: u32,
+    mut diags: Vec<ExtDiagnostic>,
+) -> bool {
+    if key == "abi" {
+        seen.has_abi = true
+        seen.abi_line = line
+        match val {
+            TomlVal.Int { v } => {
+                if v != plugin.PLUGIN_ABI_VERSION.to_u64() {
+                    m.abi = if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() }
+                    ext_push_err(mut diags, line, "ext.manifest.unsupported_abi", "unsupported abi = $v (expected abi = 1)")
+                } else {
+                    m.abi = plugin.PLUGIN_ABI_VERSION
+                }
+            }
+            TomlVal.Invalid => ()
+            _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'abi' must be an integer")
+        }
+        true
+    } else if key == "wasm" {
+        seen.has_wasm = true
+        seen.wasm_line = line
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            m.wasm = std.text.trim(s)
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Apply a key inside the `schema = 2` `[budget]` table.
+priv fn ext_apply_budget_kv(
+    mut grants: plugin.Grants,
+    key: str,
+    val: TomlVal,
+    line: u32,
+    strict: bool,
+    mut diags: Vec<ExtDiagnostic>,
+) {
+    if key == "memory_mb" {
+        match val {
+            TomlVal.Int { v } => {
+                if v < EXT_WASM_MIN_MEM_MB || v > EXT_WASM_MAX_MEM_MB {
+                    ext_push_err(mut diags, line, "ext.manifest.invalid_budget", "memory_mb = $v out of range (expected 16..=64)")
+                } else {
+                    grants.memory_mb = v.to_u32()
+                }
+            }
+            TomlVal.Invalid => ()
+            _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'memory_mb' must be an integer")
+        }
+    } else {
+        ext_push_unknown_key(mut diags, strict, line, "[budget]", key)
+    }
+}
+
+/// Apply a key inside the `schema = 2` `[hooks]` table.
+priv fn ext_apply_hooks_kv(
+    mut hooks: ExtHooks,
+    key: str,
+    val: TomlVal,
+    line: u32,
+    strict: bool,
+    mut diags: Vec<ExtDiagnostic>,
+) {
+    if key == "on_show" {
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { hooks.on_show = b }
+    } else if key == "on_hide" {
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { hooks.on_hide = b }
+    } else {
+        ext_push_unknown_key(mut diags, strict, line, "[hooks]", key)
+    }
+}
+
+/// Apply a `schema = 2` `[capabilities]` key. Returns true when `key` was recognized.
+priv fn ext_apply_v2_caps_kv(
+    mut grants: plugin.Grants,
+    mut seen: ExtV2Seen,
+    key: str,
+    val: TomlVal,
+    line: u32,
+    mut diags: Vec<ExtDiagnostic>,
+) -> bool {
+    if key == "http" {
+        seen.v2_caps.push((line, key.clone()))
+        if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) { grants.http = xs }
+        true
+    } else if key == "clipboard" {
+        seen.v2_caps.push((line, key.clone()))
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            let low = std.text.lower(std.text.trim(s))
+            if low == "none" { grants.clipboard = .None }
+            else if low == "write" { grants.clipboard = .Write }
+            else if low == "read_write" { grants.clipboard = .ReadWrite }
+            else { ext_push_err(mut diags, line, "ext.manifest.invalid_capability", "invalid clipboard grant '$s' (expected none|write|read_write)") }
+        }
+        true
+    } else if key == "store" {
+        seen.v2_caps.push((line, key.clone()))
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { grants.store = b }
+        true
+    } else if key == "secrets" {
+        seen.v2_caps.push((line, key.clone()))
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { grants.secrets = b }
+        true
+    } else if key == "notify" {
+        seen.v2_caps.push((line, key.clone()))
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { grants.notify = b }
+        true
+    } else if key == "open" {
+        seen.v2_caps.push((line, key.clone()))
+        if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) { grants.open_schemes = xs }
+        true
+    } else if key == "selection" {
+        seen.v2_caps.push((line, key.clone()))
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { grants.selection = b }
+        true
+    } else {
+        false
+    }
+}
+
+/// Apply a key inside a `schema = 2` `[[widgets]]` table.
+priv fn ext_apply_widget_kv(
+    mut w: ExtWidgetSpec,
+    key: str,
+    val: TomlVal,
+    line: u32,
+    strict: bool,
+    mut diags: Vec<ExtDiagnostic>,
+) {
+    if key == "name" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { w.name = std.text.trim(s) }
+    } else if key == "title" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { w.title = std.text.trim(s) }
+    } else if key == "refresh_s" {
+        match val {
+            TomlVal.Int { v } => {
+                w.refresh_s = if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() }
+            }
+            TomlVal.Invalid => ()
+            _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'refresh_s' must be an integer")
+        }
+    } else {
+        ext_push_unknown_key(mut diags, strict, line, "[[widgets]]", key)
+    }
+}
+
+/// Validate `schema = 2` keys and `[[widgets]]` against the resolved `m.schema`.
+priv fn ext_validate_v2(mut m: ExtManifest, seen: ExtV2Seen, strict: bool, mut diags: Vec<ExtDiagnostic>) {
+    if !seen.has_schema && !seen.has_legacy_ext {
+        ext_push_err(mut diags, 1, "ext.manifest.missing_schema", "missing required top-level 'schema' (expected schema = 1 or 2)")
+    }
+    if m.schema != 2 {
+        // `schema = 1` ignores `[[widgets]]` tables completely for compatibility.
+        m.widgets.clear()
+        m.hooks = ExtHooks {}
+        if seen.has_wasm {
+            ext_push_err(mut diags, seen.wasm_line, "ext.manifest.schema_v2_only", "'wasm' requires schema = 2")
+        }
+        if seen.has_abi {
+            ext_push_err(mut diags, seen.abi_line, "ext.manifest.schema_v2_only", "'abi' requires schema = 2")
+        }
+        if seen.has_budget {
+            ext_push_unknown_key(mut diags, strict, seen.budget_line, "manifest", "[budget]")
+        }
+        if seen.has_hooks {
+            ext_push_unknown_key(mut diags, strict, seen.hooks_line, "manifest", "[hooks]")
+        }
+        for (ln, k) in seen.v2_caps {
+            ext_push_unknown_key(mut diags, strict, ln, "[capabilities]", k)
+        }
+        return ()
+    }
+    if seen.has_wasm && !ext_wasm_rel_valid(m.wasm) {
+        ext_push_err(mut diags, seen.wasm_line, "ext.manifest.invalid_wasm", "invalid wasm path '${m.wasm}' (expected a relative .wasm path without '..' or reserved Windows device names)")
+    }
+    if m.hooks.any() && m.wasm.len() == 0 {
+        ext_push_err(mut diags, seen.hooks_line, "ext.manifest.hooks_requires_wasm", "[hooks] requires a top-level 'wasm' module")
+    }
+    for d in seen.widget_diags {
+        diags.push(d.clone())
+    }
+    if m.widgets.len() > 0 {
+        if m.wasm.len() == 0 {
+            ext_push_err(mut diags, m.widgets[0].line, "ext.manifest.widget_requires_wasm", "[[widgets]] requires a top-level 'wasm' module")
+        }
+        let seen_widgets: Map<str, bool> = Map.new()
+        for i: u64 in 0..m.widgets.len() {
+            let ln = m.widgets[i].line
+            let name = m.widgets[i].name.clone()
+            if name.len() == 0 {
+                ext_push_err(mut diags, ln, "ext.manifest.missing_widget_name", "[[widgets]] entry is missing 'name'")
+            } else if !ext_slug_valid(name) {
+                ext_push_err(mut diags, ln, "ext.manifest.invalid_widget_name", ext_slug_invalid_msg("widget name", name))
+            } else if seen_widgets.contains(name) {
+                ext_push_err(mut diags, ln, "ext.manifest.duplicate_widget", "duplicate widget name '$name'")
+            } else {
+                seen_widgets.insert(name.clone(), true)
+            }
+            if m.widgets[i].title.len() == 0 && name.len() > 0 {
+                m.widgets[i].title = script_pretty_title(name)
+            }
+            if m.widgets[i].refresh_s.to_u64() < EXT_WIDGET_MIN_REFRESH_S {
+                ext_push_err(mut diags, ln, "ext.manifest.invalid_widget_refresh", "widget '$name' refresh_s = ${m.widgets[i].refresh_s} must be at least 60")
+            }
+        }
+    }
+}

@@ -1,0 +1,551 @@
+/// Dev-mode session snapshot (`dev-session.tsv`), 100 ms debounce + shutdown flush, and live
+/// off-thread Metal shader hot-reload orchestration (`HOT-0a` + `HOT-0b`).
+namespace switchblade
+
+priv const DEV_SESSION_DEBOUNCE_NS: u64 = 100_000_000
+priv const DEV_SHADER_POLL_NS: u64 = 100_000_000
+
+/// Real `$HOME` for filesystem indexing, app scanning, and workspace discovery even when `st.home`
+/// points at an isolated `$SWITCHBLADE_HOME` directory.
+priv fn st_user_home(st: LauncherState) -> str {
+    if st.rt.user_home.len() > 0 { st.rt.user_home.clone() } else { st.home.clone() }
+}
+
+/// Serializable launcher UI + window snapshot persisted to `dev-session.tsv` across dev restarts.
+@derive(Eq)
+pub struct DevSessionSnapshot {
+    pub mode: ViewMode = ViewMode.Root
+    pub scope: SearchScope = SearchScope.Root
+    pub clip_filter: ClipFilter = ClipFilter.All
+    pub query: str = ""
+    pub query_cursor: u64 = 0
+    pub selected: u64 = 0
+    pub scroll_y_centi: i64 = 0
+    pub knobs_open: bool = false
+    pub visible: bool = true
+    pub panel_h: u64 = 460
+    pub has_origin: bool = false
+    pub win_x_centi: i64 = 0
+    pub win_y_centi: i64 = 0
+}
+
+/// `.metal` mtime and generation tracker for UI shader hot reload.
+pub struct ShaderWatch {
+    pub types_stat: Option<std.sys.Stat> = Option<std.sys.Stat>.None
+    pub shaders_stat: Option<std.sys.Stat> = Option<std.sys.Stat>.None
+    pub reload_gen: u32 = 0
+    pub reload_pending: bool = false
+}
+
+/// Runtime tracker for debounced `dev-session.tsv` writes and live `.metal` mtime watching.
+pub struct DevSessionRuntime {
+    pub path: str = ""
+    pub has_last: bool = false
+    pub last_saved: DevSessionSnapshot = DevSessionSnapshot {}
+    pub pending_snap: DevSessionSnapshot = DevSessionSnapshot {}
+    pub pending_save_ns: u64 = 0
+    pub shader_dir: str = ""
+    pub last_shader_poll_ns: u64 = 0
+    pub ui_watch: ShaderWatch = ShaderWatch {}
+}
+
+priv fn centi_from_f32(v: f32) -> i64 {
+    (v.to_f64() * 100.0).round().to_i64()
+}
+
+priv fn centi_to_f32(c: i64) -> f32 {
+    (c.to_f64() / 100.0).to_f32()
+}
+
+priv fn fmt_centi(c: i64) -> str {
+    fmt_decimal_trimmed(c.to_f64() / 100.0, 2)
+}
+
+priv fn parse_centi(raw: str, fallback: i64) -> i64 {
+    match (try std.num.parse_f64(std.text.trim(raw))).ok() {
+        .Some(f) => (f * 100.0).round().to_i64()
+        .None => fallback
+    }
+}
+
+priv fn dev_scope_name(s: SearchScope) -> str {
+    match s {
+        SearchScope.Root => "root"
+        SearchScope.Files => "files"
+    }
+}
+
+priv fn dev_parse_scope(raw: str) -> SearchScope {
+    if std.text.lower(std.text.trim(raw)) == "files" { SearchScope.Files } else { SearchScope.Root }
+}
+
+priv fn dev_clip_filter_name(f: ClipFilter) -> str {
+    match f {
+        ClipFilter.All => "all"
+        ClipFilter.Pinned => "pinned"
+        ClipFilter.Links => "links"
+        ClipFilter.Code => "code"
+        ClipFilter.Images => "images"
+    }
+}
+
+priv fn dev_parse_clip_filter(raw: str) -> ClipFilter {
+    match std.text.lower(std.text.trim(raw)) {
+        "pinned" => ClipFilter.Pinned,
+        "links" => ClipFilter.Links,
+        "code" => ClipFilter.Code,
+        "images" => ClipFilter.Images,
+        _ => ClipFilter.All,
+    }
+}
+
+pub fn DevSessionSnapshot.scroll_y_pt(s: DevSessionSnapshot) -> f32 {
+    centi_to_f32(s.scroll_y_centi)
+}
+
+pub fn DevSessionSnapshot.win_x_pt(s: DevSessionSnapshot) -> f32 {
+    centi_to_f32(s.win_x_centi)
+}
+
+pub fn DevSessionSnapshot.win_y_pt(s: DevSessionSnapshot) -> f32 {
+    centi_to_f32(s.win_y_centi)
+}
+
+/// Encode `s` as deterministic key-value TSV with escaped `query` text.
+pub fn DevSessionSnapshot.encode_tsv(s: DevSessionSnapshot) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("v\t1\n")
+    buf.push_str("mode\t${ctl_mode_name(s.mode)}\n")
+    buf.push_str("scope\t${dev_scope_name(s.scope)}\n")
+    buf.push_str("clip_filter\t${dev_clip_filter_name(s.clip_filter)}\n")
+    buf.push_str("query\t")
+    tsv_push_escaped(mut buf, s.query)
+    buf.push_str("\n")
+    buf.push_str("query_cursor\t${s.query_cursor}\n")
+    buf.push_str("selected\t${s.selected}\n")
+    buf.push_str("scroll_y\t${fmt_centi(s.scroll_y_centi)}\n")
+    let ko = if s.knobs_open { "1" } else { "0" }
+    let vis = if s.visible { "1" } else { "0" }
+    buf.push_str("knobs_open\t$ko\n")
+    buf.push_str("visible\t$vis\n")
+    buf.push_str("panel_h\t${std.num.clamp(s.panel_h, 56, 460)}\n")
+    if s.has_origin {
+        buf.push_str("win_x\t${fmt_centi(s.win_x_centi)}\n")
+        buf.push_str("win_y\t${fmt_centi(s.win_y_centi)}\n")
+    }
+    bytes_into_str(buf)
+}
+
+/// Decode `raw` TSV into `Option<DevSessionSnapshot>`, returning `.None` on empty or unversioned text.
+pub fn DevSessionSnapshot.decode_tsv(raw: str) -> Option<DevSessionSnapshot> {
+    if std.text.trim(raw).len() == 0 { return .None }
+    let s = DevSessionSnapshot {}
+    let saw_any = false
+    let saw_x = false
+    let saw_y = false
+    for raw_line in std.text.split(raw, "\n") {
+        let line = strip_cr(raw_line)
+        if line.len() == 0 { continue }
+        if find_sub_from(line, "\t", 0) is .Some(sep) {
+            let k = line[0..sep]
+            let v = line[(sep + 1)..line.len()]
+            if k == "v" { saw_any = true }
+            else if k == "mode" {
+                saw_any = true
+                if ctl_parse_mode(v) is .Some(m) { s.mode = m }
+            } else if k == "scope" { saw_any = true; s.scope = dev_parse_scope(v) }
+            else if k == "clip_filter" { saw_any = true; s.clip_filter = dev_parse_clip_filter(v) }
+            else if k == "query" { saw_any = true; s.query = tsv_unescape(v) }
+            else if k == "query_cursor" { saw_any = true; s.query_cursor = std.num.parse_u64(std.text.trim(v)) ?? 0 }
+            else if k == "selected" { saw_any = true; s.selected = std.num.parse_u64(std.text.trim(v)) ?? 0 }
+            else if k == "scroll_y" { saw_any = true; s.scroll_y_centi = parse_centi(v, 0) }
+            else if k == "knobs_open" { saw_any = true; s.knobs_open = std.text.trim(v) == "1" || std.text.trim(v) == "true" }
+            else if k == "visible" { saw_any = true; s.visible = std.text.trim(v) != "0" && std.text.trim(v) != "false" }
+            else if k == "panel_h" { saw_any = true; s.panel_h = std.num.clamp(std.num.parse_u64(std.text.trim(v)) ?? 460, 56, 460) }
+            else if k == "win_x" { saw_any = true; saw_x = true; s.win_x_centi = parse_centi(v, 0) }
+            else if k == "win_y" { saw_any = true; saw_y = true; s.win_y_centi = parse_centi(v, 0) }
+        }
+    }
+    if !saw_any { return .None }
+    s.query_cursor = utf8_floor(s.query, s.query_cursor)
+    s.has_origin = saw_x && saw_y
+    .Some(s)
+}
+
+@derive(Eq, Copy)
+pub enum DevSessionMode {
+    Off,
+    InteractiveDev,
+    HeadlessOneshot,
+}
+
+/// Resolve the active `dev-session.tsv` path from CLI flags and `SWITCHBLADE_HOME`.
+priv fn resolve_dev_session_path(explicit_path: str, store_home: str, mode: DevSessionMode) -> str {
+    let trimmed = std.text.trim(explicit_path)
+    if trimmed.len() > 0 {
+        trimmed
+    } else if mode is DevSessionMode.InteractiveDev {
+        match store_custom_root(store_home) {
+            .Some(root) => "$root/dev-session.tsv"
+            .None => ""
+        }
+    } else {
+        ""
+    }
+}
+
+/// Atomically persist `snap` to `path` (0600 temp + rename inside a 0700 directory).
+priv fn dev_session_save_atomic(path: str, snap: DevSessionSnapshot) -> bool needs { Store } {
+    if path.len() == 0 { return false }
+    host_write_private_path(path, DevSessionSnapshot.encode_tsv(snap))
+}
+
+priv fn dev_session_load(path: str) -> Option<DevSessionSnapshot> needs { std.sys.Fs } {
+    if path.len() == 0 { return .None }
+    DevSessionSnapshot.decode_tsv(std.sys.Fs.read_text(path) ?? "")
+}
+
+/// Capture live state + panel geometry into a `DevSessionSnapshot`.
+priv fn dev_session_capture(st: LauncherState, vs: LauncherViewState, host: HostHandle) -> DevSessionSnapshot needs { Panel } {
+    let raw_h = if vs.host_panel_h >= 56 { vs.host_panel_h } else { vs.panel_h.round().to_u64() }
+    let (has_orig, wx, wy) = match host_panel_origin(host) {
+        .Some((x, y)) => (true, centi_from_f32(x), centi_from_f32(y))
+        .None => (st.rt.dev_session.last_saved.has_origin, st.rt.dev_session.last_saved.win_x_centi, st.rt.dev_session.last_saved.win_y_centi)
+    }
+    DevSessionSnapshot {
+        mode: st.mode,
+        scope: st.scope,
+        clip_filter: st.input.clip_filter,
+        query: st.query.clone(),
+        query_cursor: utf8_floor(st.query, st.input.query_cursor),
+        selected: st.selected,
+        scroll_y_centi: centi_from_f32(st.scroll_y),
+        knobs_open: st.panel.knobs_open,
+        visible: st.visible,
+        panel_h: std.num.clamp(raw_h, 56, 460),
+        has_origin: has_orig,
+        win_x_centi: wx,
+        win_y_centi: wy,
+    }
+}
+
+priv fn mode_row_count(st: LauncherState) -> u64 {
+    match st.mode {
+        ViewMode.Root => st.rows.len()
+        ViewMode.Clipboard => st.input.clip_indices.len()
+        ViewMode.Emoji => st.catalog.emoji_hits.len()
+        ViewMode.Processes => st.live.proc_indices.len()
+        ViewMode.Schedule => sched_viewport(st.live.schedule).count
+        ViewMode.Widgets => widget_row_count(st)
+        ViewMode.Audio => audio_viewport(st.live.audio, st.query).count
+        ViewMode.Bluetooth => bluetooth_viewport(st.live.bt, st.query).count
+        ViewMode.Snippets => st.catalog.snippet_indices.len()
+        ViewMode.Quicklinks => st.catalog.quicklink_indices.len()
+        ViewMode.Settings => if settings_has_page(st) { 0 } else { settings_state_viewport(st).count }
+        ViewMode.Timers => st.live.timers.items.len()
+        ViewMode.Gif => st.live.gif.hits.len()
+        ViewMode.Tabs => st.live.tabs.filtered.len()
+        ViewMode.Storage => if st.storage.cleanup.reviewing { st.storage.cleanup.marks.len() } else { st.storage.page.visible.len() }
+        ViewMode.Windows => st.live.windows.filtered.len()
+        ViewMode.MenuItems => st.live.menu_items.filtered.len()
+        ViewMode.CalcHistory => st.calc_history.filtered.len()
+        ViewMode.Contacts => st.live.contacts.filtered.len()
+        ViewMode.AppIcon => 5
+        ViewMode.Uninstall => st.live.uninstall.row_count()
+        ViewMode.Plugin => plugin_row_count(st.live.plugin)
+        ViewMode.SystemMonitor | ViewMode.Speedtest | ViewMode.Camera | ViewMode.Weather | ViewMode.Dictionary | ViewMode.Translate | ViewMode.Scratchpad | ViewMode.Onboarding => 0
+    }
+}
+
+priv fn dev_snap_panel_height(mut vs: LauncherViewState, host: HostHandle, raw_h: u64) needs { Panel } {
+    let ph = std.num.clamp(raw_h, 56, 460)
+    let ph_f = ph.to_f32()
+    vs.panel_h = ph_f
+    vs.panel_h_init = true
+    vs.panel_h_seg = ui.motion.Segment { target: ph_f, x0: ph_f, v0: 0.0, form: ui.motion.Form.Rest }
+    vs.host_panel_h = ph
+    host_set_panel_height(host, ph, false)
+}
+
+/// Apply a restored `DevSessionSnapshot` on startup before Frame 0 renders.
+priv fn app_dev_session_restore(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    snap: DevSessionSnapshot,
+    keep_cli_mode: bool,
+) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if !keep_cli_mode { app_enter_mode(mut st, mut vs, host, snap.mode) }
+    st.scope = snap.scope
+    st.input.clip_filter = snap.clip_filter
+    st.query = snap.query.clone()
+    if st.mode is ViewMode.Root { dt_sync_memo(mut st.input.dt_memo, st.query) }
+    st.input.query_cursor = utf8_floor(st.query, snap.query_cursor)
+    st.input.query_anchor = st.input.query_cursor
+    st.input.query_sel_all = false
+    if st.mode is ViewMode.Root && st.query.len() == 0 && (snap.panel_h > 200 || snap.selected > 0 || snap.scroll_y_centi > 0) {
+        st.panel.labs_root_expanded = true
+    }
+    app_refresh_results(mut st, mut vs, host)
+    let cnt = mode_row_count(st)
+    st.selected = if cnt > 0 { std.num.min(snap.selected, cnt - 1) } else { 0 }
+    if st.mode is ViewMode.Timers { st.live.timers.selected = st.selected }
+    st.scroll_y = if snap.scroll_y_centi > 0 { snap.scroll_y_pt() } else { 0.0 }
+    st.visible = snap.visible
+    if snap.visible {
+        app_show_panel(mut st, host)
+    } else {
+        FocusRetry.reset(mut st.panel.focus_retry)
+        host_set_visible(host, false)
+    }
+    if snap.knobs_open != st.panel.knobs_open {
+        st.panel.knobs_open = if st.headless { snap.knobs_open } else { host_toggle_knobs(host, if snap.knobs_open { 1 } else { 0 }) }
+    }
+    dev_snap_panel_height(mut vs, host, snap.panel_h)
+    if snap.has_origin {
+        let _ = host_set_panel_origin(host, snap.win_x_pt(), snap.win_y_pt())
+    }
+    st.rt.dev_session.has_last = true
+    st.rt.dev_session.last_saved = dev_session_capture(st, vs, host)
+    st.rt.dev_session.pending_save_ns = 0
+    st.dirty = true
+}
+
+priv fn file_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if path.len() == 0 { .None } else { (try std.sys.Fs.stat(path)).ok() }
+}
+
+priv fn ShaderWatch.seed(mut w: ShaderWatch, dir: str, types_file: str, shaders_file: str) -> str needs { std.sys.Fs } {
+    let clean = trim_trailing_slash(dir)
+    if clean.len() > 0 {
+        w.types_stat = file_stat("$clean/$types_file")
+        w.shaders_stat = file_stat("$clean/$shaders_file")
+    }
+    clean
+}
+
+priv fn ShaderWatch.poll_changed(mut w: ShaderWatch, dir: str, types_file: str, shaders_file: str) -> bool needs { std.sys.Fs } {
+    if dir.len() == 0 { return false }
+    let t_st = file_stat("$dir/$types_file")
+    let s_st = file_stat("$dir/$shaders_file")
+    if (t_st is .Some) && (s_st is .Some) && (t_st != w.types_stat || s_st != w.shaders_stat) {
+        w.types_stat = t_st
+        w.shaders_stat = s_st
+        true
+    } else {
+        false
+    }
+}
+
+priv fn ShaderWatch.take_completion(mut w: ShaderWatch, status: ShaderReloadStatus, ok_label: str, err_prefix: str) -> Option<(str, bool)> {
+    if status.gen == w.reload_gen || (status.state != 2 && status.state != 3) { return .None }
+    w.reload_gen = status.gen
+    w.reload_pending = false
+    let is_err = status.state == 3
+    let msg = if !is_err {
+        if status.message.len() > 0 { status.message.clone() } else { "$ok_label (${status.elapsed_ms} ms)" }
+    } else {
+        "$err_prefix: ${status.message}"
+    }
+    .Some((msg, is_err))
+}
+
+/// Seed initial `.metal` stat snapshots so startup does not trigger a redundant recompile.
+priv fn app_dev_shader_watch_init(mut rt: DevSessionRuntime) needs { std.sys.Fs } {
+    rt.shader_dir = ShaderWatch.seed(mut rt.ui_watch, rt.shader_dir, "ui_types.metal.inc", "shaders.metal.inc")
+}
+
+priv fn dev_splice_shader_pair(dir: str, types_file: str, shaders_file: str) -> (bool, str) needs { std.sys.Fs } {
+    let d = trim_trailing_slash(dir)
+    let types_src = std.sys.Fs.read_text("$d/$types_file") ?? ""
+    let shaders_src = std.sys.Fs.read_text("$d/$shaders_file") ?? ""
+    if types_src.len() == 0 || shaders_src.len() == 0 {
+        (false, "missing $types_file or $shaders_file in $d")
+    } else {
+        (true, ui.msl_splice_source(shaders_src, types_file, types_src))
+    }
+}
+
+/// Splice and queue an off-thread UI Metal shader reload from `dir`; returns `(ok, error_msg)`.
+priv fn dev_trigger_ui_shader_reload(host: HostHandle, dir: str) -> (bool, str) needs { Panel, std.sys.Fs } {
+    let (ok, spliced_or_err) = dev_splice_shader_pair(dir, "ui_types.metal.inc", "shaders.metal.inc")
+    if !ok { return (false, spliced_or_err) }
+    if host_reload_ui_shaders(host, spliced_or_err) { (true, "") } else { (false, "failed to queue UI shader reload") }
+}
+
+priv fn dev_report_shader_completion(mut st: LauncherState, comp: Option<(str, bool)>, now_ns: u64) needs { std.os.Libc } {
+    if comp is .Some((msg, _)) {
+        app_log(mut st.logs, "switchblade: $msg")
+        app_set_toast(mut st, msg, now_ns)
+        st.dirty = true
+    }
+}
+
+/// Poll background shader reload completions, `.metal` mtimes, and 100 ms debounced `dev-session.tsv` writes.
+priv fn app_dev_session_tick(
+    mut st: LauncherState,
+    vs: LauncherViewState,
+    host: HostHandle,
+    now_ns: u64,
+) needs { AppServices, std.os.Libc, std.sys.Fs } {
+    if st.rt.dev_session.shader_dir.len() > 0 || st.rt.dev_session.ui_watch.reload_pending {
+        let ui_comp = ShaderWatch.take_completion(mut st.rt.dev_session.ui_watch, host_ui_shader_reload_status(host), "Shaders reloaded", "Shader error")
+        dev_report_shader_completion(mut st, ui_comp, now_ns)
+    }
+
+    if st.rt.dev_session.shader_dir.len() > 0
+        && (st.rt.dev_session.last_shader_poll_ns == 0 || now_ns >= st.rt.dev_session.last_shader_poll_ns + DEV_SHADER_POLL_NS) {
+        st.rt.dev_session.last_shader_poll_ns = now_ns
+        if ShaderWatch.poll_changed(mut st.rt.dev_session.ui_watch, st.rt.dev_session.shader_dir, "ui_types.metal.inc", "shaders.metal.inc") {
+            let (ok, err) = dev_trigger_ui_shader_reload(host, st.rt.dev_session.shader_dir)
+            if !ok { app_log(mut st.logs, "switchblade: $err") }
+        }
+    }
+
+    if st.rt.dev_session.path.len() > 0 {
+        let cur = dev_session_capture(st, vs, host)
+        if !st.rt.dev_session.has_last || cur != st.rt.dev_session.last_saved {
+            if st.rt.dev_session.pending_save_ns == 0 || cur != st.rt.dev_session.pending_snap {
+                st.rt.dev_session.pending_snap = cur.clone()
+                st.rt.dev_session.pending_save_ns = now_ns + DEV_SESSION_DEBOUNCE_NS
+            }
+            if now_ns >= st.rt.dev_session.pending_save_ns {
+                if dev_session_save_atomic(st.rt.dev_session.path, cur) {
+                    st.rt.dev_session.has_last = true
+                    st.rt.dev_session.last_saved = cur
+                }
+                st.rt.dev_session.pending_save_ns = 0
+            }
+        } else {
+            st.rt.dev_session.pending_save_ns = 0
+        }
+    }
+}
+
+/// Immediate flush of `dev-session.tsv` on clean shutdown (`SIGTERM`, `SIGINT`, `Cmd+Q`, `ctl quit`).
+pub fn app_dev_session_flush(
+    mut st: LauncherState,
+    vs: LauncherViewState,
+    host: HostHandle,
+) needs { AppServices } {
+    if st.rt.dev_session.path.len() > 0 {
+        let cur = dev_session_capture(st, vs, host)
+        if (!st.rt.dev_session.has_last || cur != st.rt.dev_session.last_saved || st.rt.dev_session.pending_save_ns > 0)
+            && dev_session_save_atomic(st.rt.dev_session.path, cur) {
+            st.rt.dev_session.has_last = true
+            st.rt.dev_session.last_saved = cur
+            st.rt.dev_session.pending_save_ns = 0
+        }
+    }
+}
+
+/// JSON helper for `ctl pin` (`toggle` | `on` | `off`).
+priv fn ctl_apply_pin(mut st: LauncherState, mode_str: str, now_ns: u64) -> str {
+    let low = std.text.lower(std.text.trim(mode_str))
+    let next = if low == "on" || low == "true" || low == "1" {
+        true
+    } else if low == "off" || low == "false" || low == "0" {
+        false
+    } else if low.len() == 0 || low == "toggle" {
+        !st.rt.pin_dev
+    } else {
+        return ctl_err_json("invalid pin mode '$mode_str' (expected toggle, on, or off)")
+    }
+    st.rt.pin_dev = next
+    if next { st.rt.dev_mode = true }
+    app_set_toast(mut st, if next { "Dev panel pinned" } else { "Dev panel unpinned" }, now_ns)
+    st.dirty = true
+    ctl_ok_json("{\"pinned\":${jbool(st.rt.pin_dev)}}")
+}
+
+priv fn dev_resolve_shader_dir(arg: str, configured: str, fallback: str) -> str {
+    if std.text.trim(arg).len() > 0 { trim_trailing_slash(arg) }
+    else if configured.len() > 0 { configured.clone() }
+    else { fallback.clone() }
+}
+
+/// JSON helper for `ctl reload-shaders`.
+priv fn ctl_apply_reload_shaders(
+    mut st: LauncherState,
+    host: HostHandle,
+    ui_dir_arg: str,
+) -> str needs { Panel, std.sys.Fs } {
+    let ui_dir = dev_resolve_shader_dir(ui_dir_arg, st.rt.dev_session.shader_dir, "libs/ui/mac")
+    let (ui_ok, ui_err) = dev_trigger_ui_shader_reload(host, ui_dir)
+    if !ui_ok { return ctl_err_json(ui_err) }
+    st.rt.dev_session.ui_watch.reload_pending = true
+    ctl_ok_json("{\"queued\":true,\"ui\":true,\"ui_dir\":${jstr(ui_dir)}}")
+}
+
+/// JSON helper for `dev.set` (hermetic state + window origin mutator for dev/headless verification).
+priv fn ctl_apply_dev_set(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    req: std.json.Value,
+) -> str needs { AppServices, std.sys.Clock, std.sys.Random } {
+    let m_str = json_str(req, "mode")
+    if m_str.len() > 0 { let _ = ctl_enter_named_mode(mut st, mut vs, host, m_str, false, std.sys.Clock.now()) }
+    let sc_str = json_str(req, "scope")
+    if sc_str.len() > 0 { st.scope = dev_parse_scope(sc_str) }
+    let cf_str = json_str(req, "clip_filter")
+    if cf_str.len() > 0 { st.input.clip_filter = dev_parse_clip_filter(cf_str) }
+    if json_has(req, "active_script") {
+        let target = std.text.lower(json_trimmed(req, "active_script"))
+        if target.len() == 0 {
+            if root_has_staged_script(st) { app_clear_staged_root_args(mut st) }
+        } else {
+            for sc in st.catalog.scripts.items {
+                if std.text.lower(sc.slug) == target || sc.title_lower == target {
+                    st.input.active_arg = Option<StagedRootArg>.Some(StagedRootArg.Script { sc: sc.clone() })
+                    break ()
+                }
+            }
+        }
+    }
+    if json_has(req, "query") {
+        st.query = json_str(req, "query")
+        st.input.query_cursor = st.query.len()
+        st.input.query_anchor = st.input.query_cursor
+        st.input.query_sel_all = false
+        if st.mode is ViewMode.Root { dt_sync_memo(mut st.input.dt_memo, st.query) }
+    }
+    if json_has(req, "query_cursor") {
+        st.input.query_cursor = utf8_floor(st.query, json_u64(req, "query_cursor", st.query.len()))
+        st.input.query_anchor = st.input.query_cursor
+    }
+    app_refresh_results(mut st, mut vs, host)
+    if json_has(req, "dev_inspect") {
+        if json_bool(req, "dev_inspect", false) {
+            st.overlay.dev_inspect = DevInspectState { open: true, selected: json_u64(req, "dev_inspect_selected", 0) }
+            app_dev_inspect_sync(mut st, now_epoch_s())
+        } else {
+            DevInspectState.close(mut st.overlay.dev_inspect)
+        }
+    }
+    if json_has(req, "selected") {
+        let cnt = mode_row_count(st)
+        let want = json_u64(req, "selected", 0)
+        st.selected = if cnt > 0 { std.num.min(want, cnt - 1) } else { 0 }
+    }
+    if json_has(req, "actions_open") {
+        if json_bool(req, "actions_open", false) {
+            app_open_actions(mut st, host)
+        } else {
+            ActionsMenuState.close(mut st.overlay.actions)
+        }
+    }
+    if json_num_text(req, "scroll_y") is .Some(txt) {
+        st.scroll_y = centi_to_f32(parse_centi(txt, 0))
+    }
+    if json_has(req, "panel_h") {
+        dev_snap_panel_height(mut vs, host, json_u64(req, "panel_h", 460))
+    }
+    if json_num_text(req, "win_x") is .Some(nx) && json_num_text(req, "win_y") is .Some(ny) {
+        let _ = host_set_panel_origin(host, centi_to_f32(parse_centi(nx, 0)), centi_to_f32(parse_centi(ny, 0)))
+    }
+    st.dirty = true
+    let snap = dev_session_capture(st, vs, host)
+    let q = ui_redacted_query(st, st.redacts_private())
+    ctl_ok_json("{\"mode\":${jstr(ctl_mode_name(snap.mode))},\"query\":${jstr(q)},\"selected\":${snap.selected},\"panel_h\":${snap.panel_h},\"has_origin\":${jbool(snap.has_origin)}}")
+}

@@ -1,0 +1,236 @@
+/// Hyperkey's controller: the full-panel editor under Settings › Hotkeys (keys, clicks, persistence)
+/// and keeping the host's remap in step with `OverrideStore.hyperkey`, at boot, on every change and
+/// after a crash. Demo, headless and Linux runs never reach the host: they only keep the setting.
+namespace switchblade
+
+/// Where the undo for a live remap waits, in the data dir, so the next launch can replay it if
+/// Switchblade died with Caps Lock still remapped.
+priv const HYPERKEY_MARKER_FILE: str = "hyperkey-restore.json"
+
+/// Whether this run may touch the key remap at all: a live macOS or Windows session. Mac uses the
+/// HID service remap; Windows installs the opt-in low-level keyboard hook.
+priv fn hyperkey_host_allowed(st: LauncherState) -> bool {
+    st.is_live() && (st.platform.is_macos() || st.platform.is_windows())
+}
+
+/// The status a run that never reaches the host shows: on reads as working once Accessibility is in
+/// (Windows has no Accessibility gate, so its offscreen runs always read as working).
+@budget(max_heap_allocs: 0)
+priv fn hyperkey_offline_status(c: HyperkeyConfig, ax_trusted: bool, platform: Platform) -> HyperkeyStatus {
+    if !c.enabled {
+        HyperkeyStatus.Off
+    } else if ax_trusted || platform.is_windows() {
+        HyperkeyStatus.Active
+    } else {
+        HyperkeyStatus.NeedsAccessibility
+    }
+}
+
+/// Bring the host in line with `st.overrides.hyperkey`: arm the remap over the original HID mappings, or
+/// undo it, and remember what the host said.
+priv fn app_hyperkey_sync(mut st: LauncherState, host: HostHandle) needs { Input } {
+    let c = st.overrides.hyperkey
+    if !hyperkey_host_allowed(st) {
+        st.panel.hyperkey_status = hyperkey_offline_status(c, st.panel.ax_trusted, st.platform)
+        app_sync_hotkey_cmds(mut st)
+        return ()
+    }
+    st.panel.hyperkey_poll_ns = 0
+    let marker = if st.platform.is_macos() { host_data_path(st.home, HYPERKEY_MARKER_FILE) } else { "" }
+    st.panel.hyperkey_status = host_hyperkey_set(host, c, HyperkeyRemap { apply: "", restore: "" }, marker, false)
+    app_sync_hotkey_cmds(mut st)
+}
+
+/// The Mac worker acquires the crash guard's lease and replays any undo even
+/// when starting disabled. Windows has no persisted mapping.
+priv fn app_hyperkey_boot(mut st: LauncherState, host: HostHandle) needs { Input } {
+    if st.platform.is_windows() && !st.overrides.hyperkey.enabled { return () }
+    app_hyperkey_sync(mut st, host)
+}
+
+/// Whether live macOS Hyperkey needs periodic polling. While paused on missing Accessibility,
+/// `app_hyperkey_on_ax_change` re-arms it once trust returns instead of polling the worker.
+@budget(max_heap_allocs: 0)
+priv fn hyperkey_wants_poll(st: LauncherState) -> bool {
+    if !st.is_live() || !st.platform.is_macos() || st.panel.hyperkey_status == HyperkeyStatus.Off { return false }
+    st.panel.hyperkey_status != HyperkeyStatus.NeedsAccessibility || st.panel.ax_trusted
+}
+
+/// Re-arm or restore Hyperkey only when an enabled macOS remap crosses an Accessibility boundary.
+priv fn app_hyperkey_on_ax_change(mut st: LauncherState, host: HostHandle, trusted: bool) needs { Input } {
+    if !st.is_live() || !st.platform.is_macos() || !st.overrides.hyperkey.enabled { return () }
+    let cur = st.panel.hyperkey_status
+    let should_sync = if trusted {
+        cur == HyperkeyStatus.NeedsAccessibility || cur == HyperkeyStatus.Off || cur == HyperkeyStatus.Failed || cur == HyperkeyStatus.Pending
+    } else {
+        cur != HyperkeyStatus.Off && cur != HyperkeyStatus.NeedsAccessibility
+    }
+    if !should_sync { return () }
+    app_hyperkey_sync(mut st, host)
+    if st.panel.settings.page is SettingsPage.Hyperkey { sel, picking_key, key_sel, .. } { app_hyperkey_page_set(mut st, sel, picking_key, key_sel) }
+    if st.mode is ViewMode.Settings { st.dirty = true }
+}
+
+/// The host publishes a verified baseline after recovery. Blood owns the
+/// mapping policy; no driver or child-process wait lives on this path.
+priv fn app_hyperkey_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Input } {
+    if !hyperkey_wants_poll(st) || now_ns < st.panel.hyperkey_poll_ns { return () }
+    let cfg = st.overrides.hyperkey
+    let marker = host_data_path(st.home, HYPERKEY_MARKER_FILE)
+    let status = host_hyperkey_set(host, cfg, HyperkeyRemap { apply: "", restore: "" }, marker, true)
+    if status == HyperkeyStatus.Ready {
+        let baseline = host_hyperkey_read_mapping(host)
+        let remap = hyperkey_remap(cfg, baseline, true)
+        if baseline.len() > 0 && hyperkey_json_is_safe(remap.apply) && hyperkey_json_is_safe(remap.restore) {
+            status = host_hyperkey_set(host, cfg, remap, marker, false)
+        } else {
+            status = HyperkeyStatus.Failed
+        }
+    }
+    st.panel.hyperkey_poll_ns = now_ns + (if status == HyperkeyStatus.Pending { 60_000_000 } else { 500_000_000 })
+    if status == st.panel.hyperkey_status { return () }
+    st.panel.hyperkey_status = status
+    app_sync_hotkey_cmds(mut st)
+    if st.panel.settings.page is SettingsPage.Hyperkey { sel, picking_key, key_sel, .. } { app_hyperkey_page_set(mut st, sel, picking_key, key_sel) }
+    if st.mode is ViewMode.Settings { st.dirty = true }
+}
+
+priv fn hyperkey_display_status(st: LauncherState) -> HyperkeyStatus {
+    if !st.is_live() && st.overrides.hyperkey.enabled && !st.panel.ax_trusted && st.platform.is_macos() {
+        return HyperkeyStatus.NeedsAccessibility
+    }
+    if !st.is_live() && st.overrides.hyperkey.enabled && st.panel.hyperkey_status == HyperkeyStatus.Off {
+        return hyperkey_offline_status(st.overrides.hyperkey, st.panel.ax_trusted, st.platform)
+    }
+    st.panel.hyperkey_status
+}
+
+priv fn hyperkey_settings_summary(st: LauncherState) -> str {
+    let c = st.overrides.hyperkey
+    let label = hyperkey_state_label(c, hyperkey_display_status(st))
+    if label.len() > 0 { label } else { c.summary_for(st.platform) }
+}
+
+/// Show the editor on row `sel` (or its key picker on `key_sel`) with the current overrides.
+priv fn app_hyperkey_page_set(mut st: LauncherState, sel: u64, picking_key: bool, key_sel: u64) {
+    let key_n = hyperkey_key_count_for(st.platform)
+    st.panel.settings.page = SettingsPage.Hyperkey {
+        config: st.overrides.hyperkey,
+        sel: std.num.min(sel, HYPERKEY_ROW_COUNT - 1),
+        platform: st.platform,
+        status: hyperkey_display_status(st),
+        needs_ax: st.platform.is_macos() && !st.panel.ax_trusted,
+        picking_key,
+        key_sel: std.num.min(key_sel, key_n - 1),
+    }
+    st.dirty = true
+}
+
+/// Show the editor on row `sel` with the setting as the overrides hold it now.
+priv fn app_hyperkey_page_show(mut st: LauncherState, sel: u64) {
+    app_hyperkey_page_set(mut st, sel, false, 0)
+}
+
+/// Open the Hyperkey editor on its first row.
+priv fn app_open_hyperkey_page(mut st: LauncherState) {
+    app_hyperkey_page_show(mut st, 0)
+}
+
+/// Open the key picker focused on the currently saved key.
+priv fn app_open_hyperkey_key_picker(mut st: LauncherState) {
+    let pos = hyperkey_key_pos_for(st.overrides.hyperkey.key, st.platform)
+    app_hyperkey_page_set(mut st, 1, true, pos)
+}
+
+/// Save `next`, re-arm the host, and show the editor on row `sel`. Only a failed save raises a toast.
+priv fn app_hyperkey_commit(mut st: LauncherState, host: HostHandle, next: HyperkeyConfig, sel: u64, now_ns: u64) needs { AppServices } {
+    st.overrides.hyperkey = next
+    let saved = !st.is_live() || try_save_override_store(st.home, st.overrides)
+    app_hyperkey_sync(mut st, host)
+    app_hyperkey_page_show(mut st, sel)
+    host_haptic(host, HapticKind.Alignment)
+    if !saved {
+        app_set_toast(mut st, "Couldn't save settings", now_ns)
+    }
+}
+
+/// ↵, ←, → or a click on row `sel`: change it, save and re-arm the host.
+priv fn app_hyperkey_change(mut st: LauncherState, host: HostHandle, sel: u64, forward: bool, now_ns: u64) needs { AppServices } {
+    let row = HyperkeyRow.from_ix(sel)
+    let next = hyperkey_apply_row_for(st.overrides.hyperkey, row, forward, st.platform)
+    app_hyperkey_commit(mut st, host, next, sel, now_ns)
+}
+
+/// Choose picker row `key_sel`, committing once and returning to the Key row.
+priv fn app_hyperkey_pick_key(mut st: LauncherState, host: HostHandle, key_sel: u64, now_ns: u64) needs { AppServices } {
+    let chosen = hyperkey_key_at_for(key_sel, st.platform)
+    if chosen == st.overrides.hyperkey.key {
+        app_hyperkey_page_show(mut st, 1)
+        return ()
+    }
+    app_hyperkey_commit(mut st, host, HyperkeyConfig { key: chosen, ..st.overrides.hyperkey }, 1, now_ns)
+}
+
+/// Keys in the Hyperkey editor: while the Accessibility primer shows, ↵ opens Accessibility
+/// Settings and Esc returns to Settings. In the key picker, ↑/↓ move, ↵ chooses and Esc cancels.
+/// Otherwise ↑/↓ pick a row, ↵ opens the key picker or flips/steps, ←/→ step, and ⌘R re-syncs.
+priv fn app_hyperkey_page_key(mut st: LauncherState, host: HostHandle, key: u32, mods: u32, now_ns: u64) needs { AppServices } {
+    let (sel, primer, picking, key_sel) = match st.panel.settings.page {
+        SettingsPage.Hyperkey { sel, status, platform, needs_ax, picking_key, key_sel, .. } => (sel, hyperkey_shows_ax_primer(platform, status, needs_ax), picking_key, key_sel)
+        _ => return ()
+    }
+    if key == KEY_ESCAPE {
+        app_close_settings_page(mut st)
+    } else if primer {
+        if key == KEY_RETURN {
+            app_settings_request_perm(mut st, host, PermissionKind.Accessibility, now_ns)
+        }
+    } else if mods == MOD_CMD && key == 'r' {
+        app_hyperkey_sync(mut st, host)
+        app_hyperkey_page_set(mut st, sel, picking, key_sel)
+    } else if picking {
+        if key == KEY_UP {
+            app_hyperkey_page_set(mut st, 1, true, if key_sel > 0 { key_sel - 1 } else { 0 })
+        } else if key == KEY_DOWN {
+            app_hyperkey_page_set(mut st, 1, true, key_sel + 1)
+        } else if key == KEY_RETURN {
+            app_hyperkey_pick_key(mut st, host, key_sel, now_ns)
+        }
+    } else if key == KEY_UP {
+        app_hyperkey_page_show(mut st, if sel > 0 { sel - 1 } else { 0 })
+    } else if key == KEY_DOWN {
+        app_hyperkey_page_show(mut st, sel + 1)
+    } else if key == KEY_RETURN && HyperkeyRow.from_ix(sel) == HyperkeyRow.Key {
+        app_open_hyperkey_key_picker(mut st)
+    } else if key == KEY_RETURN || key == KEY_RIGHT {
+        app_hyperkey_change(mut st, host, sel, true, now_ns)
+    } else if key == KEY_LEFT {
+        app_hyperkey_change(mut st, host, sel, false, now_ns)
+    }
+}
+
+/// A click on the Accessibility primer button opens Accessibility Settings; in the key picker a
+/// click chooses that key; otherwise clicking Key opens its picker and other rows flip or step.
+priv fn app_hyperkey_page_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices } {
+    let (primer, picking, platform) = match st.panel.settings.page {
+        SettingsPage.Hyperkey { status, platform, needs_ax, picking_key, .. } => (hyperkey_shows_ax_primer(platform, status, needs_ax), picking_key, platform)
+        _ => return ()
+    }
+    if primer {
+        if hit_test_perm_primer_btn(px, py) {
+            app_settings_request_perm(mut st, host, PermissionKind.Accessibility, now_ns)
+        }
+        return ()
+    }
+    if picking {
+        if hit_test_hyperkey_key_row(px, py, platform) is .Some(i) { app_hyperkey_pick_key(mut st, host, i, now_ns) }
+        return ()
+    }
+    if hit_test_hyperkey_row(px, py) is .Some(i) {
+        if HyperkeyRow.from_ix(i) == HyperkeyRow.Key {
+            app_open_hyperkey_key_picker(mut st)
+        } else {
+            app_hyperkey_change(mut st, host, i, true, now_ns)
+        }
+    }
+}

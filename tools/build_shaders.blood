@@ -1,0 +1,303 @@
+/// Validate shader bindings across Switchblade hosts and emit `libs/gui2/linux/shaders_wgsl.h`.
+/// Invoked from `libs/ui` by `libs/ui/build-shaders.sh`.
+namespace sb_build_shaders
+
+priv const SHARED_NEEDLES: [str; 11] = [
+    "clip_coverage(",
+    "max_r <= 0.01",
+    "qbox",
+    "1e9",
+    "quad_corner_radius(",
+    "txb_srgb_cov(",
+    "0x3FFFu",
+    "& 32u) != 0u",
+    ">> 16u",
+    "q.kind == 8u",
+    "wx_scene(",
+]
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let bytes = std.bytes.of_str(line)
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+priv fn read_required(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    match (try std.sys.Fs.read_text(path)).ok() {
+        .Some(text) => .Some(text),
+        .None => {
+            std.sys.Stdio.eprintln("shader-parity: failed to read $path")
+            .None
+        },
+    }
+}
+
+priv fn need(path: str, text: str, needle: str, mut failed: bool) needs { std.sys.Stdio } {
+    if !text.contains(needle) {
+        std.sys.Stdio.eprintln("shader-parity: missing $needle in $path")
+        failed = true
+    }
+}
+
+/// Split lines like `splitlines()`: handles `\n`, `\r\n`, and `\r`, dropping one trailing break.
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' {
+            out.push(text[start..i].clone())
+            i += 1
+            start = i
+        } else if b == '\r' {
+            out.push(text[start..i].clone())
+            if i + 1 < n && text.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+priv fn need_calls(path: str, text: str, min_calls: u64, mut failed: bool) needs { std.sys.Stdio } {
+    let count: u64 = 0
+    for line in split_lines(text) {
+        if line.contains("clip_coverage(") {
+            count += 1
+        }
+    }
+    if count < min_calls {
+        std.sys.Stdio.eprintln("shader-parity: expected at least $min_calls clip_coverage() occurrences in $path, found $count")
+        failed = true
+    }
+}
+
+priv fn render_wgsl_header(wgsl_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(wgsl_text.len() + 4096)
+    out.push_str("#pragma once\nstatic const char gui2_shaders_wgsl[] =\n")
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    for line in split_lines(wgsl_text) {
+        out.push_str("    ")
+        let with_nl = "$line\n"
+        std.json.push_str_with(mut out, with_nl, opts)
+        out.push_byte('\n')
+    }
+    out.push_str("    \"\";\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() {
+        .Some(st) => !(st.kind is std.sys.FileKind.Dir),
+        .None => false,
+    }
+}
+
+priv fn find_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? return .None
+    let sep = if std.os.windows() { ";" } else { ":" }
+    for dir in path_env.split(sep) {
+        if dir.is_empty() { continue }
+        let cand = "$dir/$name"
+        if is_file(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn run_cmd(prog: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    (try std.sys.Process.run_status(cmd)).ok()
+}
+
+priv fn run_naga(wgsl_path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let naga_env = std.sys.Env.var("NAGA") ?? ""
+    let naga_bin: str = if !naga_env.is_empty() {
+        naga_env
+    } else if find_on_path("naga") is .Some(found) {
+        found
+    } else {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let cargo_naga = if home.is_empty() { "" } else { "$home/.cargo/bin/naga" }
+        if !cargo_naga.is_empty() && is_file(cargo_naga) { cargo_naga } else { "" }
+    }
+
+    if naga_bin.is_empty() {
+        println("shader-parity: ok (naga not installed; skipped WGSL parse check)")
+        return true
+    }
+
+    let tmp_res = try std.r#test.TempDir.with_prefix("ui-shaders")
+    let tmp = match tmp_res.ok() {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("shader-parity: failed to create temporary directory for naga")
+            return false
+        },
+    }
+    let tmp_dir = tmp.path()
+    let tmp_wgsl = "$tmp_dir/ui.wgsl"
+    let copied = match (try std.sys.Fs.read(wgsl_path)).ok() {
+        .Some(bytes) => (try std.sys.Fs.write(tmp_wgsl, bytes)).is_ok(),
+        .None => false,
+    }
+    let ok = if copied {
+        match run_cmd(naga_bin, [tmp_wgsl]) {
+            .Some(out) => {
+                if out.status is std.sys.Exit.Code { code: 0 } {
+                    let ver = match run_cmd(naga_bin, ["--version"]) {
+                        .Some(vo) => {
+                            if vo.status is std.sys.Exit.Code { code: 0 } {
+                                let trimmed = vo.stdout.trim()
+                                if trimmed.is_empty() { "unknown" } else { trimmed }
+                            } else {
+                                "unknown"
+                            }
+                        },
+                        .None => "unknown",
+                    }
+                    println("shader-parity: ok (naga $ver validated $wgsl_path)")
+                    true
+                } else {
+                    std.sys.Stdio.eprintln("shader-parity: naga validation failed for $wgsl_path")
+                    false
+                }
+            },
+            .None => {
+                std.sys.Stdio.eprintln("shader-parity: naga validation failed for $wgsl_path")
+                false
+            },
+        }
+    } else {
+        std.sys.Stdio.eprintln("shader-parity: failed to stage $wgsl_path for naga")
+        false
+    }
+    tmp.close_quiet()
+    ok
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let mode = if args.is_empty() { "--check" } else { args[0].clone() }
+    if args.len() > 1 || (mode != "--check" && mode != "--write-wgsl") {
+        std.sys.Stdio.eprintln("usage: build-shaders.sh [--check|--write-wgsl]")
+        return 2
+    }
+
+    let wgsl = "../gui2/linux/shaders.wgsl"
+    let header = "../gui2/linux/shaders_wgsl.h"
+    let wgpu_c = "../gui2/linux/wgpu_linux.c"
+    let msl = "mac/shaders.metal.inc"
+    let msl_types = "mac/ui_types.metal.inc"
+    let clips_h = "ui_clips.h"
+
+    let wgsl_text = read_required(wgsl) ?? return 1
+    let wgpu_c_text = read_required(wgpu_c) ?? return 1
+    let msl_text = read_required(msl) ?? return 1
+    let msl_types_text = read_required(msl_types) ?? return 1
+    let clips_h_text = read_required(clips_h) ?? return 1
+
+    let failed = false
+
+    // 1. ClipRect ABI (32 B: rect + radii) on Metal and wgpu.
+    need(msl_types, msl_types_text, "struct ClipRect {", mut failed)
+    need(msl_types, msl_types_text, "static_assert(sizeof(ClipRect) == 32,", mut failed)
+    need(msl, msl_text, "device const ClipRect *clips", mut failed)
+    need(wgsl, wgsl_text, "struct ClipRect {", mut failed)
+    need(wgsl, wgsl_text, "var<storage, read> clips: array<ClipRect>;", mut failed)
+    need(wgsl, wgsl_text, "let cut = (along - 0.5 * abs(sweep)) * length(v) + arc.w;", mut failed)
+
+    // 2. Shared rounded-rect SDF clip_coverage helper + sharp AABB fast path (max_r <= 0.01).
+    for needle in SHARED_NEEDLES {
+        need(msl, msl_text, needle, mut failed)
+        need(wgsl, wgsl_text, needle, mut failed)
+    }
+    need(wgsl, wgsl_text, "clip_ix & 0xFFFFu", mut failed)
+    need(msl, msl_text, "clip_ix & (drum ? 0x3FFFu : 0xFFFFu)", mut failed)
+
+    // 3. Every primitive fragment shader invokes clip_coverage.
+    // def + quad_fs + tri_fs + glyph_fs + icon_fs + stroke_fs + image_fs = 7
+    need_calls(msl, msl_text, 7, mut failed)
+    // Definition + quad + tri + shared glyph/icon helper + stroke
+    need_calls(wgsl, wgsl_text, 5, mut failed)
+    need(wgsl, wgsl_text, "tris: array<TriInst>", mut failed)
+    need(wgsl, wgsl_text, "strokes: array<StrokeInst>", mut failed)
+    need(wgsl, wgsl_text, "clip_coverage(clips[cix], in.pt, aa)", mut failed)
+    need(wgsl, wgsl_text, "clip_coverage(clips[cslot], in.pt, aa)", mut failed)
+    need(wgsl, wgsl_text, "clip_coverage(clips[slot], pt,", mut failed)
+    need(wgpu_c, wgpu_c_text, "\"stroke_vs\", \"stroke_fs\"", mut failed)
+
+    // 4. Clip-table capacity constant parity.
+    need(clips_h, clips_h_text, "#define UI_CLIP_CAP 16384u", mut failed)
+    need(clips_h, clips_h_text, "#define UI_FLAG_CLIP_INDEX 32u", mut failed)
+    need(clips_h, clips_h_text, "#define UI_RUN_CLIP_INDEX 0x40u", mut failed)
+    need(clips_h, clips_h_text, "#define UI_ICON_CLIP_INDEX 0x40u", mut failed)
+    need(msl, msl_text, "16384u", mut failed)
+    need(wgsl, wgsl_text, "arrayLength(&clips)", mut failed)
+
+    // 4b. Verify checked-in macOS metallib matches ui_types.metal.inc + shaders.metal.inc.
+    if find_on_path("shasum").is_some() {
+        let ml_ok = match run_cmd("sh", ["mac/build-metallib.sh", "--check"]) {
+            .Some(out) => {
+                let err_t = out.stderr.trim()
+                if !err_t.is_empty() {
+                    std.sys.Stdio.eprintln(err_t)
+                }
+                out.status is std.sys.Exit.Code { code: 0 }
+            },
+            .None => false,
+        }
+        if !ml_ok {
+            failed = true
+        }
+    }
+
+    // The Linux host loads the escaped C header, not the .wgsl file.
+    let expected = render_wgsl_header(wgsl_text)
+    if mode == "--write-wgsl" {
+        if !(try std.sys.Fs.write(header, std.bytes.of_str(expected))).is_ok() {
+            std.sys.Stdio.eprintln("shader-parity: failed to write $header")
+            return 1
+        }
+    } else {
+        let current = (try std.sys.Fs.read_text(header)).ok()
+        let matches = match current {
+            .Some(cur) => cur == expected,
+            .None => false,
+        }
+        if !matches {
+            std.sys.Stdio.eprintln("shader-parity: run sh libs/ui/build-shaders.sh --write-wgsl")
+            return 1
+        }
+    }
+
+    if failed {
+        return 1
+    }
+
+    // 5. Validate WGSL via naga when available.
+    if !run_naga(wgsl) {
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run()
+    }
+}

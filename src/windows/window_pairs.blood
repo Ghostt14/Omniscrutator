@@ -1,0 +1,566 @@
+/// Reusable multi-window identity, capability validation, atomic batch transaction (apply + rollback),
+/// paired split planning, and grouped Restore primitives. Pure Blood with no host dependencies.
+/// Shared by Switch Window's "Pair with Current" and designed for reuse by future saved layouts.
+namespace switchblade
+
+/// Capability and state bits emitted on optional `WIN` rows in macOS `WINFRAME_V1` snapshots.
+priv const WIN_CAP_ON_SCREEN: u64 = 1
+priv const WIN_CAP_MINIMIZED: u64 = 2
+priv const WIN_CAP_FULLSCREEN: u64 = 4
+priv const WIN_CAP_HIDDEN: u64 = 8
+priv const WIN_CAP_STANDARD: u64 = 16
+priv const WIN_CAP_CAN_MOVE: u64 = 32
+priv const WIN_CAP_CAN_RESIZE: u64 = 64
+
+/// Capabilities required for a window to participate in a safe move/resize without Space or fullscreen changes.
+priv const WIN_CAP_MOVABLE_MASK: u64 = 113
+
+/// Valid POSIX `pid_t` ceiling and the first synthetic WID emitted when `_AXUIElementGetWindow` is absent.
+priv const WIN_MAX_PID: u64 = 0x7FFF_FFFF
+priv const WIN_SYNTHETIC_WID: u64 = 0x8000_0000
+
+/// Edge tolerance (pt) for deciding whether a grouped window is still unchanged on Restore.
+/// Post-move verification stores the actual settled AX frame, so small snap/rounding drift stays within 8 pt.
+priv const WIN_PAIR_UNCHANGED_TOL_PT: f32 = 8.0
+
+/// Edge tolerance (pt) accepted right after a strict move (absorbs terminal cell-grid snapping while
+/// rejecting large min-size clamps or cross-display refusals).
+priv const WIN_PAIR_VERIFY_TOL_PT: f32 = 32.0
+
+/// Maximum committed multi-window layout groups retained in `WindowLayoutState`.
+priv const WIN_GROUP_CAP: u64 = 16
+
+/// Verified identity of a single OS window.
+@derive(Eq, Copy)
+pub struct WinId {
+    pub pid: u64 = 0
+    pub wid: u64 = 0
+}
+
+/// One live window observation parsed from a macOS `WINFRAME_V1` `WIN` row (AX top-left, Y-down points).
+@derive(Copy)
+pub struct WinSnapshot {
+    pub id: WinId = WinId {}
+    pub frame: ui.Rect = ui.Rect.zero()
+    pub caps: u64 = 0
+}
+
+/// Why a window pair or layout placement was refused before issuing any move.
+@derive(Eq, Copy)
+pub enum WinRejectReason {
+    UnsupportedPlatform,
+    NoAccessibility,
+    NoDisplays,
+    DisplayTooSmall,
+    NoOriginWindow,
+    InvalidIdentity,
+    SameWindow,
+    WindowNotFound,
+    OtherSpace,
+    Minimized,
+    HiddenApp,
+    Fullscreen,
+    NotStandardWindow,
+    NotMovable,
+    NotResizable,
+}
+
+/// One window transition inside an atomic multi-window placement or grouped Restore batch.
+@derive(Copy)
+pub struct WinMove {
+    pub id: WinId
+    pub before: ui.Rect
+    pub after: ui.Rect
+}
+
+/// One member of a committed multi-window layout group.
+/// `applied` is the settled frame verified right after applying; Restore unwinds the group only while
+/// every member still matches `applied` within `WIN_PAIR_UNCHANGED_TOL_PT`.
+@derive(Copy)
+pub struct WinGroupMember {
+    pub id: WinId
+    pub before: ui.Rect
+    pub applied: ui.Rect
+}
+
+/// Committed multi-window layout group (a 2-window pair today; N-window saved layouts tomorrow).
+pub struct WinLayoutGroup {
+    pub gen: u64 = 0
+    pub members: Vec<WinGroupMember> = []
+}
+
+/// Validated side-by-side split plan on the originating window's display.
+pub struct WinPairPlan {
+    /// Ordered with the selected window first so a failure there leaves the originating window untouched.
+    pub moves: Vec<WinMove>
+    pub origin_app: str = ""
+    pub selected_app: str = ""
+}
+
+/// Outcome of planning a pair between the originating window and a selected Switch Window row.
+pub enum WinPairPlanResult {
+    Ready { plan: WinPairPlan }
+    Rejected { reason: WinRejectReason }
+}
+
+/// Terminal or in-flight phase of `WinBatchTxn`.
+@derive(Eq, Copy)
+pub enum WinBatchPhase {
+    Applying,
+    RollingBack,
+    Committed,
+    RolledBack,
+    PartialRollback,
+}
+
+/// Next host operation requested by `WinBatchTxn`.
+@derive(Copy)
+pub enum WinBatchStep {
+    Apply { id: WinId, rect: ui.Rect },
+    Revert { id: WinId, rect: ui.Rect },
+    Done { phase: WinBatchPhase },
+}
+
+/// Pure, bounded state machine applying a batch of `WinMove`s and reverting in reverse order on failure.
+pub struct WinBatchTxn {
+    pub moves: Vec<WinMove> = []
+    pub phase: WinBatchPhase = WinBatchPhase.Applying
+    pub attempted_count: u64 = 0
+    pub applied_count: u64 = 0
+    pub cursor: u64 = 0
+    pub revert_failures: u64 = 0
+}
+
+/// Outcome of verifying a committed batch against a fresh post-move snapshot.
+pub enum WinVerifyResult {
+    Ok { members: Vec<WinGroupMember> }
+    Failed
+}
+
+/// Whether `Restore` should unwind a committed layout group or fall through to single-window Restore.
+pub enum WinGroupRestorePlan {
+    None
+    Unwind { gen: u64, moves: Vec<WinMove> }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn win_id_valid(id: WinId) -> bool {
+    id.pid > 0 && id.pid <= WIN_MAX_PID && id.wid > 0 && id.wid < WIN_SYNTHETIC_WID
+}
+
+@budget(max_heap_allocs: 0)
+priv fn win_rect_valid(r: ui.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+        && r.w > 0.0 && r.h > 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WinSnapshot.has(s: WinSnapshot, bit: u64) -> bool {
+    (s.caps & bit) != 0
+}
+
+pub fn WinRejectReason.message(r: WinRejectReason) -> str {
+    match r {
+        WinRejectReason.UnsupportedPlatform => "Pairing windows is only available on macOS"
+        WinRejectReason.NoAccessibility => "Allow Accessibility to pair windows"
+        WinRejectReason.NoDisplays => "No display available to pair windows"
+        WinRejectReason.DisplayTooSmall => "Display is too narrow to pair windows"
+        WinRejectReason.NoOriginWindow => "No current window to pair with"
+        WinRejectReason.InvalidIdentity => "Can't verify window identity to pair"
+        WinRejectReason.SameWindow => "Select a different window to pair with"
+        WinRejectReason.WindowNotFound => "Window is no longer available"
+        WinRejectReason.OtherSpace => "Can't pair a window on another Space"
+        WinRejectReason.Minimized => "Can't pair a minimized window"
+        WinRejectReason.HiddenApp => "Can't pair a hidden app's window"
+        WinRejectReason.Fullscreen => "Can't pair a fullscreen window"
+        WinRejectReason.NotStandardWindow => "Only standard windows can be paired"
+        WinRejectReason.NotMovable => "Window can't be moved"
+        WinRejectReason.NotResizable => "Window can't be resized"
+    }
+}
+
+priv fn win_try_parse_f32(s: str) -> Option<f32> {
+    let v = (try std.num.parse_f64(std.text.trim(s))).ok() ?? return Option<f32>.None
+    Option<f32>.Some(v.to_f32())
+}
+
+priv fn win_parse_metrics_row(f: Vec<str>) -> Option<WinSnapshot> {
+    let pid = parse_u64(std.text.trim(f[1])) ?? return Option<WinSnapshot>.None
+    let wid = parse_u64(std.text.trim(f[2])) ?? return Option<WinSnapshot>.None
+    let x = win_try_parse_f32(f[3]) ?? return Option<WinSnapshot>.None
+    let y = win_try_parse_f32(f[4]) ?? return Option<WinSnapshot>.None
+    let w = win_try_parse_f32(f[5]) ?? return Option<WinSnapshot>.None
+    let h = win_try_parse_f32(f[6]) ?? return Option<WinSnapshot>.None
+    let caps = parse_u64(std.text.trim(f[7])) ?? return Option<WinSnapshot>.None
+    let id = WinId { pid, wid }
+    let frame = ui.Rect.new(x, y, w, h)
+    if !win_id_valid(id) || !win_rect_valid(frame) { return Option<WinSnapshot>.None }
+    Option<WinSnapshot>.Some(WinSnapshot { id, frame, caps })
+}
+
+/// Find the snapshot for `id`, if present.
+priv fn win_snapshot_find(wins: Vec<WinSnapshot>, id: WinId) -> Option<WinSnapshot> {
+    for s in wins {
+        if s.id == id { return Option<WinSnapshot>.Some(s) }
+    }
+    Option<WinSnapshot>.None
+}
+
+/// Parse optional `WIN\tpid\twid\tx\ty\tw\th\tcaps` rows from a `WINFRAME_V1` TSV payload.
+/// Drops malformed, non-finite, zero-sized, invalid-identity, and duplicate entries.
+priv fn win_metrics_parse_windows(raw: str) -> Vec<WinSnapshot> {
+    let out: Vec<WinSnapshot> = []
+    if raw.len() == 0 { return out }
+    let lines: Vec<str> = std.text.split(raw, "\n")
+    if lines.len() == 0 || strip_cr(lines[0]) != "WINFRAME_V1" { return out }
+    for raw_ln in lines {
+        let ln = strip_cr(raw_ln)
+        if !std.text.starts_with(ln, "WIN\t") { continue }
+        let f = std.text.split(ln, "\t")
+        if f.len() < 8 { continue }
+        if win_parse_metrics_row(f) is .Some(snap) {
+            if win_snapshot_find(out, snap.id) is .None { out.push(snap) }
+        }
+    }
+    out
+}
+
+/// Synthetic `WIN` snapshots aligned with `WindowsState.demo()` and `WinGeometry.demo()`.
+priv fn win_metrics_demo_windows() -> Vec<WinSnapshot> {
+    [
+        WinSnapshot { id: WinId { pid: 2001, wid: 101 }, frame: ui.Rect.new(180.0, 110.0, 960.0, 640.0), caps: WIN_CAP_MOVABLE_MASK },
+        WinSnapshot { id: WinId { pid: 2002, wid: 102 }, frame: ui.Rect.new(260.0, 140.0, 980.0, 660.0), caps: WIN_CAP_MOVABLE_MASK },
+        WinSnapshot { id: WinId { pid: 2003, wid: 103 }, frame: ui.Rect.new(320.0, 170.0, 760.0, 560.0), caps: WIN_CAP_MOVABLE_MASK },
+        WinSnapshot { id: WinId { pid: 2001, wid: 104 }, frame: ui.Rect.new(-1700.0, 120.0, 920.0, 620.0), caps: WIN_CAP_MOVABLE_MASK },
+        WinSnapshot { id: WinId { pid: 2004, wid: 105 }, frame: ui.Rect.new(200.0, 120.0, 840.0, 580.0), caps: WIN_CAP_MINIMIZED | WIN_CAP_STANDARD },
+    ]
+}
+
+/// Validate that a live window snapshot is safe to move and resize in place.
+@budget(max_heap_allocs: 0)
+priv fn win_validate_movable(s: WinSnapshot) -> Option<WinRejectReason> {
+    if !win_id_valid(s.id) || !win_rect_valid(s.frame) { return .Some(WinRejectReason.InvalidIdentity) }
+    if s.has(WIN_CAP_FULLSCREEN) { return .Some(WinRejectReason.Fullscreen) }
+    if s.has(WIN_CAP_MINIMIZED) { return .Some(WinRejectReason.Minimized) }
+    if s.has(WIN_CAP_HIDDEN) { return .Some(WinRejectReason.HiddenApp) }
+    if !s.has(WIN_CAP_ON_SCREEN) { return .Some(WinRejectReason.OtherSpace) }
+    if !s.has(WIN_CAP_STANDARD) { return .Some(WinRejectReason.NotStandardWindow) }
+    if !s.has(WIN_CAP_CAN_MOVE) { return .Some(WinRejectReason.NotMovable) }
+    if !s.has(WIN_CAP_CAN_RESIZE) { return .Some(WinRejectReason.NotResizable) }
+    .None
+}
+
+/// Plan a side-by-side split placing the originating window on the left half and `sel` on the right half
+/// of the originating window's display, respecting `gap` and validating identities and AX capabilities.
+priv fn win_pair_plan(geom: WinGeometry, wins: Vec<WinSnapshot>, sel: OpenWindow, gap: f32) -> WinPairPlanResult {
+    if geom.displays.len() == 0 {
+        return WinPairPlanResult.Rejected { reason: WinRejectReason.NoDisplays }
+    }
+    let origin_t: WinTarget = match geom.target {
+        .Some(t) => t.clone()
+        .None => return WinPairPlanResult.Rejected { reason: WinRejectReason.NoOriginWindow }
+    }
+    let origin_id = WinId { pid: origin_t.pid, wid: origin_t.wid }
+    let sel_id = WinId { pid: sel.pid, wid: sel.wid }
+    if !win_id_valid(origin_id) || !win_id_valid(sel_id) {
+        return WinPairPlanResult.Rejected { reason: WinRejectReason.InvalidIdentity }
+    }
+    if sel_id == origin_id {
+        return WinPairPlanResult.Rejected { reason: WinRejectReason.SameWindow }
+    }
+    let origin_snap: WinSnapshot = match win_snapshot_find(wins, origin_id) {
+        .Some(s) => s
+        .None => {
+            let reason = if origin_t.fullscreen { WinRejectReason.Fullscreen }
+                else if origin_t.minimized { WinRejectReason.Minimized }
+                else { WinRejectReason.WindowNotFound }
+            return WinPairPlanResult.Rejected { reason }
+        }
+    }
+    if win_validate_movable(origin_snap) is .Some(reason) {
+        return WinPairPlanResult.Rejected { reason }
+    }
+    let sel_snap: WinSnapshot = match win_snapshot_find(wins, sel_id) {
+        .Some(s) => s
+        .None => {
+            let reason = if sel.minimized { WinRejectReason.Minimized }
+                else if sel.hidden_app { WinRejectReason.HiddenApp }
+                else if !sel.on_screen { WinRejectReason.OtherSpace }
+                else { WinRejectReason.WindowNotFound }
+            return WinPairPlanResult.Rejected { reason }
+        }
+    }
+    if win_validate_movable(sel_snap) is .Some(reason) {
+        return WinPairPlanResult.Rejected { reason }
+    }
+    let di = win_display_index_for(geom.displays, origin_snap.frame)
+    let vis = geom.displays[di].visible
+    let g = win_effective_gap(vis, gap)
+    let left = win_clamp_into(win_half_span_x(vis, WinCommand.LeftHalf, 0, g), vis)
+    let right = win_clamp_into(win_half_span_x(vis, WinCommand.RightHalf, 0, g), vis)
+    if !win_rect_valid(left) || !win_rect_valid(right)
+        || left.w < WIN_MIN_SPAN || left.h < WIN_MIN_SPAN
+        || right.w < WIN_MIN_SPAN || right.h < WIN_MIN_SPAN
+        || left.right() > right.x {
+        return WinPairPlanResult.Rejected { reason: WinRejectReason.DisplayTooSmall }
+    }
+    let moves: Vec<WinMove> = [
+        WinMove { id: sel_id, before: sel_snap.frame, after: right },
+        WinMove { id: origin_id, before: origin_snap.frame, after: left },
+    ]
+    WinPairPlanResult.Ready {
+        plan: WinPairPlan { moves, origin_app: origin_t.app.clone(), selected_app: sel.app.clone() },
+    }
+}
+
+priv fn win_pair_success_toast(origin_app: str, selected_app: str) -> str {
+    if origin_app.len() > 0 && selected_app.len() > 0 {
+        if origin_app == selected_app { "Paired two ${origin_app} windows" }
+        else { "Paired ${origin_app} and ${selected_app}" }
+    } else {
+        "Paired windows"
+    }
+}
+
+pub fn WinBatchTxn.new(moves: Vec<WinMove>) -> WinBatchTxn {
+    let phase = if moves.len() == 0 { WinBatchPhase.Committed } else { WinBatchPhase.Applying }
+    WinBatchTxn { moves: moves.clone(), phase }
+}
+
+pub fn WinBatchTxn.next(tx: WinBatchTxn) -> WinBatchStep {
+    match tx.phase {
+        WinBatchPhase.Applying => {
+            let m = tx.moves[tx.cursor]
+            WinBatchStep.Apply { id: m.id, rect: m.after }
+        }
+        WinBatchPhase.RollingBack => {
+            let m = tx.moves[tx.cursor]
+            WinBatchStep.Revert { id: m.id, rect: m.before }
+        }
+        WinBatchPhase.Committed | WinBatchPhase.RolledBack | WinBatchPhase.PartialRollback =>
+            WinBatchStep.Done { phase: tx.phase }
+    }
+}
+
+pub fn WinBatchTxn.record(mut tx: WinBatchTxn, ok: bool) {
+    match tx.phase {
+        WinBatchPhase.Applying => {
+            tx.attempted_count = tx.attempted_count + 1
+            if ok {
+                tx.applied_count = tx.applied_count + 1
+                tx.cursor = tx.cursor + 1
+                if tx.cursor >= tx.moves.len() { tx.phase = WinBatchPhase.Committed }
+            } else if tx.applied_count == 0 {
+                tx.phase = WinBatchPhase.RolledBack
+            } else {
+                tx.phase = WinBatchPhase.RollingBack
+                tx.cursor = tx.applied_count - 1
+            }
+        }
+        WinBatchPhase.RollingBack => {
+            if !ok { tx.revert_failures = tx.revert_failures + 1 }
+            if tx.cursor == 0 {
+                tx.phase = if tx.revert_failures == 0 { WinBatchPhase.RolledBack } else { WinBatchPhase.PartialRollback }
+            } else {
+                tx.cursor = tx.cursor - 1
+            }
+        }
+        WinBatchPhase.Committed | WinBatchPhase.RolledBack | WinBatchPhase.PartialRollback => ()
+    }
+}
+
+/// Switch a committed transaction into reverse-order rollback after post-move verification rejects it.
+pub fn WinBatchTxn.begin_rollback(mut tx: WinBatchTxn) {
+    if tx.applied_count == 0 {
+        tx.phase = WinBatchPhase.RolledBack
+    } else {
+        tx.phase = WinBatchPhase.RollingBack
+        tx.cursor = tx.applied_count - 1
+    }
+}
+
+/// Verify every attempted move in a rolled-back batch is back within `WIN_PAIR_UNCHANGED_TOL_PT`
+/// of its `before` frame. Returns false when any attempted window is missing or still displaced.
+priv fn win_batch_verify_restored(tx: WinBatchTxn, after_wins: Vec<WinSnapshot>) -> bool {
+    let n = std.num.min(tx.attempted_count, tx.moves.len())
+    for i: u64 in 0..n {
+        let m = tx.moves[i]
+        let snap: WinSnapshot = match win_snapshot_find(after_wins, m.id) {
+            .Some(s) => s
+            .None => return false
+        }
+        if !win_rects_close(snap.frame, m.before, WIN_PAIR_UNCHANGED_TOL_PT) {
+            return false
+        }
+    }
+    true
+}
+
+/// Downgrade `RolledBack` to `PartialRollback` when a fresh snapshot does not confirm every
+/// attempted window returned to its `before` frame.
+priv fn win_batch_confirm_rollback(mut tx: WinBatchTxn, after_wins: Vec<WinSnapshot>) {
+    if tx.phase is WinBatchPhase.RolledBack && !win_batch_verify_restored(tx, after_wins) {
+        tx.phase = WinBatchPhase.PartialRollback
+    }
+}
+
+/// Verify every move landed on its target display, remained movable, and settled within `WIN_PAIR_VERIFY_TOL_PT`.
+/// Returns `WinGroupMember` entries recording each window's actual settled AX frame.
+priv fn win_batch_verify(moves: Vec<WinMove>, displays: Vec<WinDisplay>, after_wins: Vec<WinSnapshot>) -> WinVerifyResult {
+    if displays.len() == 0 { return WinVerifyResult.Failed }
+    let members: Vec<WinGroupMember> = []
+    for m in moves {
+        let snap: WinSnapshot = match win_snapshot_find(after_wins, m.id) {
+            .Some(s) => s
+            .None => return WinVerifyResult.Failed
+        }
+        if win_validate_movable(snap) is .Some { return WinVerifyResult.Failed }
+        if win_display_index_for(displays, snap.frame) != win_display_index_for(displays, m.after) {
+            return WinVerifyResult.Failed
+        }
+        if !win_rects_close(snap.frame, m.after, WIN_PAIR_VERIFY_TOL_PT) {
+            return WinVerifyResult.Failed
+        }
+        members.push(WinGroupMember { id: m.id, before: m.before, applied: snap.frame })
+    }
+    WinVerifyResult.Ok { members }
+}
+
+priv fn win_group_contains(g: WinLayoutGroup, id: WinId) -> bool {
+    for m in g.members {
+        if m.id == id { return true }
+    }
+    false
+}
+
+/// Drop any committed layout group containing `id` (called when a window is moved independently or re-paired).
+priv fn win_groups_drop_member(mut layout: WindowLayoutState, id: WinId) {
+    if layout.groups.len() == 0 { return () }
+    let kept: Vec<WinLayoutGroup> = []
+    for g in layout.groups {
+        if !win_group_contains(g, id) { kept.push(g.clone()) }
+    }
+    layout.groups = kept
+}
+
+/// Drop a committed layout group by generation number.
+priv fn win_group_drop_gen(mut layout: WindowLayoutState, gen: u64) {
+    let kept: Vec<WinLayoutGroup> = []
+    for g in layout.groups {
+        if g.gen != gen { kept.push(g.clone()) }
+    }
+    layout.groups = kept
+}
+
+/// Record a newly committed multi-window layout group and push each member's prior frame to Restore history.
+priv fn win_group_commit(mut layout: WindowLayoutState, members: Vec<WinGroupMember>, now_ns: u64) {
+    if members.len() < 2 { return () }
+    for m in members {
+        win_groups_drop_member(mut layout, m.id)
+    }
+    for m in members {
+        win_restore_push(mut layout, m.id.pid, m.id.wid, m.before)
+    }
+    if layout.groups.len() >= WIN_GROUP_CAP {
+        let kept: Vec<WinLayoutGroup> = []
+        for i: u64 in 1..layout.groups.len() { kept.push(layout.groups[i].clone()) }
+        layout.groups = kept
+    }
+    let gen = layout.next_group_gen
+    layout.next_group_gen = gen + 1
+    layout.groups.push(WinLayoutGroup { gen, members: members.clone() })
+    layout.last_cmd = Option<WinCommand>.None
+    layout.cycle_stage = 0
+    layout.last_pid = 0
+    layout.last_wid = 0
+    layout.last_expected = ui.Rect.zero()
+    layout.last_applied_ns = now_ns
+}
+
+/// If `target_id` belongs to a committed layout group whose members are all still present, movable, and
+/// unchanged at their recorded `applied` frames, return the batch of moves to unwind them together.
+/// Otherwise drop any stale matching group and return `.None` so single-window Restore runs normally.
+priv fn win_group_plan_restore(mut layout: WindowLayoutState, target_id: WinId, displays: Vec<WinDisplay>, wins: Vec<WinSnapshot>) -> WinGroupRestorePlan {
+    if !win_id_valid(target_id) || displays.len() == 0 { return WinGroupRestorePlan.None }
+    let found_idx: Option<u64> = Option<u64>.None
+    let i: u64 = layout.groups.len()
+    while i > 0 {
+        i = i - 1
+        if win_group_contains(layout.groups[i], target_id) {
+            found_idx = Option<u64>.Some(i)
+            break ()
+        }
+    }
+    let idx: u64 = match found_idx {
+        .Some(k) => k
+        .None => return WinGroupRestorePlan.None
+    }
+    let gen = layout.groups[idx].gen
+    let members = layout.groups[idx].members.clone()
+    let moves: Vec<WinMove> = []
+    for m in members {
+        let snap: WinSnapshot = match win_snapshot_find(wins, m.id) {
+            .Some(s) => s
+            .None => {
+                win_group_drop_gen(mut layout, gen)
+                return WinGroupRestorePlan.None
+            }
+        }
+        if win_validate_movable(snap) is .Some
+            || !win_rects_close(snap.frame, m.applied, WIN_PAIR_UNCHANGED_TOL_PT) {
+            win_group_drop_gen(mut layout, gen)
+            return WinGroupRestorePlan.None
+        }
+        let di = win_display_index_for(displays, m.before)
+        let bounds = win_span_bounds(displays, di, m.before)
+        let rect = win_clamp_into(m.before, bounds)
+        moves.push(WinMove { id: m.id, before: snap.frame, after: rect })
+    }
+    WinGroupRestorePlan.Unwind { gen, moves }
+}
+
+/// Finalize a committed grouped Restore: remove the group and pop each member's matching pre-group frame.
+priv fn win_group_finish_restore(mut layout: WindowLayoutState, gen: u64, focus_id: WinId, now_ns: u64) {
+    let members: Vec<WinGroupMember> = []
+    for g in layout.groups {
+        if g.gen == gen {
+            members = g.members.clone()
+            break ()
+        }
+    }
+    for m in members {
+        win_restore_pop_if_close(mut layout, m.id.pid, m.id.wid, m.before)
+    }
+    win_group_drop_gen(mut layout, gen)
+    layout.last_cmd = Option<WinCommand>.None
+    layout.cycle_stage = 0
+    layout.last_pid = focus_id.pid
+    layout.last_wid = focus_id.wid
+    layout.last_expected = ui.Rect.zero()
+    layout.last_applied_ns = now_ns
+}
+
+/// Synthetic current snapshots representing each committed group member still sitting at its `applied` frame.
+priv fn win_group_demo_snapshots(layout: WindowLayoutState) -> Vec<WinSnapshot> {
+    let out: Vec<WinSnapshot> = []
+    for g in layout.groups {
+        for m in g.members {
+            if win_snapshot_find(out, m.id) is .None {
+                out.push(WinSnapshot { id: m.id, frame: m.applied, caps: WIN_CAP_MOVABLE_MASK })
+            }
+        }
+    }
+    out
+}
+
+priv fn win_batch_error_toast(phase: WinBatchPhase, is_restore: bool) -> str {
+    if phase is WinBatchPhase.PartialRollback {
+        if is_restore { "Couldn't restore both windows cleanly" }
+        else { "Couldn't pair windows; a window stayed moved" }
+    } else if is_restore {
+        "Couldn't restore paired windows"
+    } else {
+        "Couldn't pair windows — restored previous frames"
+    }
+}

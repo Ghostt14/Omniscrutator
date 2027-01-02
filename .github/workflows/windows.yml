@@ -1,0 +1,134 @@
+name: Windows
+
+# Secret-free Windows 11/Server 2025 x64 build and test gate.
+# No environment, no secrets, no id-token; does not touch .github/release/.
+on:
+  schedule:
+    - cron: "25 */4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  dedup:
+    name: Check if HEAD was already run
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "schedule" ]; then
+            seen=$(gh api "repos/$REPO/actions/workflows/windows.yml/runs?branch=dev&per_page=50" \
+              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0].head_sha // empty" || true)
+            if [ "$seen" = "$SHA" ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "dev is still at ${SHA:0:9}, already handled by a prior run." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: dedup
+    name: Windows x64 (build, C23 host tests, Blood tests, smoke)
+    if: ${{ needs.dedup.outputs.run == 'true' && (github.event.action != 'closed') }}
+    runs-on: ${{ github.repository == 'anomalyco/switchblade' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-windows-2025' || 'windows-2025' }}
+    # Cold builds can take seven minutes before the full test suite starts.
+    timeout-minutes: 60
+    steps:
+      - name: Configure Git LF line endings
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git config --global core.eol lf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Locate LLVM and configure Blood cache
+        run: |
+          set -euo pipefail
+          llvm_bin=""
+          for dir in "/c/Program Files/LLVM/bin" "$(dirname "$(command -v clang.exe 2>/dev/null || echo /nonexistent)")"; do
+            if [ -x "$dir/clang.exe" ] && [ -x "$dir/lld-link.exe" ]; then
+              llvm_bin="$dir"
+              break
+            fi
+          done
+          if [ -z "$llvm_bin" ]; then
+            echo "::error::Could not find LLVM clang.exe and lld-link.exe on this runner."
+            exit 1
+          fi
+          tmp_u="$(cygpath -u "$RUNNER_TEMP")"
+          mkdir -p "$tmp_u/blood-cache" "$tmp_u/blood-store" "$tmp_u/sb-home"
+          printf '%s\n' "$(cygpath -w "$llvm_bin")" >> "$GITHUB_PATH"
+          {
+            printf 'BLOOD_CC=%s\n' "$(cygpath -w "$llvm_bin/clang.exe")"
+            printf 'BLOOD_CACHE_DIR=%s\n' "$(cygpath -w "$tmp_u/blood-cache")"
+            printf 'BLOOD_DB=%s\n' "$(cygpath -w "$tmp_u/blood-store")"
+            printf 'SWITCHBLADE_HOME=%s\n' "$(cygpath -w "$tmp_u/sb-home")"
+            printf 'SWITCHBLADE_HEADLESS=1\n'
+            printf 'SOURCE_DATE_EPOCH=1700000000\n'
+          } >> "$GITHUB_ENV"
+          "$llvm_bin/clang.exe" --version
+          "$llvm_bin/lld-link.exe" --version
+
+      - name: Install the pinned Blood Windows toolchain
+        run: bash scripts/install-toolchain.sh windows-x86_64
+
+      - name: Style lint, DXIL check, and Blood lint
+        run: |
+          set -euo pipefail
+          bash scripts/style-lint.sh
+          sh libs/ui/win/build-dxil.sh --check
+          bash scripts/store.sh check --all-errors src libs/switchblade_host libs/ui
+          bash scripts/store.sh lint src libs/switchblade_host
+          bash scripts/store.sh dead
+
+      - name: Standalone Windows C23 host tests
+        run: bash scripts/test-win-host.sh
+
+      - name: Build switchblade.exe and switchblade.com
+        env:
+          SWITCHBLADE_RUN_TESTS: "0"
+        run: bash scripts/build-windows.sh --release -o "$RUNNER_TEMP/out/switchblade.exe"
+
+      - name: Smoke test CLI, motion trace, and headless D3D12 render
+        run: |
+          set -euo pipefail
+          out="$(cygpath -u "$RUNNER_TEMP")/out"
+          "$out/switchblade.com" --version
+          "$out/switchblade.com" --help >/dev/null
+          "$out/switchblade.com" --demo --motion-trace
+          "$out/switchblade.com" --demo --headless-render "$(cygpath -w "$out/root.png")"
+          test -s "$out/root.png"
+
+      - name: Run Blood test suite
+        env:
+          BLOOD_TEST_PROFILE: "1"
+        run: bash scripts/test.sh

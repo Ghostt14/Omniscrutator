@@ -1,0 +1,378 @@
+/// Regression tests for plugin timer cancellation within a frame and inline `Tick`/`Continue` delivery.
+namespace switchblade
+
+/// Append `bytes` to `data` and return `(offset, len)`.
+priv fn ptt_append_data(mut data: Vec<u8>, bytes: Vec<u8>) -> (i32, i32) {
+    let off = data.len().to_i32()
+    for i in 0..bytes.len() { data.push(bytes[i]) }
+    (off, bytes.len().to_i32())
+}
+
+priv fn ptt_push_i32(mut body: Vec<u8>, value: i32) {
+    body.push(0x41)
+    pt_push_sleb_i32(mut body, value)
+}
+
+/// Emit `plugin_host_call(op, ptr, len); drop` (import index 1).
+priv fn ptt_push_call(mut body: Vec<u8>, mut data: Vec<u8>, call: plugin.HostCall) {
+    let op = plugin.host_call_op(call).to_i32()
+    let encoded = plugin.encode_host_call(call)
+    let (ptr, len) = ptt_append_data(mut data, encoded)
+    ptt_push_i32(mut body, op)
+    ptt_push_i32(mut body, ptr)
+    ptt_push_i32(mut body, len)
+    body.push(0x10)
+    body.push(0x01)
+    body.push(0x1a)
+}
+
+/// Emit `plugin_output_write(ptr, len)` (import index 0).
+priv fn ptt_push_write(mut body: Vec<u8>, ptr: i32, len: i32) {
+    ptt_push_i32(mut body, ptr)
+    ptt_push_i32(mut body, len)
+    body.push(0x10)
+    body.push(0x00)
+}
+
+/// Build a minimal `plugin_abi = 1` module importing `plugin_output_write` (0) and `plugin_host_call` (1).
+priv fn ptt_build_wasm(init_body: Vec<u8>, update_body: Vec<u8>, view_body: Vec<u8>, data_bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+
+    // Types: 0=(i32,i32)->(), 1=(i32,i32,i32)->(i32), 2=()->(i32), 3=(i32)->(i64), 4=(i64,i32)->(i32)
+    let types: Vec<u8> = []
+    pt_push_uleb(mut types, 5)
+    pt_push_func_type(mut types, [0x7f, 0x7f], [])
+    pt_push_func_type(mut types, [0x7f, 0x7f, 0x7f], [0x7f])
+    pt_push_func_type(mut types, [], [0x7f])
+    pt_push_func_type(mut types, [0x7f], [0x7e])
+    pt_push_func_type(mut types, [0x7e, 0x7f], [0x7f])
+    pt_push_section(mut out, 1, types)
+
+    let imports: Vec<u8> = []
+    pt_push_uleb(mut imports, 2)
+    pt_push_name(mut imports, "env")
+    pt_push_name(mut imports, "plugin_output_write")
+    imports.push(0x00)
+    pt_push_uleb(mut imports, 0)
+    pt_push_name(mut imports, "env")
+    pt_push_name(mut imports, "plugin_host_call")
+    imports.push(0x00)
+    pt_push_uleb(mut imports, 1)
+    pt_push_section(mut out, 2, imports)
+
+    let funcs: Vec<u8> = []
+    pt_push_uleb(mut funcs, 4)
+    pt_push_uleb(mut funcs, 2)
+    pt_push_uleb(mut funcs, 3)
+    pt_push_uleb(mut funcs, 4)
+    pt_push_uleb(mut funcs, 4)
+    pt_push_section(mut out, 3, funcs)
+
+    pt_push_section(mut out, 5, [0x01, 0x00, 0x01])
+
+    let exports: Vec<u8> = []
+    pt_push_uleb(mut exports, 5)
+    pt_push_name(mut exports, "memory"); exports.push(0x02); pt_push_uleb(mut exports, 0)
+    pt_push_name(mut exports, "plugin_abi_version"); exports.push(0x00); pt_push_uleb(mut exports, 2)
+    pt_push_name(mut exports, "plugin_init"); exports.push(0x00); pt_push_uleb(mut exports, 3)
+    pt_push_name(mut exports, "plugin_update"); exports.push(0x00); pt_push_uleb(mut exports, 4)
+    pt_push_name(mut exports, "plugin_view"); exports.push(0x00); pt_push_uleb(mut exports, 5)
+    pt_push_section(mut out, 7, exports)
+
+    let code: Vec<u8> = []
+    pt_push_uleb(mut code, 4)
+    pt_push_code_body(mut code, [0x41, 0x01])
+    pt_push_code_body(mut code, init_body)
+    pt_push_code_body(mut code, update_body)
+    pt_push_code_body(mut code, view_body)
+    pt_push_section(mut out, 10, code)
+
+    if !data_bytes.is_empty() {
+        let data: Vec<u8> = [0x01, 0x00, 0x41, 0x00, 0x0b]
+        pt_push_uleb(mut data, data_bytes.len().to_u32())
+        for i in 0..data_bytes.len() { data.push(data_bytes[i]) }
+        pt_push_section(mut out, 11, data)
+    }
+    out
+}
+
+/// Build a plugin that starts two timers in `init` (IDs 1 and 2), logs every `update`,
+/// and optionally cancels both timers on the first `update`.
+priv fn ptt_timer_race_wasm(second: plugin.HostCall, cancel_both: bool) -> Vec<u8> {
+    let data: Vec<u8> = []
+    let init_body: Vec<u8> = []
+    ptt_push_call(mut init_body, mut data, .TimerAfter { ms: 500 })
+    ptt_push_call(mut init_body, mut data, second)
+    init_body.push(0x42)
+    init_body.push(0x01)
+
+    let update_body: Vec<u8> = []
+    ptt_push_call(mut update_body, mut data, .LogWrite { level: .Info, message: "tick" })
+    if cancel_both {
+        ptt_push_call(mut update_body, mut data, .TimerCancel(plugin.TimerId { raw: 1 }))
+        ptt_push_call(mut update_body, mut data, .TimerCancel(plugin.TimerId { raw: 2 }))
+    }
+    ptt_push_i32(mut update_body, 0)
+
+    let view_bytes = plugin.encode_view(.List(plugin.ListView { placeholder: "", sections: [] }))
+    let (vp, vl) = ptt_append_data(mut data, view_bytes)
+    let view_body: Vec<u8> = []
+    ptt_push_write(mut view_body, vp, vl)
+    ptt_push_i32(mut view_body, 0)
+
+    ptt_build_wasm(init_body, update_body, view_body, data)
+}
+
+priv fn ptt_log_count(slot: Option<plugin.host.PluginInstance>) -> u64 {
+    match slot {
+        .Some(inst) => inst.logs().len()
+        .None => 0
+    }
+}
+
+priv fn ptt_has_inline_row(rows: Vec<DisplayRow>, title: str) -> bool {
+    for r in rows {
+        if r.kind is DisplayRowKind.PluginInline && r.title == title { return true }
+    }
+    false
+}
+
+/// Build an inline plugin with a counter at memory[0..4]:
+/// - 1st `update` (Query): starts `TimerAfter(100)` and calls `BudgetYield`, returns `UPDATE_DIRTY`.
+/// - later `update`s (Continue, Tick): logs `"ev"`, returns `UPDATE_DIRTY`.
+/// - `view`: emits `"waiting"` (count==1), `"continued"` (count==2), or `"ticked"` (count>=3).
+priv fn ptt_inline_later_wasm() -> Vec<u8> {
+    let data: Vec<u8> = [0, 0, 0, 0]
+    let init_body: Vec<u8> = [0x42, 0x01]
+
+    let update_body: Vec<u8> = [0x41, 0x00, 0x28, 0x02, 0x00, 0x45, 0x04, 0x40]
+    ptt_push_call(mut update_body, mut data, .TimerAfter { ms: 100 })
+    ptt_push_call(mut update_body, mut data, .BudgetYield)
+    update_body.push(0x05)
+    ptt_push_call(mut update_body, mut data, .LogWrite { level: .Info, message: "ev" })
+    update_body.push(0x0b)
+    // memory[0] += 1
+    let inc: Vec<u8> = [0x41, 0x00, 0x41, 0x00, 0x28, 0x02, 0x00, 0x41, 0x01, 0x6a, 0x36, 0x02, 0x00]
+    for b in inc { update_body.push(b) }
+    ptt_push_i32(mut update_body, 1)
+
+    let (p1, l1) = ptt_append_data(mut data, plugin.encode_view(plugin.inline([plugin.item("s", "waiting")])))
+    let (p2, l2) = ptt_append_data(mut data, plugin.encode_view(plugin.inline([plugin.item("s", "continued")])))
+    let (p3, l3) = ptt_append_data(mut data, plugin.encode_view(plugin.inline([plugin.item("s", "ticked")])))
+
+    let view_body: Vec<u8> = [0x41, 0x00, 0x28, 0x02, 0x00, 0x41, 0x01, 0x46, 0x04, 0x40]
+    ptt_push_write(mut view_body, p1, l1)
+    view_body.push(0x05)
+    let cmp2: Vec<u8> = [0x41, 0x00, 0x28, 0x02, 0x00, 0x41, 0x02, 0x46, 0x04, 0x40]
+    for b in cmp2 { view_body.push(b) }
+    ptt_push_write(mut view_body, p2, l2)
+    view_body.push(0x05)
+    ptt_push_write(mut view_body, p3, l3)
+    view_body.push(0x0b)
+    view_body.push(0x0b)
+    ptt_push_i32(mut view_body, 0)
+
+    ptt_build_wasm(init_body, update_body, view_body, data)
+}
+
+test "app_plugin_tick skips a timer cancelled during an earlier due timer's Tick" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        let meta = PluginLaunchMeta { slug: "race", title: "Race", version: "0.1.0", command: "run" }
+
+        // Equal one-shot timers: cancelling both on the first Tick suppresses the second.
+        let same = ptt_timer_race_wasm(.TimerAfter { ms: 500 }, true)
+        app_plugin_spawn_bytes(mut st, mut vs, host, meta, same.view_of(), 1_000_000)
+        assert st.live.plugin.next_timer_ms == .Some(501)
+        app_plugin_tick(mut st, host, 501_000_000)
+        assert ptt_log_count(st.live.plugin.inst) == 1
+        assert st.live.plugin.next_timer_ms is .None
+
+        // One-shot + repeating timer due together: cancelling both suppresses the repeating Tick too.
+        let rep = ptt_timer_race_wasm(.TimerEvery { ms: 500 }, true)
+        app_plugin_spawn_bytes(mut st, mut vs, host, meta, rep.view_of(), 1_000_000)
+        app_plugin_tick(mut st, host, 501_000_000)
+        app_plugin_tick(mut st, host, 1_100_000_000)
+        assert ptt_log_count(st.live.plugin.inst) == 1
+        assert st.live.plugin.next_timer_ms is .None
+
+        // Equal one-shot timers without cancellation still deliver one Tick each.
+        let both = ptt_timer_race_wasm(.TimerAfter { ms: 500 }, false)
+        app_plugin_spawn_bytes(mut st, mut vs, host, meta, both.view_of(), 1_000_000)
+        app_plugin_tick(mut st, host, 501_000_000)
+        assert ptt_log_count(st.live.plugin.inst) == 2
+        assert st.live.plugin.next_timer_ms is .None
+
+        // Spaced timers control: cancelling both on the first Tick leaves no second Tick.
+        let apart = ptt_timer_race_wasm(.TimerAfter { ms: 1500 }, true)
+        app_plugin_spawn_bytes(mut st, mut vs, host, meta, apart.view_of(), 1_000_000)
+        app_plugin_tick(mut st, host, 501_000_000)
+        app_plugin_tick(mut st, host, 2_000_000_000)
+        assert ptt_log_count(st.live.plugin.inst) == 1
+        assert st.live.plugin.next_timer_ms is .None
+    }
+}
+
+test "inline plugins receive Continue and Tick, wake the loop, and rebuild Root rows" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        st.query = "ticktest"
+        st.live.plugin_root.inline_pending_query = "ticktest"
+
+        let wasm = ptt_inline_later_wasm()
+        let .Some(inst) = prt_spawn_wasm("later", wasm) else { assert false; return () }
+        let id = plugin_alloc_instance_id(mut st.live.plugin_root)
+        st.live.plugin_root.inline_providers = [InlineProvider {
+            uri_key: "ext:later/inline",
+            slug: "later",
+            pack_title: "Later",
+            command: "inline",
+            instance_id: id,
+            inst: .Some(move inst),
+        }]
+
+        // Query schedules TimerAfter(100) and BudgetYield.
+        app_plugin_inline_query_one(mut st, host, 0, "ticktest", 10_000_000)
+        assert st.live.plugin_root.inline_providers[0].yield_pending
+        assert st.live.plugin_root.inline_providers[0].next_timer_ms == .Some(110)
+        assert st.live.plugin_root.inline_providers[0].items.len() == 1
+        assert st.live.plugin_root.inline_providers[0].items[0].title == "waiting"
+        assert app_plugin_next_wait_ms(st, 10_000_000) == .Some(1)
+
+        // Hidden panel suppresses inline wakeups.
+        st.visible = false
+        assert app_plugin_next_wait_ms(st, 10_000_000) is .None
+        st.visible = true
+
+        // Next frame delivers Continue and updates the Root row; timer stays pending.
+        app_plugin_tick(mut st, host, 11_000_000)
+        assert !st.live.plugin_root.inline_providers[0].yield_pending
+        assert ptt_log_count(st.live.plugin_root.inline_providers[0].inst) == 1
+        assert ptt_has_inline_row(st.rows, "continued")
+        assert app_plugin_next_wait_ms(st, 11_000_000) == .Some(99)
+
+        // Before deadline: no Tick yet.
+        app_plugin_tick(mut st, host, 50_000_000)
+        assert ptt_log_count(st.live.plugin_root.inline_providers[0].inst) == 1
+        assert app_plugin_next_wait_ms(st, 50_000_000) == .Some(60)
+
+        // At deadline: Tick arrives, updates the Root row, and clears next_timer_ms.
+        app_plugin_tick(mut st, host, 110_000_000)
+        assert st.live.plugin_root.inline_providers[0].next_timer_ms is .None
+        assert ptt_log_count(st.live.plugin_root.inline_providers[0].inst) == 2
+        assert ptt_has_inline_row(st.rows, "ticked")
+        assert app_plugin_next_wait_ms(st, 110_000_000) is .None
+
+        // Inline plugins also skip a second due timer cancelled during the first Tick.
+        let race_wasm = ptt_timer_race_wasm(.TimerAfter { ms: 500 }, true)
+        let .Some(race_inst) = prt_spawn_wasm("race", race_wasm) else { assert false; return () }
+        let race_next = race_inst.next_timer_ms()
+        let race_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+        st.live.plugin_root.inline_providers = [InlineProvider {
+            uri_key: "ext:race/inline",
+            slug: "race",
+            instance_id: race_id,
+            next_timer_ms: race_next,
+            inst: .Some(move race_inst),
+        }]
+        app_plugin_tick(mut st, host, 501_000_000)
+        assert ptt_log_count(st.live.plugin_root.inline_providers[0].inst) == 1
+        assert st.live.plugin_root.inline_providers[0].next_timer_ms is .None
+    }
+}
+
+/// Build a view plugin that schedules `TimerEvery(1000)` in `init` and logs every `update`.
+priv fn ptt_repeating_wasm() -> Vec<u8> {
+    let data: Vec<u8> = []
+    let init_body: Vec<u8> = []
+    ptt_push_call(mut init_body, mut data, .TimerEvery { ms: 1000 })
+    init_body.push(0x42)
+    init_body.push(0x01)
+
+    let update_body: Vec<u8> = []
+    ptt_push_call(mut update_body, mut data, .LogWrite { level: .Info, message: "ev" })
+    ptt_push_i32(mut update_body, 0)
+
+    let view_bytes = plugin.encode_view(.List(plugin.ListView { placeholder: "", sections: [] }))
+    let (vp, vl) = ptt_append_data(mut data, view_bytes)
+    let view_body: Vec<u8> = []
+    ptt_push_write(mut view_body, vp, vl)
+    ptt_push_i32(mut view_body, 0)
+
+    ptt_build_wasm(init_body, update_body, view_body, data)
+}
+
+test "open plugin timers and pending yield pause on hide and resume on summon" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        let vs = LauncherViewState.new()
+        let meta = PluginLaunchMeta { slug: "tick-demo", title: "Tick Demo", version: "0.1.0", command: "count" }
+
+        let wasm = ptt_repeating_wasm()
+        app_plugin_spawn_bytes(mut st, mut vs, host, meta, wasm.view_of(), 1_000_000)
+        assert st.mode is ViewMode.Plugin
+        assert st.live.plugin.next_timer_ms == .Some(1001)
+        assert ptt_log_count(st.live.plugin.inst) == 0
+
+        // First tick fires normally while visible.
+        app_plugin_tick(mut st, host, 1_001_000_000)
+        assert ptt_log_count(st.live.plugin.inst) == 1
+        assert st.live.plugin.next_timer_ms == .Some(2001)
+
+        // Hiding suspends the plugin (sending Suspend) and pauses timers and wakeups.
+        app_hide(mut st, host)
+        assert !st.visible && st.live.plugin.suspended
+        assert ptt_log_count(st.live.plugin.inst) == 2
+        assert app_plugin_next_wait_ms(st, 5_000_000_000) is .None
+        app_plugin_tick(mut st, host, 5_000_000_000)
+        assert ptt_log_count(st.live.plugin.inst) == 2
+        assert st.live.plugin.next_timer_ms == .Some(2001)
+
+        // Reopening within the grace window sends Resume, restores wakeups, and ticks without a burst.
+        app_summon(mut st, mut vs, host, 5_000_000_000)
+        assert st.visible && st.mode is ViewMode.Plugin && !st.live.plugin.suspended
+        assert ptt_log_count(st.live.plugin.inst) == 3
+        assert app_plugin_next_wait_ms(st, 5_000_000_000) == .Some(1)
+
+        app_plugin_tick(mut st, host, 5_000_000_000)
+        assert ptt_log_count(st.live.plugin.inst) == 4
+        assert st.live.plugin.next_timer_ms == .Some(6000)
+        assert app_plugin_next_wait_ms(st, 5_000_000_000) == .Some(1000)
+
+        app_plugin_tick(mut st, host, 6_000_000_000)
+        assert ptt_log_count(st.live.plugin.inst) == 5
+        assert st.live.plugin.next_timer_ms == .Some(7000)
+
+        // A pending Budget.yield_now() survives hide, stays paused while hidden, and drains after reopen.
+        st.live.plugin.yield_pending = true
+        app_hide(mut st, host)
+        assert st.live.plugin.suspended && st.live.plugin.yield_pending
+        assert ptt_log_count(st.live.plugin.inst) == 6
+        assert app_plugin_next_wait_ms(st, 6_100_000_000) is .None
+        app_plugin_tick(mut st, host, 6_100_000_000)
+        assert st.live.plugin.yield_pending && ptt_log_count(st.live.plugin.inst) == 6
+
+        app_summon(mut st, mut vs, host, 6_100_000_000)
+        assert !st.live.plugin.suspended && ptt_log_count(st.live.plugin.inst) == 7
+        assert app_plugin_next_wait_ms(st, 6_100_000_000) == .Some(1)
+        app_plugin_tick(mut st, host, 6_100_000_000)
+        assert !st.live.plugin.yield_pending && ptt_log_count(st.live.plugin.inst) == 8
+
+        // Reopening to Root instead of the plugin view leaves the plugin suspended without Resume.
+        app_hide(mut st, host)
+        assert ptt_log_count(st.live.plugin.inst) == 9
+        st.panel.reset_to_root_on_show = true
+        app_summon(mut st, mut vs, host, 8_000_000_000)
+        assert st.mode is ViewMode.Root && st.live.plugin.suspended
+        assert ptt_log_count(st.live.plugin.inst) == 9
+        assert app_plugin_next_wait_ms(st, 8_000_000_000) is .None
+
+        app_plugin_close(mut st, host)
+    }
+}

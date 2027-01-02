@@ -1,0 +1,293 @@
+/// Bluetooth paired-device controller: syncing macOS per-device Root commands, demo/live refresh
+/// and event routing, transient connect/disconnect on macOS, and ⌘K actions.
+/// Windows lists status read-only and falls back to Bluetooth Settings; demo,
+/// headless and test runs never touch real Bluetooth hardware.
+namespace switchblade
+
+/// Rebuild the macOS per-device `Connect <Name>` / `Disconnect <Name>` commands from `st.live.bt`,
+/// keeping every trailing `InstallUpdate` command after them so their `CmdId`s never shift.
+/// Windows has no transient equivalent, so it only purges stale device commands here.
+priv fn bt_device_cmds_match(cmds: Vec<SystemCmd>, desired: Vec<SystemCmd>) -> bool {
+    let di: u64 = 0
+    for c in cmds {
+        if !(c.bt_target is .Some) { continue }
+        if di >= desired.len() || c.slug != desired[di].slug || c.title != desired[di].title || c.subtitle != desired[di].subtitle || c.symbol != desired[di].symbol || c.keywords_lower != desired[di].keywords_lower { return false }
+        di = di + 1
+    }
+    di == desired.len()
+}
+
+priv fn app_sync_bluetooth_cmds(mut st: LauncherState) {
+    let desired: Vec<SystemCmd> = if st.platform.supports_bluetooth_control() { bluetooth_device_commands(st.live.bt) } else { [] }
+    if bt_device_cmds_match(st.catalog.cmds, desired) { return () }
+    st.catalog.cmds.retain(|c: SystemCmd| -> bool { !(c.bt_target is .Some) })
+    for c in desired { st.catalog.cmds.push(c.clone()) }
+    app_sync_update_cmds(mut st)
+}
+
+/// Seed the demo fixture (or kick a silent live warmup) and wire macOS per-device commands at boot.
+priv fn app_bluetooth_boot_init(mut st: LauncherState, host: HostHandle) needs { Devices } {
+    if !st.is_live() {
+        st.live.bt = BluetoothState.demo()
+    } else if st.platform.supports_bluetooth() {
+        let _ = host_bluetooth_request(host, false)
+    }
+    app_sync_bluetooth_cmds(mut st)
+}
+
+/// Start a Bluetooth refresh. Synthetic runs load the demo fixture; live runs read any warm cached
+/// snapshot for frame-0 rows, then queue a fresh pass (prompting only when `ask_perm` is set).
+priv fn app_bluetooth_refresh(mut st: LauncherState, host: HostHandle, ask_perm: bool) needs { Devices, std.sys.Clock } {
+    if !st.is_live() {
+        if st.live.bt.devices.len() == 0 { st.live.bt = BluetoothState.demo() }
+        BluetoothState.rebuild_filtered(mut st.live.bt, if st.mode is ViewMode.Bluetooth { st.query } else { "" })
+        app_sync_bluetooth_cmds(mut st)
+        if st.mode is ViewMode.Bluetooth && st.live.bt.filtered.len() > 0 && st.selected >= st.live.bt.filtered.len() { st.selected = 0 }
+        st.dirty = true
+        return ()
+    }
+    let cached = host_bluetooth_read(host)
+    if cached.len() > 0 {
+        BluetoothState.parse_tsv(mut st.live.bt, cached)
+        BluetoothState.rebuild_filtered(mut st.live.bt, if st.mode is ViewMode.Bluetooth { st.query } else { "" })
+    }
+    if !host_bluetooth_request(host, ask_perm) {
+        st.live.bt.status = BluetoothStatus.Unsupported
+        st.live.bt.devices = []
+        st.live.bt.filtered = []
+        app_sync_bluetooth_cmds(mut st)
+    } else if cached.len() == 0 {
+        st.live.bt.status = BluetoothStatus.Loading
+    }
+    st.live.bt.last_fetched_s = now_epoch_s()
+    st.dirty = true
+}
+
+/// Apply a finished `MENU_BLUETOOTH_READY` pass, preserving the selected device by address.
+priv fn app_bluetooth_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64) needs { AppServices, std.sys.Clock } {
+    let raw = host_bluetooth_read(host)
+    if raw.len() == 0 {
+        if st.live.bt.status is BluetoothStatus.Loading { st.live.bt.status = BluetoothStatus.Ready }
+        return ()
+    }
+    let prev_target: Option<(u64, bool)> = if st.mode is ViewMode.Bluetooth && st.selected < st.live.bt.filtered.len() {
+        let dev = st.live.bt.devices[st.live.bt.filtered[st.selected]]
+        .Some((dev.addr48, dev.connected))
+    } else {
+        .None
+    }
+    BluetoothState.parse_tsv(mut st.live.bt, raw)
+    BluetoothState.rebuild_filtered(mut st.live.bt, if st.mode is ViewMode.Bluetooth { st.query } else { "" })
+    st.live.bt.last_fetched_s = now_s
+    app_sync_bluetooth_cmds(mut st)
+    if st.mode is ViewMode.Bluetooth {
+        match prev_target {
+            .Some((prev_addr, prev_conn)) => {
+                let kept = if prev_addr != 0 {
+                    for i: u64 in 0..st.live.bt.filtered.len() {
+                        if st.live.bt.devices[st.live.bt.filtered[i]].addr48 == prev_addr { break Option<u64>.Some(i) }
+                    } else { Option<u64>.None }
+                } else { Option<u64>.None }
+                match kept {
+                    .Some(i) => {
+                        st.selected = i
+                        if st.live.bt.devices[st.live.bt.filtered[i]].connected != prev_conn {
+                            app_close_stale_actions(mut st, host)
+                        }
+                    }
+                    .None => {
+                        st.selected = 0
+                        app_close_stale_actions(mut st, host)
+                    }
+                }
+            }
+            .None => {
+                if st.live.bt.filtered.len() > 0 { app_close_stale_actions(mut st, host) }
+                if st.selected >= st.live.bt.filtered.len() { st.selected = 0 }
+            }
+        }
+        let lv = bluetooth_viewport(st.live.bt, st.query)
+        st.scroll_y = lv.reveal(st.scroll_y, st.selected)
+        st.dirty = true
+    } else if st.mode is ViewMode.Root {
+        app_rebuild_rows(mut st, host)
+    }
+}
+
+priv fn bluetooth_connect_toast(connect: bool, name: str) -> str {
+    if name.len() == 0 { "" } else if connect { "Connected $name" } else { "Disconnected $name" }
+}
+
+priv fn bluetooth_progress_toast(connect: bool, name: str) -> str {
+    if name.len() == 0 { "" } else if connect { "Connecting $name…" } else { "Disconnecting $name…" }
+}
+
+/// A refused host queue, never a claim that the device changed state.
+priv fn bluetooth_failure_toast(connect: bool, name: str) -> str {
+    if name.len() == 0 { "Bluetooth device unavailable" } else if connect { "Couldn't connect $name" } else { "Couldn't disconnect $name" }
+}
+
+/// Connect or disconnect device `addr48`. Only macOS has transient in-app control; Windows and
+/// Linux never touch hardware and explain the Settings fallback. Synthetic macOS runs toggle in
+/// memory; live macOS runs mark in-flight, haptic, and queue the host action with a progress toast.
+priv fn app_bluetooth_set_connected(mut st: LauncherState, host: HostHandle, addr48: u64, connect: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.platform.supports_bluetooth() {
+        app_notify_hud(mut st, host, st.platform.unavailable(), AUDIO_TOAST_TTL_MS, now_ns)
+        return ()
+    }
+    if !st.platform.supports_bluetooth_control() {
+        app_notify_hud(mut st, host, "Manage Bluetooth devices in Settings", AUDIO_TOAST_TTL_MS, now_ns)
+        return ()
+    }
+    let name: str = for i in 0..st.live.bt.devices.len() {
+        if st.live.bt.devices[i].addr48 == addr48 { break st.live.bt.devices[i].name.clone() }
+    } else { "" }
+    if !st.is_live() {
+        let prev_addr: u64 = if st.mode is ViewMode.Bluetooth && st.selected < st.live.bt.filtered.len() {
+            st.live.bt.devices[st.live.bt.filtered[st.selected]].addr48
+        } else {
+            0
+        }
+        let _ = BluetoothState.set_connected_local(mut st.live.bt, addr48, connect, now_epoch_s())
+        BluetoothState.rebuild_filtered(mut st.live.bt, if st.mode is ViewMode.Bluetooth { st.query } else { "" })
+        app_sync_bluetooth_cmds(mut st)
+        if st.mode is ViewMode.Root {
+            app_rebuild_rows(mut st, host)
+        } else if st.mode is ViewMode.Bluetooth {
+            if prev_addr != 0 {
+                let kept: Option<u64> = for i: u64 in 0..st.live.bt.filtered.len() {
+                    if st.live.bt.devices[st.live.bt.filtered[i]].addr48 == prev_addr { break Option<u64>.Some(i) }
+                } else { Option<u64>.None }
+                st.selected = kept ?? 0
+            } else if st.selected >= st.live.bt.filtered.len() {
+                st.selected = 0
+            }
+            let lv = bluetooth_viewport(st.live.bt, st.query)
+            st.scroll_y = lv.reveal(st.scroll_y, st.selected)
+        }
+        app_notify_hud(mut st, host, bluetooth_connect_toast(connect, name), AUDIO_TOAST_TTL_MS, now_ns)
+        st.dirty = true
+        return ()
+    }
+    for d in mut st.live.bt.devices {
+        if d.addr48 == addr48 { d.in_flight = true; break () }
+    }
+    let queued = if connect { host_bluetooth_connect(host, addr48) } else { host_bluetooth_disconnect(host, addr48) }
+    if queued {
+        host_haptic(host, HapticKind.Alignment)
+        app_notify_hud(mut st, host, bluetooth_progress_toast(connect, name), AUDIO_TOAST_TTL_MS, now_ns)
+    } else {
+        for d in mut st.live.bt.devices {
+            if d.addr48 == addr48 { d.in_flight = false; break () }
+        }
+        app_notify_hud(mut st, host, bluetooth_failure_toast(connect, name), AUDIO_TOAST_TTL_MS, now_ns)
+    }
+    st.dirty = true
+}
+
+/// Toggle the selected row's device on macOS (Enter / row click). Windows opens Settings instead.
+priv fn app_bluetooth_toggle_row(mut st: LauncherState, host: HostHandle, row: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if row < st.live.bt.filtered.len() {
+        let addr = st.live.bt.devices[st.live.bt.filtered[row]].addr48
+        let conn = st.live.bt.devices[st.live.bt.filtered[row]].connected
+        app_bluetooth_set_connected(mut st, host, addr, !conn, now_ns)
+    }
+}
+
+/// Run a Root per-device command target (search result or `ctl run`).
+priv fn app_run_bluetooth_cmd_target(mut st: LauncherState, host: HostHandle, target: BluetoothCmdTarget, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_bluetooth_set_connected(mut st, host, target.addr48, target.connect, now_ns)
+}
+
+/// Run a custom hotkey bound to a `bt:connect:<12hex>` / `bt:disconnect:<12hex>` slug.
+priv fn app_run_bluetooth_hotkey(mut st: LauncherState, host: HostHandle, key: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if bluetooth_parse_cmd_slug(key) is .Some(target) {
+        UsageStore.record_launch(mut st.catalog.usage, key, "", now_epoch_s())
+        save_usage_store(st.home, st.catalog.usage)
+        app_bluetooth_set_connected(mut st, host, target.addr48, target.connect, now_ns)
+    }
+}
+
+/// Open the platform's Bluetooth settings; demo/headless runs surface the destination as a toast.
+priv fn app_bluetooth_open_settings(mut st: LauncherState, now_ns: u64) needs { Shell } {
+    if !st.platform.supports_bluetooth() {
+        app_set_toast(mut st, st.platform.unavailable(), now_ns)
+    } else if st.is_live() {
+        open_url(bluetooth_settings_url(st.platform))
+    } else {
+        app_set_toast(mut st, "Bluetooth Settings", now_ns)
+    }
+}
+
+/// The Bluetooth view's ⌘K actions: macOS offers transient Connect / Disconnect, Windows never
+/// toggles services and offers Open Bluetooth Settings instead.
+priv fn build_bluetooth_actions(bt: BluetoothState, sel: u64, platform: Platform) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if platform.is_windows() {
+        out.push(act_make(RowActionKind.BluetoothOpenSettings, "Open Bluetooth Settings", "gearshape", ""))
+    } else if sel < bt.filtered.len() {
+        let conn = bt.devices[bt.filtered[sel]].connected
+        if conn {
+            out.push(act_make(RowActionKind.BluetoothToggle, "Disconnect", "bolt.slash", "↵"))
+        } else {
+            out.push(act_make(RowActionKind.BluetoothToggle, "Connect", "bolt.fill", "↵"))
+        }
+    }
+    act_push_refresh(mut out, RowActionKind.BluetoothRefresh, "Refresh Devices")
+    if platform.is_macos() {
+        out.push(act_make(RowActionKind.BluetoothOpenSettings, "Open Bluetooth Settings", "gearshape", ""))
+    }
+    out
+}
+
+/// Run a Bluetooth ⌘K action.
+priv fn app_exec_bluetooth_action(mut st: LauncherState, host: HostHandle, act_kind: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match act_kind {
+        RowActionKind.BluetoothToggle => app_bluetooth_toggle_row(mut st, host, st.selected, now_ns)
+        RowActionKind.BluetoothRefresh => app_bluetooth_refresh(mut st, host, true)
+        RowActionKind.BluetoothOpenSettings => app_bluetooth_open_settings(mut st, now_ns)
+        _ => ()
+    }
+}
+
+priv fn app_bluetooth_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if mods.cmd && key == 'r' {
+        app_exec_bluetooth_action(mut st, host, RowActionKind.BluetoothRefresh, now_ns)
+    } else if key == KEY_RETURN {
+        let needs_perm = st.live.bt.status is BluetoothStatus.NeedsPermission || st.live.bt.status is BluetoothStatus.Denied
+        if needs_perm && st.is_live() {
+            if st.live.bt.status is BluetoothStatus.NeedsPermission {
+                app_bluetooth_refresh(mut st, host, true)
+            } else {
+                app_bluetooth_open_settings(mut st, now_ns)
+            }
+        } else if st.platform.is_windows() {
+            app_bluetooth_open_settings(mut st, now_ns)
+        } else {
+            app_bluetooth_toggle_row(mut st, host, st.selected, now_ns)
+        }
+    } else {
+        app_step_list(mut st, mut vs, bluetooth_viewport(st.live.bt, st.query), key, mods, now_ns)
+    }
+}
+
+priv fn app_bluetooth_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let needs_perm = st.live.bt.status is BluetoothStatus.NeedsPermission || st.live.bt.status is BluetoothStatus.Denied
+    if needs_perm && hit_test_perm_primer_btn(px, py) {
+        if st.live.bt.status is BluetoothStatus.NeedsPermission {
+            app_bluetooth_refresh(mut st, host, true)
+        } else {
+            app_bluetooth_open_settings(mut st, now_ns)
+        }
+        return ()
+    }
+    if hit_test_bluetooth_row(st.live.bt, st.query, px, py, st.scroll_y) is .Some(row) {
+        st.selected = row
+        st.dirty = true
+        if st.platform.is_windows() {
+            app_bluetooth_open_settings(mut st, now_ns)
+        } else {
+            app_bluetooth_toggle_row(mut st, host, row, now_ns)
+        }
+    }
+}

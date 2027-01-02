@@ -1,0 +1,383 @@
+/// Expression and combined-unit conversion queries (`(2 + 3) kg to lb`, `100 USD + 10% to EUR`,
+/// `3 km + 200 m to m`, `1h 30m to min`). Reuses the inline calculator parser and converter unit
+/// tables, and requires an explicit separator and target unit so plain arithmetic stays in `eval_calc`.
+namespace switchblade
+
+priv struct ConvExprQty {
+    value: f64,
+    unit: ConvUnit,
+    src_name: str,
+    end: u64,
+    need_explicit: bool,
+    bare_m_as_min: bool,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn conv_expr_starts_tail_op(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let b = s.byte(at)
+    if b == '+' || b == '-' || b == '*' || b == '/' { return true }
+    b == 0xC3 && at + 1 < s.len() && (s.byte(at + 1) == 0x97 || s.byte(at + 1) == 0xB7)
+}
+
+/// Find the last top-level (paren-depth 0) conversion separator followed by a single target unit.
+/// When `want_tail` is false the unit must reach the end of `lower`; when true it must be followed
+/// by an arithmetic operator (`+`, `-`, `*`, `/`, `×`, `÷`). Returns `(lhs_end, dst_at, dst, tail_at)`.
+priv fn conv_expr_find_target(lower: str, want_tail: bool) -> Option<(u64, u64, ConvToken, u64)> {
+    let n = lower.len()
+    let depth: u64 = 0
+    let best: Option<(u64, u64, ConvToken, u64)> = .None
+    let i: u64 = 0
+    while i < n {
+        let b = lower.byte(i)
+        if b == '(' {
+            depth = depth + 1
+            i = i + 1
+            continue
+        }
+        if b == ')' {
+            if depth == 0 { return .None }
+            depth = depth - 1
+            i = i + 1
+            continue
+        }
+        if depth == 0 && i > 0 {
+            let is_sym = b == '='
+                || (b == '-' && i + 1 < n && lower.byte(i + 1) == '>')
+                || (b == 0xE2 && i + 2 < n && lower.byte(i + 1) == 0x86 && lower.byte(i + 2) == 0x92)
+            let is_word = (b == 't' || b == 'i' || b == 'a') && !std.text.is_ascii_alnum(lower.byte(i - 1))
+            if is_sym || is_word {
+                if conv_sep_end(lower, i) is .Some(after_sep) {
+                    let word_ok = is_sym || (after_sep < n && std.text.is_ascii_space(lower.byte(after_sep)))
+                    let dst_at = skip_spaces(lower, after_sep)
+                    if word_ok && dst_at < n {
+                        if conv_parse_unit_token(lower, dst_at) is .Some(dst) {
+                            let tail_at = skip_spaces(lower, dst.end)
+                            let end_ok = if want_tail { conv_expr_starts_tail_op(lower, tail_at) } else { tail_at == n }
+                            if end_ok {
+                                let lhs_end = std.text.rskip_bytes(lower, i, std.text.is_ascii_space)
+                                if lhs_end > 0 {
+                                    best = .Some((lhs_end, dst_at, dst, tail_at))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    if depth != 0 { return .None }
+    best
+}
+
+/// Find the last top-level (paren-depth 0) conversion separator followed by a single target unit
+/// reaching the end of `lower`. Returns `(lhs_end, dst_at, dst_token)`.
+priv fn conv_expr_split_target(lower: str) -> Option<(u64, u64, ConvToken)> {
+    let (lhs_end, dst_at, dst, _) = conv_expr_find_target(lower, false) ?? return .None
+    .Some((lhs_end, dst_at, dst))
+}
+
+/// True when `tokens` is only zero or more leading `+`/`-` signs followed by a single number
+/// (rejects `5`, `+ 5`, `++5`, `--5`, and bare `10k` so the single-literal parser stays authoritative).
+priv fn conv_expr_is_signed_bare(tokens: Vec<CalcTok>) -> bool {
+    let i: u64 = 0
+    while i < tokens.len() && (tokens[i] is CalcTok.Plus || tokens[i] is CalcTok.Minus) {
+        i = i + 1
+    }
+    if i >= tokens.len() || !(tokens[i] is CalcTok.Num { value: _ }) { return false }
+    i + 1 == tokens.len() || (i + 2 == tokens.len() && (tokens[i + 1] is CalcTok.Deg || tokens[i + 1] is CalcTok.Rad))
+}
+
+/// Evaluate a non-trivial, non-percentage scalar expression without embedded `$` signs.
+priv fn conv_expr_eval(expr: str, style: NumberStyle) -> Option<f64> {
+    let sub = std.text.trim(expr)
+    if sub.len() == 0 || sub.contains("$") || calc_looks_like_date(sub) { return .None }
+    let tokens = tokenize_in(sub, style) ?? return .None
+    if tokens.len() == 0 || conv_expr_is_signed_bare(tokens) { return .None }
+    let parser = CalcParser { tokens, pos: 0, depth: 0 }
+    let cv = parse_expr_val(mut parser) ?? return .None
+    if parser.pos != parser.tokens.len() || cv.from_pct || !is_finite_f64(cv.value) { return .None }
+    .Some(cv.value)
+}
+
+/// Parse one `<num> <unit>` (or `<sym><num>` / shorthand money) quantity at `at`.
+/// When `time_ctx` is true, bare `m` maps to minutes; when `css_ctx` is true, `pt` maps to CSS points.
+priv fn conv_expr_parse_qty(raw: str, lower: str, at: u64, rates: RateTable, time_ctx: bool, css_ctx: bool, style: NumberStyle) -> Option<ConvExprQty> {
+    if conv_parse_prefix_money(lower, at, style) is .Some((code, num)) {
+        let unit = conv_match_with(code, rates) ?? return .None
+        return .Some(ConvExprQty { value: num.value, unit, src_name: code, end: num.end, need_explicit: false, bare_m_as_min: false })
+    }
+    if conv_parse_shorthand_money(raw, lower, at, rates, style) is .Some((num, unit, after, need_explicit)) {
+        return .Some(ConvExprQty { value: num.value, unit, src_name: "", end: after, need_explicit, bare_m_as_min: false })
+    }
+    let num = conv_parse_number_in(lower, at, style) ?? return .None
+    let src_at = skip_spaces(lower, num.end)
+    let src = conv_parse_unit_token(lower, src_at) ?? return .None
+    let raw_src = conv_raw_token_text(raw, lower, src_at)
+    let src_name = conv_case_bit_unit(raw_src) ?? src.text
+    if time_ctx && src_name == "m" {
+        let unit = conv_match("min") ?? return .None
+        return .Some(ConvExprQty { value: num.value, unit, src_name, end: src.end, need_explicit: false, bare_m_as_min: true })
+    }
+    if css_ctx && src_name == "pt" {
+        let unit = conv_match("csspt") ?? return .None
+        return .Some(ConvExprQty { value: num.value, unit, src_name, end: src.end, need_explicit: false, bare_m_as_min: false })
+    }
+    let unit = conv_lookup_with(src_name, rates) ?? return .None
+    let need_explicit = conv_fx_source_needs_explicit_target(unit, raw_src)
+    .Some(ConvExprQty { value: num.value, unit, src_name, end: src.end, need_explicit, bare_m_as_min: false })
+}
+
+/// Parse two or more compatible quantities joined by `+`/`-` (`3 km + 200 m`, `100 USD + 50 USD`)
+/// or juxtaposed in strictly descending physical scale (`1h 30m`, `2 lb 8 oz`, `1 kg 500 g`).
+/// Rejects affine temperatures, mixed currencies, and `m`-only durations like `10 m + 5 m to s`.
+priv fn conv_expr_parse_combined(raw_lhs: str, lhs: str, rates: RateTable, dst_text: str, style: NumberStyle) -> Option<(f64, ConvUnit, str, bool)> {
+    let dst_hit = conv_lookup_with(dst_text, rates)
+    let dst_is_time = match dst_hit { .Some(u) => u.kind is ConvKind.Time, .None => false }
+    let dst_is_css = match dst_hit { .Some(u) => u.kind is ConvKind.Css, .None => false }
+    let dst_is_yr_mo = match dst_hit { .Some(u) => u.kind is ConvKind.Time && (u.label == "yr" || u.label == "mo"), .None => false }
+    let first = conv_expr_parse_qty(raw_lhs, lhs, 0, rates, dst_is_time, dst_is_css, style) ?? return .None
+    let retry_css = !dst_is_css && first.src_name == "pt"
+    if conv_expr_parse_combined_from(raw_lhs, lhs, rates, move first, dst_is_yr_mo, style) is .Some(hit) {
+        return .Some(hit)
+    }
+    // `pt` defaults to pints; retry as CSS points when paired with a CSS term and an ambiguous target (`12 pt + 4 px to pt`).
+    if retry_css {
+        let css_first = conv_expr_parse_qty(raw_lhs, lhs, 0, rates, false, true, style) ?? return .None
+        return conv_expr_parse_combined_from(raw_lhs, lhs, rates, move css_first, false, style)
+    }
+    .None
+}
+
+priv fn conv_expr_parse_combined_from(raw_lhs: str, lhs: str, rates: RateTable, move first: ConvExprQty, dst_is_yr_mo: bool, style: NumberStyle) -> Option<(f64, ConvUnit, str, bool)> {
+    let kind = first.unit.kind
+    if kind is ConvKind.Temp { return .None }
+    let is_money = kind is ConvKind.Money || kind is ConvKind.Crypto
+    let time_ctx = kind is ConvKind.Time
+    let css_ctx = kind is ConvKind.Css
+    let has_clear_time = time_ctx && !first.bare_m_as_min
+    let all_yr_mo = time_ctx && (first.unit.label == "yr" || first.unit.label == "mo")
+    let months_acc = if first.unit.label == "yr" { first.value * 12.0 } else { first.value }
+    let base_acc = first.value * first.unit.scale
+    let prev_scale = first.unit.scale
+    let prev_neg = first.value < 0.0 || (lhs.len() > 0 && lhs.byte(0) == '-')
+    let need_explicit = first.need_explicit
+    let count: u64 = 1
+    let pos = skip_spaces(lhs, first.end)
+
+    while pos < lhs.len() {
+        let b = lhs.byte(pos)
+        let has_op = b == '+' || b == '-'
+        let sub = b == '-'
+        if !has_op && is_money { return .None }
+        let q_at = if has_op { skip_spaces(lhs, pos + 1) } else { pos }
+        let q = conv_expr_parse_qty(raw_lhs, lhs, q_at, rates, time_ctx, css_ctx, style) ?? return .None
+        if q.unit.kind != kind { return .None }
+        if is_money && q.unit.label != first.unit.label { return .None }
+        if !has_op && q.unit.scale >= prev_scale { return .None }
+        if time_ctx && !q.bare_m_as_min { has_clear_time = true }
+        let neg_term = if has_op { sub } else { prev_neg }
+        let term_base = q.value * q.unit.scale
+        base_acc = if neg_term { base_acc - term_base } else { base_acc + term_base }
+        if all_yr_mo {
+            if q.unit.label == "yr" || q.unit.label == "mo" {
+                let tm = if q.unit.label == "yr" { q.value * 12.0 } else { q.value }
+                months_acc = if neg_term { months_acc - tm } else { months_acc + tm }
+            } else {
+                all_yr_mo = false
+            }
+        }
+        if has_op { prev_neg = if q.value < 0.0 { !sub } else { sub } }
+        prev_scale = q.unit.scale
+        need_explicit = need_explicit || q.need_explicit
+        count = count + 1
+        pos = skip_spaces(lhs, q.end)
+    }
+    if count < 2 { return .None }
+    if time_ctx && !has_clear_time { return .None }
+    let val = if all_yr_mo && dst_is_yr_mo {
+        if first.unit.label == "yr" { months_acc / 12.0 } else { months_acc }
+    } else {
+        base_acc / first.unit.scale
+    }
+    if !is_finite_f64(val) { return .None }
+    .Some((val, first.unit, first.src_name, need_explicit))
+}
+
+/// Apply a trailing sequence of `+`/`-` (percentage, or bare scalar when `allow_bare_add` is true)
+/// and `*`/`/` operations to `base`, using `style` for localized number parsing.
+priv fn conv_expr_apply_tail(base: f64, rest: str, style: NumberStyle, allow_bare_add: bool) -> Option<f64> {
+    if rest.len() == 0 || rest.contains("$") { return .None }
+    let tokens = tokenize_in(rest, style) ?? return .None
+    if tokens.len() == 0 { return .None }
+    let p = CalcParser { tokens, pos: 0, depth: 0 }
+    let acc = base
+    while p.pos < p.tokens.len() {
+        let tok = p.tokens[p.pos]
+        if tok is CalcTok.Plus || tok is CalcTok.Minus {
+            p.pos = p.pos + 1
+            let rv = parse_term(mut p) ?? return .None
+            if !rv.from_pct && !allow_bare_add { return .None }
+            let delta = if rv.from_pct { acc * rv.value } else { rv.value }
+            acc = if tok is CalcTok.Plus { acc + delta } else { acc - delta }
+        } else if tok is CalcTok.Mul || tok is CalcTok.Div {
+            p.pos = p.pos + 1
+            let rv = parse_unary(mut p) ?? return .None
+            if tok is CalcTok.Div {
+                if rv.value == 0.0 { return .None }
+                acc = acc / rv.value
+            } else {
+                acc = acc * rv.value
+            }
+        } else {
+            return .None
+        }
+        if !is_finite_f64(acc) { return .None }
+    }
+    .Some(acc)
+}
+
+/// Parse a leading quantity followed by percentage adjustments (`100 USD + 10%`, `€80 - 15%`)
+/// and/or scalar `*`/`/` factors (`100 USD * 2`, `10 km / 2`). Bare unitless `+/-` is rejected
+/// so `3 km + 200 to m` never silently becomes `203 km`.
+priv fn conv_expr_parse_qty_tail(raw_lhs: str, lhs: str, rates: RateTable, style: NumberStyle) -> Option<(f64, ConvUnit, str, bool)> {
+    let first = conv_expr_parse_qty(raw_lhs, lhs, 0, rates, false, false, style) ?? return .None
+    if first.unit.kind is ConvKind.Temp { return .None }
+    let rest_at = skip_spaces(lhs, first.end)
+    if rest_at >= lhs.len() { return .None }
+    let acc = conv_expr_apply_tail(first.value, lhs[rest_at..lhs.len()], style, false) ?? return .None
+    .Some((acc, first.unit, first.src_name, first.need_explicit))
+}
+
+/// Parse a conversion followed by arithmetic on the converted target amount (`69 usd to mxn / 2`,
+/// `69 usd to mxn + 10%`, `100 usd to eur + 20`, `5 km to m / 2`). Rejects affine temperatures.
+priv fn conv_parse_post_tail(raw: str, lower: str, rates: RateTable, default_currency: str, style: NumberStyle) -> Option<(ConvQuery, str)> {
+    let (_, dst_at, dst, tail_at) = conv_expr_find_target(lower, true) ?? return .None
+    let head_lower = lower[0..dst.end]
+    let head_raw = if raw.len() == lower.len() { raw[0..dst.end] } else { "" }
+    let parts = match conv_parse_query(head_raw, head_lower, rates, default_currency, style) {
+        .Some(q) => q
+        .None => conv_parse_expr_query(head_raw, head_lower, rates, style) ?? return .None
+    }
+    if parts.implicit || (parts.to.kind is ConvKind.Temp) { return .None }
+    // Require a complete target unit so partial prefixes like `60 mph to km/2` do not misparse.
+    let dst_name = if parts.from.kind is ConvKind.Data {
+        conv_case_bit_unit(conv_raw_token_text(head_raw, head_lower, dst_at)) ?? dst.text
+    } else {
+        dst.text
+    }
+    if conv_resolve_target(parts.from, dst_name, rates, false) is .None { return .None }
+    let tail = if raw.len() == lower.len() { raw[tail_at..raw.len()].clone() } else { lower[tail_at..lower.len()].clone() }
+    .Some((parts, tail))
+}
+
+/// Byte offset where a trailing unit token begins in trimmed lowercase `lhs` (currency symbol,
+/// standalone `°`, squared area symbol, two-word unit, optional `°`, or ASCII-letter word with at
+/// most one `/` segment like `km/h`).
+priv fn conv_expr_trailing_unit_start(lhs: str) -> Option<u64> {
+    let n = lhs.len()
+    for k in 0..CONV_CURRENCY_SYMBOLS.len() {
+        let sym = CONV_CURRENCY_SYMBOLS[k].0
+        if n > sym.len() && conv_symbol_matches(lhs, n - sym.len(), sym) {
+            return .Some(n - sym.len())
+        }
+    }
+    if n >= 2 && lhs.byte(n - 2) == 0xC2 && lhs.byte(n - 1) == 0xB0 {
+        return .Some(n - 2)
+    }
+    let word_end = if n >= 2 && lhs.byte(n - 2) == 0xC2 && lhs.byte(n - 1) == 0xB2 {
+        n - 2
+    } else if n >= 2 && lhs.byte(n - 1) == '2' && std.text.is_ascii_alpha(lhs.byte(n - 2)) {
+        n - 1
+    } else {
+        n
+    }
+    let i = std.text.rskip_bytes(lhs, word_end, std.text.is_ascii_alpha)
+    if i == word_end { return .None }
+    if word_end < n {
+        return if conv_is_area_base(lhs[i..word_end]) { .Some(i) } else { .None }
+    }
+    if i > 0 && lhs.byte(i - 1) == '/' {
+        let j = std.text.rskip_bytes(lhs, i - 1, std.text.is_ascii_alpha)
+        if j < i - 1 { i = j }
+    }
+    if i >= 2 && lhs.byte(i - 2) == 0xC2 && lhs.byte(i - 1) == 0xB0 {
+        return .Some(i - 2)
+    }
+    let sp = std.text.rskip_bytes(lhs, i, std.text.is_ascii_space)
+    if sp < i {
+        let p0 = std.text.rskip_bytes(lhs, sp, std.text.is_ascii_alpha)
+        if p0 < sp && conv_parse_two_word_unit(lhs[p0..sp], lhs, sp) is .Some(tw) && tw.end == n {
+            i = p0
+        }
+    }
+    .Some(i)
+}
+
+/// Parse `<expr> <unit>` (`(2 + 3) kg`, `2 * 50 usd`, `(100 + 50)€`) or `<sym>(<expr>)` (`$(100 + 50)`).
+priv fn conv_expr_parse_trailing_unit(raw_lhs: str, lhs: str, rates: RateTable, style: NumberStyle) -> Option<(f64, ConvUnit, str, bool)> {
+    if conv_currency_symbol_at(lhs, 0) is .Some((code, sym_end)) {
+        let expr_at = skip_spaces(lhs, sym_end)
+        if expr_at < lhs.len() && lhs.byte(expr_at) == '(' {
+            let val = conv_expr_eval(lhs[expr_at..lhs.len()], style) ?? return .None
+            let unit = conv_match_with(code, rates) ?? return .None
+            return .Some((val, unit, code, false))
+        }
+    }
+    let unit_at = conv_expr_trailing_unit_start(lhs) ?? return .None
+    if unit_at == 0 { return .None }
+    let src = conv_parse_unit_token(lhs, unit_at) ?? return .None
+    if src.end != lhs.len() { return .None }
+    let raw_src = conv_raw_token_text(raw_lhs, lhs, unit_at)
+    let src_name = conv_case_bit_unit(raw_src) ?? src.text
+    let unit = conv_lookup_with(src_name, rates) ?? return .None
+    let expr_end = std.text.rskip_bytes(lhs, unit_at, std.text.is_ascii_space)
+    if expr_end == 0 { return .None }
+    let val = conv_expr_eval(lhs[0..expr_end], style) ?? return .None
+    let need_explicit = conv_fx_source_needs_explicit_target(unit, raw_src)
+    .Some((val, unit, src_name, need_explicit))
+}
+
+priv fn conv_expr_resolve(raw: str, lower: str, value: f64, from_unit: ConvUnit, src_name: str, need_explicit: bool, dst_at: u64, dst_text: str, rates: RateTable) -> Option<ConvQuery> {
+    if !is_finite_f64(value) { return .None }
+    let dst_name = if from_unit.kind is ConvKind.Data {
+        conv_case_bit_unit(conv_raw_token_text(raw, lower, dst_at)) ?? dst_text
+    } else {
+        dst_text
+    }
+    if conv_resolve_target(from_unit, dst_name, rates, !need_explicit) is .Some(to_unit) {
+        return conv_query(value, from_unit, to_unit, false)
+    }
+    if src_name == "pt" {
+        if conv_match("csspt") is .Some(css_pt) {
+            if conv_resolve_target(css_pt, dst_text, rates, true) is .Some(to_unit) {
+                return conv_query(value, css_pt, to_unit, false)
+            }
+        }
+    }
+    .None
+}
+
+/// Parse an expression or combined-unit conversion query with an explicit separator and target unit.
+/// Combined and quantity-tail forms run before trailing-unit expressions so `3m + 200 cm to m` and
+/// `2t + 500 kg to kg` read `m`/`t` as units rather than calculator magnitude suffixes.
+priv fn conv_parse_expr_query(raw: str, lower: str, rates: RateTable, style: NumberStyle) -> Option<ConvQuery> {
+    let (lhs_end, dst_at, dst) = conv_expr_split_target(lower) ?? return .None
+    let lhs = lower[0..lhs_end]
+    let raw_lhs = if raw.len() == lower.len() { raw[0..lhs_end] } else { "" }
+    if conv_expr_parse_combined(raw_lhs, lhs, rates, dst.text, style) is .Some((val, unit, src_name, need_exp)) {
+        if conv_expr_resolve(raw, lower, val, unit, src_name, need_exp, dst_at, dst.text, rates) is .Some(q) {
+            return .Some(q)
+        }
+    }
+    if conv_expr_parse_qty_tail(raw_lhs, lhs, rates, style) is .Some((val, unit, src_name, need_exp)) {
+        if conv_expr_resolve(raw, lower, val, unit, src_name, need_exp, dst_at, dst.text, rates) is .Some(q) {
+            return .Some(q)
+        }
+    }
+    if conv_expr_parse_trailing_unit(raw_lhs, lhs, rates, style) is .Some((val, unit, src_name, need_exp)) {
+        return conv_expr_resolve(raw, lower, val, unit, src_name, need_exp, dst_at, dst.text, rates)
+    }
+    .None
+}

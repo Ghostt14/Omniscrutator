@@ -1,0 +1,298 @@
+/// Exact-parity tests for skipping full-slot descendant scans on missing-path delete bursts (#1800).
+namespace switchblade
+
+priv fn idb_missing_rows(prefix: str, count: u64) -> str {
+    let out = std.text.with_capacity(count * (prefix.len() + 10))
+    for i: u64 in 0..count {
+        out.push("D\t${prefix}_$i\n")
+    }
+    out
+}
+
+/// Applies `raw` one line at a time so each call stays below `IDX_DELETE_BURST_MIN` and takes the
+/// direct `SearchIndex.remove_path` path.
+priv fn idb_apply_line_by_line(
+    mut idx: SearchIndex,
+    raw: str,
+    home: str,
+    roots: Vec<str>,
+    max_depth: u32,
+    filter: FileIgnoreFilter,
+) -> (bool, bool) needs { std.sys.Fs } {
+    let changed = false
+    let needs_full = false
+    for raw_line in std.text.split(raw, "\n") {
+        let (c, f) = SearchIndex.apply_delta_tsv_filtered(mut idx, raw_line, home, roots, max_depth, filter)
+        if c { changed = true }
+        if f { needs_full = true }
+    }
+    (changed, needs_full)
+}
+
+priv fn idb_assert_no_dup_free(idx: SearchIndex) {
+    let seen: Set<u32> = Set.new()
+    for slot in idx.free_slots {
+        assert seen.insert(slot)
+        assert idx.entries[slot.to_u64()].form == IDX_FORM_FREE
+    }
+}
+
+priv fn idb_assert_same_index(got: SearchIndex, want: SearchIndex) {
+    assert got.len() == want.len()
+    assert got.entries.len() == want.entries.len()
+    assert got.free_slots.len() == want.free_slots.len()
+    for i: u64 in 0..got.free_slots.len() {
+        assert got.free_slots[i] == want.free_slots[i]
+    }
+    idb_assert_no_dup_free(got)
+    for i: u64 in 0..got.entries.len() {
+        let ge = idx_materialize(got, i)
+        let we = idx_materialize(want, i)
+        assert ist_same(ge, we)
+        if we.path.len() > 0 {
+            assert got.find_path(we.path) == want.find_path(we.path)
+        }
+    }
+}
+
+priv fn idb_check_parity(entries: Vec<FileEntry>, delta: str) -> (bool, bool) needs { std.sys.Fs } {
+    let got = SearchIndex.from_entries(entries)
+    let want = SearchIndex.from_entries(entries)
+    let filter = FileIgnoreFilter {}
+    let (gc, gf) = SearchIndex.apply_delta_tsv_filtered(mut got, delta, "/root", [], 7, filter)
+    let (wc, wf) = idb_apply_line_by_line(mut want, delta, "/root", [], 7, filter)
+    assert gc == wc
+    assert gf == wf
+    idb_assert_same_index(got, want)
+    (gc, gf)
+}
+
+test "delete burst of missing paths preserves flags, CRLF, rescan, and entries" {
+    provide { std.sys.Host } {
+        let entries: Vec<FileEntry> = [
+            ist_entry("keep.txt", "/root/sub", "/root", false, 2),
+            ist_entry("other.txt", "/root/sub2", "/root", false, 2),
+        ]
+        let delta = idb_missing_rows("/root/missing", 24)
+        delta.push("D\t/root/missing_slash_longer_than_inline_str/\r\n")
+        delta.push("D\t/root/missing_bs_longer_than_inline_str\\\r\n")
+        delta.push("D\t/root/missing_plain_longer_than_inline_str\r\n")
+        delta.push("D\t\n\n")
+        delta.push("F\r\n")
+        delta.push(idb_missing_rows("/root/missing_tail", 20))
+        let (changed, full) = idb_check_parity(entries, delta)
+        assert !changed && full
+
+        // Boundary sizes around IDX_DELETE_BURST_MIN (15, 16, 17).
+        for n: u64 in 15..=17 {
+            let d = idb_missing_rows("/root/edge", n)
+            let (c, f) = idb_check_parity(entries, d)
+            assert !c && !f
+        }
+    }
+}
+
+test "delete burst matches reference for absent, hidden, sibling, overlapping, and repeated paths" {
+    provide { std.sys.Host } {
+        let entries: Vec<FileEntry> = [
+            ist_entry("a.txt", "/root/sub", "/root", false, 2),
+            ist_entry("deep.txt", "/root/sub/inner", "/root", false, 3),
+            ist_entry("sib.txt", "/root/sub2", "/root", false, 2),
+            ist_entry("secret.txt", "/root/.hidden/nested", "/root", false, 3),
+            ist_entry("known_dir", "/root", "/root", true, 1),
+            ist_entry("k1.txt", "/root/known_dir", "/root", false, 2),
+            ist_entry("k2.txt", "/root/known_dir/leaf", "/root", false, 3),
+            ist_entry("solo.txt", "/root", "/root", false, 1),
+            ist_entry("over1.txt", "/root/over/child", "/root", false, 3),
+            ist_entry("over2.txt", "/root/over", "/root", false, 2),
+            ist_entry("u.txt", "/root/Ünïcode/sub", "/root", false, 3),
+            ist_entry("stay.txt", "/root/stay", "/root", false, 2),
+        ]
+        // Child before parent, then parent before child, plus repeated and sibling deletes.
+        let delta = idb_missing_rows("/root/nope", 18)
+        delta.push("D\t/root/sub\n")
+        delta.push("D\t/root/sub\n")
+        delta.push("D\t/root/sub/inner\n")
+        delta.push("D\t/root/over/child\n")
+        delta.push("D\t/root/over\n")
+        delta.push("D\t/root/.hidden\n")
+        delta.push("D\t/root/solo.txt\n")
+        delta.push("D\t/root/solo.txt\n")
+        delta.push("D\t/root/known_dir\n")
+        delta.push("D\t/root/known_dir/k1.txt\n")
+        delta.push("D\t/root/Ünïcode/\n")
+        delta.push("D\t/root/nope_0\n")
+        let (changed, full) = idb_check_parity(entries, delta)
+        assert changed && !full
+
+        let idx = SearchIndex.from_entries(entries)
+        let _ = SearchIndex.apply_delta_tsv_filtered(mut idx, delta, "/root", [], 7, FileIgnoreFilter {})
+        assert idx.len() == 2
+        assert idxt_has(idx, "/root/sub2/sib.txt")
+        assert idxt_has(idx, "/root/stay/stay.txt")
+    }
+}
+
+priv fn idb_win_entry(name: str, dir: str) -> FileEntry {
+    let base = ist_entry(name, dir, "", false, 2)
+    let path = "$dir\\$name"
+    FileEntry { path: path.clone(), path_lower: idx_lower(path), ..base }
+}
+
+test "delete burst handles both separators, trailing separators, roots, whole slots, and separator names" {
+    provide { std.sys.Host } {
+        let base = ist_entry("custom.txt", "/root/whole_dir", "/root", false, 2)
+        let whole_custom = FileEntry { kind_label: "Custom", ..base.clone() }
+        let entries: Vec<FileEntry> = [
+            ist_entry("a\\b.txt", "/root/x", "/root", false, 2),
+            ist_entry("a.txt", "/root/x", "/root", false, 2),
+            ist_entry("c.txt", "/root/x/a", "/root", false, 3),
+            ist_entry("p\\q.txt", "/root/y", "/root", false, 2),
+            idb_win_entry("w1.txt", "C:\\Users\\alex\\sub"),
+            idb_win_entry("w2.txt", "C:\\Users\\alex\\sub2"),
+            idb_win_entry("w3.txt", "C:\\Users\\alex\\trail"),
+            idb_win_entry("unc.txt", "\\\\nas\\share\\dir"),
+            ist_entry("dbl.txt", "/root/dbl//in", "/root", false, 3),
+            ist_entry("Demo.app", "/root/apps/nested", "/root", true, 3),
+            whole_custom,
+        ]
+        // Trailing `/` must not match `p\q.txt`; bare `/root/x/a` treats `\` as a separator only on Windows.
+        let delta = idb_missing_rows("/root/miss", 20)
+        delta.push("D\t/root/y/p/\n")
+        delta.push("D\t/root/x/a\n")
+        delta.push("D\tC:\\Users\\alex\\sub/\n")
+        delta.push("D\tC:\\Users\\alex\\sub\n")
+        delta.push("D\tC:\\Users\\alex\\trail\\\n")
+        delta.push("D\t\\\\nas\\share\\dir\n")
+        delta.push("D\t/root/dbl//\n")
+        delta.push("D\t/root/apps\n")
+        delta.push("D\t/root/whole_dir\n")
+        let (changed, full) = idb_check_parity(entries, delta)
+        assert changed && !full
+
+        let idx = SearchIndex.from_entries(entries)
+        let _ = SearchIndex.apply_delta_tsv_filtered(mut idx, delta, "/root", [], 7, FileIgnoreFilter {})
+        assert idxt_has(idx, "/root/x/a.txt")
+        assert idxt_has(idx, "/root/y/p\\q.txt")
+        assert idxt_has(idx, "C:\\Users\\alex\\sub2\\w2.txt")
+        assert !idxt_has(idx, "C:\\Users\\alex\\sub\\w1.txt")
+        assert !idxt_has(idx, "C:\\Users\\alex\\trail\\w3.txt")
+        assert !idxt_has(idx, "\\\\nas\\share\\dir\\unc.txt")
+        assert idxt_has(idx, "/root/x/a\\b.txt") == !std.os.windows()
+        assert !idxt_has(idx, "/root/x/a/c.txt")
+        assert !idxt_has(idx, "/root/apps/nested/Demo.app")
+        assert !idxt_has(idx, "/root/whole_dir/custom.txt")
+        assert idx.store.sep_names == (if std.os.windows() { 1 } else { 2 })
+
+        // Trailing backslash separates on Windows (and `C:\`), while POSIX keeps `p\q.txt`.
+        let delta_roots = idb_missing_rows("/root/miss", 20)
+        delta_roots.push("D\t/root/y/p\\\n")
+        delta_roots.push("D\tC:\\\n")
+        let (rc, _) = idb_check_parity(entries, delta_roots)
+        assert rc
+
+        let delta_slash = idb_missing_rows("/root/miss", 20)
+        delta_slash.push("D\t/\n")
+        let (sc, _) = idb_check_parity(entries, delta_slash)
+        assert sc
+    }
+}
+
+test "sep_names stays balanced across insert, in-place replace, and remove" {
+    let idx = SearchIndex.from_entries([ist_entry("a\\b.txt", "/tmp/s", "", false, 1)])
+    assert idx.store.sep_names == 1
+    // In-place update with the same separator name.
+    assert ist_put(mut idx, ist_entry("a\\b.txt", "/tmp/s", "", false, 2), 10)
+    assert idx.store.sep_names == 1
+    // Replace slot with a plain name, then back to a separator name, then remove.
+    idxt_replace(mut idx, 0, ist_entry("plain.txt", "/tmp/s", "", false, 1))
+    assert idx.store.sep_names == 0
+    idxt_replace(mut idx, 0, ist_entry("c\\d.txt", "/tmp/s", "", false, 1))
+    assert idx.store.sep_names == 1
+    assert idx.remove_path("/tmp/s/c\\d.txt")
+    assert idx.store.sep_names == 0
+}
+
+test "delete burst re-checks after subtree removal and repeated single-file deletes" {
+    provide { std.sys.Host } {
+        let entries: Vec<FileEntry> = [
+            ist_entry("big", "/root", "/root", true, 1),
+            ist_entry("tail.txt", "/root/absent_tail", "/root", false, 2),
+            ist_entry("one.txt", "/root", "/root", false, 1),
+        ]
+        for i: u64 in 0..25 {
+            entries.push(ist_entry("f$i.txt", "/root/big", "/root", false, 2))
+        }
+        // One initial miss sees only 1 miss before `big` is deleted, then 25 children become misses.
+        let delta = "D\t/root/initial_miss\nD\t/root/big\n"
+        for i: u64 in 0..25 {
+            delta.push("D\t/root/big/f$i.txt\n")
+        }
+        delta.push("D\t/root/absent_tail\n")
+        let (c1, f1) = idb_check_parity(entries, delta)
+        assert c1 && !f1
+
+        // Repeated deletes of the same known file after an initial miss hit the run_misses fallback.
+        let rep = "D\t/root/initial_miss\n"
+        for _: u64 in 0..25 {
+            rep.push("D\t/root/one.txt\n")
+        }
+        rep.push("D\t/root/absent_tail\n")
+        let (c2, f2) = idb_check_parity(entries, rep)
+        assert c2 && !f2
+    }
+}
+
+test "delete burst invalidates ancestors across mixed U and L upserts and ignored parents (#779)" {
+    provide { std.sys.Host } {
+        let root = idxt_fixture_root("delete-burst-1800")
+        defer { let _ = std.sys.Fs.remove_tree(root) ?? () }
+        idxt_write_files([
+            "$root/tax-old/a.pdf",
+            "$root/tax-old/sub/b.pdf",
+            "$root/tax-old-extra/keep.pdf",
+            "$root/tax-new/fresh.pdf",
+            "$root/tax-leaf/leaf.pdf",
+            "$root/reborn/hello.txt",
+        ])
+
+        let ov = OverrideStore.new()
+        assert OverrideStore.ignore_file_pattern(mut ov, "tax-*")
+        let filter = FileIgnoreFilter.from_overrides(ov, Platform.Linux)
+
+        // Start with only tax-old and tax-old-extra indexed (tax-old itself is absent).
+        let seed: Vec<FileEntry> = [
+            ist_entry("a.pdf", "$root/tax-old", root, false, 2),
+            ist_entry("b.pdf", "$root/tax-old/sub", root, false, 3),
+            ist_entry("keep.pdf", "$root/tax-old-extra", root, false, 2),
+        ]
+        let got = SearchIndex.from_entries(seed)
+        let want = SearchIndex.from_entries(seed)
+
+        // 1) Burst deletes absent tax-old and missing reborn.
+        // 2) Upsert under reborn (delete followed by upsert under that parent) and under absent tax-new.
+        // 3) Second burst deletes absent tax-new (upsert followed by delete of its parent).
+        // 4) Leaf-only upsert under absent tax-leaf, followed by a third burst deleting tax-leaf.
+        let delta = idb_missing_rows("$root/miss_a", 20)
+        delta.push("D\t$root/tax-old\n")
+        delta.push("D\t$root/reborn\n")
+        delta.push("U\t$root/reborn/hello.txt\n")
+        delta.push("U\t$root/tax-new\n")
+        delta.push(idb_missing_rows("$root/miss_b", 20))
+        delta.push("D\t$root/tax-new\n")
+        delta.push("L\t$root/tax-leaf/leaf.pdf\n")
+        delta.push(idb_missing_rows("$root/miss_c", 20))
+        delta.push("D\t$root/tax-leaf\n")
+
+        let (gc, gf) = SearchIndex.apply_delta_tsv_filtered(mut got, delta, root, [root.clone()], 7, filter)
+        let (wc, wf) = idb_apply_line_by_line(mut want, delta, root, [root.clone()], 7, filter)
+        assert gc && wc && !gf && !wf
+        idb_assert_same_index(got, want)
+        assert !idxt_has(got, "$root/tax-old/a.pdf")
+        assert !idxt_has(got, "$root/tax-old/sub/b.pdf")
+        assert idxt_has(got, "$root/tax-old-extra/keep.pdf")
+        assert idxt_has(got, "$root/reborn/hello.txt")
+        assert !idxt_has(got, "$root/tax-new/fresh.pdf")
+        assert !idxt_has(got, "$root/tax-leaf/leaf.pdf")
+    }
+}

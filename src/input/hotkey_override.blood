@@ -1,0 +1,106 @@
+/// Windows-owned hotkey override helpers (#1619): classifies known Windows shell chords, gates
+/// which chords may fall back to the opt-in `WH_KEYBOARD_LL` hook when `RegisterHotKey` fails,
+/// and drives the recorder's explicit `Override` confirmation (reusing `HotkeyRecorderState.pending`).
+namespace switchblade
+
+/// True for well-known Windows shell shortcuts that are normally owned by Explorer/Windows and
+/// require an explicit `Override` confirmation in the recorder before binding.
+/// Hard-reserved chords (Win+L, Win+Tab, Alt+Tab, Ctrl+Alt+Del, Win+Ctrl+Shift+B, bare F12) are
+/// rejected earlier by `hotkey_os_reserved` and are never included here.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_win_owned(platform: Platform, mac_keycode: u32, mods: u32) -> bool {
+    if !platform.is_windows() { return false }
+    let m = mods & SUMMON_MOD_MASK
+    if m == MOD_CTRL {
+        // Carbon keycodes matching vk_for_keycode in libs/ui/win/shell_win.c:
+        // A, S, D, H, G, Z, X, C, V, B, Q, W, E, R, T, U, I, P, K, ;, N, M, ., Space.
+        return match mac_keycode {
+            0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 14 | 15 | 17
+            | 32 | 34 | 35 | 40 | 41 | 45 | 46 | 47 | 49 => true
+            _ => false
+        }
+    }
+    if m == (MOD_CTRL | MOD_SHIFT) {
+        // Win+Shift+S (Snipping Tool), Win+Shift+V (notifications), Win+Shift+R (screen record).
+        return mac_keycode == 1 || mac_keycode == 9 || mac_keycode == 15
+    }
+    false
+}
+
+/// True when `(mac_keycode, mods)` may be registered with `HOTKEY_MOD_OVERRIDE` on Windows after
+/// explicit user confirmation. Always false on macOS and Linux, for sentinels, and for
+/// hard-reserved chords.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_win_can_override(platform: Platform, mac_keycode: u32, mods: u32) -> bool {
+    if !platform.is_windows() || mac_keycode >= 128 { return false }
+    let m = mods & SUMMON_MOD_MASK
+    if hotkey_os_reserved(platform, mac_keycode, m) { return false }
+    let has_primary = (m & (MOD_CMD | MOD_ALT | MOD_CTRL)) != 0
+    has_primary || hotkey_keycode_allows_bare(mac_keycode)
+}
+
+/// Portable modifier bits for `host_register_hotkey` / `host_register_summon_hotkey`, attaching
+/// `HOTKEY_MOD_OVERRIDE` only on Windows for eligible, user-confirmed overrides.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_register_mods(platform: Platform, mac_keycode: u32, mods: u32, force_override: bool) -> u32 {
+    let m = mods & SUMMON_MOD_MASK
+    if force_override && hotkey_win_can_override(platform, mac_keycode, m) { m | HOTKEY_MOD_OVERRIDE } else { m }
+}
+
+/// Show the recorder's inline `Override` confirmation for a Windows-owned or already-taken chord.
+/// Reuses `pending` with an empty `key` and `force_override: true` so Enter, clicking `Override`,
+/// or pressing the same chord again confirms while Esc cancels.
+priv fn app_recorder_offer_override(mut st: LauncherState, kc: u32, mods: u32, label: str, win_owned: bool) {
+    let canon = normalize_hotkey_label(label)
+    let shown = app_hotkey_label(st, canon)
+    let note = if win_owned { "Used by Windows (skips admin apps)" } else { "Already in use (skips admin apps)" }
+    app_set_recorder_note(mut st, note)
+    st.overlay.actions.rec.release_mask = mods
+    st.overlay.actions.rec.pending = .Some(UserHotkey { key: "", mac_keycode: kc, mods, label: canon, force_override: true })
+    st.overlay.actions.rec.pending_label = shown
+}
+
+/// Reject a chord that already matches the active Summon Hotkey before showing a warning or
+/// override prompt. Returns true when a note was set and the caller should stop.
+priv fn app_recorder_summon_blocked(mut st: LauncherState, kc: u32, mods: u32, label: str) -> bool {
+    if st.overlay.actions.rec.is_summon() {
+        let next = summon_hotkey_from_chord_key(kc, mods, summon_label_key_ascii(label))
+        if st.panel.active_hotkey_registered && next == st.panel.active_summon_hotkey && st.overrides.summon_hotkey == next {
+            app_set_recorder_note(mut st, "Already your summon shortcut")
+            return true
+        }
+        return false
+    }
+    if app_recorder_reserved(st, kc, mods) {
+        app_recorder_summon_note(mut st)
+        return true
+    }
+    false
+}
+
+/// Returns `.Some(force_override)` when `rec.pending` is a warning or override prompt matching
+/// `(kc, mods, label)` (so pressing the same chord a second time confirms it).
+priv fn app_recorder_pending_confirm(rec: HotkeyRecorderState, kc: u32, mods: u32, label: str) -> Option<bool> {
+    let canon = normalize_hotkey_label(label)
+    if rec.pending is .Some(owner) && owner.key.len() == 0
+        && owner.mac_keycode == kc && owner.mods == mods && owner.label == canon {
+        return .Some(owner.force_override)
+    }
+    .None
+}
+
+/// Handle a `HotkeyChord.Warn` or `HotkeyChord.Bind` in the recorder, including second-press
+/// confirmation for soft-reserved warnings and Windows hotkey overrides.
+priv fn app_recorder_on_chord(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kc: u32, mods: u32, label: str, warn: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let win_owned = hotkey_win_owned(st.platform, kc, mods)
+    if (warn || win_owned) && app_recorder_summon_blocked(mut st, kc, mods, label) { return () }
+    if app_recorder_pending_confirm(st.overlay.actions.rec, kc, mods, label) is .Some(force) {
+        app_recorder_bind(mut st, mut vs, host, kc, mods, label, false, force, now_ns)
+    } else if win_owned {
+        app_recorder_offer_override(mut st, kc, mods, label, true)
+    } else if warn {
+        app_recorder_warn(mut st, kc, mods, label)
+    } else {
+        app_recorder_bind(mut st, mut vs, host, kc, mods, label, false, false, now_ns)
+    }
+}

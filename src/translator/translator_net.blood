@@ -1,0 +1,117 @@
+/// Async Google Translate web fallback over the shared `HttpRouter` transport.
+/// Emits `TrGoogleReply` for `TranslatorState.apply_google`.
+namespace switchblade
+
+priv const TR_USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
+priv const TR_HTTP_TIMEOUT_MS: u64 = 8_000
+priv const TR_HTTP_MAX_BYTES: u64 = 65_536
+priv const TR_HTTP_MAX_TEXT: u64 = 6_000
+priv const TR_LANG_MAX_LEN: u64 = 8
+
+/// In-flight state for the single last-wins Google Translate fetch tracked on `HttpRouter`.
+/// `gen` is a monotonic internal generation stored in `HttpOwner.Translate { seq: gen }` so a
+/// cancelled or superseded reply is dropped even when the caller reuses the same `caller_seq`.
+@derive(Copy)
+pub struct TranslateNetState {
+    pub gen: u64 = 0
+    pub caller_seq: u64 = 0
+    pub req_id: u64 = 0
+    pub active: bool = false
+}
+
+/// True when `code` is `1..=8` bytes of ASCII letters or `'-'` (e.g. `en`, `zh-CN`, `auto`).
+priv fn translate_net_lang_valid(code: str) -> bool {
+    if code.len() == 0 || code.len() > TR_LANG_MAX_LEN { return false }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if !std.text.is_ascii_alpha(b) && b != '-' { return false }
+    }
+    true
+}
+
+/// Build the Google Translate `HttpSpec` for `(text, src, dst)`, or `None` when inputs are invalid.
+priv fn translate_net_spec(text: str, src: str, dst: str) -> Option<HttpSpec> {
+    if text.len() == 0 || text.len() > TR_HTTP_MAX_TEXT { return .None }
+    if !translate_net_lang_valid(src) || !translate_net_lang_valid(dst) { return .None }
+    let enc = http_url_encode(text)
+    let url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=${src}&tl=${dst}&dt=t&q=${enc}"
+    .Some(HttpSpec {
+            method: "GET",
+            url,
+            flags: 0,
+            timeout_ms: TR_HTTP_TIMEOUT_MS,
+            max_bytes: TR_HTTP_MAX_BYTES,
+            headers: [HttpHeader { name: "User-Agent", value: TR_USER_AGENT }],
+        })
+}
+
+/// True when `text` is valid for Google Translate except its percent-encoded URL exceeds `HTTP_MAX_URL_LEN`.
+priv fn translate_net_url_too_long(text: str, src: str, dst: str) -> bool {
+    match translate_net_spec(text, src, dst) {
+        .Some(spec) => spec.url.len() > HTTP_MAX_URL_LEN
+        .None => false
+    }
+}
+
+/// Cancel any in-flight Google Translate request and clear its active slot on `HttpRouter`.
+priv fn translate_net_cancel(mut http: HttpRouter, host: HostHandle) needs { Http } {
+    if http.tr.req_id != 0 {
+        let old_id = http.tr.req_id
+        HttpRouter.remove(mut http, old_id)
+        let _ = host_http_cancel(host, old_id)
+    }
+    http.tr.req_id = 0
+    http.tr.active = false
+}
+
+/// Queue an async Google Translate fetch for caller run `seq`, cancelling any prior request once
+/// accepted. Rejects `text.len > 6000` or a refused send (including a null host under `Http.Live`)
+/// without cancelling; empty `text` cancels only. Returns false cleanly when the encoded URL
+/// exceeds `HTTP_MAX_URL_LEN`.
+priv fn translate_net_request(mut http: HttpRouter, host: HostHandle, seq: u64, text: str, src: str, dst: str) -> bool needs { Http } {
+    if text.len() > TR_HTTP_MAX_TEXT { return false }
+    if text.len() == 0 {
+        translate_net_cancel(mut http, host)
+        return false
+    }
+    let spec = translate_net_spec(text, src, dst) ?? {
+        translate_net_cancel(mut http, host)
+        return false
+    }
+    let req_id = HttpRouter.alloc_id(mut http)
+    let empty: Vec<u8> = []
+    if !host_http_send(host, req_id, spec, empty.view_of()) { return false }
+    translate_net_cancel(mut http, host)
+    http.tr.gen = http.tr.gen + 1
+    if http.tr.gen == 0 { http.tr.gen = 1 }
+    http.tr.caller_seq = seq
+    http.tr.req_id = req_id
+    http.tr.active = true
+    HttpRouter.register(mut http, req_id, HttpOwner.Translate { seq: http.tr.gen })
+    true
+}
+
+/// Handle one routed HTTP event for `HttpOwner.Translate { seq }`, where `seq` is `http.tr.gen`.
+/// Returns `Some(TrGoogleReply.Body)` on a non-empty valid-UTF-8 2xx response without truncation,
+/// `Some(TrGoogleReply.RateLimited)` on HTTP 429, `Some(TrGoogleReply.Failed)` on other terminal
+/// failures, or `None` when stale/non-terminal.
+priv fn translate_net_on_event(mut http: HttpRouter, seq: u64, ev: HttpEvent) -> Option<TrGoogleReply> {
+    if !http.tr.active || seq != http.tr.gen { return .None }
+    if ev.kind is HttpEventKind.Headers || ev.kind is HttpEventKind.Chunk { return .None }
+    let caller_seq = http.tr.caller_seq
+    http.tr.active = false
+    http.tr.req_id = 0
+    if ev.kind is HttpEventKind.Response && ev.status == 429 {
+        return .Some(TrGoogleReply.RateLimited { seq: caller_seq })
+    }
+    if ev.kind is HttpEventKind.Response
+        && ev.status >= 200
+        && ev.status < 300
+        && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0
+        && ev.body.len() > 0 {
+        if (try std.bytes.to_str(ev.body.view_of())).ok() is .Some(body) {
+            return .Some(TrGoogleReply.Body { seq: caller_seq, body })
+        }
+    }
+    .Some(TrGoogleReply.Failed { seq: caller_seq })
+}

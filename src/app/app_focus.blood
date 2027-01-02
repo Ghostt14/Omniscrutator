@@ -1,0 +1,133 @@
+/// Panel show and next-turn key-focus check (#74), driving `FocusRetry` against the host.
+namespace switchblade
+
+/// Stacking level for `mode`: onboarding sits at normal level so other windows can come in front
+/// of it while it stays open; other modes float above normal windows (status level on macOS).
+@budget(max_heap_allocs: 0)
+priv fn app_panel_window_level(mode: ViewMode, platform: Platform) -> ui.WindowLevel {
+    if mode is ViewMode.Onboarding { ui.WindowLevel.Normal }
+    else if platform.is_macos() { ui.WindowLevel.Status }
+    else { ui.WindowLevel.Floating }
+}
+
+/// Push the active mode's stacking level to the native panel.
+priv fn app_sync_window_level(st: LauncherState, host: HostHandle) needs { Panel } {
+    if st.headless { return () }
+    let _ = host_set_window_level(host, app_panel_window_level(st.mode, st.platform))
+}
+
+/// Enable edge/corner drag resizing only while `ViewMode.Camera` is visible on macOS.
+priv fn app_sync_panel_resizable(st: LauncherState, host: HostHandle) needs { Panel } {
+    if st.headless || !st.platform.is_macos() { return () }
+    host_set_panel_resizable(host, st.visible && (st.mode is ViewMode.Camera))
+}
+
+/// Show the panel and arm the next-turn key check. Only a live macOS or Windows panel is checked:
+/// demo, headless and Linux runs have no key window to lose.
+priv fn app_show_panel(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    app_refresh_reduced_motion(mut st)
+    let now_ns = std.sys.Clock.now()
+    FocusRetry.arm(mut st.panel.focus_retry, st.is_live() && focus_retry_supported(st.platform), now_ns)
+    if st.visible && st.is_live() && st.platform.is_macos() && st.mode is ViewMode.Settings {
+        app_defer_settings_permissions(mut st, now_ns)
+    }
+    host_set_visible(host, true)
+    // macOS on_set_visible restores NSStatusWindowLevel; re-apply normal level for onboarding.
+    if st.mode is ViewMode.Onboarding { app_sync_window_level(st, host) }
+    if st.mode is ViewMode.Camera { app_sync_panel_resizable(st, host) }
+    if st.visible && !st.live.plugin_root.hooks_shown {
+        app_plugin_hooks_on_show(mut st, host, std.sys.Clock.now())
+    }
+}
+
+/// Whether the current show still owes its focus check: focus loss waits for it (a `Blur` is
+/// deferred, the focus recheck holds off), so the single retry runs before any dismissal.
+priv fn app_focus_check_owed(st: LauncherState) -> bool needs { std.sys.Clock } {
+    FocusRetry.holds_blur(st.panel.focus_retry, std.sys.Clock.now())
+}
+
+/// Apply one focus check given whether the panel `is_key`; true when it retried and logged.
+priv fn app_on_focus_check_with(mut st: LauncherState, host: HostHandle, is_key: bool) -> bool needs { Panel } {
+    if !app_focus_check_wants_retry(mut st, is_key) { return false }
+    app_focus_retry_finished(mut st, host_reassert_panel_key(host))
+    if st.mode is ViewMode.Onboarding { app_sync_window_level(st, host) }
+    true
+}
+
+/// Decide one focus check given whether the panel `is_key`; true when its single retry is due.
+priv fn app_focus_check_wants_retry(mut st: LauncherState, is_key: bool) -> bool {
+    FocusRetry.decide(mut st.panel.focus_retry, visible: st.visible, pending_show: st.panel.pending_show, is_key: is_key) == FocusRetryDecision.RetryOnce
+}
+
+/// Record how the retry ended (`key_after`) in the `LogRing`. A retry that took key also drops a
+/// `Blur` deferred during the failed first attempt, which would otherwise hide the panel it just recovered.
+priv fn app_focus_retry_finished(mut st: LauncherState, key_after: bool) {
+    if key_after { st.panel.blur_deferred = false }
+    host_log(mut st.logs, FocusRetry.record_retry(mut st.panel.focus_retry, key_after))
+}
+
+/// The host's `MENU_FOCUS_CHECK`, one main-runloop turn after a show.
+priv fn app_on_focus_check(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    let _ = app_on_focus_check_with(mut st, host, host_panel_has_key_focus(host))
+}
+
+/// Whether losing window focus should hide Switchblade. Camera mode stays open so clicking the macOS
+/// menu bar / Control Center camera controls (Studio Light, Portrait, Center Stage) keeps the
+/// live preview visible, and the first-run walkthrough stays until it is finished or skipped.
+@derive(Copy)
+pub struct BlurCheck {
+    pub mode: ViewMode = ViewMode.Root
+    pub visible: bool = true
+    pub headless: bool = false
+    pub pin_dev: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_should_hide_on_blur(chk: BlurCheck) -> bool {
+    chk.visible && !chk.headless && !chk.pin_dev && !(chk.mode is ViewMode.Camera) && !(chk.mode is ViewMode.Onboarding)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn LauncherState.should_hide_on_blur(st: LauncherState) -> bool {
+    if st.mode is ViewMode.Storage && (st.storage.request != 0 || st.storage.awaiting_focus) { return false }
+    app_should_hide_on_blur(BlurCheck { mode: st.mode, visible: st.visible, headless: st.headless, pin_dev: st.rt.pin_dev })
+}
+
+/// Apply a `Blur` event: hide immediately when unsuppressed, or arm `blur_deferred` while a guard
+/// holds or the show still owes its focus check (#74).
+priv fn app_apply_blur(mut st: LauncherState, host: HostHandle, suppressed: bool) needs { AppServices, std.sys.Clock } {
+    if st.panel.cmd_held { st.release_cmd() }
+    if st.mode is ViewMode.Storage && st.storage.request != 0 { st.storage.awaiting_focus = true }
+    if st.panel.pending_show || !st.should_hide_on_blur() {
+        if !st.panel.pending_show && !suppressed { app_discard_query_preedit(mut st, host) }
+        st.panel.blur_deferred = false
+    } else if suppressed || app_focus_check_owed(st) {
+        st.panel.blur_deferred = true
+    } else {
+        st.panel.blur_deferred = false
+        app_hide(mut st, host)
+    }
+}
+
+@derive(Copy)
+pub struct FocusSnapshot {
+    pub suppressed: bool = false
+    pub has_key_focus: bool = true
+}
+
+/// Re-check focus once blur suppression clears and the show's focus check has run: hide if an
+/// earlier `Blur` was deferred or key focus was lost.
+priv fn app_recheck_focus(mut st: LauncherState, host: HostHandle, snap: FocusSnapshot) needs { AppServices, std.sys.Clock } {
+    // A privacy sheet can outlast the last directory read. Do not defer a
+    // dismissal into the frame after completion, or claim focus from macOS.
+    if st.mode is ViewMode.Storage {
+        if snap.has_key_focus && !snap.suppressed { st.storage.awaiting_focus = false }
+        else if st.storage.request != 0 { st.storage.awaiting_focus = true }
+    }
+    if st.panel.pending_show || !st.should_hide_on_blur() {
+        st.panel.blur_deferred = false
+    } else if !snap.suppressed && !app_focus_check_owed(st) && (st.panel.blur_deferred || !snap.has_key_focus) {
+        st.panel.blur_deferred = false
+        app_hide(mut st, host)
+    }
+}

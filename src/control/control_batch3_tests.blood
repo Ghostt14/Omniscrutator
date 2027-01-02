@@ -1,0 +1,259 @@
+/// Regression tests for control import Paste Deck preservation (#1893), live config row pruning
+/// and selection clamping (#1902), offline summon hotkey conflict checks (#1906), and offline
+/// search override filtering (#1907).
+namespace switchblade
+
+priv fn cb3_reply_keys(reply: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if cfg_test_data(reply) is std.json.Value.List { items } {
+        for i: u64 in 0..items.len() { out.push(json_str(items[i], "key")) }
+    }
+    out
+}
+
+priv fn cb3_make_row(kind: DisplayRowKind, title: str, uri_key: str) -> DisplayRow {
+    DisplayRow {
+        kind,
+        title: title.clone(),
+        subtitle: "",
+        kind_label: "",
+        uri_key: uri_key.clone(),
+        copy_text: title.clone(),
+    }
+}
+
+priv fn cb3_clip_text(h: ClipboardHistory, id: ClipId) -> str {
+    let ix = clip_find_id(h.items, id) ?? return ""
+    h.items[ix].text.clone()
+}
+
+test "live ctl import keeps Paste Deck queue in FIFO order and drops evicted clips (#1893)" {
+    provide { std.sys.Host, AppTest } {
+        provide { Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-cb3-import")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let dir = td.path().clone()
+            let export_path = "$dir/clips.rayconfig"
+            let payload = "{\"clipboardHistory\":{\"clipboardEntries\":[{\"createdAt\":\"2026-11-15T10:00:00Z\",\"pinned\":false,\"items\":[{\"representations\":[{\"mimeType\":\"text/plain\",\"contentType\":\"text\",\"content\":\"imported-entry\"}]}]}]}}"
+            std.sys.Fs.write(export_path, std.bytes.of_str(payload))?
+
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.headless = false
+            st.visible = true
+            st.home = resolve_store_home("/fixture", dir)
+            st.clipboard = ClipboardHistory.new()
+            st.overrides.clip_retention = ClipRetention.Forever
+            st.clipboard.retention = ClipRetention.Forever
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "alpha", 1000)
+            assert ClipboardHistory.record(mut st.clipboard, "beta", 1001)
+            assert ClipboardHistory.record(mut st.clipboard, "gamma", 1002)
+            assert app_save_clipboard(st)
+
+            // Queue oldest ("alpha") then newest ("gamma") to verify remapping survives ID renumbering.
+            let id_gamma = st.clipboard.items[0].id
+            let id_alpha = st.clipboard.items[2].id
+            let _ = clip_stack_push(mut st.clipboard, id_alpha)
+            let _ = clip_stack_push(mut st.clipboard, id_gamma)
+            let req = json_parse("{\"op\":\"import\",\"format\":\"raycast\",\"clipboard_only\":true,\"path\":${jstr(export_path)}}") ?? std.json.Value.Null
+            let reply = ctl_import_live(mut st, HostHandle { raw: 0 }, req, 1)
+            assert ctl_response_is_ok(reply)
+            assert st.clipboard.items.len() == 4
+            assert st.clipboard.paste_stack.len() == 2
+            assert cb3_clip_text(st.clipboard, st.clipboard.paste_stack[0]) == "alpha"
+            assert cb3_clip_text(st.clipboard, st.clipboard.paste_stack[1]) == "gamma"
+
+            // When a queued clip is absent from the imported history (evicted), it leaves the queue.
+            let trimmed = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut trimmed, true)
+            assert ClipboardHistory.record(mut trimmed, "gamma", 1002)
+            let prev_rev = st.clipboard.stack_revision
+            ctl_import_carry_paste_stack(st.clipboard, mut trimmed)
+            assert trimmed.paste_stack.len() == 1
+            assert cb3_clip_text(trimmed, trimmed.paste_stack[0]) == "gamma"
+            assert trimmed.stack_revision == prev_rev + 1
+        }
+    }
+}
+
+test "config set search.files preserves open File Search and clamps selection on row removal (#1902)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.visible = true
+
+        // Dedicated File Search keeps its file rows when Root file search is turned off.
+        st.scope = SearchScope.Files
+        st.rows = [
+            cb3_make_row(DisplayRowKind.Entry, "a.md", "file:/fixture/a.md"),
+            cb3_make_row(DisplayRowKind.Entry, "b.txt", "file:/fixture/b.txt"),
+            cb3_make_row(DisplayRowKind.Entry, "c.md", "file:/fixture/c.md"),
+        ]
+        st.selected = 2
+        let r_files = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.files", "false"), 10)
+        assert ctl_response_is_ok(r_files)
+        assert st.rows.len() == 3
+        assert st.selected == 2
+
+        // Adding a file ignore pattern prunes matching rows and clamps the selection index.
+        let r_ign = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.file_ignore_patterns", "[\"*.md\"]"), 20)
+        assert ctl_response_is_ok(r_ign)
+        assert st.rows.len() == 1
+        assert st.rows[0].title == "b.txt"
+        assert st.selected == 0
+
+        // In Root scope, turning search.files off still drops file rows and clamps selection.
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.files", "true"), 30))
+        st.scope = SearchScope.Root
+        st.rows = [
+            cb3_make_row(DisplayRowKind.Command, "Settings", "cmd:settings"),
+            cb3_make_row(DisplayRowKind.Entry, "b.txt", "file:/fixture/b.txt"),
+            cb3_make_row(DisplayRowKind.Clipboard, "copied", "clip:1"),
+            cb3_make_row(DisplayRowKind.Clipboard, "copied2", "clip:2"),
+        ]
+        st.selected = 3
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.files", "false"), 40))
+        assert st.rows.len() == 3
+        assert st.selected == 2
+
+        // Turning search.clipboard off drops clipboard rows and clamps selection to the last row.
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.clipboard", "false"), 50))
+        assert st.rows.len() == 1
+        assert st.selected == 0
+    }
+}
+
+test "offline config set summon_hotkey rejects shortcuts already bound to a command (#1906)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-cb3-summon")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/fixture", td.path().clone())
+            let ov = OverrideStore.new()
+            OverrideStore.set_hotkey(mut ov, "cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⇧⌘V")
+            save_override_store(home, ov)
+            let before = host_read_config_text(home, "overrides.tsv")
+
+            let idx: u64 = match config_lookup_idx("summon_hotkey") { .Ok(i) => i, .Err(_) => { assert false; 0 } }
+            let clash = ctl_config_mutate_overrides_offline(home, idx, .Some(std.json.Value.Str { value: "cmd+shift+v" }), Platform.MacOS)
+            assert !ctl_response_is_ok(clash)
+            assert clash.contains("cmd:clipboard")
+            assert host_read_config_text(home, "overrides.tsv") == before
+
+            // A free shortcut is still accepted and saved offline.
+            let free = ctl_config_mutate_overrides_offline(home, idx, .Some(std.json.Value.Str { value: "cmd+shift+y" }), Platform.MacOS)
+            assert ctl_response_is_ok(free)
+            assert host_read_config_text(home, "overrides.tsv").contains("K\tcmd+shift+y\n")
+
+            // Offline reset --all also refuses to revert to Auto when Auto's chord is taken.
+            let ov2 = load_override_store(home)
+            let (auto_kc, auto_mods) = summon_hotkey_chord(summon_resolve_target(Platform.Linux, SummonHotkey.Auto, false))
+            OverrideStore.set_hotkey(mut ov2, "cmd:emoji", auto_kc, auto_mods, "Alt+Space")
+            save_override_store(home, ov2)
+            let rst = ctl_config_reset_all_offline(home, Platform.Linux)
+            assert !ctl_response_is_ok(rst)
+            assert rst.contains("cmd:emoji")
+        }
+    }
+}
+
+test "offline switchblade search respects hidden commands (#1907)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-cb3-search")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/fixture", td.path().clone())
+
+            let ov = OverrideStore.new()
+            assert OverrideStore.hide(mut ov, "cmd:emoji")
+            save_override_store(home, ov)
+
+            let emoji_keys = cb3_reply_keys(ctl_dispatch_offline(home, "{\"op\":\"search\",\"query\":\"emoji\"}"))
+            assert !emoji_keys.contains("cmd:emoji")
+        }
+    }
+}
+
+test "offline switchblade search omits Calculator History only when recording is off and empty (#1708)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-cb3-calchist")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/fixture", td.path().clone())
+
+            let ov = OverrideStore.new()
+            ov.record_calc_history = false
+            save_override_store(home, ov)
+
+            let empty_keys = cb3_reply_keys(ctl_dispatch_offline(home, "{\"op\":\"search\",\"query\":\"calculator history\"}"))
+            assert !empty_keys.contains("cmd:calc_history")
+
+            let h = CalcHistory.new()
+            CalcHistory.record(mut h, 1000, CalcHistoryEntry { category: "Calculator", expr: "6 * 7", title: "42", copy_text: "42" })
+            assert save_calc_history(home, h)
+            let saved_keys = cb3_reply_keys(ctl_dispatch_offline(home, "{\"op\":\"search\",\"query\":\"calculator history\"}"))
+            assert saved_keys.contains("cmd:calc_history")
+
+            assert save_calc_history(home, CalcHistory.new())
+            let cleared_keys = cb3_reply_keys(ctl_dispatch_offline(home, "{\"op\":\"search\",\"query\":\"calculator history\"}"))
+            assert !cleared_keys.contains("cmd:calc_history")
+
+            let ov_on = load_override_store(home)
+            ov_on.record_calc_history = true
+            save_override_store(home, ov_on)
+            let on_keys = cb3_reply_keys(ctl_dispatch_offline(home, "{\"op\":\"search\",\"query\":\"calculator history\"}"))
+            assert on_keys.contains("cmd:calc_history")
+
+            assert OverrideStore.hide(mut ov_on, "cmd:calc_history")
+            save_override_store(home, ov_on)
+            let hidden_keys = cb3_reply_keys(ctl_dispatch_offline(home, "{\"op\":\"search\",\"query\":\"calculator history\"}"))
+            assert !hidden_keys.contains("cmd:calc_history")
+        }
+    }
+}
+
+test "ctl run rejects an inline search provider while still launching view commands (#2064)" {
+    provide { std.sys.Host, AppTest } {
+        provide { PrrReloadExtensions } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            let manifest = """
+schema = 2
+slug = "finder"
+title = "Finder Pack"
+wasm = "plugin.wasm"
+
+[[commands]]
+name = "inline"
+title = "Inline Finder"
+mode = "inline"
+
+[[commands]]
+name = "browse"
+title = "Browse Finder"
+mode = "view"
+"""
+            let parsed = parse_ext_manifest(manifest, true)
+            assert parsed.ok
+            let seen: Map<str, bool> = Map.new()
+            assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, ExtSourceKind.UserExt, "/cfg/extensions/finder/switchblade.toml", "", "")
+
+            let inline_req = ctl_req_json("run", CtlRunArgs { command: "ext:finder/inline", reveal: false })
+            let inline_resp = ctl_dispatch_live(mut st, mut vs, host, inline_req, 1_000_000)
+            assert !ctl_response_is_ok(inline_resp)
+            assert inline_resp.contains("inline search provider")
+            assert st.mode is ViewMode.Root && st.live.plugin.inst is .None
+            assert st.live.plugin_root.inline_providers.is_empty()
+
+            let view_req = ctl_req_json("run", CtlRunArgs { command: "ext:finder/browse", reveal: false })
+            let view_resp = ctl_dispatch_live(mut st, mut vs, host, view_req, 2_000_000)
+            assert ctl_response_is_ok(view_resp)
+            assert st.mode is ViewMode.Plugin && st.live.plugin.inst is .Some
+            app_plugin_close(mut st, host)
+        }
+    }
+}

@@ -1,0 +1,352 @@
+/// Shared async HTTP host boundary, frame codec, request router, and 0600 image-to-PNG wrapper.
+/// Raw `DesktopHost` HTTP calls live in `http_service.blood` (`Http.Live`); image calls live here.
+namespace switchblade
+
+priv const HTTP_NO_REDIRECT: u64 = switchblade_host.HTTP_NO_REDIRECT
+priv const HTTP_STREAM: u64 = switchblade_host.HTTP_STREAM
+priv const HTTP_STOP_HEAD: u64 = switchblade_host.HTTP_STOP_HEAD
+priv const HTTP_PUBLIC_ONLY: u64 = switchblade_host.HTTP_PUBLIC_ONLY
+priv const HTTP_RETAIN_METRICS: u64 = switchblade_host.HTTP_RETAIN_METRICS
+
+priv const HTTP_FRAME_HEADER_LEN: u64 = 20
+priv const HTTP_RFLAG_TRUNCATED: u8 = 1
+priv const HTTP_RFLAG_FROM_CACHE: u8 = 2
+priv const HTTP_RFLAG_METRICS_PRESENT: u8 = 4
+priv const HTTP_DRAIN_INIT_CAP: u64 = 65_536
+priv const HTTP_DRAIN_MAX_CAP: u64 = 16_793_600
+priv const HTTP_DRAIN_MAX_FRAMES: u64 = 2048
+priv const HTTP_MAX_URL_LEN: u64 = 8_192
+priv const HTTP_MAX_HEADERS: u64 = 32
+
+/// One outbound HTTP header line (`name` matches `[A-Za-z0-9-]+`, `value` has no CR/LF/NUL).
+@derive(Eq)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Outbound HTTP request parameters encoded into the UTF-8 spec wire format.
+pub struct HttpSpec {
+    pub method: str = "GET"
+    pub url: str
+    pub flags: u64 = 0
+    pub timeout_ms: u64 = 10_000
+    pub max_bytes: u64 = 1_048_576
+    pub headers: Vec<HttpHeader> = []
+}
+
+/// Frame kind emitted by `switchblade_mac_http_drain` (`'R'`, `'H'`, `'C'`, `'D'`, `'E'`).
+@derive(Copy, Eq)
+pub enum HttpEventKind {
+    Response,
+    Headers,
+    Chunk,
+    Done,
+    Error,
+}
+
+/// One decoded 20-byte-framed event from the native HTTP queue.
+pub struct HttpEvent {
+    pub kind: HttpEventKind
+    pub rflags: u8 = 0
+    pub status: u16 = 0
+    pub req_id: u64 = 0
+    pub meta: str = ""
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Subsystem owning an in-flight HTTP request (extensible for Update).
+@derive(Copy, Eq)
+pub enum HttpOwner {
+    RatesFiatPrimary,
+    RatesFiatFallback,
+    RatesCryptoPrimary,
+    RatesCryptoFallback,
+    LinkPreview { job_id: u64 },
+    Weather { seq: u64 },
+    WeatherSuggest { seq: u64 },
+    Stock { seq: u64 },
+    Translate { seq: u64 },
+    GifSearch { seq: u64 },
+    GifMedia { seq: u64 },
+    Plugin { instance_id: u64, plugin_req_id: u64 },
+    PluginImage { seq: u64 },
+}
+
+/// Active request ID mapped to its owning subsystem.
+@derive(Copy, Eq)
+pub struct HttpPending {
+    pub req_id: u64
+    pub owner: HttpOwner
+}
+
+/// Tracks in-flight request IDs (starting at 1; 0 is reserved as invalid) and their owners.
+pub struct HttpRouter {
+    pub next_id: u64 = 1
+    pub active: Vec<HttpPending> = []
+    pub lp: LinkPreviewNetState = LinkPreviewNetState {}
+    pub wx: WeatherNetState = WeatherNetState {}
+    pub wx_suggest: WeatherSuggestNetState = WeatherSuggestNetState {}
+    pub stock: StockNetState = StockNetState {}
+    pub tr: TranslateNetState = TranslateNetState {}
+    pub gh_token_disabled: bool = false
+    pub fiat_started_ns: u64 = 0
+    pub crypto_started_ns: u64 = 0
+}
+
+/// Allocate the next non-zero request ID.
+pub fn HttpRouter.alloc_id(mut r: HttpRouter) -> u64 {
+    if r.next_id == 0 { r.next_id = 1 }
+    let id = r.next_id
+    r.next_id = r.next_id + 1
+    if r.next_id == 0 { r.next_id = 1 }
+    id
+}
+
+/// Register `req_id` as owned by `owner`.
+pub fn HttpRouter.register(mut r: HttpRouter, req_id: u64, owner: HttpOwner) {
+    r.active.push(HttpPending { req_id, owner })
+}
+
+/// Look up the owner of `req_id` without removing it (used for streaming `Headers`/`Chunk` frames).
+pub fn HttpRouter.find(r: HttpRouter, req_id: u64) -> Option<HttpOwner> {
+    for i in 0..r.active.len() {
+        if r.active[i].req_id == req_id {
+            return .Some(r.active[i].owner)
+        }
+    }
+    .None
+}
+
+/// Remove `req_id` from the active list.
+pub fn HttpRouter.remove(mut r: HttpRouter, req_id: u64) {
+    r.active.retain(|p: HttpPending| -> bool { p.req_id != req_id })
+}
+
+/// Remove and return the owner of `req_id` (used for terminal `Response`/`Done`/`Error` frames).
+pub fn HttpRouter.take(mut r: HttpRouter, req_id: u64) -> Option<HttpOwner> {
+    let found = HttpRouter.find(r, req_id)
+    if found is .Some {
+        HttpRouter.remove(mut r, req_id)
+    }
+    found
+}
+
+/// Validate and encode `spec` into `<METHOD>\t<URL>\t<FLAGS>\t<TIMEOUT_MS>\t<MAX_BYTES>\n` plus
+/// optional `<Name>: <Value>\n` header lines. Returns `None` on any malformed field or CR/LF/NUL.
+priv fn http_encode_spec(spec: HttpSpec) -> Option<str> {
+    let method_ok = match spec.method {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" => true
+        _ => false
+    }
+    if !method_ok { return .None }
+    if spec.url.len() < 8 || spec.url.len() > HTTP_MAX_URL_LEN { return .None }
+    if !std.text.starts_with(spec.url, "http://") && !std.text.starts_with(spec.url, "https://") {
+        return .None
+    }
+    for i in 0..spec.url.len() {
+        let b = spec.url.byte(i)
+        if b <= ' ' || b == 0x7f { return .None }
+    }
+    if spec.headers.len() > HTTP_MAX_HEADERS { return .None }
+    for i in 0..spec.headers.len() {
+        let name = spec.headers[i].name
+        let val = spec.headers[i].value
+        if name.len() == 0 { return .None }
+        for j in 0..name.len() {
+            let b = name.byte(j)
+            if !std.text.is_ascii_alnum(b) && b != '-' { return .None }
+        }
+        for j in 0..val.len() {
+            let b = val.byte(j)
+            if b == 0 || b == '\r' || b == '\n' { return .None }
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(spec.url.len() + 64)
+    buf.push_str(spec.method)
+    buf.push_byte('\t')
+    buf.push_str(spec.url)
+    buf.push_byte('\t')
+    buf.push_u64(spec.flags)
+    buf.push_byte('\t')
+    buf.push_u64(spec.timeout_ms)
+    buf.push_byte('\t')
+    buf.push_u64(spec.max_bytes)
+    buf.push_byte('\n')
+    for i in 0..spec.headers.len() {
+        buf.push_str(spec.headers[i].name)
+        buf.push_str(": ")
+        buf.push_str(spec.headers[i].value)
+        buf.push_byte('\n')
+    }
+    .Some(bytes_into_str(buf))
+}
+
+/// Decode one 20-byte LE-framed binary message (`kind`, `rflags`, `status`, `req_id`, `meta_len`,
+/// `body_len`, `meta`, `body`). Returns `None` on truncated headers, unknown kind, or length mismatch.
+priv fn http_decode_frame(raw: [u8]) -> Option<HttpEvent> {
+    if raw.len() < HTTP_FRAME_HEADER_LEN { return .None }
+    let kind = match raw[0] {
+        'R' => HttpEventKind.Response
+        'H' => HttpEventKind.Headers
+        'C' => HttpEventKind.Chunk
+        'D' => HttpEventKind.Done
+        'E' => HttpEventKind.Error
+        _ => return .None
+    }
+    let rflags = raw[1]
+    let status = std.bytes.load_u16_le(raw, 2)
+    let req_id = std.bytes.load_u64_le(raw, 4)
+    let meta_len = std.bytes.load_u32_le(raw, 12).to_u64()
+    let body_len = std.bytes.load_u32_le(raw, 16).to_u64()
+    let avail = raw.len() - HTTP_FRAME_HEADER_LEN
+    if meta_len > avail || body_len > avail - meta_len { return .None }
+    let meta_end = HTTP_FRAME_HEADER_LEN + meta_len
+    let meta = if meta_len == 0 {
+        ""
+    } else {
+        host_bytes_to_str(raw[HTTP_FRAME_HEADER_LEN..meta_end], meta_len, false)
+    }
+    let body = std.bytes.Bytes.with_capacity(body_len)
+    if body_len > 0 { body.push_bytes(raw[meta_end..(meta_end + body_len)]) }
+    .Some(HttpEvent { kind, rflags, status, req_id, meta, body })
+}
+
+/// Look up `key` in newline-delimited `key=val\n` metadata (`""` when absent).
+priv fn http_meta_get(meta: str, key: str) -> str {
+    if meta.len() == 0 || key.len() == 0 { return "" }
+    for line in std.text.split(meta, "\n") {
+        let l = strip_cr(line)
+        if l.len() > key.len() && l.byte(key.len()) == '=' && std.text.starts_with(l, key) {
+            return l[(key.len() + 1)..l.len()].clone()
+        }
+    }
+    ""
+}
+
+/// Submit an async HTTP request through the active `Http` service.
+priv fn host_http_send(host: HostHandle, req_id: u64, spec: HttpSpec, body: [u8]) -> bool needs { Http } {
+    Http.send(host, req_id, spec, body)
+}
+
+/// Cancel an in-flight HTTP request through the active `Http` service.
+priv fn host_http_cancel(host: HostHandle, req_id: u64) -> bool needs { Http } {
+    Http.cancel(host, req_id)
+}
+
+/// Drain queued HTTP frames from the active `Http` service.
+priv fn host_http_drain(host: HostHandle) -> Vec<HttpEvent> needs { Http } {
+    Http.drain(host)
+}
+
+/// Queue async raster-image decoding, proportional scaling within `max_w x max_h` (when > 0), PNG
+/// encoding, and atomic `0600` write to `dest_path`. Posts `'R'` (status 200) or `'E'` on `MENU_HTTP_READY`.
+priv fn host_image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool needs { Shell } {
+    if host.raw == 0 || req_id == 0 || data.len() == 0 || dest_path.len() == 0 { return false }
+    Shell.image_to_png(host, req_id, data, max_w, max_h, dest_path)
+}
+
+/// Percent-encode `s` per RFC 3986 (unreserved `A-Za-z0-9-_.~` verbatim; all other bytes as `%XX`).
+priv fn http_url_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64() & 0x0f))
+            out.push_byte(hex.byte(b.to_u64() & 0x0f))
+        }
+    }
+    bytes_into_str(out)
+}
+
+/// Apply queued link-preview wire records (e.g. eviction `ERR\t...`) without `LauncherViewState`.
+priv fn app_apply_lp_errs_at(mut st: LauncherState, recs: Vec<str>, now_s: i64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let any_updated = false
+    for rec in recs {
+        if link_parse_wire_record(rec, now_s) is .Some((url, meta)) {
+            if st.live.link_in_flight_url == url { st.live.link_in_flight_url = "" }
+            if ClipboardHistory.set_link_preview(mut st.clipboard, url, meta) {
+                any_updated = true
+            }
+        }
+    }
+    if any_updated {
+        let _ = app_save_clipboard(st)
+        if st.mode is ViewMode.Clipboard { app_refresh_clip_keep_local(mut st, app_selected_clip_id(st), now_s) }
+        if widget_tick_visible(st) && st.live.widgets_cfg.is_enabled(WidgetKind.Clipboard) {
+            app_sync_live_widgets(mut st, now_s)
+        }
+        st.dirty = true
+    }
+}
+
+/// Drain the shared HTTP queue on `MENU_HTTP_READY` and dispatch each frame to its owning subsystem.
+priv fn app_http_on_ready(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let events = host_http_drain(host)
+    let lp_recs = lp_net_drain_pending_errs(mut st.live.http)
+    if events.len() == 0 && lp_recs.len() == 0 { return () }
+    let now_s = now_epoch_s()
+    let tz_s = st.rt.tz_offset_s
+    let rate_recs: Vec<str> = []
+    for i in 0..events.len() {
+        let is_stream_mid = events[i].kind is HttpEventKind.Headers || events[i].kind is HttpEventKind.Chunk
+        let owner = if is_stream_mid {
+            HttpRouter.find(st.live.http, events[i].req_id)
+        } else {
+            HttpRouter.take(mut st.live.http, events[i].req_id)
+        }
+        if owner is .Some(ow) {
+            match ow {
+                HttpOwner.RatesFiatPrimary | HttpOwner.RatesFiatFallback
+                | HttpOwner.RatesCryptoPrimary | HttpOwner.RatesCryptoFallback => {
+                    if rates_net_on_event(mut st.live.http, st.live.rates, host, ow, events[i]) is .Some(rec) {
+                        rate_recs.push(rec)
+                    }
+                }
+                HttpOwner.LinkPreview { job_id } => {
+                    if lp_net_on_event(mut st.live.http, host, job_id, events[i], now_ns, now_s) is .Some(rec) {
+                        lp_recs.push(rec)
+                    }
+                }
+                HttpOwner.Weather { seq } => {
+                    if weather_net_on_event(mut st.live.http, host, seq, events[i], now_s, tz_s) is .Some(rec) {
+                        app_weather_apply_record(mut st, rec, now_s, now_ns)
+                    }
+                }
+                HttpOwner.WeatherSuggest { seq } => {
+                    if weather_suggest_net_on_event(mut st.live.http, seq, events[i]) is .Some(rep) {
+                        app_weather_suggest_apply(mut st, move rep)
+                    }
+                }
+                HttpOwner.Stock { seq } => {
+                    if stock_net_on_event(mut st.live.http, host, seq, events[i]) is .Some(rec) {
+                        app_stock_apply_record(mut st, mut vs, host, rec, now_s)
+                    }
+                }
+                HttpOwner.Translate { seq } => {
+                    if translate_net_on_event(mut st.live.http, seq, events[i]) is .Some(reply) {
+                        app_tr_apply_google(mut st, reply, now_ns)
+                    }
+                }
+                HttpOwner.GifSearch { seq } => app_gif_on_search_http(mut st, host, seq, events[i], now_ns)
+                HttpOwner.GifMedia { seq } => app_gif_on_media_http(mut st, host, seq, events[i], now_ns)
+                HttpOwner.Plugin { instance_id, plugin_req_id } => {
+                    app_plugin_on_http(mut st, host, instance_id, plugin_req_id, events[i], now_ns)
+                }
+                HttpOwner.PluginImage { seq } => app_plugin_image_on_http(mut st, host, seq, events[i], now_ns)
+            }
+        }
+    }
+    if rate_recs.len() > 0 {
+        app_rates_apply_records(mut st, host, rate_recs, now_s)
+    }
+    let extra_lp = lp_net_drain_pending_errs(mut st.live.http)
+    if extra_lp.len() > 0 { lp_recs.append_move(move extra_lp) }
+    if lp_recs.len() > 0 {
+        app_apply_link_preview_records(mut st, mut vs, lp_recs, now_s)
+    }
+}

@@ -1,0 +1,761 @@
+/// App-layer controller for sandboxed WebAssembly plugins (`ViewMode.Plugin`).
+/// Translates `plugin.host.Effect` values into Switchblade service calls and routes
+/// HTTP, timer, query, keyboard, form, and `⌘K` action events back into the active instance.
+namespace switchblade
+
+priv const PLUGIN_MAX_EFFECT_DEPTH: u32 = 4
+priv const PLUGIN_HTTP_MAX_BYTES: u64 = 4_194_304
+priv const PLUGIN_HUD_TOAST_MS: u64 = 2400
+
+priv fn plugin_abi_platform(p: Platform) -> plugin.Platform {
+    if p.is_linux() { .Linux }
+    else if p.is_windows() { .Windows }
+    else { .MacOS }
+}
+
+priv fn plugin_abi_theme(st: LauncherState) -> plugin.Theme {
+    if st.overrides.appearance.theme(st.panel.system_dark) is Theme.Dark { .Dark } else { .Light }
+}
+
+priv fn plugin_make_turn(st: LauncherState, host: HostHandle, now_ns: u64) -> plugin.host.TurnInput needs { Clipboard, std.sys.Clock } {
+    plugin_root_make_turn(st, host, st.live.plugin.grants, now_ns)
+}
+
+
+priv fn app_plugin_toast(mut st: LauncherState, host: HostHandle, message: str, now_ns: u64) needs { Notify } {
+    let title = if st.live.plugin.title.len() > 0 { st.live.plugin.title.clone() } else { st.live.plugin.slug.clone() }
+    let text = if title.len() > 0 { "$title: $message" } else { message.clone() }
+    if st.visible {
+        app_set_toast(mut st, text, now_ns)
+    } else {
+        app_post_hud_toast(mut st, host, text, PLUGIN_HUD_TOAST_MS)
+    }
+}
+
+priv fn plugin_cancel_req_map(mut http: HttpRouter, host: HostHandle, mut req_map: Vec<(u64, u64)>) needs { Http } {
+    for i: u64 in 0..req_map.len() {
+        let router_id = req_map[i].0
+        let _ = host_http_cancel(host, router_id)
+        HttpRouter.remove(mut http, router_id)
+    }
+    req_map.clear()
+}
+
+priv fn app_plugin_cancel_all_http(mut st: LauncherState, host: HostHandle) needs { Http } {
+    plugin_cancel_req_map(mut st.live.http, host, mut st.live.plugin.req_map)
+    app_plugin_images_cancel_all(mut st, host)
+}
+
+priv fn plugin_remove_req(mut req_map: Vec<(u64, u64)>, plugin_req_id: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let kept: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(req_map.len())
+    for i: u64 in 0..req_map.len() {
+        let pair = req_map[i]
+        if pair.1 == plugin_req_id && found is .None {
+            found = .Some(pair.0)
+        } else {
+            kept.push(pair)
+        }
+    }
+    req_map = move kept
+    found
+}
+
+/// Close and zero the active plugin instance, cancelling in-flight HTTP and flushing logs.
+priv fn app_plugin_close(mut st: LauncherState, host: HostHandle) needs { Http, Store } {
+    app_plugin_cancel_all_http(mut st, host)
+    st.live.plugin.instance_id = 0
+    st.live.plugin.form_secrets.clear()
+    st.live.plugin.pending_confirm = .None
+    st.live.plugin.yield_pending = false
+    st.live.plugin.next_timer_ms = .None
+    let flushed = st.live.plugin.logs_flushed
+    st.live.plugin.logs_flushed = 0
+    let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
+    if taken is .Some(inst) {
+        let _ = plugin_flush_logs_since(st.home, st.live.plugin.slug, inst, flushed)
+        inst.close()
+    }
+}
+
+priv fn app_plugin_record_trap(mut st: LauncherState, host: HostHandle, trap: plugin.TrapInfo, now_ns: u64) needs { Http, Store, Notify } {
+    let reason = trap.reason.clone()
+    app_plugin_close(mut st, host)
+    st.live.plugin.last_trap = .Some(trap.clone())
+    st.live.plugin.error_msg = ""
+    if st.live.plugin.no_view {
+        app_plugin_toast(mut st, host, reason, now_ns)
+    }
+    st.dirty = true
+}
+
+/// Suspend the active plugin when the panel hides or leaves `ViewMode.Plugin`.
+/// Clears masked `Secret` field buffers and flushes retained logs.
+priv fn app_plugin_suspend(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.live.plugin.form_secrets.clear()
+    st.live.plugin.pending_confirm = .None
+    app_plugin_images_cancel_previews(mut st, host)
+    if st.live.plugin.suspended || st.live.plugin.inst is .None { return () }
+    st.live.plugin.suspended = true
+    let turn = plugin_make_turn(st, host, now_ns)
+    let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
+    let .Some(inst) = taken else { return () }
+    let res = inst.send_event(.Suspend, turn)
+    st.live.plugin.logs_flushed = plugin_flush_logs_since(st.home, st.live.plugin.slug, inst, st.live.plugin.logs_flushed)
+    match res {
+        .Ok(outcome) => {
+            st.live.plugin.next_timer_ms = inst.next_timer_ms()
+            st.live.plugin.inst = .Some(move inst)
+            app_plugin_apply_outcome(mut st, host, outcome, now_ns, 0)
+            if st.live.plugin.inst is .Some && app_plugin_no_view_idle(st) {
+                app_plugin_close(mut st, host)
+            }
+        }
+        .Err(trap) => {
+            inst.close()
+            app_plugin_cancel_all_http(mut st, host)
+            st.live.plugin.yield_pending = false
+            st.live.plugin.next_timer_ms = .None
+            st.live.plugin.last_trap = .Some(trap)
+        }
+    }
+}
+
+/// Resume a suspended `ViewMode.Plugin` instance when the panel reopens into it.
+priv fn app_plugin_resume(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.live.plugin.suspended || st.live.plugin.no_view || st.live.plugin.inst is .None { return () }
+    st.live.plugin.suspended = false
+    app_plugin_send_event(mut st, host, .Resume, now_ns)
+}
+
+/// Launch a WASM plugin command from a registered `ExtCmd`.
+priv fn app_launch_wasm_plugin(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    cmd: ExtCmd,
+    command: str,
+    no_view: bool,
+    arg: str,
+    selection_override: Option<str>,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if cmd.pack_id.to_u64() >= st.catalog.exts.packs.len() {
+        app_set_toast(mut st, "Plugin pack not found", now_ns)
+        return ()
+    }
+    let pack = ext_pack_at(st.catalog.exts, cmd.pack_id)
+    let meta = PluginLaunchMeta {
+        slug: pack.slug.clone(),
+        title: if cmd.title.len() > 0 { cmd.title.clone() } else { pack.title.clone() },
+        version: pack.version.clone(),
+        command: command.clone(),
+        wasm_path: pack.wasm_path.clone(),
+        grants: pack.wasm_grants.clone(),
+        symbol: cmd.symbol.clone(),
+        tint: cmd.tint,
+        no_view,
+        arg: arg.clone(),
+        selection_override: selection_override.clone(),
+    }
+    if pack.wasm_path.len() == 0 {
+        app_plugin_fail_launch(mut st, mut vs, host, meta, "Plugin has no resolved .wasm module path", now_ns)
+        return ()
+    }
+    let bytes = Extensions.read_wasm(pack.wasm_path)
+    if bytes.len() == 0 {
+        app_plugin_fail_launch(mut st, mut vs, host, meta, "Could not read plugin module (missing, symlink, or over 16 MiB)", now_ns)
+        return ()
+    }
+    app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes.view_of(), now_ns)
+}
+
+priv fn app_plugin_fail_launch(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    meta: PluginLaunchMeta,
+    msg: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if meta.no_view && plugin_has_open_view(st) {
+        plugin_root_toast(mut st, host, meta.title, meta.slug, msg, now_ns)
+        return ()
+    }
+    app_plugin_close(mut st, host)
+    st.live.plugin = PluginState {
+        slug: meta.slug.clone(),
+        title: meta.title.clone(),
+        version: meta.version.clone(),
+        command: meta.command.clone(),
+        wasm_path: meta.wasm_path.clone(),
+        grants: meta.grants.clone(),
+        symbol: meta.symbol.clone(),
+        tint: meta.tint,
+        no_view: meta.no_view,
+        last_arg: meta.arg.clone(),
+        error_msg: msg.clone(),
+    }
+    if meta.no_view {
+        app_plugin_toast(mut st, host, msg, now_ns)
+    } else if !(st.mode is ViewMode.Plugin) {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Plugin)
+    } else {
+        st.dirty = true
+    }
+}
+
+/// Spawn a WASM plugin directly from in-memory `.wasm` bytes (shared by live launch and tests).
+priv fn app_plugin_spawn_bytes(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    meta: PluginLaunchMeta,
+    wasm_bytes: [u8],
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if meta.no_view && plugin_has_open_view(st) {
+        app_plugin_bg_spawn(mut st, host, meta, wasm_bytes, now_ns)
+        return ()
+    }
+    let prev_trap: Option<plugin.TrapInfo> = if st.live.plugin.slug == meta.slug { st.live.plugin.last_trap.clone() } else { .None }
+    app_plugin_close(mut st, host)
+    let no_view = meta.no_view
+    let grants = meta.grants.clone()
+    let kv = if grants.store { plugin_load_kv(plugin_kv_path(st.home, meta.slug)) } else { plugin.host.PluginKv.new() }
+    let secrets = if grants.secrets { plugin_load_kv(plugin_secrets_path(st.home, meta.slug)) } else { plugin.host.PluginKv.new() }
+    let sel: Option<str> = if grants.selection {
+        let s = match meta.selection_override {
+            .Some(explicit) => explicit.clone()
+            .None => app_script_selection(st)
+        }
+        if s.len() > 0 { .Some(s) } else { .None }
+    } else {
+        .None
+    }
+    let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+    st.live.plugin = PluginState {
+        instance_id,
+        slug: meta.slug.clone(),
+        title: meta.title.clone(),
+        version: meta.version.clone(),
+        command: meta.command.clone(),
+        wasm_path: meta.wasm_path.clone(),
+        grants: grants.clone(),
+        symbol: meta.symbol.clone(),
+        tint: meta.tint,
+        no_view,
+        last_arg: meta.arg.clone(),
+    }
+    let turn = plugin_make_turn(st, host, now_ns)
+    let init_ctx = plugin.InitContext {
+        trigger: .Command { name: meta.command.clone(), arg: meta.arg.clone() },
+        plugin: plugin.Info { slug: meta.slug.clone(), version: meta.version.clone() },
+        selection: sel,
+        env: plugin_abi_env(st),
+        now_ms: turn.now_ms,
+        mono_ms: turn.mono_ms,
+        last_trap: prev_trap,
+    }
+    let cfg = plugin.host.Config {}
+    match plugin.host.PluginInstance.spawn(wasm_bytes, grants, cfg, kv, secrets, init_ctx, turn) {
+        .Ok((inst, outcome)) => {
+            st.live.plugin.next_timer_ms = inst.next_timer_ms()
+            st.live.plugin.inst = .Some(move inst)
+            let prev_toast_gen = st.overlay.feedback.generation
+            app_plugin_apply_outcome(mut st, host, outcome, now_ns, 0)
+            if no_view {
+                if app_plugin_no_view_idle(st) {
+                    app_plugin_close(mut st, host)
+                }
+                return ()
+            }
+            if st.live.plugin.inst is .Some {
+                app_plugin_refresh_view(mut st, host, now_ns)
+            }
+            if !(st.mode is ViewMode.Plugin) {
+                let init_fail = if st.overlay.feedback.generation != prev_toast_gen && st.overlay.feedback.phase is ToastPhase.Failure {
+                    st.overlay.toast.clone()
+                } else { "" }
+                app_enter_mode(mut st, mut vs, host, ViewMode.Plugin)
+                if init_fail.len() > 0 {
+                    app_set_toast(mut st, init_fail, now_ns)
+                    st.overlay.feedback.phase = ToastPhase.Failure
+                    st.overlay.feedback.announce = true
+                }
+            } else {
+                app_set_query_plain(mut st, "")
+                st.live.plugin.last_query = ""
+                if plugin_uses_host_filter(st.live.plugin) { plugin_rebuild_flat(mut st.live.plugin, "") }
+                st.selected = 0
+                st.scroll_y = 0.0
+                st.dirty = true
+            }
+            let init_sel = plugin_explicit_selected(st.live.plugin)
+            if init_sel.len() > 0 && plugin_find_item_index(st.live.plugin, init_sel) is .Some(idx) {
+                st.selected = idx
+                st.scroll_y = plugin_reveal_scroll(st.live.plugin, 0.0, idx)
+                st.dirty = true
+            }
+        }
+        .Err(trap) => {
+            app_plugin_record_trap(mut st, host, trap, now_ns)
+            if !no_view && !(st.mode is ViewMode.Plugin) {
+                app_enter_mode(mut st, mut vs, host, ViewMode.Plugin)
+            }
+        }
+    }
+}
+
+priv fn app_plugin_in_flight(st: LauncherState) -> u64 {
+    match st.live.plugin.inst {
+        .Some(inst) => inst.in_flight_count()
+        .None => 0
+    }
+}
+
+/// True when a `no_view` plugin has no in-flight HTTP, pending yield, scheduled timer, or pending image copy left.
+priv fn app_plugin_no_view_idle(st: LauncherState) -> bool {
+    st.live.plugin.no_view
+        && app_plugin_in_flight(st) == 0
+        && !st.live.plugin.yield_pending
+        && st.live.plugin.next_timer_ms is .None
+        && st.live.plugin.images.pending_clip is .None
+}
+
+/// Execute every `HostEffect` from a plugin turn and deliver queued follow-up events (depth-bounded).
+priv fn app_plugin_apply_outcome(
+    mut st: LauncherState,
+    host: HostHandle,
+    outcome: plugin.host.TurnOutcome,
+    now_ns: u64,
+    depth: u32,
+) needs { AppServices, std.sys.Clock } {
+    // Persist committed KV/secret writes before running other effects: ClosePanel or
+    // ClipPaste can hide the panel and close a no-view instance (or trap in Suspend).
+    let store_dirty = false
+    let secrets_dirty = false
+    for eff in outcome.effects {
+        match eff {
+            .StoreDirty => store_dirty = true
+            .SecretsDirty => secrets_dirty = true
+            _ => ()
+        }
+    }
+    let save_failed = !app_plugin_persist_dirty(mut st, host, store_dirty, secrets_dirty, now_ns)
+    let follow_ups: Vec<plugin.Event> = []
+    let open_failed = false
+    let clip_failed = false
+    let want_close = false
+    for eff in outcome.effects {
+        match eff {
+            .HttpSend(h) => {
+                let flags: u64 = HTTP_NO_REDIRECT | (if h.stream { HTTP_STREAM } else { 0 })
+                let max_bytes: u64 = if h.stream { 0 } else { PLUGIN_HTTP_MAX_BYTES }
+                let headers: Vec<HttpHeader> = Vec.with_capacity<HttpHeader>(h.headers.len())
+                for hdr in h.headers {
+                    headers.push(HttpHeader { name: hdr.name.clone(), value: hdr.value.clone() })
+                }
+                let router_id = HttpRouter.alloc_id(mut st.live.http)
+                let spec = HttpSpec {
+                    method: h.method.clone(),
+                    url: h.url.clone(),
+                    flags,
+                    timeout_ms: h.timeout_ms.to_u64(),
+                    max_bytes,
+                    headers,
+                }
+                if host_http_send(host, router_id, spec, h.body.view_of()) {
+                    HttpRouter.register(mut st.live.http, router_id, HttpOwner.Plugin { instance_id: st.live.plugin.instance_id, plugin_req_id: h.req_id.raw })
+                    st.live.plugin.req_map.push((router_id, h.req_id.raw))
+                } else {
+                    follow_ups.push(.HttpDone {
+                        id: h.req_id,
+                        result: .Err(plugin.Error { kind: .Network, detail: "HTTP request failed to start" }),
+                    })
+                }
+            }
+            .HttpCancel(req_id) => {
+                if plugin_remove_req(mut st.live.plugin.req_map, req_id.raw) is .Some(router_id) {
+                    let _ = host_http_cancel(host, router_id)
+                    HttpRouter.remove(mut st.live.http, router_id)
+                }
+            }
+            .ClipWrite { clip, ttl_ms } => {
+                let _ = ttl_ms
+                let cctx = PluginClipContext { slug: st.live.plugin.slug.clone(), title: st.live.plugin.title.clone(), instance_id: st.live.plugin.instance_id, grants: st.live.plugin.grants.clone(), is_root: false }
+                if !plugin_apply_clip_write(mut st, host, cctx, clip, now_ns) { clip_failed = true }
+            }
+            .ClipPaste { req_id, clip, hide } => {
+                let cctx = PluginClipContext { slug: st.live.plugin.slug.clone(), title: st.live.plugin.title.clone(), instance_id: st.live.plugin.instance_id, grants: st.live.plugin.grants.clone(), is_root: false }
+                let (done, want_hide) = plugin_apply_clip_paste(mut st, host, cctx, req_id, clip, hide, now_ns)
+                if done is .Some(.PasteDone { result: .Err(_), .. }) { clip_failed = true }
+                if want_hide && !clip_failed && !save_failed && !st.live.plugin.suspended { app_hide(mut st, host) }
+                if done is .Some(ev) { follow_ups.push(ev) }
+            }
+            .Toast { message } => if !clip_failed && !save_failed { app_plugin_toast(mut st, host, message, now_ns) }
+            .OpenUrl { url } => {
+                if !Extensions.open_url(url) {
+                    open_failed = true
+                    app_plugin_toast(mut st, host, "Couldn't open link", now_ns)
+                }
+            }
+            .ClosePanel => want_close = true
+            .StoreDirty | .SecretsDirty => ()
+            .YieldRequested => st.live.plugin.yield_pending = true
+        }
+    }
+    if want_close && !open_failed && !clip_failed && !save_failed && st.visible && !st.live.plugin.suspended {
+        app_hide(mut st, host)
+    }
+    for ev in outcome.pending_events {
+        follow_ups.push(ev.clone())
+    }
+    if outcome.dirty && !st.live.plugin.no_view && (st.mode is ViewMode.Plugin) && st.live.plugin.inst is .Some {
+        app_plugin_refresh_view(mut st, host, now_ns)
+    }
+    if depth < PLUGIN_MAX_EFFECT_DEPTH {
+        for ev in follow_ups {
+            if st.live.plugin.inst is .None { break () }
+            app_plugin_send_event_depth(mut st, host, ev, now_ns, depth + 1)
+        }
+    }
+}
+
+priv fn app_plugin_send_event_depth(
+    mut st: LauncherState,
+    host: HostHandle,
+    event: plugin.Event,
+    now_ns: u64,
+    depth: u32,
+) needs { AppServices, std.sys.Clock } {
+    if st.live.plugin.inst is .None { return () }
+    let turn = plugin_make_turn(st, host, now_ns)
+    let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
+    let .Some(inst) = taken else { return () }
+    let res = inst.send_event(event, turn)
+    match res {
+        .Ok(outcome) => {
+            st.live.plugin.next_timer_ms = inst.next_timer_ms()
+            st.live.plugin.inst = .Some(move inst)
+            app_plugin_apply_outcome(mut st, host, outcome, now_ns, depth)
+        }
+        .Err(trap) => {
+            st.live.plugin.inst = .Some(move inst)
+            app_plugin_record_trap(mut st, host, trap, now_ns)
+        }
+    }
+}
+
+priv fn app_plugin_send_event(mut st: LauncherState, host: HostHandle, event: plugin.Event, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_plugin_send_event_depth(mut st, host, event, now_ns, 0)
+}
+
+/// Re-invoke `plugin_view(SLOT_MAIN)`, rebuild flat lists, sync form state, and preserve selection by ID.
+priv fn app_plugin_refresh_view(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store, Notify, std.sys.Clock } {
+    let prev_id = plugin_selected_id(st.live.plugin, st.selected)
+    let now_ms: i64 = now_epoch_ms()
+    let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
+    let .Some(inst) = taken else { return () }
+    let res = inst.render_view(plugin.SLOT_MAIN, now_ms)
+    match res {
+        .Ok(next_view) => {
+            st.live.plugin.next_timer_ms = inst.next_timer_ms()
+            st.live.plugin.inst = .Some(move inst)
+            if next_view == st.live.plugin.view {
+                return ()
+            }
+            let was_detail = st.live.plugin.view is .Detail(_)
+            let prev_grid_cols: u64 = match st.live.plugin.view { .Grid(gv) => plugin_grid_cols(gv.columns), _ => 0 }
+            st.live.plugin.view = move next_view
+            let next_grid_cols: u64 = match st.live.plugin.view { .Grid(gv) => plugin_grid_cols(gv.columns), _ => 0 }
+            let explicit_sel = plugin_explicit_selected(st.live.plugin)
+            plugin_rebuild_flat(mut st.live.plugin, st.query)
+            plugin_sync_detail(mut st.live.plugin, was_detail)
+            plugin_sync_form(mut st.live.plugin)
+            let has_explicit = explicit_sel.len() > 0
+            let want = if has_explicit { explicit_sel } else { prev_id }
+            let cnt = plugin_row_count(st.live.plugin)
+            let prev_sel = st.selected
+            let matched_explicit = false
+            if cnt == 0 {
+                st.selected = 0
+                st.scroll_y = 0.0
+            } else {
+                if plugin_find_item_index(st.live.plugin, want) is .Some(idx) {
+                    st.selected = idx
+                    matched_explicit = has_explicit
+                } else if st.selected >= cnt {
+                    st.selected = cnt - 1
+                }
+                st.scroll_y = if matched_explicit || st.selected != prev_sel || prev_grid_cols != next_grid_cols {
+                    plugin_reveal_scroll(st.live.plugin, st.scroll_y, st.selected)
+                } else {
+                    plugin_list_viewport(st.live.plugin).clamp(st.scroll_y)
+                }
+            }
+            st.dirty = true
+        }
+        .Err(trap) => {
+            st.live.plugin.inst = .Some(move inst)
+            app_plugin_record_trap(mut st, host, trap, now_ns)
+        }
+    }
+}
+
+priv fn plugin_bytes_to_vec(b: std.bytes.Bytes) -> Vec<u8> {
+    let sl = b.view_of()
+    let out: Vec<u8> = Vec.with_capacity<u8>(sl.len())
+    for i: u64 in 0..sl.len() { out.push(sl[i]) }
+    out
+}
+
+priv fn plugin_meta_headers(meta: str) -> Vec<plugin.Header> {
+    let out: Vec<plugin.Header> = []
+    if meta.len() == 0 { return out }
+    for line in std.text.split(meta, "\n") {
+        let l = strip_cr(line)
+        if (try std.text.find(l, "=")).ok() is .Some(eq) && eq > 0 {
+            let name = l[0..eq].clone()
+            let value = l[(eq + 1)..l.len()].clone()
+            out.push(plugin.Header { name, value })
+        }
+    }
+    out
+}
+
+priv fn plugin_http_event_to_abi(plugin_req_id: u64, ev: HttpEvent) -> plugin.Event {
+    let id = plugin.ReqId { raw: plugin_req_id }
+    match ev.kind {
+        HttpEventKind.Headers => .HttpHead { id, status: ev.status, headers: plugin_meta_headers(ev.meta) }
+        HttpEventKind.Chunk => .Chunk { id, bytes: plugin_bytes_to_vec(ev.body) }
+        HttpEventKind.Response => {
+            if (ev.rflags & HTTP_RFLAG_TRUNCATED) != 0 {
+                .HttpDone { id, result: .Err(plugin.Error { kind: .Quota, detail: "HTTP response exceeded 4 MiB limit" }) }
+            } else {
+                .HttpDone {
+                    id,
+                    result: .Ok(plugin.HttpResponse {
+                        status: ev.status,
+                        headers: plugin_meta_headers(ev.meta),
+                        body: plugin_bytes_to_vec(ev.body),
+                        streamed: false,
+                    }),
+                }
+            }
+        }
+        HttpEventKind.Done => .HttpDone {
+            id,
+            result: .Ok(plugin.HttpResponse { status: ev.status, headers: [], body: [], streamed: true }),
+        }
+        HttpEventKind.Error => .HttpDone {
+            id,
+            result: .Err(plugin_http_error(ev.meta)),
+        }
+    }
+}
+
+/// Deliver one routed `HttpEvent` to the plugin instance matching `instance_id` (ignoring stale IDs).
+priv fn app_plugin_on_http(
+    mut st: LauncherState,
+    host: HostHandle,
+    instance_id: u64,
+    plugin_req_id: u64,
+    ev: HttpEvent,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if instance_id == 0 { return () }
+    if st.live.plugin.instance_id != instance_id {
+        app_plugin_root_on_http(mut st, host, instance_id, plugin_req_id, ev, now_ns)
+        return ()
+    }
+    let is_terminal = !(ev.kind is HttpEventKind.Headers || ev.kind is HttpEventKind.Chunk)
+    if is_terminal {
+        let _ = plugin_remove_req(mut st.live.plugin.req_map, plugin_req_id)
+    }
+    if st.live.plugin.inst is .None { return () }
+    let msg = plugin_http_event_to_abi(plugin_req_id, ev)
+    app_plugin_send_event(mut st, host, msg, now_ns)
+    if app_plugin_no_view_idle(st) {
+        app_plugin_close(mut st, host)
+    }
+}
+
+/// Sync the active plugin view with `st.query` (called from `app_rebuild_rows`).
+priv fn app_plugin_on_query(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.query != st.live.plugin.last_query {
+        st.live.plugin.pending_confirm = .None
+    }
+    if plugin_uses_host_filter(st.live.plugin) {
+        st.live.plugin.last_query = st.query.clone()
+        plugin_rebuild_flat(mut st.live.plugin, st.query)
+        return ()
+    }
+    if st.query == st.live.plugin.last_query { return () }
+    st.live.plugin.last_query = st.query.clone()
+    if plugin_has_search(st.live.plugin) && st.live.plugin.inst is .Some {
+        app_plugin_send_event(mut st, host, .Query { text: st.query.clone(), composing: false }, now_ns)
+        // Re-apply an explicit selection even when the returned view is unchanged and
+        // `app_plugin_refresh_view` returns early, so `app_refresh_results` keeps it.
+        if st.mode is ViewMode.Plugin && !plugin_uses_host_filter(st.live.plugin) && plugin_row_count(st.live.plugin) > 0 {
+            if plugin_find_item_index(st.live.plugin, plugin_explicit_selected(st.live.plugin)) is .Some(idx) {
+                st.selected = idx
+                st.scroll_y = plugin_reveal_scroll(st.live.plugin, st.scroll_y, idx)
+            }
+        }
+    }
+}
+
+/// Handle `Escape` in `ViewMode.Plugin`. Returns true when consumed by a confirmation cancel or `Back` step.
+priv fn app_plugin_on_escape(mut st: LauncherState, host: HostHandle, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if st.live.plugin.pending_confirm is .Some {
+        st.live.plugin.pending_confirm = .None
+        st.dirty = true
+        return true
+    }
+    if plugin_can_go_back(st.live.plugin) && st.live.plugin.inst is .Some {
+        plugin_clear_form(mut st.live.plugin)
+        app_plugin_send_event(mut st, host, .Back, now_ns)
+        true
+    } else {
+        app_plugin_suspend(mut st, host, now_ns)
+        false
+    }
+}
+
+priv fn app_plugin_fire_action(mut st: LauncherState, host: HostHandle, action_id: str, item_id: str, fallback_toast: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.plugin.inst is .Some {
+        app_plugin_send_event(mut st, host, .Action { id: action_id.clone(), item_id: item_id.clone() }, now_ns)
+    } else {
+        app_set_toast(mut st, fallback_toast, now_ns)
+    }
+}
+
+/// Trigger a plugin action, staging an inline confirmation when `confirm` is set or `destructive` is true.
+priv fn app_plugin_trigger_action(mut st: LauncherState, host: HostHandle, action_id: str, item_id: str, fallback_toast: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if plugin_find_action(st.live.plugin, action_id, item_id) is .Some(act) {
+        if act.confirm.len() > 0 || act.destructive {
+            let title = if act.title.len() > 0 { act.title.clone() } else { action_id.clone() }
+            let prompt = if act.confirm.len() > 0 { act.confirm.clone() } else { "Run '$title'?" }
+            st.live.plugin.pending_confirm = .Some(PendingPluginConfirm {
+                action_id: action_id.clone(),
+                item_id: item_id.clone(),
+                title,
+                prompt,
+            })
+            st.dirty = true
+            return ()
+        }
+    }
+    app_plugin_fire_action(mut st, host, action_id, item_id, fallback_toast, now_ns)
+}
+
+priv fn app_plugin_reload(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.live.plugin.pending_confirm = .None
+    let ps = st.live.plugin
+    if ps.wasm_path.len() == 0 {
+        app_set_toast(mut st, "No plugin module to reload", now_ns)
+        return ()
+    }
+    let meta = PluginLaunchMeta {
+        slug: ps.slug.clone(),
+        title: ps.title.clone(),
+        version: ps.version.clone(),
+        command: ps.command.clone(),
+        wasm_path: ps.wasm_path.clone(),
+        grants: ps.grants.clone(),
+        symbol: ps.symbol.clone(),
+        tint: ps.tint,
+        no_view: ps.no_view,
+        arg: ps.last_arg.clone(),
+    }
+    let bytes = Extensions.read_wasm(meta.wasm_path)
+    if bytes.len() == 0 {
+        app_plugin_fail_launch(mut st, mut vs, host, meta, "Could not read plugin module", now_ns)
+    } else {
+        app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes.view_of(), now_ns)
+    }
+}
+
+/// Execute a `⌘K` action selected in `ViewMode.Plugin`.
+priv fn app_plugin_dispatch_action(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    act_kind: RowActionKind,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    match act_kind {
+        RowActionKind.PluginAction { index } => {
+            let i = index.to_u64()
+            if i < st.live.plugin.menu_actions.len() {
+                let (id, item_id) = st.live.plugin.menu_actions[i].clone()
+                app_plugin_trigger_action(mut st, host, id, item_id, "Ran $id", now_ns)
+            }
+        }
+        RowActionKind.PluginReload => app_plugin_reload(mut st, mut vs, host, now_ns)
+        RowActionKind.PluginResetData => {
+            let slug = st.live.plugin.slug.clone()
+            app_plugin_close(mut st, host)
+            let kv_p = plugin_kv_path(st.home, slug)
+            let sec_p = plugin_secrets_path(st.home, slug)
+            if kv_p.len() > 0 { Store.unlink(kv_p) }
+            if sec_p.len() > 0 { Store.unlink(sec_p) }
+            plugin_sync_live_kv(mut st, slug, 0, plugin.host.PluginKv.new(), false)
+            plugin_sync_live_kv(mut st, slug, 0, plugin.host.PluginKv.new(), true)
+            if st.live.plugin.wasm_path.len() > 0 {
+                app_plugin_reload(mut st, mut vs, host, now_ns)
+            } else {
+                app_set_toast(mut st, "Plugin data cleared", now_ns)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Drain pending `YieldRequested` continuations and due plugin timers each frame.
+priv fn app_plugin_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_plugin_root_tick(mut st, host, now_ns)
+    app_plugin_hooks_tick(mut st, host, now_ns)
+    app_plugin_bg_tick(mut st, host, now_ns)
+    if st.live.plugin.inst is .None || (st.live.plugin.suspended && !st.live.plugin.no_view) { return () }
+    if st.live.plugin.yield_pending {
+        st.live.plugin.yield_pending = false
+        app_plugin_send_event(mut st, host, .Continue, now_ns)
+        if st.live.plugin.inst is .None || (st.live.plugin.suspended && !st.live.plugin.no_view) { return () }
+    }
+    let mono_ms = now_ns / 1_000_000
+    if st.live.plugin.next_timer_ms is .Some(next_ms) && mono_ms >= next_ms {
+        let now_ms: i64 = now_epoch_ms()
+        let fired: u64 = 0
+        while fired < plugin.host.MAX_ACTIVE_TIMERS && st.live.plugin.inst is .Some && (!st.live.plugin.suspended || st.live.plugin.no_view) {
+            let .Some(due_ms) = st.live.plugin.next_timer_ms else { break () }
+            if mono_ms < due_ms { break () }
+            let (popped, next) = plugin_pop_due_timer(mut st.live.plugin.inst, mono_ms)
+            st.live.plugin.next_timer_ms = next
+            let .Some((id, dt_ms)) = popped else { break () }
+            fired += 1
+            app_plugin_send_event(mut st, host, .Tick { id, now_ms, mono_ms, dt_ms }, now_ns)
+        }
+    }
+    if st.live.plugin.inst is .Some && app_plugin_no_view_idle(st) {
+        app_plugin_close(mut st, host)
+    }
+}
+
+/// Earliest wakeup delay in milliseconds for active or inline plugins, or `.None` when idle.
+@budget(max_heap_allocs: 0)
+priv fn app_plugin_next_wait_ms(st: LauncherState, now_ns: u64) -> Option<u64> {
+    let inline_w = plugin_min_wait_ms(plugin_min_wait_ms(plugin_inline_next_wait_ms(st, now_ns), plugin_hooks_next_wait_ms(st, now_ns)), plugin_bg_next_wait_ms(st, now_ns))
+    let active_w: Option<u64> = if st.live.plugin.suspended && !st.live.plugin.no_view {
+        .None
+    } else if st.live.plugin.yield_pending {
+        .Some(1)
+    } else if st.live.plugin.next_timer_ms is .Some(deadline_ms) {
+        let mono_ms = now_ns / 1_000_000
+        if mono_ms >= deadline_ms { .Some(1) } else { .Some(deadline_ms - mono_ms) }
+    } else {
+        .None
+    }
+    plugin_min_wait_ms(active_w, inline_w)
+}

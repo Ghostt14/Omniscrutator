@@ -1,0 +1,136 @@
+/// Regression tests for `PluginKv` persistence limits, strict CBOR decoding, and fail-closed corrupt loads.
+namespace plugin.host
+
+priv fn kv_round_trip_count(count: u64) -> Result<u64, str> {
+    let kv = PluginKv.new()
+    let ops: Vec<plugin.StoreOp> = Vec.with_capacity<plugin.StoreOp>(count)
+    for i in 0..count {
+        ops.push(plugin.StoreOp { key: "k${100_000 + i}", value: .Some([0x31u8]) })
+    }
+    assert kv.commit(ops, .None) is .Ok(_)
+    let encoded = kv.encode_text()
+    let back = PluginKv.decode_text(encoded, plugin.MAX_STORE_BYTES)?
+    assert back.rev() == 1
+    assert back.get("k100000") == .Some([0x31u8])
+    assert back.get("k${100_000 + count - 1}") == .Some([0x31u8])
+    .Ok(back.len())
+}
+
+test "kv round-trips past the 5,459-entry ABI CBOR item cap" {
+    assert kv_round_trip_count(5_459) == .Ok(5_459)
+    assert kv_round_trip_count(5_460) == .Ok(5_460)
+    assert kv_round_trip_count(6_000) == .Ok(6_000)
+}
+
+test "kv round-trips a store filled to exactly 4 MiB and rejects 1 byte over" {
+    let kv = PluginKv.new()
+    // 4 entries with 2-byte keys ("v0".."v3") and values summing to MAX_STORE_BYTES (4 MiB).
+    let chunk: u64 = plugin.MAX_STORE_BYTES / 4 - 2
+    let ops: Vec<plugin.StoreOp> = []
+    for i in 0..4u64 {
+        ops.push(plugin.StoreOp { key: "v$i", value: .Some(Vec.filled<u8>(chunk, 'a' + i.to_u8())) })
+    }
+    assert kv.commit(ops, .None) == .Ok(1)
+    assert kv.usage() == (plugin.MAX_STORE_BYTES, plugin.MAX_STORE_BYTES)
+
+    // One more byte exceeds quota without mutating the store.
+    let over = kv.commit([plugin.StoreOp { key: "x", value: .Some([]) }], .None)
+    assert over is .Err(e) && e.kind is .Quota
+    assert kv.len() == 4 && kv.rev() == 1
+
+    let encoded = kv.encode_text()
+    let .Ok(back) = PluginKv.decode_text(encoded, plugin.MAX_STORE_BYTES) else {
+        assert false
+        return
+    }
+    assert back.len() == 4 && back.rev() == 1
+    assert back.usage() == (plugin.MAX_STORE_BYTES, plugin.MAX_STORE_BYTES)
+    let .Some(v3) = back.get("v3") else { assert false; return }
+    assert v3.len() == chunk && v3[0] == 'd' && v3[chunk - 1] == 'd'
+}
+
+test "kv commit rejects writes whose encoded CBOR exceeds MAX_ENCODED_CBOR_BYTES" {
+    let kv = PluginKv.with_limit(MAX_ENCODED_CBOR_BYTES + 1024)
+    let big = Vec.filled<u8>(MAX_ENCODED_CBOR_BYTES, 'z')
+    let res = kv.commit([plugin.StoreOp { key: "k", value: .Some(move big) }], .None)
+    assert res is .Err(e) && e.kind is .Quota
+    assert kv.len() == 0 && kv.rev() == 0
+}
+
+test "kv encode_text matches plugin.cbor_encode and decode_text rejects malformed CBOR" {
+    let kv = PluginKv.new()
+    assert kv.commit([
+        plugin.StoreOp { key: "b", value: .Some([2u8, 3u8]) },
+        plugin.StoreOp { key: "a", value: .Some([1u8]) },
+    ], .None) == .Ok(1)
+    let expected_cbor = plugin.cbor_encode(.Map([
+        ("r", .Uint(1)),
+        ("e", .Array([
+            .Array([.Text("a"), .Bytes([1u8])]),
+            .Array([.Text("b"), .Bytes([2u8, 3u8])]),
+        ])),
+    ]))
+    assert kv.encode_text() == std.enc.hex_str(expected_cbor.view_of())
+
+    // Reversed map key order and unsorted entries still decode cleanly.
+    let reversed = plugin.cbor_encode(.Map([
+        ("e", .Array([
+            .Array([.Text("b"), .Bytes([2u8, 3u8])]),
+            .Array([.Text("a"), .Bytes([1u8])]),
+        ])),
+        ("r", .Uint(1)),
+    ]))
+    assert PluginKv.decode_text(std.enc.hex_str(reversed.view_of()), plugin.MAX_STORE_BYTES) == .Ok(kv.clone())
+
+    // Invalid hex, odd length, trailing byte, duplicate key, missing field, unknown field, indefinite length.
+    assert PluginKv.decode_text("zz", 1024) is .Err(_)
+    assert PluginKv.decode_text("a", 1024) is .Err(_)
+    assert PluginKv.decode_text("${kv.encode_text()}00", 1024) is .Err(_)
+    assert PluginKv.decode_text("bfff", 1024) is .Err(_)
+    let dup_key = plugin.cbor_encode(.Map([
+        ("r", .Uint(1)),
+        ("e", .Array([
+            .Array([.Text("a"), .Bytes([1u8])]),
+            .Array([.Text("a"), .Bytes([2u8])]),
+        ])),
+    ]))
+    assert PluginKv.decode_text(std.enc.hex_str(dup_key.view_of()), 1024) is .Err(_)
+    let missing_e = plugin.cbor_encode(.Map([("r", .Uint(1))]))
+    assert PluginKv.decode_text(std.enc.hex_str(missing_e.view_of()), 1024) is .Err(_)
+    let unknown = plugin.cbor_encode(.Map([("r", .Uint(1)), ("x", .Uint(0))]))
+    assert PluginKv.decode_text(std.enc.hex_str(unknown.view_of()), 1024) is .Err(_)
+    let dup_r = plugin.cbor_encode(.Map([("r", .Uint(1)), ("r", .Uint(2))]))
+    assert PluginKv.decode_text(std.enc.hex_str(dup_r.view_of()), 1024) is .Err(_)
+    // Over-limit store is rejected on decode.
+    assert PluginKv.decode_text(kv.encode_text(), 4) is .Err(_)
+}
+
+test "corrupt PluginKv fails closed on direct mutation and host dispatch" {
+    provide { Entropy.Deterministic } {
+        let bad_kv = PluginKv.corrupt(plugin.MAX_STORE_BYTES, "corrupt kv")
+        let bad_sec = PluginKv.corrupt(plugin.MAX_STORE_BYTES, "corrupt secrets")
+        assert bad_kv.is_corrupt() && bad_kv.load_error() == "corrupt kv"
+        assert bad_kv.clear_prefix("") == 0
+        assert bad_kv.commit([plugin.StoreOp { key: "k", value: .Some([1u8]) }], .None) is .Err(e) && e.kind is .Io
+
+        let grants = plugin.Grants { http: ["api.example.com"], store: true, secrets: true }
+        let .Ok(inst) = spawn_minimal(grants, bad_sec) else { assert false; return }
+        inst.replace_kv(move bad_kv)
+        assert inst.kv_is_corrupt() && inst.secrets_is_corrupt()
+
+        let turn = sample_turn()
+        let outcome = TurnOutcome { dirty: false, effects: [], pending_events: [] }
+        assert dispatch_host_call(mut inst, .StoreGet { key: "k" }, turn, false, mut outcome) is .Err(e1) && e1.kind is .Io
+        assert dispatch_host_call(mut inst, .StoreCommit { ops: [plugin.StoreOp { key: "k", value: .Some([1u8]) }], expect_rev: .None }, turn, false, mut outcome) is .Err(e2) && e2.kind is .Io
+        assert dispatch_host_call(mut inst, .StoreScan { prefix: "", after: "", limit: 10 }, turn, false, mut outcome) is .Err(e3) && e3.kind is .Io
+        assert dispatch_host_call(mut inst, .StoreClearPrefix { prefix: "" }, turn, false, mut outcome) is .Err(e4) && e4.kind is .Io
+        assert dispatch_host_call(mut inst, .StoreUsage, turn, false, mut outcome) is .Err(e5) && e5.kind is .Io
+        assert dispatch_host_call(mut inst, .SecretGet { key: "t" }, turn, false, mut outcome) is .Err(e6) && e6.kind is .Io
+        assert dispatch_host_call(mut inst, .SecretSet { key: "t", value: "v" }, turn, false, mut outcome) is .Err(e7) && e7.kind is .Io
+        assert dispatch_host_call(mut inst, .SecretDelete { key: "t" }, turn, false, mut outcome) is .Err(e8) && e8.kind is .Io
+        let req = plugin.HttpRequest { url: "https://api.example.com/x", secret_header: "Authorization", secret_key: "t" }
+        assert dispatch_host_call(mut inst, .HttpSend(req), turn, false, mut outcome) is .Err(e9) && e9.kind is .Io
+        assert outcome.effects.is_empty()
+        inst.close()
+    }
+}

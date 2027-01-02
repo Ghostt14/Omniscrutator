@@ -1,0 +1,348 @@
+/// Configurable, app-agnostic layout caliper linter over a stepped `ui.slab.Window`,
+/// composing with `ui.encode_gpu` and `ui.audit_frame` with zero OS dependencies.
+namespace ui
+
+/// Defect categories reported by `ui.lint_layout` and `ui.lint_layout_frame`.
+@derive(Eq, Show, Copy)
+pub enum LayoutRule {
+    PillPadAsymmetry, RowAlignmentDrift, ContentOverflow, ClipSlice,
+    ZeroSizeInteractive, TinyHitTarget, SiblingOverlap, DuplicateSiblingKey,
+    AuditDefect { kind: ui.AuditKind },
+}
+
+/// Canonical wire slug for `LayoutRule`.
+@budget(max_heap_allocs: 0)
+pub fn LayoutRule.slug(r: ui.LayoutRule) -> str {
+    match r {
+        ui.LayoutRule.PillPadAsymmetry => "pill_pad_asymmetry"
+        ui.LayoutRule.RowAlignmentDrift => "row_alignment_drift"
+        ui.LayoutRule.ContentOverflow => "content_overflow"
+        ui.LayoutRule.ClipSlice => "clip_slice"
+        ui.LayoutRule.ZeroSizeInteractive => "zero_size_interactive"
+        ui.LayoutRule.TinyHitTarget => "tiny_hit_target"
+        ui.LayoutRule.SiblingOverlap => "sibling_overlap"
+        ui.LayoutRule.DuplicateSiblingKey => "duplicate_sibling_key"
+        ui.LayoutRule.AuditDefect { kind } => kind.slug()
+    }
+}
+
+/// One layout caliper finding naming the offending slab node(s), measured delta, and bounds.
+@derive(Eq)
+pub struct LayoutFinding {
+    rule: ui.LayoutRule, node: u32, other: u32, detail: str,
+    rect: ui.Rect, target_rect: ui.Rect, measured: f32 = 0.0, limit: f32 = 0.0,
+}
+
+/// Tunable tolerances for `ui.lint_layout` (`viewport` defaults to the window's viewport when zero).
+@derive(Copy)
+pub struct LayoutLintConfig {
+    viewport: ui.Rect = ui.Rect.zero(), theme: ui.Theme = ui.Theme.Dark,
+    pad_tol_pt: f32 = 3.0, min_pill_edge_pt: f32 = 2.0,
+    pill_min_pt: f32 = 10.0, pill_max_w_pt: f32 = 260.0, pill_max_h_pt: f32 = 56.0,
+    left_row_min_w_pt: f32 = 180.0, inline_row_max_h_pt: f32 = 52.0, row_align_tol_pt: f32 = 3.0,
+    overflow_tol_pt: f32 = 1.5, overlap_area_tol: f32 = 1.0, min_hit_pt: f32 = 16.0,
+    top_fade_h: f32 = 0.0,
+}
+
+priv fn ll_push(mut out: Vec<ui.LayoutFinding>, rule: ui.LayoutRule, node: u64, other: u64, move detail: str, rect: ui.Rect, target_rect: ui.Rect, measured: f32, limit: f32) {
+    out.push(ui.LayoutFinding { rule, node: node.to_u32(), other: other.to_u32(), detail, rect, target_rect, measured, limit })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ll_inter(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x0 = std.num.max<f32>(a.x, b.x)
+    let y0 = std.num.max<f32>(a.y, b.y)
+    ui.Rect.new(x0, y0, std.num.max<f32>(std.num.min<f32>(a.right(), b.right()) - x0, 0.0), std.num.max<f32>(std.num.min<f32>(a.bottom(), b.bottom()) - y0, 0.0))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ll_visible_rect(r: ui.Rect, clip: ui.Rect) -> ui.Rect {
+    if ui.slab.is_no_clip(clip) { r } else { ui.slab.clip_to(clip, r) }
+}
+
+/// Returns `(disabled, decorative)` inherited through `d.marks` up `d.parent`.
+@budget(max_heap_allocs: 0)
+priv fn ll_mark_flags(d: ui.slab.Decl, node: u64) -> (bool, bool) {
+    let dis = false
+    let deco = false
+    loop (cur: u64 = node) {
+        for mk in d.marks {
+            if mk.node.to_u64() == cur {
+                if (mk.flags & ui.slab.DISABLED) != 0u8 { dis = true }
+                if mk.decorative { deco = true }
+            }
+        }
+        let p = d.parent[cur]
+        if p == ui.NO_NODE || (dis && deco) { break (dis, deco) } else { continue(p.to_u64()) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ll_is_field(fields: [ui.slab.FieldBinding], node: u64) -> bool {
+    for f in fields { if f.node.to_u64() == node { return true } }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ll_is_image(d: ui.slab.Decl, node: u64) -> bool {
+    for im in d.images { if im.node.to_u64() == node { return true } }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ll_is_canvas(d: ui.slab.Decl, node: u64) -> bool {
+    for cv in d.canvases { if cv.node.to_u64() == node { return true } }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ll_in_scroll_or_list(d: ui.slab.Decl, node: u64) -> bool {
+    let p = d.parent[node]
+    while p != ui.NO_NODE {
+        let px = p.to_u64()
+        if d.kind[px] is ui.slab.Kind.Scroll | ui.slab.Kind.List { at: _ } { return true }
+        p = d.parent[px]
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ll_has_surface(st: ui.slab.Style, k: ui.slab.Kind) -> bool {
+    if !(k is ui.slab.Kind.Row { align: _ } | ui.slab.Kind.Col | ui.slab.Kind.Stack | ui.slab.Kind.Button) { return false }
+    if st.gradient is Option.Some || st.border_w > 0.0 || st.glass != ui.Glass.Flat || st.glass_rim is Option.Some { return true }
+    match st.fill_color {
+        Option.Some { value: c } => c.a > 0.02
+        Option.None => st.tone != ui.Tone.Inherit || k is ui.slab.Kind.Button
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ll_is_rounded(st: ui.slab.Style) -> bool {
+    if st.corners is ui.CornerShape.Capsule | ui.CornerShape.Circle { return true }
+    if st.corners is ui.CornerShape.Sharp { return false }
+    match st.radii {
+        Option.Some { value: r } => r.tl > 0.5 || r.tr > 0.5 || r.br > 0.5 || r.bl > 0.5
+        Option.None => st.radius > 0.5
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ll_text_span_x(d: ui.slab.Decl, node: u64, r: ui.Rect, pad: ui.slab.Insets, is_btn: bool, line_w: f32, align: ui.TextAlign) -> (f32, f32, ui.Rect) {
+    let ir = if is_btn {
+        if ui.slab.is_multiline_field(d, node) { ui.slab.editor_text_rect(r, pad) } else { ui.slab.button_text_rect(r, pad) }
+    } else {
+        let lx = ui.nonneg_f32(pad.left)
+        let ty = ui.nonneg_f32(pad.top)
+        ui.Rect.new(r.x + lx, r.y + ty, ui.nonneg_f32(r.w - lx - ui.nonneg_f32(pad.right)), ui.nonneg_f32(r.h - ty - ui.nonneg_f32(pad.bottom)))
+    }
+    let tw = std.num.min<f32>(ui.nonneg_f32(line_w), ir.w)
+    let x0 = match align {
+        ui.TextAlign.Left => ir.x
+        ui.TextAlign.Center => ir.x + (ir.w - tw) * 0.5
+        ui.TextAlign.Right => ir.x + ir.w - tw
+    }
+    (x0, tw, ir)
+}
+
+priv fn ll_parse_node_ref(ref_id: str) -> u64 {
+    if ref_id.len <= 2u64 || ref_id.byte(0u64) != 'n' || ref_id.byte(1u64) != ':' { return 0u64 }
+    let acc: u64 = 0u64
+    for i: u64 in 2u64..ref_id.len {
+        let b = ref_id.byte(i)
+        if b < '0' || b > '9' { return 0u64 }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    acc
+}
+
+priv fn ll_check_pills(d: ui.slab.Decl, l: ui.slab.Laid, s: ui.slab.Shown, fields: [ui.slab.FieldBinding], cfg: ui.LayoutLintConfig, mut out: Vec<ui.LayoutFinding>) {
+    for i: u64 in 0..d.len() {
+        let (_, deco) = ll_mark_flags(d, i)
+        let r = s.presented[i]
+        if s.alpha[i] <= 0.02 || deco || r.w < cfg.pill_min_pt || r.h < cfg.pill_min_pt || r.w > cfg.pill_max_w_pt || r.h > cfg.pill_max_h_pt { continue }
+        let vis = ll_visible_rect(r, s.clip[i])
+        let st = s.style[i]
+        let k = d.kind[i]
+        if vis.w <= 0.5 || vis.h <= 0.5 || !ll_has_surface(st, k) || !ll_is_rounded(st) { continue }
+        if k is ui.slab.Kind.Button {
+            if d.text_len[i] == 0u32 || ll_is_field(fields, i) { continue }
+            let (tx, tw, _) = ll_text_span_x(d, i, r, st.pad, true, l.line[i], st.text_align ?? d.font[i].align)
+            let lp = tx - r.x
+            let rp = r.right() - (tx + tw)
+            let left_row = r.w > cfg.left_row_min_w_pt && lp >= 6.0 && lp <= 16.0
+            if ((lp - rp).abs() > cfg.pad_tol_pt && !left_row) || std.num.min<f32>(lp, rp) < cfg.min_pill_edge_pt {
+                ll_push(mut out, .PillPadAsymmetry, i, i, "asymmetric or cramped horizontal padding in rounded button pill", ui.Rect.new(tx, r.y, tw, r.h), r, lp - rp, cfg.pad_tol_pt)
+            }
+            continue
+        }
+        let nested = false
+        let n_text: u64 = 0u64
+        let n_icon: u64 = 0u64
+        let x0: f32 = 1.0e9
+        let x1: f32 = -1.0e9
+        let first: u64 = i
+        for j: u64 in (i + 1u64)..d.end[i].to_u64() {
+            let rj = s.presented[j]
+            if s.alpha[j] <= 0.02 || rj.w <= 0.5 || rj.h <= 0.5 { continue }
+            let kj = d.kind[j]
+            let stj = s.style[j]
+            if ll_has_surface(stj, kj) { nested = true; break }
+            if kj is ui.slab.Kind.Text && d.text_len[j] > 0u32 {
+                let (tx, tw, _) = ll_text_span_x(d, j, rj, stj.pad, false, l.line[j], stj.text_align ?? d.font[j].align)
+                x0 = std.num.min<f32>(x0, tx)
+                x1 = std.num.max<f32>(x1, tx + tw)
+                n_text += 1u64
+                if first == i { first = j }
+            } else if (kj is ui.slab.Kind.Icon && d.text_len[j] > 0u32) || kj is ui.slab.Kind.Surface { slot: _ } || ll_is_image(d, j) || ll_is_canvas(d, j) {
+                x0 = std.num.min<f32>(x0, rj.x)
+                x1 = std.num.max<f32>(x1, rj.right())
+                n_icon += 1u64
+                if first == i { first = j }
+            }
+        }
+        if nested || first == i || n_text > 1u64 || n_icon > 1u64 { continue }
+        let lp = x0 - r.x
+        let rp = r.right() - x1
+        let left_row = r.w > cfg.left_row_min_w_pt && lp >= 6.0 && lp <= 16.0
+        if ((lp - rp).abs() > cfg.pad_tol_pt && !left_row) || std.num.min<f32>(lp, rp) < cfg.min_pill_edge_pt {
+            ll_push(mut out, .PillPadAsymmetry, i, first, "asymmetric or cramped horizontal padding in rounded pill container", ui.Rect.new(x0, r.y, std.num.max<f32>(x1 - x0, 0.0), r.h), r, lp - rp, cfg.pad_tol_pt)
+        }
+    }
+}
+
+priv fn ll_check_rows_and_leaves(d: ui.slab.Decl, l: ui.slab.Laid, s: ui.slab.Shown, fields: [ui.slab.FieldBinding], cfg: ui.LayoutLintConfig, mut out: Vec<ui.LayoutFinding>) {
+    for i: u64 in 0..d.len() {
+        let k = d.kind[i]
+        let r = s.presented[i]
+        let vis = s.alpha[i] > 0.02
+        let (dis, _) = ll_mark_flags(d, i)
+        let interactive_ctrl = (k is ui.slab.Kind.Button) || ((k is ui.slab.Kind.Scroll) && d.end[i].to_u64() > i + 1u64)
+        if interactive_ctrl && !dis && vis {
+            if !(r.w > 0.0 && r.h > 0.0) {
+                ll_push(mut out, .ZeroSizeInteractive, i, i, "enabled interactive control collapsed to zero width or height", r, cfg.viewport, std.num.min<f32>(r.w, r.h), 0.0)
+            } else if k is ui.slab.Kind.Button && cfg.min_hit_pt > 0.0 && (r.w < cfg.min_hit_pt || r.h < cfg.min_hit_pt) {
+                ll_push(mut out, .TinyHitTarget, i, i, "interactive button smaller than minimum hit-target size", r, ui.Rect.new(r.x, r.y, cfg.min_hit_pt, cfg.min_hit_pt), std.num.min<f32>(r.w, r.h), cfg.min_hit_pt)
+            }
+        }
+        if !vis || !(r.w > 0.5 && r.h > 0.5) { continue }
+        if (k is ui.slab.Kind.Text | ui.slab.Kind.Button) && d.text_len[i] > 0u32 && !ll_is_field(fields, i) {
+            if k is ui.slab.Kind.Text && r.h > d.font[i].effective_pt() * 2.2 {
+                if i < l.nat.len() && l.nat[i].h > r.h + cfg.overflow_tol_pt {
+                    ll_push(mut out, .ContentOverflow, i, i, "wrapped multiline text height exceeds assigned box", ui.Rect.new(r.x, r.y, r.w, l.nat[i].h), r, l.nat[i].h, r.h)
+                }
+            } else if i < l.line.len() {
+                let (_, _, ir) = ll_text_span_x(d, i, r, s.style[i].pad, k is ui.slab.Kind.Button, l.line[i], ui.TextAlign.Left)
+                if l.line[i] > ir.w + cfg.overflow_tol_pt {
+                    ll_push(mut out, .ContentOverflow, i, i, "single-line text advance exceeds inner box width", ui.Rect.new(ir.x, ir.y, l.line[i], ir.h), ir, l.line[i], ir.w)
+                }
+            }
+        }
+        if (k is ui.slab.Kind.Text | ui.slab.Kind.Icon) && d.text_len[i] > 0u32 && !ui.slab.is_no_clip(s.clip[i]) && !ll_in_scroll_or_list(d, i) {
+            let iv = ll_inter(r, s.clip[i])
+            let cut = 1.0 - (iv.w * iv.h) / (r.w * r.h)
+            if cut > 0.10 && cut < 0.90 {
+                ll_push(mut out, .ClipSlice, i, i, "leaf content partially sliced by non-scrolling clip rect", r, s.clip[i], cut * 100.0, 10.0)
+            }
+        }
+        if k is ui.slab.Kind.Row { align: _ } && cfg.row_align_tol_pt > 0.0 && r.h <= cfg.inline_row_max_h_pt {
+            let end = d.end[i].to_u64()
+            let has_ref = false
+            let ref_node: u64 = 0u64
+            loop (j: u64 = i + 1u64) {
+                if j >= end { break () } else {
+                    let kj = d.kind[j]
+                    let rj = s.presented[j]
+                    let inline_leaf = (kj is ui.slab.Kind.Text && d.text_len[j] > 0u32) || kj is ui.slab.Kind.Button || (kj is ui.slab.Kind.Icon && d.text_len[j] > 0u32)
+                    if inline_leaf && s.alpha[j] > 0.02 && rj.w > 0.5 && rj.h > 0.5 {
+                        if !has_ref { has_ref = true; ref_node = j } else {
+                            let r0 = s.presented[ref_node]
+                            let center_diff = ((rj.y + rj.h * 0.5) - (r0.y + r0.h * 0.5)).abs()
+                            let base_ok = (d.kind[ref_node] is ui.slab.Kind.Text | ui.slab.Kind.Button) && (kj is ui.slab.Kind.Text | ui.slab.Kind.Button) && ((r0.y + l.base[ref_node]) - (rj.y + l.base[j])).abs() <= cfg.row_align_tol_pt
+                            if center_diff > cfg.row_align_tol_pt && !base_ok {
+                                ll_push(mut out, .RowAlignmentDrift, j, ref_node, "inline row siblings share neither vertical center nor baseline", rj, r0, center_diff, cfg.row_align_tol_pt)
+                            }
+                        }
+                    }
+                    continue(d.end[j].to_u64())
+                }
+            }
+        }
+    }
+}
+
+/// Runs `ui.audit_frame` against `fb` plus slab-derived semantic `AuditItem`s and slab caliper checks.
+pub fn lint_layout_frame<Msg>(w: ui.slab.Window<Msg>, fb: ui.FrameBuffers, cfg: ui.LayoutLintConfig) -> Vec<ui.LayoutFinding> {
+    let d = w.slab.v.decl
+    let l = w.slab.laid
+    let s = w.slab.shown
+    let vp = if cfg.viewport.w > 0.0 && cfg.viewport.h > 0.0 { cfg.viewport } else { ui.Rect.new(0.0, 0.0, w.slab.v.vw, w.slab.v.vh) }
+    let eff_cfg = ui.LayoutLintConfig { viewport: vp, ..cfg }
+    let out: Vec<ui.LayoutFinding> = []
+    let n = d.len()
+    for a: u64 in 0..n {
+        if d.id[a].is_none() { continue }
+        for b: u64 in (a + 1u64)..n {
+            if d.parent[a] == d.parent[b] && d.id[a] == d.id[b] {
+                ll_push(mut out, .DuplicateSiblingKey, a, b, "duplicate sibling key under the same parent container", s.presented[a], s.presented[b], 0.0, 0.0)
+            }
+        }
+    }
+    let items = Vec.with_capacity<ui.AuditItem>(n)
+    let decos = Vec.with_capacity<bool>(n)
+    for i: u64 in 0..n {
+        let vis_r = if s.alpha[i] > 0.02 { ll_visible_rect(s.presented[i], s.clip[i]) } else { ui.Rect.zero() }
+        let (dis, deco) = ll_mark_flags(d, i)
+        decos.push(deco)
+        let p = d.parent[i]
+        let interactive = (d.kind[i] is ui.slab.Kind.Button) && !dis && !deco && vis_r.w > 0.0 && vis_r.h > 0.0
+        items.push(ui.AuditItem { ref_id: "n:${i}", parent_ref: if p == ui.NO_NODE { "" } else { "n:${p}" }, rect: vis_r, layer: if s.style[i].overlay { 1u8 } else { 0u8 }, interactive })
+    }
+    let audit_warns: Vec<ui.AuditWarning> = []
+    ui.audit_frame(fb, [], [], items.view_of(), ui.AuditConfig { viewport: vp, text_overflow_tol: eff_cfg.overflow_tol_pt, overlap_area_tol: eff_cfg.overlap_area_tol, top_fade_h: eff_cfg.top_fade_h }, mut audit_warns)
+    for aw in audit_warns {
+        let is_node_ref = aw.ref_id.len > 2u64 && aw.ref_id.byte(0u64) == 'n' && aw.ref_id.byte(1u64) == ':'
+        let node = if is_node_ref { ll_parse_node_ref(aw.ref_id) } else { 0u64 }
+        let detail = if is_node_ref { aw.detail.clone() } else { "${aw.ref_id}: ${aw.detail}" }
+        let rule = if aw.kind is ui.AuditKind.SiblingOverlap { ui.LayoutRule.SiblingOverlap } else { ui.LayoutRule.AuditDefect { kind: aw.kind } }
+        ll_push(mut out, rule, node, node, move detail, aw.rect, aw.limit_rect, 0.0, 0.0)
+    }
+    for p: u64 in 0..n {
+        if !(d.kind[p] is ui.slab.Kind.Row { align: _ } | ui.slab.Kind.Col | ui.slab.Kind.Grid { at: _, cols: _ }) { continue }
+        let end = d.end[p].to_u64()
+        loop (a: u64 = p + 1u64) {
+            if a >= end { break () } else {
+                let next_a = d.end[a].to_u64()
+                let ra = items[a].rect
+                if ra.w > 0.0 && ra.h > 0.0 && !decos[a] {
+                    loop (b: u64 = next_a) {
+                        if b >= end { break () } else {
+                            let rb = items[b].rect
+                            let same_layer = items[a].layer == items[b].layer
+                            let both_audit = items[a].interactive && items[b].interactive && same_layer
+                            if !both_audit && same_layer && rb.w > 0.0 && rb.h > 0.0 && !decos[b] {
+                                let iv = ll_inter(ra, rb)
+                                if iv.w * iv.h > eff_cfg.overlap_area_tol {
+                                    ll_push(mut out, .SiblingOverlap, a, b, "direct layout siblings overlap", iv, rb, iv.w * iv.h, eff_cfg.overlap_area_tol)
+                                }
+                            }
+                            continue(d.end[b].to_u64())
+                        }
+                    }
+                }
+                continue(next_a)
+            }
+        }
+    }
+    ll_check_pills(d, l, s, w.slab.v.fields.view_of(), eff_cfg, mut out)
+    ll_check_rows_and_leaves(d, l, s, w.slab.v.fields.view_of(), eff_cfg, mut out)
+    out
+}
+
+/// Encodes `w`'s current slab frame into `FrameBuffers` via `ui.encode_gpu` (bridging `FakeShell`
+/// and headless tests) and runs all `ui.audit_frame` + slab layout caliper checks.
+pub fn lint_layout<Msg>(w: ui.slab.Window<Msg>, cfg: ui.LayoutLintConfig) -> Vec<ui.LayoutFinding> {
+    let fb = ui.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.encode_gpu(w.slab.v.decl, w.slab.shown, cfg.theme, mut fb)
+    ui.lint_layout_frame(w, fb, cfg)
+}

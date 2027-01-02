@@ -1,0 +1,540 @@
+/// Continuous pixel list scrolling shared by Root, Clipboard, Processes, Schedule and Emoji: the
+/// keyboard navigation steps every container takes, list viewport geometry, clamping, keyboard reveal, visible row ranges, hit-testing, the edge-fade clip
+/// the GPU feathers (`scroll_edge_alpha` in libs/ui/mac/shaders.metal.inc), and the auto-hide overlay
+/// scrollbar's alpha curve.
+namespace switchblade
+
+/// Height of the GPU bottom fade at a scroll viewport's clip bottom (`scroll_edge_alpha` in
+/// shaders.metal.inc and shaders.wgsl). Short and gentle, so the top of the next row peeks in.
+priv const SCROLL_FADE_BOT: f32 = 14.0
+/// Height of the GPU top fade under a scroll viewport's clip top (shaders.metal.inc).
+priv const SCROLL_FADE_TOP: f32 = 22.0
+/// Keyboard selection and the scrolled-to-end last row stop SCROLL_FADE_BOT above LIST_BOTTOM
+/// (y = 374..410), leaving 18 pt above `FOOTER_CAP_Y`.
+priv const SCROLL_CRISP_PAD: f32 = SCROLL_FADE_BOT
+/// Top clearance for keyboard reveal under the main `LIST_TOP` search bar, matching the bottom's
+/// 18 pt gap from `FOOTER_CAP_Y` relative to the header controls (`HEADER_PILL_Y + HEADER_PILL_H`).
+priv const SCROLL_TOP_PAD: f32 = (FOOTER_CAP_Y - (LIST_BOTTOM - SCROLL_CRISP_PAD)) - (LIST_TOP - (HEADER_PILL_Y + HEADER_PILL_H))
+/// The overlay scrollbar holds full alpha this long after the last scroll event, then fades out by
+/// `SCROLLBAR_GONE_MS`.
+priv const SCROLLBAR_HOLD_MS: u64 = 650
+priv const SCROLLBAR_GONE_MS: u64 = 1000
+/// The pointer this close to a scrollbar track keeps the bar shown.
+priv const SCROLLBAR_HOVER_PT: f32 = 16.0
+priv const SCROLLBAR_W: f32 = 2.5
+
+/// Decoded modifier chord (`MOD_CMD`, `MOD_SHIFT`, `MOD_ALT`, `MOD_CTRL`, `MOD_REPEAT`) shared
+/// across keyboard and navigation handlers so call sites never pass positional boolean flags.
+@derive(Eq, Copy)
+pub struct KeyMods {
+    pub cmd: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub ctrl: bool = false
+    pub repeat: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn KeyMods.from_bits(bits: u32) -> KeyMods {
+    KeyMods {
+        cmd: (bits & MOD_CMD) != 0,
+        shift: (bits & MOD_SHIFT) != 0,
+        alt: (bits & MOD_ALT) != 0,
+        ctrl: (bits & MOD_CTRL) != 0,
+        repeat: (bits & MOD_REPEAT) != 0,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn KeyMods.only_cmd(m: KeyMods) -> bool {
+    m.cmd && !m.shift && !m.alt && !m.ctrl
+}
+
+@budget(max_heap_allocs: 0)
+pub fn KeyMods.only_ctrl(m: KeyMods) -> bool {
+    m.ctrl && !m.cmd && !m.alt && !m.shift
+}
+
+/// A keyboard navigation step every scrolling container takes: lists, the emoji grid, the Chat
+/// transcript and the ⌘K menu.
+@derive(Eq, Copy)
+pub enum NavStep {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+/// The step a key chord names: Home/End and ⌘↑/⌘↓ jump to the ends, Page Up/Page Down and ⌥↑/⌥↓
+/// move a page, and plain arrows, ⌃P/⌃N or ⌃K/⌃J move one. None for any other key.
+@budget(max_heap_allocs: 0)
+pub fn NavStep.for_key(key: u32, mods: KeyMods) -> Option<NavStep> {
+    NavStep.for_key_on(key, mods, Platform.MacOS)
+}
+
+/// Platform-aware `NavStep.for_key`: disables `⌃P`/`⌃N`/`⌃K`/`⌃J` on Windows, where `MOD_CTRL` is
+/// the physical Windows key.
+@budget(max_heap_allocs: 0)
+pub fn NavStep.for_key_on(key: u32, mods: KeyMods, platform: Platform) -> Option<NavStep> {
+    let up = key == KEY_UP
+    let down = key == KEY_DOWN
+    let ctrl_only = !platform.is_windows() && mods.ctrl && !mods.cmd && !mods.alt
+    if key == KEY_HOME || (mods.cmd && up) { .Some(NavStep.Top) }
+    else if key == KEY_END || (mods.cmd && down) { .Some(NavStep.Bottom) }
+    else if key == KEY_PAGEUP || (mods.alt && up) { .Some(NavStep.PageUp) }
+    else if key == KEY_PAGEDOWN || (mods.alt && down) { .Some(NavStep.PageDown) }
+    else if up || (ctrl_only && (key == 'p' || key == 'k')) { .Some(NavStep.Up) }
+    else if down || (ctrl_only && (key == 'n' || key == 'j')) { .Some(NavStep.Down) }
+    else { .None }
+}
+
+/// A quiet section header (`Pinned`, `Output`, `Today`) above its section's first row.
+priv const SECTION_HEADER_H: f32 = 24.0
+/// The breath between one section's last row and the next section's header.
+priv const SECTION_GAP_H: f32 = 10.0
+
+/// A titled run of rows from `start_row` up to the next section's start, or the end of the list.
+pub struct ListSection {
+    pub start_row: u64
+    pub title: str
+}
+
+/// A list viewport starts at `top`, shows `h` points and repeats rows every `row_h`.
+/// With `sections` each section's header and the gap before it push its rows down; drawing,
+/// hit-testing, hover, keyboard reveal and the scrollbar all read this one geometry. A flat list
+/// (no sections) takes no header space at all.
+pub struct ListViewport {
+    pub top: f32
+    pub h: f32
+    pub row_h: f32
+    pub count: u64
+    /// Scrollable content before the first section, outside the keyboard row indices.
+    pub leading_h: f32 = 0.0
+    /// One inline preview may occupy additional space without consuming a keyboard index.
+    pub expanded_row: u64 = 0
+    pub extra_h: f32 = 0.0
+    /// Trailing space after the last row that is not content (the emoji grid's last gap).
+    pub tail_gap: f32 = 0.0
+    /// Ascending, each starting below `count`.
+    pub sections: Vec<ListSection> = []
+}
+
+/// The header and gap space above the rows of the `k`-th run, where `k` sections start at or
+/// before them.
+@budget(max_heap_allocs: 0)
+priv fn section_lead(k: u64) -> f32 {
+    if k == 0 { 0.0 } else { k.to_f32() * SECTION_HEADER_H + (k - 1).to_f32() * SECTION_GAP_H }
+}
+
+/// How many sections start at or before row `idx`.
+@budget(max_heap_allocs: 0)
+priv fn ListViewport.sections_through(v: ListViewport, idx: u64) -> u64 {
+    let k: u64 = 0
+    for s: u64 in 0..v.sections.len() {
+        if v.sections[s].start_row <= idx { k = k + 1 }
+    }
+    k
+}
+
+/// The first row of run `k` (rows before section 0 are run 0) and one past its last row.
+@budget(max_heap_allocs: 0)
+priv fn ListViewport.run_bounds(v: ListViewport, k: u64) -> (u64, u64) {
+    let n = v.sections.len()
+    let raw0: u64 = if k == 0 { 0 } else { v.sections[k - 1].start_row }
+    let raw1: u64 = if k < n { v.sections[k].start_row } else { v.count }
+    (if raw0 < v.count { raw0 } else { v.count }, if raw1 < v.count { raw1 } else { v.count })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.row_height(v: ListViewport, idx: u64) -> f32 {
+    if idx == v.expanded_row { v.row_h + v.extra_h } else { v.row_h }
+}
+
+/// Height through the first `n` rows, including leading content but excluding headers.
+@budget(max_heap_allocs: 0)
+priv fn ListViewport.rows_height(v: ListViewport, n: u64) -> f32 {
+    v.leading_h + n.to_f32() * v.row_h + if n > v.expanded_row { v.extra_h } else { 0.0 }
+}
+
+/// Fold the extra space into the middle of its row before doing uniform row math.
+/// Both edges stay distinct so a partially visible preview is drawn but isn't a full row.
+@budget(max_heap_allocs: 0)
+priv fn ListViewport.uniform_y(v: ListViewport, y: f32) -> f32 {
+    let local = y - v.leading_h
+    if v.extra_h == 0.0 { return local }
+    let mid = v.row_top(v.expanded_row) + v.row_h * 0.5
+    local - std.num.clamp(y - mid, 0.0, v.extra_h)
+}
+
+/// Row `idx`'s top edge in content coordinates (0 at the list's top, unscrolled).
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.row_top(v: ListViewport, idx: u64) -> f32 {
+    v.rows_height(idx) + section_lead(v.sections_through(idx))
+}
+
+/// Section `s`'s header top edge in content coordinates.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.header_top(v: ListViewport, s: u64) -> f32 {
+    v.rows_height(v.sections[s].start_row) + s.to_f32() * (SECTION_HEADER_H + SECTION_GAP_H)
+}
+
+/// Snap a continuous scroll offset to the 0.5 pt Retina physical-pixel grid (1 px at 2x) while
+/// keeping `st.scroll_y` continuous so slow trackpad deltas accumulate losslessly.
+@budget(max_heap_allocs: 0)
+priv fn snap_scroll_y(y: f32) -> f32 {
+    snap_half_pt(y)
+}
+
+/// Screen y of section `s`'s header top edge at scroll `y`.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.header_y(v: ListViewport, y: f32, s: u64) -> f32 {
+    v.top + v.header_top(s) - snap_scroll_y(y)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.content_h(v: ListViewport) -> f32 {
+    if v.count == 0 { v.leading_h } else { v.rows_height(v.count) - v.tail_gap + section_lead(v.sections_through(v.count - 1)) }
+}
+
+/// True when the rows do not fit: only then can it scroll, and only then does its clip fade.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.overflows(v: ListViewport) -> bool {
+    v.content_h() > v.h
+}
+
+/// The furthest scroll: the last row ends `SCROLL_CRISP_PAD` above the viewport bottom.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.max_scroll(v: ListViewport) -> f32 {
+    if v.overflows() { v.content_h() + SCROLL_CRISP_PAD - v.h } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.clamp(v: ListViewport, y: f32) -> f32 {
+    let m = v.max_scroll()
+    if y < 0.0 { 0.0 } else if y > m { m } else { y }
+}
+
+/// Uniform top clearance when revealing row `idx > 0` by keyboard: `SCROLL_TOP_PAD` under the main
+/// search bar (matching the bottom's 18 pt gap above `FOOTER_CAP_Y`) and `SCROLL_FRINGE` under
+/// inset list headers. Uniform across section boundaries so holding Up never bounces.
+@budget(max_heap_allocs: 0)
+priv fn ListViewport.reveal_top_pad(v: ListViewport) -> f32 {
+    if v.top == LIST_TOP { SCROLL_TOP_PAD } else { SCROLL_FRINGE }
+}
+
+/// The scroll that keeps row `idx` crisp: above the bottom fade, and `reveal_top_pad()` below
+/// `v.top` unless it is row 0 (which scrolls to 0, where the top veil and first section header show).
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.reveal(v: ListViewport, y: f32, idx: u64) -> f32 {
+    let row_top = v.row_top(idx)
+    let row_bot = row_top + v.row_height(idx)
+    let top_lim: f32 = if idx == 0 { 0.0 } else { row_top - v.reveal_top_pad() }
+    let crisp_h = v.h - SCROLL_CRISP_PAD
+    let next: f32 = if top_lim < y { top_lim } else if row_bot > y + crisp_h { row_bot - crisp_h } else { y }
+    v.clamp(next)
+}
+
+/// Screen y of row `idx`'s top edge at scroll `y`.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.row_y(v: ListViewport, y: f32, idx: u64) -> f32 {
+    v.top + v.row_top(idx) - snap_scroll_y(y)
+}
+
+/// First row any part of which shows at scroll `y`.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.first_row(v: ListViewport, y: f32) -> u64 {
+    let edge = v.uniform_y(y)
+    for k: u64 in 0..(v.sections.len() + 1) {
+        let (s0, s1) = v.run_bounds(k)
+        let r = ((edge - section_lead(k)) / v.row_h).floor()
+        let cand: u64 = if r <= s0.to_f32() { s0 } else { r.to_u64() }
+        if cand < s1 { return cand }
+    }
+    v.count
+}
+
+/// One past the last row any part of which shows at scroll `y`.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.end_row(v: ListViewport, y: f32) -> u64 {
+    let edge = v.uniform_y(y + v.h)
+    let n = v.sections.len()
+    for j: u64 in 0..(n + 1) {
+        let k = n - j
+        let (s0, s1) = v.run_bounds(k)
+        let e = ((edge - section_lead(k)) / v.row_h).ceil()
+        let cand: u64 = if e <= s0.to_f32() { s0 } else if e >= s1.to_f32() { s1 } else { e.to_u64() }
+        if cand > s0 { return cand }
+    }
+    0
+}
+
+/// First row whose top edge is at or below the viewport top (where keyboard arrows land after the
+/// selection scrolled away).
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.first_full_row(v: ListViewport, y: f32) -> u64 {
+    let edge = v.uniform_y(y)
+    for k: u64 in 0..(v.sections.len() + 1) {
+        let (s0, s1) = v.run_bounds(k)
+        let r = ((edge - section_lead(k)) / v.row_h - 0.001).ceil()
+        let cand: u64 = if r <= s0.to_f32() { s0 } else { r.to_u64() }
+        if cand < s1 { return cand }
+    }
+    v.count
+}
+
+/// Rows that fit fully inside the crisp part of the viewport (a keyboard page).
+/// A list that does not overflow draws no bottom fade, so every row in `v.h` is crisp.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.page_rows(v: ListViewport) -> u64 {
+    let crisp_h = if v.overflows() { v.h - SCROLL_CRISP_PAD } else { v.h + v.tail_gap }
+    let n = (crisp_h / v.row_h).floor()
+    let rows: u64 = if n < 1.0 { 1 } else { n.to_u64() }
+    if !v.overflows() && v.count > rows { v.count } else { rows }
+}
+
+/// The row under screen y `py` at scroll `y`, if it is inside the viewport and the list. A section
+/// header or the gap above it is no row.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.hit(v: ListViewport, py: f32, y: f32) -> Option<u64> {
+    if py < v.top || py >= v.top + v.h {
+        Option<u64>.None
+    } else {
+        let cy = v.uniform_y(py - v.top + snap_scroll_y(y))
+        for k: u64 in 0..(v.sections.len() + 1) {
+            let (s0, s1) = v.run_bounds(k)
+            let local = cy - section_lead(k)
+            if s1 > s0 && local >= s0.to_f32() * v.row_h && local < s1.to_f32() * v.row_h {
+                let idx = (local / v.row_h).floor().to_u64()
+                return Option<u64>.Some(if idx < s0 { s0 } else if idx < s1 { idx } else { s1 - 1 })
+            }
+        }
+        Option<u64>.None
+    }
+}
+
+priv const SCROLL_PANEL_INSET: f32 = 2.0
+priv const SCROLL_FRINGE: f32 = 8.0
+priv const SCROLL_CHROME_FEATHER: f32 = 14.0
+priv const SCROLL_BOTTOM_BAND: f32 = 20.0
+
+/// Scrollable viewport clip from `top` to `bot`: rises `SCROLL_FADE_TOP` above `top` at rest
+/// (`scroll_y <= 0`) so the first item/card is 100% crisp with no top linear mask, settles onto `top`
+/// over the first `SCROLL_FADE_TOP` pt of scroll, and extends `bot` to `PANEL_H` whenever the content
+/// fits without overflowing so nothing at the bottom gets faded.
+@budget(max_heap_allocs: 0)
+priv fn scroll_region_clip(top: f32, bot: f32, scroll_y: f32, overflows: bool, x: f32, w: f32) -> ui.Rect {
+    let lift: f32 = if scroll_y >= SCROLL_FADE_TOP { 0.0 } else if scroll_y <= 0.0 { SCROLL_FADE_TOP } else { SCROLL_FADE_TOP - scroll_y }
+    let y0 = top - lift
+    let y1: f32 = if overflows { bot } else { PANEL_H }
+    ui.Rect { x, y: y0, w, h: y1 - y0 }
+}
+
+
+/// The clip for a list with progressive blur at its edges.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.clip(v: ListViewport, y: f32, x: f32, w: f32) -> ui.Rect {
+    // Both chrome veils feather back to clear across their outer fringe.
+    // Keep source ink out of both feathers, including during animated sorts.
+    let full = v.overflows()
+    let bottom = v.top + v.h
+    // A footer clip also enables the renderer's top feather. Leave the
+    // first row clear of it at rest. Once the list moves under an inset
+    // header, keep only the eight points sampled by its blur.
+    let lift = if full && bottom == LIST_BOTTOM {
+        // Settle onto SCROLL_FRINGE before row 0 reaches the controls above it.
+        std.num.clamp(SCROLL_FADE_TOP - snap_scroll_y(y) * 2.0, SCROLL_FRINGE, SCROLL_FADE_TOP)
+    } else { SCROLL_FRINGE }
+    let y0 = if v.top == LIST_TOP && full { SCROLL_PANEL_INSET + SCROLL_FRINGE } else { v.top - lift }
+    let y1 = if !full { PANEL_H } else if bottom == LIST_BOTTOM { FOOTER_CAP_Y } else { bottom }
+    ui.Rect.new(x, y0, w, y1 - y0)
+}
+
+/// A single search field leaves room for the entire fade. A second row of controls
+/// (for example Clipboard filters) needs the short, inset treatment instead.
+@budget(max_heap_allocs: 0)
+priv fn ListViewport.under_search(v: ListViewport, vs: LauncherViewState) -> bool {
+    if v.top == LIST_TOP { return true }
+    let .Some(field) = vs.mode_search else { return false }
+    v.top - field.bottom() <= SCROLL_FADE_TOP
+}
+
+/// Keep the source row alive until its last pixels have passed through the search blur.
+/// Hit testing and keyboard reveal continue to use the actual viewport.
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.ink_clip(v: ListViewport, vs: LauncherViewState, y: f32, w: f32) -> ui.Rect {
+    let clip = v.clip(y, 0.0, w)
+    if !v.under_search(vs) || !v.overflows() { return clip }
+    let top = v.top - SCROLL_FADE_TOP
+    ui.Rect.new(clip.x, top, clip.w, clip.bottom() - top)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ListViewport.first_painted_row(v: ListViewport, y: f32, clip: ui.Rect) -> u64 {
+    v.first_row(y - (v.top - clip.y))
+}
+
+@derive(Copy)
+pub struct ScrollbarState {
+    pub scroll_last_ns: u64 = 0
+    pub hover: bool = false
+    pub dragging: bool = false
+    pub headless: bool = false
+}
+
+/// Opacity of the auto-hide overlay scrollbar: hidden at rest, full while hovered, dragged, or for
+/// `SCROLLBAR_HOLD_MS` after a scroll, then a linear fade to 0 by `SCROLLBAR_GONE_MS`. Headless frames
+/// have no wall clock to fade against, so they snap: full inside the window, hidden after it.
+@budget(max_heap_allocs: 0)
+priv fn scrollbar_alpha(sb: ScrollbarState, now_ns: u64) -> f32 {
+    if sb.hover || sb.dragging {
+        1.0
+    } else if sb.scroll_last_ns == 0 {
+        0.0
+    } else if now_ns <= sb.scroll_last_ns {
+        1.0
+    } else {
+        let age_ms = (now_ns - sb.scroll_last_ns) / 1000000
+        if age_ms >= SCROLLBAR_GONE_MS { 0.0 }
+        else if age_ms <= SCROLLBAR_HOLD_MS || sb.headless { 1.0 }
+        else { 1.0 - (age_ms - SCROLLBAR_HOLD_MS).to_f32() / (SCROLLBAR_GONE_MS - SCROLLBAR_HOLD_MS).to_f32() }
+    }
+}
+
+/// True while a scroll keeps the scrollbar showing, so frames keep coming until it has faded and the
+/// loop can idle.
+@budget(max_heap_allocs: 0)
+priv fn scrollbar_animating(scroll_last_ns: u64, now_ns: u64) -> bool {
+    scroll_last_ns > 0 && (now_ns <= scroll_last_ns || (now_ns - scroll_last_ns) / 1000000 < SCROLLBAR_GONE_MS)
+}
+
+/// The overlay scrollbar thumb at `track_x`, from continuous scroll `y` out of `max_scroll`, with
+/// `vis_frac` of the content in view; drawn only while `alpha` shows it.
+priv fn view_emit_overlay_scrollbar(
+    mut vs: LauncherViewState,
+    track_x: f32,
+    track_top: f32,
+    track_h: f32,
+    y: f32,
+    max_scroll: f32,
+    vis_frac: f32,
+    alpha: f32,
+    clip: ui.Rect,
+) {
+    if max_scroll <= 0.0 || track_h <= SCROLLBAR_MIN_TRACK_H { return () }
+    let thumb = scrollbar_thumb_geom(track_top, track_h, y, max_scroll, vis_frac)
+    let shown_alpha = alpha * vs.fade
+    let hit = scrollbar_hit_rect(track_x, track_top, track_h, clip)
+    if hit.w > 0.0 && hit.h > 0.0 {
+        vs.scrollbar_hits.push(ScrollbarHit {
+            rect: hit,
+            track_x,
+            track_top,
+            track_h,
+            thumb_y: thumb.y,
+            thumb_h: thumb.h,
+            alpha: shown_alpha,
+        })
+    }
+    if alpha > 0.01 {
+        encode_quad(
+            mut vs.buffers, ui.Rect { x: track_x, y: thumb.y, w: SCROLLBAR_W, h: thumb.h }, clip, 0, 1,
+            SCROLLBAR_W * 0.5, 0.0, view_glass_themed(vs.th, GlassTone.Scrollbar), ui.Color.clear(), 0.0, 0.0, 0.0, shown_alpha,
+        )
+    }
+}
+
+/// Each visible section header of list viewport `v` at scroll `y`, drawn into the rows' `clip`.
+priv fn view_emit_list_sections(mut vs: LauncherViewState, v: ListViewport, y: f32, clip: ui.Rect) {
+    for s: u64 in 0..v.sections.len() {
+        let hy = v.header_y(y, s)
+        if hy + SECTION_HEADER_H > clip.y && hy < clip.y + clip.h {
+            view_emit_section_header(mut vs, hy, v.sections[s].title, clip)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ListViewport.bottom_mask_h(v: ListViewport, y: f32) -> f32 {
+    let rem = v.max_scroll() - snap_scroll_y(y)
+    if rem <= 0.0 { return 0.0 }
+    let bot = v.top + v.h
+    let crisp_bot = bot - SCROLL_FRINGE
+    let last_bot = v.top
+    let start = v.first_row(y)
+    let end = v.end_row(y)
+    for i: u64 in start..end {
+        let rb = v.row_y(y, i) + v.row_height(i) - v.tail_gap
+        if rb <= crisp_bot && rb > last_bot {
+            last_bot = rb
+        }
+    }
+    let gap = std.num.clamp(bot - last_bot, SCROLL_FRINGE, SCROLL_BOTTOM_BAND)
+    let t = clamp_unit(rem / 24.0)
+    let strength = t * t * (3.0 - 2.0 * t)
+    // The optical blur eases away, but the scissor still needs a full fringe until the end.
+    std.num.max(SCROLL_FRINGE, gap * strength)
+}
+
+/// Progressive blur behind the search field and footer, with shorter fades for inset lists.
+priv fn view_emit_list_edge_blur(mut vs: LauncherViewState, v: ListViewport, track_x: f32, y: f32, clip: ui.Rect) {
+    if !v.overflows() { return () }
+    view_emit_edge_blur(mut vs, v, v.max_scroll(), track_x, y, clip)
+}
+
+/// Progressive scroll-edge blur for a viewport with an explicit `max_scroll` (such as Chat's
+/// padded transcript, whose `max_scroll` already accounts for `CHAT_VP_PAD_BOT`).
+priv fn view_emit_edge_blur(mut vs: LauncherViewState, v: ListViewport, max_scroll: f32, track_x: f32, y: f32, clip: ui.Rect) {
+    view_emit_edge_blur_over(mut vs, v, max_scroll, 0.0, std.num.min(PANEL_W, track_x + SCROLLBAR_X_INSET), y, clip)
+}
+
+/// The same scroll-edge blur over one column, `w` points wide from `x`.
+priv fn view_emit_edge_blur_over(mut vs: LauncherViewState, v: ListViewport, max_scroll: f32, x: f32, w: f32, y: f32, clip: ui.Rect) {
+    if max_scroll <= 0.0 { return () }
+    let rows = v.clip(y, x, w)
+    let sy = snap_scroll_y(y)
+    let rem = max_scroll - sy
+    if v.top + v.h == LIST_BOTTOM {
+        if rem > 0.0 {
+            // Reach full strength by the time the last row touches the footer.
+            let t = clamp_unit(rem / (SCROLL_CRISP_PAD + FOOTER_CAP_Y - LIST_BOTTOM))
+            let strength = t * t * (3.0 - 2.0 * t)
+            let bot_y = LIST_BOTTOM - SCROLL_FRINGE - SCROLL_CHROME_FEATHER
+            // Finish the fade at the keycaps; only glass under its trailing fringe.
+            let bot_h = rows.bottom() + SCROLL_FRINGE - bot_y
+            encode_frosted_quad(
+                mut vs.buffers, ui.Rect { x: rows.x + 2.0, y: bot_y, w: rows.w - 4.0, h: bot_h }, clip,
+                LAYER_OV_FROST_DOWN, 0.0, 0.0, ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, vs.fade * strength,
+            )
+        }
+    } else {
+        let h = v.bottom_mask_h(y)
+        if h > 0.0 {
+            let blur_strength = clamp_unit((h - SCROLL_FRINGE) / (SCROLL_BOTTOM_BAND - SCROLL_FRINGE))
+            encode_frosted_quad(
+                mut vs.buffers, ui.Rect { x: rows.x + 2.0, y: rows.bottom() - h, w: rows.w - 4.0, h }, clip,
+                LAYER_OV_FROST_DOWN, 0.0, 0.0, ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, vs.fade * blur_strength,
+            )
+        }
+    }
+    if sy > 0.0 {
+        let t = clamp_unit(sy / 20.0)
+        let strength = t * t * (3.0 - 2.0 * t)
+        let search = v.under_search(vs)
+        let top_y = if search { SCROLL_PANEL_INSET } else { v.top - SCROLL_FRINGE }
+        let top_h = if search { v.top + SCROLL_CHROME_FEATHER - top_y } else { SCROLL_FRINGE + SCROLL_CHROME_FEATHER }
+        encode_frosted_quad(
+            mut vs.buffers, ui.Rect { x: rows.x + 2.0, y: top_y, w: rows.w - 4.0, h: top_h }, clip,
+            LAYER_OV_FROST_UP, 0.0, 0.0, ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, vs.fade * strength,
+        )
+    }
+}
+
+/// The overlay scrollbar for list viewport `v` at scroll `y`, on a track inset 4 pt inside it.
+priv fn view_emit_list_scrollbar(mut vs: LauncherViewState, v: ListViewport, track_x: f32, y: f32, alpha: f32, clip: ui.Rect) {
+    view_emit_list_edge_blur(mut vs, v, track_x, y, clip)
+    let content = v.content_h() + SCROLL_CRISP_PAD
+    let frac: f32 = if content > 0.0 { v.h / content } else { 1.0 }
+    view_emit_overlay_scrollbar(mut vs, track_x, v.top + 4.0, v.h - 8.0, y, v.max_scroll(), frac, alpha, clip)
+}

@@ -1,0 +1,145 @@
+/// Bounded LRU disk cache for downloaded online GIF previews and full renditions.
+/// Stored under `host_cache_dir(home, "gifs")` (never in `config/` or `clipboard.tsv`), keyed by
+/// the lowercase hex BLAKE3 digest of the URL, with `0700` directory and `0600` file modes.
+/// Callers gate on `st.is_live()` so `--demo` and headless runs never touch the real cache.
+namespace switchblade
+
+priv const GIF_CACHE_SUB: str = "gifs"
+/// Maximum total size of cached `.gif` files (100 MiB).
+priv const GIF_CACHE_MAX_BYTES: u64 = 100 * 1024 * 1024
+/// Maximum number of cached `.gif` files.
+priv const GIF_CACHE_MAX_FILES: u64 = 1000
+/// Maximum single cached `.gif` file size (10 MiB).
+priv const GIF_CACHE_MAX_ITEM_BYTES: u64 = 10 * 1024 * 1024
+/// POSIX `0700` mode bits for the cache directory.
+priv const GIF_CACHE_DIR_MODE: u32 = 448
+/// POSIX `0600` mode bits for cached `.gif` files.
+priv const GIF_CACHE_FILE_MODE: u32 = 384
+
+priv struct GifCacheEntry {
+    name: str
+    len: u64
+    mtime_ns: i64
+}
+
+/// Safe 64-char lowercase hex cache key derived from `url` (no path separators or traversal).
+priv fn gif_cache_key(url: str) -> str {
+    let raw = std.bytes.of_str(url)
+    let digest = std.hash.blake3(raw.view_of())
+    std.enc.hex_str(digest)
+}
+
+/// Cache directory for online GIFs, or `""` when `home` is empty.
+priv fn gif_cache_dir(home: str) -> str {
+    host_cache_dir(home, GIF_CACHE_SUB)
+}
+
+/// Full path of the cached `.gif` for `url` inside `dir`, or `""` when either is empty.
+priv fn gif_cache_path_in(dir: str, url: str) -> str {
+    if dir.len() == 0 || url.len() == 0 { return "" }
+    "$dir/${gif_cache_key(url)}.gif"
+}
+
+/// Ensure `dir` exists as a real directory (not a symlink), creating it with mode `0700`.
+priv fn gif_cache_ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.len() == 0 { return false }
+    if (try std.sys.Fs.lstat(dir)).ok() is .Some(meta) {
+        return meta.kind is std.sys.FileKind.Dir
+    }
+    if (try std.path.parent(dir)).ok() is .Some(parent) {
+        if parent.len() > 0 && !(try std.sys.Fs.make_dir_all(parent)).is_ok() { return false }
+    }
+    if (try std.sys.Fs.create_dir_mode(dir, GIF_CACHE_DIR_MODE)).is_ok() { return true }
+    match (try std.sys.Fs.lstat(dir)).ok() {
+        .Some(meta) => meta.kind is std.sys.FileKind.Dir
+        .None => false
+    }
+}
+
+/// Return the cached `.gif` path for `url` if present as a regular file within size bounds,
+/// refreshing its modification time for LRU eviction.
+priv fn gif_cache_lookup_in(dir: str, url: str) -> Option<str> needs { std.sys.Fs } {
+    let path = gif_cache_path_in(dir, url)
+    if path.len() == 0 { return .None }
+    let meta = (try std.sys.Fs.lstat(path)).ok() ?? return .None
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > GIF_CACHE_MAX_ITEM_BYTES {
+        return .None
+    }
+    let _ = (try std.sys.Fs.set_times_nofollow(path, std.sys.FileTime.Omit, std.sys.FileTime.Now)).ok()
+    .Some(path)
+}
+
+/// Look up `url` in the user's online GIF cache directory.
+priv fn gif_cache_lookup(home: str, url: str) -> Option<str> needs { std.sys.Fs } {
+    gif_cache_lookup_in(gif_cache_dir(home), url)
+}
+
+/// Evict least-recently-modified `.gif` files in `dir` until both `max_bytes` and `max_files` hold.
+/// Called only after a write, never on every frame.
+priv fn gif_cache_prune(dir: str, max_bytes: u64, max_files: u64) needs { std.sys.Fs } {
+    let listed = (try std.sys.Fs.list(dir)).ok() ?? return ()
+    let entries: Vec<GifCacheEntry> = []
+    let total: u64 = 0
+    for e in listed {
+        if !(e.kind is std.sys.FileKind.File) || !gif_is_gif_name(e.name) { continue }
+        let meta = (try std.sys.Fs.lstat("$dir/${e.name}")).ok() ?? continue
+        if !(meta.kind is std.sys.FileKind.File) { continue }
+        total = total + meta.len
+        entries.push(GifCacheEntry { name: e.name.clone(), len: meta.len, mtime_ns: meta.modified.ns })
+    }
+    if total <= max_bytes && entries.len() <= max_files { return () }
+    entries.sort_by(|a: GifCacheEntry, b: GifCacheEntry| -> std.Ordering {
+        if a.mtime_ns != b.mtime_ns { std.Ord.cmp(a.mtime_ns, b.mtime_ns) } else { a.name.cmp(b.name) }
+    })
+    let remaining = entries.len()
+    for i in 0..entries.len() {
+        if total <= max_bytes && remaining <= max_files { break () }
+        let p = "$dir/${entries[i].name}"
+        if (try std.sys.Fs.remove(p)).is_ok() {
+            total = if total >= entries[i].len { total - entries[i].len } else { 0 }
+            remaining = remaining - 1
+        }
+    }
+}
+
+/// Validate `GIF87a`/`GIF89a` header and dimensions, atomically write `bytes` with mode `0600`
+/// into `dir`, and prune to `(max_bytes, max_files)`. Returns the final path, or `None` on refusal.
+priv fn gif_cache_write_in(dir: str, url: str, bytes: [u8], max_bytes: u64, max_files: u64) -> Option<str> needs { std.sys.Fs } {
+    if dir.len() == 0 || url.len() == 0 || bytes.len() == 0 || bytes.len() > GIF_CACHE_MAX_ITEM_BYTES {
+        return .None
+    }
+    let (w, h) = gif_probe_dims(bytes) ?? return .None
+    if w > GIF_ONLINE_MAX_DIM || h > GIF_ONLINE_MAX_DIM { return .None }
+    if !gif_cache_ensure_dir(dir) { return .None }
+    let key = gif_cache_key(url)
+    let dest = "$dir/$key.gif"
+    let (pid, seed) = std.sys.Fs.temp_seed(key)
+    let tmp = "$dir/.tmp-$key-$pid-$seed"
+    let wrote = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, GIF_CACHE_FILE_MODE)?
+        let wr = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+        let cl = (try std.sys.Fs.close(move fd)).is_ok()
+        wr && cl
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        let _ = (try std.sys.Fs.remove(tmp)).ok()
+        return .None
+    }
+    if !(try std.sys.Fs.rename(tmp, dest)).is_ok() {
+        let _ = (try std.sys.Fs.remove(tmp)).ok()
+        return .None
+    }
+    gif_cache_prune(dir, max_bytes, max_files)
+    if (try std.sys.Fs.lstat(dest)).ok() is .Some(m) && m.kind is std.sys.FileKind.File {
+        .Some(dest)
+    } else {
+        .None
+    }
+}
+
+/// Write a validated `.gif` into the user's 100 MiB / 1,000-file online GIF cache.
+priv fn gif_cache_write(home: str, url: str, bytes: [u8]) -> Option<str> needs { std.sys.Fs } {
+    gif_cache_write_in(gif_cache_dir(home), url, bytes, GIF_CACHE_MAX_BYTES, GIF_CACHE_MAX_FILES)
+}

@@ -1,0 +1,701 @@
+/// The Markdown Switchblade reads: one source line to one `MdBlock`, and a line's text to styled
+/// `MdRun`s. Chat and plugin detail panes lay these out with their own type and width rules. Pure, no
+/// host calls.
+namespace switchblade
+
+/// An opening code fence's delimiter byte (`` ` `` or `~`), run length, and leading indent columns.
+@derive(Eq, Copy)
+pub struct MdFence {
+    pub ch: u8
+    pub len: u64
+    pub indent: u64
+}
+
+/// How one source line reads outside a code fence. `level` counts list nesting from 0.
+@derive(Eq)
+pub enum MdBlock {
+    Blank
+    Rule
+    Fence { fence: MdFence, lang: str }
+    Heading { level: u64, text: str }
+    Bullet { level: u64, text: str }
+    Ordered { level: u64, marker: str, text: str }
+    Quote { depth: u64, text: str }
+    Para { text: str }
+}
+
+@derive(Eq, Copy)
+pub enum MdStyle { Plain, Strong, Emphasis, StrongEmphasis, Code }
+
+/// One styled stretch of a line. A non-empty `url` makes it a link reading `text`.
+@derive(Eq)
+pub struct MdRun {
+    pub text: str
+    pub style: MdStyle = MdStyle.Plain
+    pub url: str = ""
+    pub strike: bool = false
+}
+
+/// A link or image found in a line, and the byte after it.
+priv struct MdLink {
+    text: str
+    url: str
+    end: u64
+    is_image: bool = false
+    raw_label: bool = false
+}
+
+/// Byte bounds of a closed inline code span: content is `start..end`, and `after` skips the closer.
+@derive(Copy)
+priv struct MdCode {
+    start: u64
+    end: u64
+    after: u64
+}
+
+priv fn md_count_run(s: str, from: u64, b: u8) -> u64 {
+    let i: u64 = from
+    while i < s.len() && s.byte(i) == b { i += 1 }
+    i - from
+}
+
+priv fn md_count_lead(s: str, b: u8) -> u64 {
+    md_count_run(s, 0, b)
+}
+
+/// Leading indentation of `line` in 4-column tab stops, and the byte index where content starts.
+priv fn md_lead_indent(line: str) -> (u64, u64) {
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == ' ' {
+            col += 1
+            i += 1
+        } else if b == '\t' {
+            col += 4 - (col % 4)
+            i += 1
+        } else {
+            break
+        }
+    }
+    (col, i)
+}
+
+/// First ASCII-whitespace-delimited word of a fenced code block's info string (CommonMark 4.5).
+priv fn md_fence_lang(info: str) -> str {
+    let t = std.text.trim(info)
+    let end: u64 = 0
+    while end < t.len() && !std.text.is_ascii_space(t.byte(end)) { end += 1 }
+    t[0..end].clone()
+}
+
+/// Opening code fence on `line` (3+ backticks or tildes). Per CommonMark, a backtick fence's info
+/// string cannot contain backticks, and its first word names the language.
+priv fn md_fence_open(line: str) -> Option<(MdFence, str)> {
+    let (indent, at) = md_lead_indent(line)
+    if at >= line.len() { return .None }
+    let ch = line.byte(at)
+    if ch != '`' && ch != '~' { return .None }
+    let len = md_count_run(line, at, ch)
+    if len < 3 { return .None }
+    let info = std.text.trim(line[(at + len)..line.len()])
+    if ch == '`' && info.contains("`") { return .None }
+    .Some((MdFence { ch, len, indent }, md_fence_lang(info)))
+}
+
+/// True when `line` closes `open`: same fence byte, at least as long, indented at most 3 columns
+/// past the opening fence, and followed only by spaces or tabs.
+priv fn md_fence_closes(open: MdFence, line: str) -> bool {
+    let (indent, at) = md_lead_indent(line)
+    if indent > open.indent + 3 { return false }
+    let len = md_count_run(line, at, open.ch)
+    if len < open.len { return false }
+    let i = at + len
+    while i < line.len() {
+        let b = line.byte(i)
+        if b != ' ' && b != '\t' { return false }
+        i += 1
+    }
+    true
+}
+
+/// Remove up to `indent` leading columns (matching the opening fence) from one code-block line.
+priv fn md_strip_fence_indent(line: str, indent: u64) -> str {
+    if indent == 0 { return line.clone() }
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < line.len() && col < indent {
+        let b = line.byte(i)
+        if b == ' ' {
+            col += 1
+            i += 1
+        } else if b == '\t' {
+            let step = 4 - (col % 4)
+            if col + step > indent {
+                let out = std.text.repeat(" ", col + step - indent)
+                out.push(line[(i + 1)..line.len()])
+                return out
+            }
+            col += step
+            i += 1
+        } else {
+            break
+        }
+    }
+    line[i..line.len()].clone()
+}
+
+/// True when trimmed line `t` is a thematic break: three or more matching `-`, `*`, or `_` bytes,
+/// optionally separated by spaces or tabs.
+priv fn md_is_rule(t: str) -> bool {
+    if t.len() < 3 { return false }
+    let ch = t.byte(0)
+    if ch != '-' && ch != '*' && ch != '_' { return false }
+    let count: u64 = 0
+    for i: u64 in 0..t.len() {
+        let b = t.byte(i)
+        if b == ch { count += 1 }
+        else if b != ' ' && b != '\t' { return false }
+    }
+    count >= 3
+}
+
+/// Leading list nesting level (0..=3): two spaces or one tab stop advances one level.
+priv fn md_list_level(line: str) -> u64 {
+    let col: u64 = 0
+    for i: u64 in 0..line.len() {
+        let b = line.byte(i)
+        if b == ' ' { col += 1 }
+        else if b == '\t' { col += 2 - (col % 2) }
+        else { break }
+    }
+    std.num.min(col / 2, 3)
+}
+
+/// Digits then ". " at the start of t: the byte length of the marker, else 0.
+priv fn md_ordered_marker(t: str) -> u64 {
+    let d: u64 = 0
+    while d < t.len() && d < 4 && std.text.is_ascii_digit(t.byte(d)) { d = d + 1 }
+    if d > 0 && d + 1 < t.len() && t.byte(d) == '.' && t.byte(d + 1) == ' ' { d + 2 } else { 0 }
+}
+
+priv fn md_is_bullet(t: str) -> bool {
+    t.len() >= 2 && (t.byte(0) == '-' || t.byte(0) == '*' || t.byte(0) == '+') && t.byte(1) == ' '
+}
+
+/// Strip an optional CommonMark closing `#` sequence (preceded by a space or tab, or covering the
+/// whole trimmed heading body). Escaped `\#` and trailing `#` attached to a word (like `C#`) stay.
+priv fn md_strip_heading_close(raw: str) -> str {
+    let t = std.text.trim(raw)
+    let n = t.len()
+    if n == 0 || t.byte(n - 1) != '#' { return t }
+    let end = n
+    while end > 0 && t.byte(end - 1) == '#' { end -= 1 }
+    if end == 0 { return "" }
+    if md_is_hspace(t.byte(end - 1)) {
+        std.text.trim_end(t[0..end]).clone()
+    } else {
+        t
+    }
+}
+
+/// Count and strip leading `>` blockquote markers, each optionally followed by spaces or tabs.
+priv fn md_parse_quote(t: str) -> (u64, str) {
+    let depth: u64 = 0
+    let i: u64 = 0
+    let n = t.len()
+    while i < n && t.byte(i) == '>' {
+        depth += 1
+        i += 1
+        while i < n && md_is_hspace(t.byte(i)) { i += 1 }
+    }
+    (depth, std.text.trim(t[i..n]))
+}
+
+/// Parse a GFM task-list marker (`[ ]`, `[x]`, `[X]`) at the start of a bullet item's trimmed body,
+/// requiring a following space or tab (or end of line) so `- [x](url)` remains a link bullet.
+priv fn md_parse_task_prefix(text: str) -> Option<(bool, str)> {
+    if text.len() < 3 || text.byte(0) != '[' || text.byte(2) != ']' { return .None }
+    let m = text.byte(1)
+    let checked = if m == ' ' { false } else if m == 'x' || m == 'X' { true } else { return .None }
+    if text.len() == 3 { return .Some((checked, "")) }
+    if !md_is_hspace(text.byte(3)) { return .None }
+    .Some((checked, std.text.trim(text[4..text.len()])))
+}
+
+/// Classify one source line (without its newline).
+priv fn md_block(line: str) -> MdBlock {
+    let t: str = std.text.trim(line)
+    if t.len() == 0 { return .Blank }
+    if md_fence_open(line) is .Some((fence, lang)) { return .Fence { fence, lang } }
+    if md_is_rule(t) { return .Rule }
+    let hashes: u64 = md_count_lead(t, '#')
+    let level: u64 = md_list_level(line)
+    let num_len: u64 = md_ordered_marker(t)
+    if hashes >= 1 && hashes <= 6 && hashes < t.len() && md_is_hspace(t.byte(hashes)) {
+        .Heading { level: hashes, text: md_strip_heading_close(t[hashes..t.len()]) }
+    } else if md_is_bullet(t) {
+        .Bullet { level, text: std.text.trim(t[2..t.len()]) }
+    } else if num_len > 0 {
+        .Ordered { level, marker: t[0..(num_len - 1)].clone(), text: std.text.trim(t[num_len..t.len()]) }
+    } else if t.byte(0) == '>' {
+        let (depth, text) = md_parse_quote(t)
+        .Quote { depth, text }
+    } else {
+        .Para { text: t }
+    }
+}
+
+/// The code span opened by the backtick run at `i`, closed only by a run of the exact same length.
+/// Per CommonMark, one space is stripped from each end when the content starts and ends with a
+/// space and is not all spaces.
+priv fn md_code_span_at(line: str, i: u64) -> Option<MdCode> {
+    let n = line.len()
+    let ticks = md_count_run(line, i, '`')
+    if ticks == 0 { return .None }
+    let j = i + ticks
+    while j < n {
+        if line.byte(j) == '`' {
+            let close_ticks = md_count_run(line, j, '`')
+            if close_ticks == ticks {
+                let s = i + ticks
+                let e = j
+                if e - s >= 2 && line.byte(s) == ' ' && line.byte(e - 1) == ' ' && md_count_run(line, s, ' ') < e - s {
+                    s += 1
+                    e -= 1
+                }
+                return .Some(MdCode { start: s, end: e, after: j + ticks })
+            }
+            j += close_ticks
+        } else {
+            j += 1
+        }
+    }
+    .None
+}
+
+/// Skip past a closed code span starting at `i`, or past the unmatched backtick run itself.
+priv fn md_skip_backticks(line: str, i: u64) -> u64 {
+    if md_code_span_at(line, i) is .Some(code) { code.after } else { i + md_count_run(line, i, '`') }
+}
+
+/// One `*`, `_`, or `~~` delimiter run outside code spans and links. Closing markers are consumed
+/// from the left, opening markers from the right, and `count` holds any unmatched literal bytes.
+@derive(Copy)
+priv struct MdDelim {
+    start: u64
+    orig: u64
+    count: u64
+    close_em: u64 = 0
+    close_strong: u64 = 0
+    open_em: u64 = 0
+    open_strong: u64 = 0
+    ch: u8
+    can_open: bool
+    can_close: bool
+    close_strike: bool = false
+    open_strike: bool = false
+}
+
+priv fn md_is_hspace(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// True when `line[i]` starts a CommonMark backslash escape (`\` followed by ASCII punctuation).
+priv fn md_is_escape(line: str, i: u64) -> bool {
+    if line.byte(i) != '\\' || i + 1 >= line.len() { return false }
+    let next = line.byte(i + 1)
+    next >= '!' && next <= '~' && !std.text.is_ascii_alnum(next)
+}
+
+/// True when `cp` is Unicode whitespace per CommonMark (Zs plus ASCII tab/LF/VT/FF/CR).
+@budget(max_heap_allocs: 0)
+priv fn md_is_ws_cp(cp: u32) -> bool {
+    cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C
+        || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+/// True when `cp` is ASCII or common Unicode punctuation/symbol per CommonMark 0.31.2 flanking rules.
+@budget(max_heap_allocs: 0)
+priv fn md_is_punct_cp(cp: u32) -> bool {
+    if cp < 0x80 {
+        return cp >= '!' && cp <= '~' && !std.text.is_ascii_alnum(cp.to_u8())
+    }
+    (cp >= 0xA1 && cp <= 0xBF && cp != 0xAA && cp != 0xB5 && cp != 0xBA)
+        || cp == 0x05BE || cp == 0x05C0 || cp == 0x05C3 || cp == 0x05F3 || cp == 0x05F4
+        || cp == 0x060C || cp == 0x061B || cp == 0x061F
+        || (cp >= 0x2010 && cp <= 0x2027) || (cp >= 0x2030 && cp <= 0x205E)
+        || (cp >= 0x20A0 && cp <= 0x20CF) || (cp >= 0x2190 && cp <= 0x23FF)
+        || (cp >= 0x2E00 && cp <= 0x2E7F)
+        || (cp >= 0x3001 && cp <= 0x3003) || (cp >= 0x3008 && cp <= 0x3020)
+        || cp == 0x3030 || cp == 0x303D || cp == 0x30FB
+        || (cp >= 0xFE10 && cp <= 0xFE1F) || (cp >= 0xFE30 && cp <= 0xFE6F)
+        || (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20)
+        || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65)
+}
+
+/// Collect `*`, `_`, and `~~` delimiter runs using CommonMark left/right-flanking rules (with
+/// intraword restriction for `_` and exact length 2 for GFM `~~`), skipping backslash escapes, code
+/// spans and, when `links` is set, links.
+priv fn md_collect_delims(line: str, links: bool) -> Vec<MdDelim> {
+    let out: Vec<MdDelim> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if md_is_escape(line, i) {
+            i += 2
+        } else if b == '`' {
+            i = md_skip_backticks(line, i)
+        } else if links && md_link_at(line, i) is .Some(lk) {
+            i = lk.end
+        } else if b == '*' || b == '_' || b == '~' {
+            let len = md_count_run(line, i, b)
+            let before_cp: u32 = if i == 0 {
+                ' '
+            } else {
+                let p = line.floor_char_boundary(i - 1)
+                std.text.decode_char_bounded(line, p, i).c
+            }
+            let after_cp: u32 = if i + len >= n {
+                ' '
+            } else {
+                std.text.decode_char_bounded(line, i + len, n).c
+            }
+            let before_ws = md_is_ws_cp(before_cp)
+            let after_ws = md_is_ws_cp(after_cp)
+            let before_punct = md_is_punct_cp(before_cp)
+            let after_punct = md_is_punct_cp(after_cp)
+            let left_flank = !after_ws && (!after_punct || before_ws || before_punct)
+            let right_flank = !before_ws && (!before_punct || after_ws || after_punct)
+            let (can_open, can_close) = if b == '_' {
+                (left_flank && (!right_flank || before_punct), right_flank && (!left_flank || after_punct))
+            } else if b == '~' {
+                (len == 2 && left_flank, len == 2 && right_flank)
+            } else {
+                (left_flank, right_flank)
+            }
+            if can_open || can_close {
+                out.push(MdDelim { ch: b, start: i, orig: len, count: len, can_open, can_close })
+            }
+            i += len
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// CommonMark rule 9/10 check for pairing an opening and closing `*`/`_` delimiter run, or exact
+/// `~~` pairing for GFM strikethrough.
+priv fn md_delim_matches(open: MdDelim, close: MdDelim) -> bool {
+    if open.ch != close.ch || !open.can_open || open.count == 0 { return false }
+    if open.ch == '~' { return open.count == 2 && close.count == 2 }
+    if (open.can_open && open.can_close) || (close.can_open && close.can_close) {
+        if (open.orig + close.orig) % 3 == 0 && (open.orig % 3 != 0 || close.orig % 3 != 0) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn md_delim_bottom_key(d: MdDelim) -> u64 {
+    if d.ch == '~' { return 12 }
+    let base: u64 = if d.ch == '_' { 6 } else { 0 }
+    base + (if d.can_open { 3 } else { 0 }) + (d.orig % 3)
+}
+
+/// Pair `*`, `_`, and `~~` delimiter runs left-to-right per CommonMark/GFM, preferring double
+/// markers over single and deactivating openers enclosed by a match so nested styles never cross.
+priv fn md_match_delims(mut delims: Vec<MdDelim>) {
+    let bottoms: [u64; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let n = delims.len()
+    for ci: u64 in 0..n {
+        if !delims[ci].can_close { continue }
+        let key: u64 = md_delim_bottom_key(delims[ci])
+        while delims[ci].count > 0 {
+            let close = delims[ci]
+            let bottom = bottoms[key]
+            let found: Option<u64> = .None
+            let k = ci
+            while k > bottom {
+                k -= 1
+                if md_delim_matches(delims[k], close) {
+                    found = .Some(k)
+                    break
+                }
+            }
+            if found is .Some(oi) {
+                if close.ch == '~' {
+                    delims[oi].count -= 2
+                    delims[ci].count -= 2
+                    delims[oi].open_strike = true
+                    delims[ci].close_strike = true
+                } else {
+                    let use_n: u64 = if delims[oi].count >= 2 && delims[ci].count >= 2 { 2 } else { 1 }
+                    delims[oi].count -= use_n
+                    delims[ci].count -= use_n
+                    if use_n == 2 {
+                        delims[oi].open_strong += 1
+                        delims[ci].close_strong += 1
+                    } else {
+                        delims[oi].open_em += 1
+                        delims[ci].close_em += 1
+                    }
+                }
+                for mid: u64 in (oi + 1)..ci {
+                    delims[mid].can_open = false
+                }
+            } else {
+                bottoms[key] = ci
+                break
+            }
+        }
+    }
+}
+
+priv fn md_style_of(strong: u64, em: u64) -> MdStyle {
+    if strong > 0 && em > 0 { MdStyle.StrongEmphasis }
+    else if strong > 0 { MdStyle.Strong }
+    else if em > 0 { MdStyle.Emphasis }
+    else { MdStyle.Plain }
+}
+
+/// ASCII case-insensitive prefix test against a lowercase ASCII `prefix`, safe on any UTF-8 input.
+@budget(max_heap_allocs: 0)
+priv fn md_starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i: u64 in 0..prefix.len() {
+        let a = s.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        if la != prefix.byte(i) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn md_is_http_url(url: str) -> bool {
+    (url.len() > 8 && md_starts_with_ci(url, "https://"))
+        || (url.len() > 7 && md_starts_with_ci(url, "http://"))
+}
+
+/// Parse the destination (and optional quoted title) starting right after `(` in `[label](...)`.
+/// Returns `(url, byte_after_closing_paren)`. Rejects ASCII control characters in the destination.
+priv fn md_url_dest(line: str, from: u64) -> Option<(str, u64)> {
+    let n = line.len()
+    if from >= n { return .None }
+    let p = from
+    let url: str = ""
+    if line.byte(p) == '<' {
+        let q = p + 1
+        while q < n && line.byte(q) != '>' {
+            let b = line.byte(q)
+            if b < ' ' || b == 0x7F || b == '<' { return .None }
+            q += 1
+        }
+        if q >= n { return .None }
+        url = line[(p + 1)..q].clone()
+        p = q + 1
+    } else {
+        let depth: u64 = 0
+        let q = p
+        while q < n {
+            let b = line.byte(q)
+            if b == ' ' || b == '\t' { break }
+            if b < ' ' || b == 0x7F { return .None }
+            if b == '(' { depth += 1 }
+            else if b == ')' {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            q += 1
+        }
+        if depth != 0 { return .None }
+        url = line[p..q].clone()
+        p = q
+    }
+    let sp_start = p
+    while p < n && md_is_hspace(line.byte(p)) { p += 1 }
+    if p > sp_start && p < n && (line.byte(p) == '"' || line.byte(p) == '\'') {
+        let quote = line.byte(p)
+        p += 1
+        while p < n && line.byte(p) != quote {
+            if line.byte(p) == '\\' && p + 1 < n { p += 2 } else { p += 1 }
+        }
+        if p >= n { return .None }
+        p += 1
+        while p < n && md_is_hspace(line.byte(p)) { p += 1 }
+    }
+    if p < n && line.byte(p) == ')' { .Some((url, p + 1)) } else { .None }
+}
+
+/// `[label](url)` or `![alt](url)` at `i`.
+priv fn md_labelled_link(line: str, i: u64) -> Option<MdLink> {
+    let is_image = line.byte(i) == '!'
+    let open: u64 = if is_image { i + 1 } else { i }
+    if open >= line.len() || line.byte(open) != '[' { return .None }
+    let mid = find_sub_from(line, "](", open + 1) ?? return .None
+    let raw = line[(open + 1)..mid]
+    if raw.contains("[") || raw.contains("]") { return .None }
+    let (url, end) = md_url_dest(line, mid + 2) ?? return .None
+    if url.len() == 0 { return .None }
+    .Some(MdLink { text: raw.clone(), url, end, is_image, raw_label: true })
+}
+
+/// `<https://...>`, `<http://...>`, or `<mailto:...>` autolink at `i`.
+priv fn md_angle_link(line: str, i: u64) -> Option<MdLink> {
+    let n = line.len()
+    if i + 2 >= n || line.byte(i) != '<' { return .None }
+    let start = i + 1
+    let rest = line[start..n]
+    let is_mailto = md_starts_with_ci(rest, "mailto:")
+    let head: u64 = if md_starts_with_ci(rest, "https://") { 8 }
+        else if md_starts_with_ci(rest, "http://") { 7 }
+        else if is_mailto { 7 }
+        else { return .None }
+    let j = start + head
+    while j < n {
+        let b = line.byte(j)
+        if b == '>' {
+            if j == start + head { return .None }
+            let url = line[start..j].clone()
+            let text = if is_mailto { line[(start + head)..j].clone() } else { plugin.link_text(url) }
+            return .Some(MdLink { text, url, end: j + 1 })
+        }
+        if b <= ' ' || b == 0x7F || b == '<' { return .None }
+        j += 1
+    }
+    .None
+}
+
+/// A bare `http://` or `https://` URL at `i`, without the punctuation that closes its sentence.
+priv fn md_bare_link(line: str, i: u64) -> Option<MdLink> {
+    let rest = line[i..line.len()]
+    let head: u64 = if rest.starts_with("https://") { 8 } else if rest.starts_with("http://") { 7 } else { return .None }
+    if i > 0 && std.text.is_ascii_alnum(line.byte(i - 1)) { return .None }
+    let end: u64 = i
+    let depth: u64 = 0
+    while end < line.len() {
+        let b = line.byte(end)
+        if b <= ' ' || b == 0x7F || b == '<' || b == '>' || b == '"' || b == '`' || b == '|' { break }
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        end += 1
+    }
+    while end > i {
+        let b = line.byte(end - 1)
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '*' || b == '_' || b == '~' { end -= 1 } else { break }
+    }
+    if end <= i + head { return .None }
+    let url: str = line[i..end].clone()
+    .Some(MdLink { text: plugin.link_text(url), url, end })
+}
+
+priv fn md_link_at(line: str, i: u64) -> Option<MdLink> {
+    match line.byte(i) {
+        '[' | '!' => md_labelled_link(line, i),
+        '<' => md_angle_link(line, i),
+        'h' => md_bare_link(line, i),
+        _ => .None,
+    }
+}
+
+/// Clean visible label for a matched link or image, stripping inline markers only when emitted.
+priv fn md_link_label(lk: MdLink) -> str {
+    if !lk.raw_label { return lk.text.clone() }
+    let label = if lk.text.contains("*") || lk.text.contains("_") || lk.text.contains("~") || lk.text.contains("`") || lk.text.contains("\\") {
+        let buf = ""
+        for r in md_inline_runs(lk.text, false) { buf.push(r.text) }
+        buf
+    } else {
+        lk.text.clone()
+    }
+    if std.text.trim(label).len() > 0 { return label }
+    if lk.is_image && !md_is_http_url(lk.url) { return "image" }
+    plugin.link_text(lk.url)
+}
+
+/// Append `line[start..end]` as a non-link, non-code run, merging when the previous style matches.
+priv fn md_push_run(mut out: Vec<MdRun>, line: str, start: u64, end: u64, style: MdStyle, strike: bool) {
+    if end <= start { return () }
+    let len = out.len()
+    if len > 0 && out[len - 1].style == style && out[len - 1].strike == strike && out[len - 1].url.len() == 0 && style != MdStyle.Code {
+        out[len - 1].text.push(line[start..end])
+    } else {
+        out.push(MdRun { text: line[start..end].clone(), style, strike })
+    }
+}
+
+/// Inline Markdown: backtick code, `*` and `_` emphasis (including nested and combined bold italic,
+/// with CommonMark intraword rules for `_`), GFM `~~strikethrough~~`, and, when `links` is set,
+/// labelled links, images (as alt text), `<url>` autolinks and bare URLs. Code spans bind tighter
+/// than emphasis; unclosed markers stay literal.
+priv fn md_inline_runs(line: str, links: bool) -> Vec<MdRun> {
+    let delims = md_collect_delims(line, links)
+    md_match_delims(mut delims)
+    let out: Vec<MdRun> = []
+    let n: u64 = line.len()
+    let i: u64 = 0
+    let run: u64 = 0
+    let di: u64 = 0
+    let strong: u64 = 0
+    let em: u64 = 0
+    let strike: u64 = 0
+    while i < n {
+        if di < delims.len() && i == delims[di].start {
+            let d = delims[di]
+            di += 1
+            md_push_run(mut out, line, run, i, md_style_of(strong, em), strike > 0)
+            em -= d.close_em
+            strong -= d.close_strong
+            if d.close_strike { strike -= 1 }
+            md_push_run(mut out, line, d.start, d.start + d.count, md_style_of(strong, em), strike > 0)
+            em += d.open_em
+            strong += d.open_strong
+            if d.open_strike { strike += 1 }
+            i = d.start + d.orig
+            run = i
+            continue
+        }
+        if md_is_escape(line, i) {
+            md_push_run(mut out, line, run, i, md_style_of(strong, em), strike > 0)
+            run = i + 1
+            i += 2
+            continue
+        }
+        if line.byte(i) == '`' {
+            if md_code_span_at(line, i) is .Some(code) {
+                md_push_run(mut out, line, run, i, md_style_of(strong, em), strike > 0)
+                out.push(MdRun { text: line[code.start..code.end].clone(), style: MdStyle.Code, strike: strike > 0 })
+                i = code.after
+                run = i
+            } else {
+                i += md_count_run(line, i, '`')
+            }
+            continue
+        }
+        if links && md_link_at(line, i) is .Some(lk) {
+            let style = md_style_of(strong, em)
+            let is_strike = strike > 0
+            md_push_run(mut out, line, run, i, style, is_strike)
+            i = lk.end
+            run = i
+            let text = md_link_label(lk)
+            out.push(MdRun { text, style, url: lk.url, strike: is_strike })
+            continue
+        }
+        i += 1
+    }
+    md_push_run(mut out, line, run, n, md_style_of(strong, em), strike > 0)
+    out
+}
+
+/// `text` as it reads once its inline markers are gone.
+priv fn md_plain_text(text: str) -> str {
+    let out: str = ""
+    for run in md_inline_runs(text, true) { out.push(run.text) }
+    out
+}

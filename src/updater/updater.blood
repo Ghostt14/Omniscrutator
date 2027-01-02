@@ -1,0 +1,667 @@
+/// Pure automatic-update policy and state machine for Switchblade.
+/// Mirrors `anomalyco/switchblade` (`crates/core/src/updates.rs` + `crates/runtime/src/updater.rs`)
+/// on top of `release_protocol.blood`, with zero OS or network I/O so every transition is testable.
+namespace switchblade
+
+priv const UPDATE_FIRST_CHECK_S: i64 = 10
+priv const UPDATE_CHECK_INTERVAL_S: i64 = 3600
+priv const UPDATE_DEV_CHECK_INTERVAL_S: i64 = 600
+priv const UPDATE_FIRST_RETRY_S: i64 = 300
+priv const UPDATE_MAX_RETRY_S: i64 = 3600
+priv const UPDATE_BUSY_TIMEOUT_S: i64 = 360
+priv const UPDATE_IDLE_BEFORE_INSTALL_S: u64 = 300
+priv const UPDATE_IDLE_POLL_S: i64 = 60
+
+priv const UPDATE_OFF_MESSAGE: str = "Updates are off for local builds"
+
+/// Pinned Ed25519 release-signing public key (64 hex chars) for Linux self-updates.
+/// While empty, `update_sig_policy` uses `SignaturePolicy.Optional` so unsigned live v1
+/// manifests continue working while any present malformed/tampered signature is rejected;
+/// setting this single constant flips Linux onto fail-closed `SignaturePolicy.Required`.
+priv const UPDATE_LINUX_ED25519_PUBKEY_HEX: str = ""
+
+@derive(Eq, Copy)
+pub enum UpdateRunMode {
+    Live,
+    Demo,
+    Headless,
+}
+
+@derive(Copy)
+pub struct UnattendedInstallCheck {
+    pub automatic: bool = true
+    pub panel_visible: bool = false
+    pub idle_s: u64 = 0
+    pub display_sleep_prevented: bool = false
+}
+
+@derive(Eq)
+pub enum UpdateStatus {
+    Off,
+    Idle,
+    Checking,
+    UpToDate,
+    Available { version: str },
+    Downloading { version: str },
+    Ready { version: str },
+    Installing { version: str },
+    Failed { message: str },
+}
+
+pub fn UpdateStatus.summary(s: UpdateStatus) -> str {
+    match s {
+        UpdateStatus.Off => UPDATE_OFF_MESSAGE
+        UpdateStatus.Idle => "Checks automatically"
+        UpdateStatus.Checking => "Checking…"
+        UpdateStatus.UpToDate => "Switchblade is up to date"
+        UpdateStatus.Available { version } => "Switchblade $version is available"
+        UpdateStatus.Downloading { version } => "Downloading Switchblade $version…"
+        UpdateStatus.Ready { version } => "Switchblade $version is ready to install"
+        UpdateStatus.Installing { version } => "Installing Switchblade $version…"
+        UpdateStatus.Failed { message } => "Couldn't update: $message"
+    }
+}
+
+pub fn UpdateStatus.pill_label(s: UpdateStatus, version: str) -> str {
+    let state = match s {
+        UpdateStatus.Off => "Local"
+        UpdateStatus.Idle => "Check"
+        UpdateStatus.Checking => "Checking…"
+        UpdateStatus.UpToDate => "Up to date"
+        UpdateStatus.Available { version: v } | UpdateStatus.Ready { version: v } => "Install $v"
+        UpdateStatus.Downloading { .. } => "Downloading…"
+        UpdateStatus.Installing { .. } => "Installing…"
+        UpdateStatus.Failed { .. } => "Retry"
+    }
+    if version.len() > 0 { "v$version · $state" } else { state }
+}
+
+pub fn UpdateStatus.installable(s: UpdateStatus) -> Option<str> {
+    match s {
+        UpdateStatus.Available { version } | UpdateStatus.Ready { version } => Option<str>.Some(version.clone())
+        _ => Option<str>.None
+    }
+}
+
+pub fn UpdateStatus.is_busy(s: UpdateStatus) -> bool {
+    match s {
+        UpdateStatus.Checking | UpdateStatus.Downloading { .. } | UpdateStatus.Installing { .. } => true
+        _ => false
+    }
+}
+
+priv fn update_check_interval_s(channel: str) -> i64 {
+    if channel == "dev" { UPDATE_DEV_CHECK_INTERVAL_S } else { UPDATE_CHECK_INTERVAL_S }
+}
+
+priv fn update_next_check_after_s(channel: str, failures: u64) -> i64 {
+    if failures == 0 { return update_check_interval_s(channel) }
+    let shift = if failures - 1 > 16 { 16 } else { failures - 1 }
+    let wait = UPDATE_FIRST_RETRY_S * (1 << shift).to_i64()
+    if wait > UPDATE_MAX_RETRY_S { UPDATE_MAX_RETRY_S } else { wait }
+}
+
+priv fn update_may_install_unattended(status: UpdateStatus, check: UnattendedInstallCheck) -> bool {
+    (status is UpdateStatus.Ready)
+        && check.automatic
+        && !check.panel_visible
+        && !check.display_sleep_prevented
+        && check.idle_s >= UPDATE_IDLE_BEFORE_INSTALL_S
+}
+
+/// Resolve Ed25519 manifest/target verification policy for the host platform and pinned pubkey.
+priv fn update_sig_policy(is_linux: bool, pinned_pubkey_hex: str) -> SignaturePolicy {
+    if pinned_pubkey_hex.len() > 0 {
+        if is_linux {
+            SignaturePolicy.Required { pubkey_hex: pinned_pubkey_hex.clone() }
+        } else {
+            SignaturePolicy.Optional { pubkey_hex: pinned_pubkey_hex.clone() }
+        }
+    } else {
+        SignaturePolicy.Optional { pubkey_hex: "" }
+    }
+}
+
+pub struct UpdateEnv {
+    pub signing_pending: bool = false
+    pub running_team: str = ""
+    pub bundle_path: str = ""
+    pub disabled_by_policy: bool = false
+    pub idle_secs: u64 = 0
+    pub replaceable_ok: bool = false
+    pub replaceable_err: str = ""
+    pub override_service: str = ""
+    pub display_sleep_prevented: bool = false
+    pub local_app_data: str = ""
+}
+
+priv fn parse_update_env(raw: str) -> UpdateEnv {
+    if raw.len() == 0 { return UpdateEnv {} }
+    let cols = std.text.split(raw, "\t")
+    UpdateEnv {
+        signing_pending: cols.len() > 8 && cols[8] == "1",
+        running_team: if cols.len() > 0 { tsv_unescape(cols[0]) } else { "" },
+        bundle_path: if cols.len() > 1 { tsv_unescape(cols[1]) } else { "" },
+        disabled_by_policy: cols.len() > 2 && cols[2] == "1",
+        idle_secs: if cols.len() > 3 { std.num.parse_u64(cols[3]) ?? 0 } else { 0 },
+        replaceable_ok: cols.len() > 4 && cols[4] == "1",
+        replaceable_err: if cols.len() > 5 { tsv_unescape(cols[5]) } else { "" },
+        override_service: if cols.len() > 6 { tsv_unescape(cols[6]) } else { "" },
+        display_sleep_prevented: cols.len() > 7 && cols[7] == "1",
+    }
+}
+
+pub struct LegacyUpdatePrefs {
+    pub automatic: Option<bool> = Option<bool>.None
+    pub channel: Option<str> = Option<str>.None
+}
+
+/// Read legacy `~/.config/knife/settings.toml` `[updates]` keys (`automatic` and `channel`).
+priv fn update_parse_legacy_settings_toml(raw: str) -> LegacyUpdatePrefs {
+    let out = LegacyUpdatePrefs {}
+    let in_updates: bool = false
+    for line in std.text.split(raw, "\n") {
+        let t = std.text.trim(line)
+        if t.len() == 0 || t.starts_with("#") { continue }
+        if t.starts_with("[") {
+            in_updates = t == "[updates]"
+            continue
+        }
+        if !in_updates { continue }
+        if find_sub_from(t, "=", 0) is .Some(eq) {
+            let key = std.text.trim(t[0..eq].clone())
+            let rhs = t[(eq + 1)..t.len()].clone()
+            let clean = match find_sub_from(rhs, "#", 0) {
+                .Some(h) => rhs[0..h].clone()
+                .None => rhs
+            }
+            let val = std.text.trim(clean)
+            if key == "automatic" {
+                if val == "true" { out.automatic = Option<bool>.Some(true) }
+                else if val == "false" { out.automatic = Option<bool>.Some(false) }
+            } else if key == "channel" && val.len() >= 3 && val.starts_with("\"") && val.ends_with("\"") {
+                let ch = val[1..(val.len() - 1)].clone()
+                if release_is_valid_name(ch) { out.channel = Option<str>.Some(ch) }
+            }
+        }
+    }
+    out
+}
+
+pub struct AvailableUpdate {
+    pub version: str
+    pub target: ReleaseTarget
+}
+
+pub struct StagedUpdate {
+    pub version: str
+    pub sha256: str
+    pub dir: str
+    pub app: str
+}
+
+pub struct RefusedUpdate {
+    pub sha256: str
+    pub reason: str
+}
+
+@derive(Eq)
+pub enum UpdateAction {
+    None,
+    Fetch { url: str, ua: str, etag: str },
+    Stage { url: str, ua: str, sha256: str, size: u64, version: str, work_root: str },
+    Install { staged_app: str, staged_dir: str, dest_app: str, version: str, sha256: str },
+}
+
+pub struct UpdateState {
+    pub signing_pending: bool = false
+    pub enabled: bool = false
+    pub automatic: bool = true
+    pub service: str = SWITCHBLADE_RELEASE_SERVICE
+    pub version: str = SWITCHBLADE_VERSION
+    pub build_channel: str = SWITCHBLADE_BUILD_CHANNEL
+    pub channel: str = SWITCHBLADE_BUILD_CHANNEL
+    pub target: str = SWITCHBLADE_RELEASE_TARGET
+    pub sig_policy: SignaturePolicy = SignaturePolicy.Optional { pubkey_hex: "" }
+    pub rollout_bucket: u64 = 0
+    pub app_bundle: str = ""
+    pub work_root: str = ""
+    pub replaceable_ok: bool = false
+    pub replaceable_err: str = ""
+    pub off_reason: str = ""
+    pub status: UpdateStatus = UpdateStatus.Off
+    pub etag: str = ""
+    pub cached_manifest: str = ""
+    pub available: Option<AvailableUpdate> = Option<AvailableUpdate>.None
+    pub staged: Option<StagedUpdate> = Option<StagedUpdate>.None
+    pub refused: Option<RefusedUpdate> = Option<RefusedUpdate>.None
+    pub attempted_sha: str = ""
+    pub failures: u64 = 0
+    pub next_check_s: i64 = 0
+    pub busy_since_s: i64 = 0
+    pub last_idle_poll_s: i64 = 0
+    pub asked: bool = false
+    pub install_after_stage: bool = false
+}
+
+pub fn UpdateState.new_off() -> UpdateState { UpdateState {} }
+
+priv fn update_off_pill_state(reason: str) -> str {
+    let low = std.text.lower(reason)
+    if std.text.contains(low, "package manager") {
+        "Package manager"
+    } else if std.text.contains(low, "appimage") {
+        "AppImage"
+    } else {
+        "Unavailable"
+    }
+}
+
+pub fn UpdateState.off_message(st: UpdateState) -> str {
+    if st.off_reason.len() > 0 { st.off_reason.clone() } else { UPDATE_OFF_MESSAGE }
+}
+
+pub fn UpdateState.summary(st: UpdateState) -> str {
+    if st.status is UpdateStatus.Off {
+        st.off_message()
+    } else if (st.status is UpdateStatus.Idle) && !st.automatic {
+        "Manual only"
+    } else {
+        st.status.summary()
+    }
+}
+
+pub fn UpdateState.pill_label(st: UpdateState) -> str {
+    if (st.status is UpdateStatus.Off) && st.off_reason.len() > 0 {
+        let state = update_off_pill_state(st.off_reason)
+        if st.version.len() > 0 { "v${st.version} · $state" } else { state }
+    } else {
+        st.status.pill_label(st.version)
+    }
+}
+
+priv fn update_is_release_channel(ch: str) -> bool {
+    ch == "dev" || ch == "stable"
+}
+
+priv fn update_target_for_env(env: UpdateEnv) -> str {
+    if env.running_team == SWITCHBLADE_LINUX_TEAM {
+        SWITCHBLADE_LINUX_TARGET
+    } else if env.running_team == SWITCHBLADE_WINDOWS_TEAM {
+        SWITCHBLADE_WINDOWS_TARGET
+    } else {
+        SWITCHBLADE_RELEASE_TARGET
+    }
+}
+
+priv fn update_trim_win_sep(raw: str) -> str {
+    let end: u64 = raw.len()
+    while end > 3 && (raw.byte(end - 1) == '\\' || raw.byte(end - 1) == '/') {
+        end = end - 1
+    }
+    raw[0..end].clone()
+}
+
+priv fn update_work_root_for_env(env: UpdateEnv, home: str) -> str {
+    let is_windows = env.running_team == SWITCHBLADE_WINDOWS_TEAM
+    if home.len() == 0 {
+        ""
+    } else if store_custom_root(home) is .Some(root) {
+        if is_windows {
+            let base = update_trim_win_sep(root)
+            "$base\\cache\\updates"
+        } else {
+            "$root/cache/updates"
+        }
+    } else if is_windows {
+        if env.local_app_data.len() > 0 {
+            let base = update_trim_win_sep(env.local_app_data)
+            "$base\\switchblade\\updates"
+        } else {
+            let base = update_trim_win_sep(home)
+            "$base\\AppData\\Local\\switchblade\\updates"
+        }
+    } else if env.running_team == SWITCHBLADE_LINUX_TEAM {
+        "$home/.cache/switchblade/updates"
+    } else {
+        "$home/Library/Caches/Switchblade/Updates"
+    }
+}
+
+priv fn update_init_state_with_build(
+    env: UpdateEnv,
+    home: str,
+    automatic: bool,
+    channel: str,
+    build_channel: str,
+    rollout_bucket: u64,
+    now_s: i64,
+    run_mode: UpdateRunMode,
+) -> UpdateState {
+    let build_ch = if release_is_valid_name(build_channel) { build_channel.clone() } else { "local" }
+    let ch = if release_is_valid_name(channel) && channel != "local" {
+        channel.clone()
+    } else if update_is_release_channel(build_ch) {
+        build_ch.clone()
+    } else {
+        "dev"
+    }
+    let has_override = env.override_service.len() > 0
+    let svc = if has_override { env.override_service.clone() } else { SWITCHBLADE_RELEASE_SERVICE }
+    let is_linux = env.running_team == SWITCHBLADE_LINUX_TEAM
+    let is_windows = env.running_team == SWITCHBLADE_WINDOWS_TEAM
+    let has_exe = env.bundle_path.len() > 0
+    let release_build = if is_linux || is_windows {
+        update_is_release_channel(build_ch) || has_override
+    } else {
+        env.running_team == SWITCHBLADE_RELEASE_TEAM || has_override
+    }
+    let eligible = if is_linux || is_windows {
+        has_exe && env.replaceable_ok && release_build
+    } else {
+        (env.running_team == SWITCHBLADE_RELEASE_TEAM && has_exe) || has_override
+    }
+    let enabled = (run_mode is UpdateRunMode.Live) && !env.disabled_by_policy && home.len() > 0 && eligible
+    let off_reason = if !enabled && (run_mode is UpdateRunMode.Live) && release_build && has_exe && !env.replaceable_ok {
+        if env.replaceable_err.len() > 0 { env.replaceable_err.clone() } else { "Switchblade cannot update itself here" }
+    } else {
+        ""
+    }
+    UpdateState {
+        signing_pending: env.signing_pending && run_mode is UpdateRunMode.Live,
+        enabled,
+        automatic,
+        service: svc,
+        version: SWITCHBLADE_VERSION,
+        build_channel: build_ch,
+        channel: ch,
+        target: update_target_for_env(env),
+        sig_policy: update_sig_policy(is_linux, UPDATE_LINUX_ED25519_PUBKEY_HEX),
+        rollout_bucket: rollout_bucket % 100,
+        app_bundle: env.bundle_path.clone(),
+        work_root: update_work_root_for_env(env, home),
+        replaceable_ok: env.replaceable_ok,
+        replaceable_err: env.replaceable_err.clone(),
+        off_reason,
+        status: if enabled { UpdateStatus.Idle } else { UpdateStatus.Off },
+        next_check_s: if enabled { now_s + UPDATE_FIRST_CHECK_S } else { 0 },
+    }
+}
+
+priv fn update_init_state(
+    env: UpdateEnv,
+    home: str,
+    automatic: bool,
+    channel: str,
+    rollout_bucket: u64,
+    now_s: i64,
+    run_mode: UpdateRunMode,
+) -> UpdateState {
+    update_init_state_with_build(env, home, automatic, channel, SWITCHBLADE_BUILD_CHANNEL, rollout_bucket, now_s, run_mode)
+}
+
+priv fn update_settle(mut st: UpdateState, toast_if_asked: str) -> str {
+    let t = if st.asked { toast_if_asked.clone() } else { "" }
+    st.asked = false
+    st.install_after_stage = false
+    st.busy_since_s = 0
+    t
+}
+
+priv fn update_discard_staged(mut st: UpdateState) -> str {
+    let old = match st.staged {
+        .Some(s) => s.dir.clone()
+        .None => ""
+    }
+    st.staged = Option<StagedUpdate>.None
+    old
+}
+
+priv fn update_held_status(st: UpdateState) -> Option<UpdateStatus> {
+    if st.staged is .Some(s) {
+        return Option<UpdateStatus>.Some(UpdateStatus.Ready { version: s.version.clone() })
+    }
+    if st.available is .Some(a) {
+        return Option<UpdateStatus>.Some(UpdateStatus.Available { version: a.version.clone() })
+    }
+    Option<UpdateStatus>.None
+}
+
+priv fn update_begin_check(mut st: UpdateState, asked: bool, now_s: i64) -> UpdateAction {
+    if !st.enabled {
+        st.status = UpdateStatus.Off
+        return UpdateAction.None
+    }
+    if st.status.is_busy() { return UpdateAction.None }
+    st.asked = asked
+    st.install_after_stage = false
+    st.status = UpdateStatus.Checking
+    st.busy_since_s = now_s
+    UpdateAction.Fetch {
+        url: release_manifest_url(ReleaseManifestKey { service: st.service.clone(), app: SWITCHBLADE_RELEASE_APP.clone(), artifact: SWITCHBLADE_RELEASE_ARTIFACT.clone(), channel: st.channel.clone() }),
+        ua: release_user_agent(SWITCHBLADE_RELEASE_APP, st.build_channel, st.version),
+        etag: st.etag.clone(),
+    }
+}
+
+priv fn update_start_stage(mut st: UpdateState, move url: str, version: str, target: ReleaseTarget, now_s: i64) -> UpdateAction {
+    st.status = UpdateStatus.Downloading { version: version.clone() }
+    st.busy_since_s = now_s
+    UpdateAction.Stage {
+        url,
+        ua: release_user_agent(SWITCHBLADE_RELEASE_APP, st.build_channel, st.version),
+        sha256: target.sha256.clone(),
+        size: target.size,
+        version: version.clone(),
+        work_root: st.work_root.clone(),
+    }
+}
+
+priv fn update_begin_install(mut st: UpdateState, now_s: i64) -> UpdateAction {
+    if !st.enabled || st.status.is_busy() { return UpdateAction.None }
+    if st.staged is .Some(s) {
+        st.install_after_stage = false
+        st.status = UpdateStatus.Installing { version: s.version.clone() }
+        st.busy_since_s = now_s
+        return UpdateAction.Install {
+            staged_app: s.app.clone(),
+            staged_dir: s.dir.clone(),
+            dest_app: st.app_bundle.clone(),
+            version: s.version.clone(),
+            sha256: s.sha256.clone(),
+        }
+    }
+    if st.available is .Some(a) {
+        if st.work_root.len() == 0 {
+            st.status = UpdateStatus.Failed { message: "staging folder unavailable" }
+            return UpdateAction.None
+        }
+        let ver = a.version.clone()
+        let tgt = a.target.clone()
+        let url = release_resolve_target_url(st.service, tgt.url) ?? {
+            st.status = UpdateStatus.Failed { message: "invalid download URL" }
+            return UpdateAction.None
+        }
+        st.install_after_stage = true
+        return update_start_stage(mut st, url, ver, tgt, now_s)
+    }
+    UpdateAction.None
+}
+
+pub struct UpdateEventResult {
+    pub action: UpdateAction = UpdateAction.None
+    pub discard_dir: str = ""
+    pub toast: str = ""
+}
+
+/// Recover immediately if the native shim refused to start an async task or timed out.
+priv fn update_on_dispatch_failed(mut st: UpdateState, msg: str, now_s: i64) -> UpdateEventResult {
+    update_fail(mut st, msg, now_s)
+}
+
+priv fn update_check_busy_timeout(mut st: UpdateState, now_s: i64) -> UpdateEventResult {
+    if st.status.is_busy() && st.busy_since_s > 0 && now_s >= st.busy_since_s + UPDATE_BUSY_TIMEOUT_S {
+        update_fail(mut st, "update timed out", now_s)
+    } else {
+        UpdateEventResult {}
+    }
+}
+
+priv fn update_apply_wire_event(mut st: UpdateState, rec: str, now_s: i64) -> UpdateEventResult {
+    let cols = std.text.split(rec, "\t")
+    let tag = cols[0]
+    if tag == "MANIFEST" || tag == "NOT_MODIFIED" {
+        let (candidate_etag, manifest_text, is_fresh) = if tag == "MANIFEST" {
+            if cols.len() < 3 { return update_fail(mut st, "malformed updater response", now_s) }
+            (tsv_unescape(cols[1]), tsv_unescape(cols[2]), true)
+        } else {
+            if st.cached_manifest.len() == 0 { return update_fail(mut st, "304 Not Modified without cached manifest", now_s) }
+            (st.etag.clone(), st.cached_manifest.clone(), false)
+        }
+        let inst_channel: Option<str> = if update_is_release_channel(st.build_channel) {
+            Option<str>.Some(st.build_channel.clone())
+        } else {
+            Option<str>.None
+        }
+        let dec = release_decide(ReleaseDecideInput {
+            app: SWITCHBLADE_RELEASE_APP,
+            artifact: SWITCHBLADE_RELEASE_ARTIFACT,
+            channel: st.channel.clone(),
+            manifest: manifest_text.clone(),
+            install: ReleaseInstall {
+                version: st.version.clone(),
+                target: st.target.clone(),
+                distribution: "direct",
+                rollout_bucket: st.rollout_bucket,
+                channel: inst_channel,
+            },
+            sig_policy: st.sig_policy.clone(),
+        })
+        if dec is ReleaseDecision.Reject { reason } {
+            let msg = if reason is ReleaseRejectReason.BadSignature {
+                "release manifest signature verification failed"
+            } else {
+                "release manifest is unusable"
+            }
+            return update_fail(mut st, msg, now_s)
+        }
+        if is_fresh {
+            st.etag = candidate_etag
+            st.cached_manifest = manifest_text
+        }
+        st.next_check_s = now_s + update_next_check_after_s(st.channel, 0)
+        match dec {
+            ReleaseDecision.None { .. } | ReleaseDecision.Notify { .. } => {
+                st.failures = 0
+                st.attempted_sha = ""
+                st.available = Option<AvailableUpdate>.None
+                let discard_dir = update_discard_staged(mut st)
+                st.status = UpdateStatus.UpToDate
+                UpdateEventResult { discard_dir, toast: update_settle(mut st, "Switchblade is up to date") }
+            }
+            ReleaseDecision.Install { version, target, .. } => {
+                if st.attempted_sha != target.sha256 {
+                    st.failures = 0
+                    st.attempted_sha = target.sha256.clone()
+                }
+                if st.refused is .Some(rf) {
+                    if rf.sha256 == target.sha256 {
+                        return update_fail(mut st, rf.reason.clone(), now_s)
+                    }
+                    st.refused = Option<RefusedUpdate>.None
+                }
+                if st.staged is .Some(s) && s.sha256 == target.sha256 {
+                    st.failures = 0
+                    st.attempted_sha = ""
+                    st.status = UpdateStatus.Ready { version: version.clone() }
+                    return UpdateEventResult { toast: update_settle(mut st, "Switchblade $version is ready to install") }
+                }
+                if !st.replaceable_ok {
+                    let msg = if st.replaceable_err.len() > 0 { st.replaceable_err.clone() } else { "Switchblade cannot update itself here" }
+                    return update_fail(mut st, msg, now_s)
+                }
+                if !st.automatic {
+                    st.failures = 0
+                    st.attempted_sha = ""
+                    let discard_dir = update_discard_staged(mut st)
+                    st.available = Option<AvailableUpdate>.Some(AvailableUpdate { version: version.clone(), target })
+                    st.status = UpdateStatus.Available { version: version.clone() }
+                    return UpdateEventResult { discard_dir, toast: update_settle(mut st, "Switchblade $version is available") }
+                }
+                if st.work_root.len() == 0 {
+                    return update_fail(mut st, "staging folder unavailable", now_s)
+                }
+                let dl_url = release_resolve_target_url(st.service, target.url) ?? return update_fail(mut st, "invalid update target URL", now_s)
+                UpdateEventResult { action: update_start_stage(mut st, dl_url, version, target, now_s) }
+            }
+            ReleaseDecision.Reject { .. } => update_fail(mut st, "release manifest is unusable", now_s)
+        }
+    } else if tag == "STAGED" && cols.len() >= 5 {
+        let ver = tsv_unescape(cols[1])
+        let sha = tsv_unescape(cols[2])
+        let dir = tsv_unescape(cols[3])
+        let app = tsv_unescape(cols[4])
+        let discard_dir = update_discard_staged(mut st)
+        st.available = Option<AvailableUpdate>.None
+        st.staged = Option<StagedUpdate>.Some(StagedUpdate { version: ver.clone(), sha256: sha, dir, app })
+        st.failures = 0
+        st.attempted_sha = ""
+        st.status = UpdateStatus.Ready { version: ver.clone() }
+        let install_now = st.install_after_stage
+        st.install_after_stage = false
+        if install_now && st.enabled {
+            let action = update_begin_install(mut st, now_s)
+            UpdateEventResult { action, discard_dir }
+        } else {
+            UpdateEventResult { discard_dir, toast: update_settle(mut st, "Switchblade $ver is ready to install") }
+        }
+    } else if tag == "FETCH_ERR" || tag == "STAGE_ERR" {
+        let msg = if cols.len() >= 2 { tsv_unescape(cols[1]) } else { "update check failed" }
+        update_fail(mut st, msg, now_s)
+    } else if tag == "INSTALL_ERR" {
+        let sha = if cols.len() >= 2 { tsv_unescape(cols[1]) } else { "" }
+        let msg = if cols.len() >= 3 { tsv_unescape(cols[2]) } else { "install failed" }
+        let discard_dir = update_discard_staged(mut st)
+        st.available = Option<AvailableUpdate>.None
+        if sha.len() > 0 && update_is_verification_failure(msg) {
+            st.refused = Option<RefusedUpdate>.Some(RefusedUpdate { sha256: sha, reason: msg.clone() })
+        }
+        let failed = update_fail(mut st, msg, now_s)
+        UpdateEventResult { discard_dir, toast: failed.toast }
+    } else if st.status.is_busy() {
+        update_fail(mut st, "unexpected updater event", now_s)
+    } else {
+        UpdateEventResult {}
+    }
+}
+
+/// True when an install failure proves the update artifact itself failed integrity, signature,
+/// Team ID, bundle metadata, or Gatekeeper checks (permanent refusal for that SHA-256), as opposed
+/// to transient host errors (`not writable`, busy swap, relaunch hiccup) which should retry.
+priv fn update_is_verification_failure(msg: str) -> bool {
+    let low = std.text.lower(msg)
+    std.text.contains(low, "signature")
+        || std.text.contains(low, "team ")
+        || std.text.contains(low, "team id")
+        || std.text.contains(low, "team-id")
+        || std.text.contains(low, "sha-256")
+        || std.text.contains(low, "sha256")
+        || std.text.contains(low, "checksum")
+        || std.text.contains(low, "digest")
+        || std.text.contains(low, "verification")
+        || std.text.contains(low, "authenticode")
+        || std.text.contains(low, "unexpected publisher")
+        || std.text.contains(low, "gatekeeper")
+        || std.text.contains(low, "notariz")
+        || std.text.contains(low, "unexpected bundle id")
+        || std.text.contains(low, "version mismatch")
+        || std.text.contains(low, "info.plist is unreadable")
+}
+
+priv fn update_fail(mut st: UpdateState, msg: str, now_s: i64) -> UpdateEventResult {
+    st.failures = st.failures + 1
+    st.next_check_s = now_s + update_next_check_after_s(st.channel, st.failures)
+    let toast = update_settle(mut st, "Couldn't update: $msg")
+    st.status = update_held_status(st) ?? UpdateStatus.Failed { message: msg.clone() }
+    UpdateEventResult { toast }
+}

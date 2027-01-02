@@ -1,0 +1,571 @@
+/// Hyperkey: one key (Caps Lock or any left/right modifier) held down acts as ⌃⌥⌘, the Hyper chord, or
+/// ⌃⌥⌘⇧, and pressed alone can send Escape, toggle Caps Lock, or open Switchblade. This is the pure side: the
+/// settings and their overrides tag, the editor's rows, and the `hidutil` UserKeyMapping JSON that
+/// remaps the key to F18 and undoes it without disturbing any other remap. `hyperkey_mac.m` sets
+/// the HID property; the summon key tap (`summon_keys_core.h`) turns F18 into the modifier flags.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum HyperkeyKey { CapsLock, RightCmd, RightOpt, RightShift, LeftCtrl, RightCtrl, LeftCmd, LeftOpt, LeftShift }
+
+@derive(Eq, Copy)
+pub enum HyperkeyQuick { Nothing, Escape, CapsLock, Summon }
+
+/// Hyperkey's settings: off by default; Caps Lock as ⌃⌥⌘ with nothing on a quick press once on.
+@derive(Copy)
+pub struct HyperkeyConfig {
+    pub enabled: bool = false
+    pub key: HyperkeyKey = HyperkeyKey.CapsLock
+    pub shift: bool = false
+    pub quick: HyperkeyQuick = HyperkeyQuick.Nothing
+}
+
+/// What the host reported for the last remap.
+@derive(Eq, Copy)
+pub enum HyperkeyStatus { Off, Active, NeedsAccessibility, Failed, NeedsInputMonitoring, Pending, Ready, NoKeyboard }
+
+/// USB HID keyboard-page usages as `hidutil` spells them (usage page 7 in the high bits).
+priv const HID_USAGE_CAPS_LOCK: u64 = 0x0007_0000_0039
+priv const HID_USAGE_LEFT_CTRL: u64 = 0x0007_0000_00E0
+priv const HID_USAGE_LEFT_SHIFT: u64 = 0x0007_0000_00E1
+priv const HID_USAGE_LEFT_OPT: u64 = 0x0007_0000_00E2
+priv const HID_USAGE_LEFT_CMD: u64 = 0x0007_0000_00E3
+priv const HID_USAGE_RIGHT_CTRL: u64 = 0x0007_0000_00E4
+priv const HID_USAGE_RIGHT_SHIFT: u64 = 0x0007_0000_00E5
+priv const HID_USAGE_RIGHT_OPT: u64 = 0x0007_0000_00E6
+priv const HID_USAGE_RIGHT_CMD: u64 = 0x0007_0000_00E7
+priv const HID_USAGE_F18: u64 = 0x0007_0000_006D
+
+/// The prefix of every UserKeyMapping document `hyperkey_mac.m` accepts.
+priv const HYPERKEY_JSON_PREFIX: str = "{\"UserKeyMapping\":["
+/// Largest UserKeyMapping document `hyperkey_mac.m` accepts, in bytes.
+priv const HYPERKEY_JSON_MAX: u64 = 4096
+
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyKey.label(k: HyperkeyKey) -> str {
+    match k {
+        HyperkeyKey.CapsLock => "Caps Lock"
+        HyperkeyKey.LeftCtrl => "Left ⌃"
+        HyperkeyKey.RightCtrl => "Right ⌃"
+        HyperkeyKey.LeftOpt => "Left ⌥"
+        HyperkeyKey.RightOpt => "Right ⌥"
+        HyperkeyKey.LeftCmd => "Left ⌘"
+        HyperkeyKey.RightCmd => "Right ⌘"
+        HyperkeyKey.LeftShift => "Left ⇧"
+        HyperkeyKey.RightShift => "Right ⇧"
+    }
+}
+
+/// Platform spelling: Windows keeps `RightCmd` as Right Ctrl for existing stored configs, maps
+/// synced `RightCtrl`/`LeftCmd` to Right/Left Ctrl, and omits Left/Right Win from the picker.
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyKey.label_for(k: HyperkeyKey, platform: Platform) -> str {
+    if platform.is_windows() {
+        match k {
+            HyperkeyKey.CapsLock => "Caps Lock"
+            HyperkeyKey.LeftCtrl | HyperkeyKey.LeftCmd => "Left Ctrl"
+            HyperkeyKey.RightCmd | HyperkeyKey.RightCtrl => "Right Ctrl"
+            HyperkeyKey.LeftOpt => "Left Alt"
+            HyperkeyKey.RightOpt => "Right Alt"
+            HyperkeyKey.LeftShift => "Left Shift"
+            HyperkeyKey.RightShift => "Right Shift"
+        }
+    } else {
+        k.label()
+    }
+}
+
+/// Full row title for the key picker: pairs cleanly with the modifier symbol tile on macOS.
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyKey.picker_label_for(k: HyperkeyKey, platform: Platform) -> str {
+    if platform.is_windows() { return k.label_for(platform) }
+    match k {
+        HyperkeyKey.CapsLock => "Caps Lock"
+        HyperkeyKey.LeftCtrl => "Left Control"
+        HyperkeyKey.RightCtrl => "Right Control"
+        HyperkeyKey.LeftOpt => "Left Option"
+        HyperkeyKey.RightOpt => "Right Option"
+        HyperkeyKey.LeftCmd => "Left Command"
+        HyperkeyKey.RightCmd => "Right Command"
+        HyperkeyKey.LeftShift => "Left Shift"
+        HyperkeyKey.RightShift => "Right Shift"
+    }
+}
+
+/// SF symbol name for the row tile, using glyphs registered on Windows when running there.
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyKey.symbol_for(k: HyperkeyKey, platform: Platform) -> str {
+    if platform.is_windows() {
+        return if k == HyperkeyKey.CapsLock { "capslock" } else { "keyboard" }
+    }
+    match k {
+        HyperkeyKey.CapsLock => "capslock"
+        HyperkeyKey.LeftCtrl | HyperkeyKey.RightCtrl => "control"
+        HyperkeyKey.LeftOpt | HyperkeyKey.RightOpt => "option"
+        HyperkeyKey.LeftCmd | HyperkeyKey.RightCmd => "command"
+        HyperkeyKey.LeftShift | HyperkeyKey.RightShift => "shift"
+    }
+}
+
+/// Stable index shared with the host config bits 4-7 (0..3 stay fixed for existing callers).
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyKey.ix(k: HyperkeyKey) -> u64 {
+    match k {
+        HyperkeyKey.CapsLock => 0
+        HyperkeyKey.RightCmd => 1
+        HyperkeyKey.RightOpt => 2
+        HyperkeyKey.RightShift => 3
+        HyperkeyKey.LeftCtrl => 4
+        HyperkeyKey.RightCtrl => 5
+        HyperkeyKey.LeftCmd => 6
+        HyperkeyKey.LeftOpt => 7
+        HyperkeyKey.LeftShift => 8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyKey.slug(k: HyperkeyKey) -> str {
+    match k {
+        HyperkeyKey.CapsLock => "caps"
+        HyperkeyKey.RightCmd => "rcmd"
+        HyperkeyKey.RightOpt => "ropt"
+        HyperkeyKey.RightShift => "rshift"
+        HyperkeyKey.LeftCtrl => "lctrl"
+        HyperkeyKey.RightCtrl => "rctrl"
+        HyperkeyKey.LeftCmd => "lcmd"
+        HyperkeyKey.LeftOpt => "lopt"
+        HyperkeyKey.LeftShift => "lshift"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn HyperkeyKey.hid_usage(k: HyperkeyKey) -> u64 {
+    match k {
+        HyperkeyKey.CapsLock => HID_USAGE_CAPS_LOCK
+        HyperkeyKey.RightCmd => HID_USAGE_RIGHT_CMD
+        HyperkeyKey.RightOpt => HID_USAGE_RIGHT_OPT
+        HyperkeyKey.RightShift => HID_USAGE_RIGHT_SHIFT
+        HyperkeyKey.LeftCtrl => HID_USAGE_LEFT_CTRL
+        HyperkeyKey.RightCtrl => HID_USAGE_RIGHT_CTRL
+        HyperkeyKey.LeftCmd => HID_USAGE_LEFT_CMD
+        HyperkeyKey.LeftOpt => HID_USAGE_LEFT_OPT
+        HyperkeyKey.LeftShift => HID_USAGE_LEFT_SHIFT
+    }
+}
+
+/// Canonical picker entry for `k` on `platform` (collapses synced macOS aliases on Windows).
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyKey.canonical_for(k: HyperkeyKey, platform: Platform) -> HyperkeyKey {
+    if !platform.is_windows() { return k }
+    match k {
+        HyperkeyKey.RightCtrl => HyperkeyKey.RightCmd
+        HyperkeyKey.LeftCmd => HyperkeyKey.LeftCtrl
+        _ => k
+    }
+}
+
+/// Number of selectable keys in the picker for `platform` (9 on macOS, 7 on Windows).
+@budget(max_heap_allocs: 0)
+pub fn hyperkey_key_count_for(platform: Platform) -> u64 {
+    if platform.is_windows() { 7 } else { 9 }
+}
+
+/// Selectable key at picker row `i` in display order (Caps Lock, then left/right modifier pairs).
+@budget(max_heap_allocs: 0)
+pub fn hyperkey_key_at_for(i: u64, platform: Platform) -> HyperkeyKey {
+    if platform.is_windows() {
+        return match i {
+            1 => HyperkeyKey.LeftCtrl
+            2 => HyperkeyKey.RightCmd
+            3 => HyperkeyKey.LeftOpt
+            4 => HyperkeyKey.RightOpt
+            5 => HyperkeyKey.LeftShift
+            6 => HyperkeyKey.RightShift
+            _ => HyperkeyKey.CapsLock
+        }
+    }
+    match i {
+        1 => HyperkeyKey.LeftCtrl
+        2 => HyperkeyKey.RightCtrl
+        3 => HyperkeyKey.LeftOpt
+        4 => HyperkeyKey.RightOpt
+        5 => HyperkeyKey.LeftCmd
+        6 => HyperkeyKey.RightCmd
+        7 => HyperkeyKey.LeftShift
+        8 => HyperkeyKey.RightShift
+        _ => HyperkeyKey.CapsLock
+    }
+}
+
+/// Picker row index of `k` on `platform`, folding synced Windows aliases onto their row.
+@budget(max_heap_allocs: 0)
+pub fn hyperkey_key_pos_for(k: HyperkeyKey, platform: Platform) -> u64 {
+    let want = k.canonical_for(platform)
+    let n = hyperkey_key_count_for(platform)
+    for i: u64 in 0..n {
+        if hyperkey_key_at_for(i, platform) == want { return i }
+    }
+    0
+}
+
+/// The next key forward or back in `platform`'s display order, wrapping around.
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyKey.step_for(k: HyperkeyKey, forward: bool, platform: Platform) -> HyperkeyKey {
+    let n = hyperkey_key_count_for(platform)
+    let pos = hyperkey_key_pos_for(k, platform)
+    let next = if forward { (pos + 1) % n } else { (pos + n - 1) % n }
+    hyperkey_key_at_for(next, platform)
+}
+
+/// The next key forward or back in macOS display order, wrapping around.
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyKey.step(k: HyperkeyKey, forward: bool) -> HyperkeyKey {
+    k.step_for(forward, Platform.MacOS)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyKey.from_slug(s: str) -> HyperkeyKey {
+    match s {
+        "rcmd" => HyperkeyKey.RightCmd
+        "ropt" => HyperkeyKey.RightOpt
+        "rshift" => HyperkeyKey.RightShift
+        "lctrl" => HyperkeyKey.LeftCtrl
+        "rctrl" => HyperkeyKey.RightCtrl
+        "lcmd" => HyperkeyKey.LeftCmd
+        "lopt" => HyperkeyKey.LeftOpt
+        "lshift" => HyperkeyKey.LeftShift
+        _ => HyperkeyKey.CapsLock
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hyperkey_is_owned_usage(src: u64) -> bool {
+    src == HID_USAGE_CAPS_LOCK || (src >= HID_USAGE_LEFT_CTRL && src <= HID_USAGE_RIGHT_CMD)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyQuick.label(q: HyperkeyQuick) -> str {
+    match q {
+        HyperkeyQuick.Nothing => "Nothing"
+        HyperkeyQuick.Escape => "Escape"
+        HyperkeyQuick.CapsLock => "Caps Lock"
+        HyperkeyQuick.Summon => "Open Switchblade"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn HyperkeyQuick.slug(q: HyperkeyQuick) -> str {
+    match q {
+        HyperkeyQuick.Nothing => "none"
+        HyperkeyQuick.Escape => "escape"
+        HyperkeyQuick.CapsLock => "caps"
+        HyperkeyQuick.Summon => "summon"
+    }
+}
+
+/// The next quick-press action forward or back, wrapping: Nothing, Escape, Caps Lock, Open Switchblade.
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyQuick.step(q: HyperkeyQuick, forward: bool) -> HyperkeyQuick {
+    match q {
+        HyperkeyQuick.Nothing => if forward { HyperkeyQuick.Escape } else { HyperkeyQuick.Summon }
+        HyperkeyQuick.Escape => if forward { HyperkeyQuick.CapsLock } else { HyperkeyQuick.Nothing }
+        HyperkeyQuick.CapsLock => if forward { HyperkeyQuick.Summon } else { HyperkeyQuick.Escape }
+        HyperkeyQuick.Summon => if forward { HyperkeyQuick.Nothing } else { HyperkeyQuick.CapsLock }
+    }
+}
+
+/// Like `step`, skipping macOS-only `Open Switchblade` on Windows until its hook handles it.
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyQuick.step_for(q: HyperkeyQuick, forward: bool, platform: Platform) -> HyperkeyQuick {
+    let next = q.step(forward)
+    if platform.is_windows() && next == HyperkeyQuick.Summon { next.step(forward) } else { next }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn HyperkeyQuick.from_slug(s: str) -> HyperkeyQuick {
+    if s == "escape" {
+        HyperkeyQuick.Escape
+    } else if s == "caps" {
+        HyperkeyQuick.CapsLock
+    } else if s == "summon" {
+        HyperkeyQuick.Summon
+    } else {
+        HyperkeyQuick.Nothing
+    }
+}
+
+/// How the chord reads in macOS shortcut labels while Hyperkey is active: always the Hyper star,
+/// since `⇧` is folded into it when `shift` is on.
+pub fn HyperkeyConfig.chord_label(c: HyperkeyConfig) -> str {
+    let _ = c
+    format_hotkey_key_label(MOD_HYPER, "")
+}
+
+/// Windows has no Hyper star glyph or ⌘/⌥ keys: spell the same chord with the Win32 names
+/// `shortcut_text` already uses for stored chords (Hyper -> Win+Ctrl+Alt).
+@budget(max_heap_allocs: 0)
+priv fn HyperkeyConfig.chord_label_for(c: HyperkeyConfig, platform: Platform) -> str {
+    if platform.is_windows() {
+        if c.shift { "Win+Ctrl+Alt+Shift" } else { "Win+Ctrl+Alt" }
+    } else {
+        c.chord_label()
+    }
+}
+
+/// The Settings row's value: `Off`, or the key and what it becomes (`Caps Lock → ` and the chord).
+pub fn HyperkeyConfig.summary(c: HyperkeyConfig) -> str {
+    if c.enabled { "${c.key.label()} → ${c.chord_label()}" } else { "Off" }
+}
+
+pub fn HyperkeyConfig.summary_for(c: HyperkeyConfig, platform: Platform) -> str {
+    if platform.is_windows() {
+        if c.enabled { "${c.key.label_for(platform)} → ${c.chord_label_for(platform)}" } else { "Off" }
+    } else {
+        c.summary()
+    }
+}
+
+/// True for the shipped defaults, which the overrides file leaves out.
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyConfig.is_default(c: HyperkeyConfig) -> bool {
+    !c.enabled && c.key == HyperkeyKey.CapsLock && !c.shift && c.quick == HyperkeyQuick.Nothing
+}
+
+/// The overrides `HK` value: `on,key,shift,quick` (`1,caps,0,escape`).
+pub fn HyperkeyConfig.encode(c: HyperkeyConfig) -> str {
+    "${if c.enabled { "1" } else { "0" }},${c.key.slug()},${if c.shift { "1" } else { "0" }},${c.quick.slug()}"
+}
+
+/// Reads an `HK` value back; anything missing or unknown keeps its default.
+pub fn HyperkeyConfig.decode(raw: str) -> HyperkeyConfig {
+    let parts: Vec<str> = std.text.split(std.text.trim(raw), ",")
+    let n = parts.len()
+    HyperkeyConfig {
+        enabled: n > 0 && parts[0] == "1",
+        key: if n > 1 { HyperkeyKey.from_slug(parts[1]) } else { HyperkeyKey.CapsLock },
+        shift: n > 2 && parts[2] == "1",
+        quick: if n > 3 { HyperkeyQuick.from_slug(parts[3]) } else { HyperkeyQuick.Nothing },
+    }
+}
+
+/// The Hyperkey editor's rows, top to bottom.
+@derive(Eq, Copy)
+pub enum HyperkeyRow { Enabled, Key, Shift, Quick }
+
+priv const HYPERKEY_ROW_COUNT: u64 = 4
+
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyRow.from_ix(i: u64) -> HyperkeyRow {
+    if i == 0 { HyperkeyRow.Enabled } else if i == 1 { HyperkeyRow.Key } else if i == 2 { HyperkeyRow.Shift } else { HyperkeyRow.Quick }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyRow.title(r: HyperkeyRow) -> str {
+    match r {
+        HyperkeyRow.Enabled => "Enabled"
+        HyperkeyRow.Key => "Key"
+        HyperkeyRow.Shift => "Include ⇧"
+        HyperkeyRow.Quick => "Quick Press"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyRow.title_for(r: HyperkeyRow, platform: Platform) -> str {
+    if platform.is_windows() && r == HyperkeyRow.Shift { "Include Shift" } else { r.title() }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyRow.symbol(r: HyperkeyRow) -> str {
+    match r {
+        HyperkeyRow.Enabled => "power"
+        HyperkeyRow.Key => "capslock"
+        HyperkeyRow.Shift => "shift"
+        HyperkeyRow.Quick => "hand.tap"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyRow.slug(r: HyperkeyRow) -> str {
+    match r {
+        HyperkeyRow.Enabled => "enabled"
+        HyperkeyRow.Key => "key"
+        HyperkeyRow.Shift => "shift"
+        HyperkeyRow.Quick => "quick"
+    }
+}
+
+/// Whether ←/→ pick this row's value from a list (the switches only toggle).
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyRow.cycles(r: HyperkeyRow) -> bool {
+    r == HyperkeyRow.Key || r == HyperkeyRow.Quick
+}
+
+/// The row's value as the editor shows it: a switch's state, or the picked key or action.
+pub fn HyperkeyRow.value(r: HyperkeyRow, c: HyperkeyConfig) -> str {
+    match r {
+        HyperkeyRow.Enabled => if c.enabled { "On" } else { "Off" }
+        HyperkeyRow.Key => c.key.label()
+        HyperkeyRow.Shift => if c.shift { "On" } else { "Off" }
+        HyperkeyRow.Quick => c.quick.label()
+    }
+}
+
+pub fn HyperkeyRow.value_for(r: HyperkeyRow, c: HyperkeyConfig, platform: Platform) -> str {
+    if r == HyperkeyRow.Key { c.key.label_for(platform) } else { r.value(c) }
+}
+
+/// `c` after ↵, ← or → on row `r`: a switch flips, a list steps forward or back.
+@budget(max_heap_allocs: 0)
+priv fn hyperkey_apply_row(c: HyperkeyConfig, r: HyperkeyRow, forward: bool) -> HyperkeyConfig {
+    match r {
+        HyperkeyRow.Enabled => HyperkeyConfig { enabled: !c.enabled, ..c }
+        HyperkeyRow.Key => HyperkeyConfig { key: c.key.step(forward), ..c }
+        HyperkeyRow.Shift => HyperkeyConfig { shift: !c.shift, ..c }
+        HyperkeyRow.Quick => HyperkeyConfig { quick: c.quick.step(forward), ..c }
+    }
+}
+
+/// Like `hyperkey_apply_row`, keeping platform-supported key and quick-press options.
+@budget(max_heap_allocs: 0)
+priv fn hyperkey_apply_row_for(c: HyperkeyConfig, r: HyperkeyRow, forward: bool, platform: Platform) -> HyperkeyConfig {
+    if r == HyperkeyRow.Key {
+        HyperkeyConfig { key: c.key.step_for(forward, platform), ..c }
+    } else if r == HyperkeyRow.Quick {
+        HyperkeyConfig { quick: c.quick.step_for(forward, platform), ..c }
+    } else {
+        hyperkey_apply_row(c, r, forward)
+    }
+}
+
+/// Whether the host reported a persistent problem (missing permission, no keyboard, or failed
+/// remap/restore), rather than `Off`, `Active`, or the transient `Pending`/`Ready` steps.
+@budget(max_heap_allocs: 0)
+priv fn hyperkey_status_is_issue(s: HyperkeyStatus) -> bool {
+    match s {
+        HyperkeyStatus.NeedsAccessibility | HyperkeyStatus.NeedsInputMonitoring | HyperkeyStatus.Failed | HyperkeyStatus.NoKeyboard => true
+        HyperkeyStatus.Off | HyperkeyStatus.Active | HyperkeyStatus.Pending | HyperkeyStatus.Ready => false
+    }
+}
+
+/// Whether the Hyperkey editor replaces its rows with the full-panel macOS Accessibility primer.
+@budget(max_heap_allocs: 0)
+priv fn hyperkey_shows_ax_primer(platform: Platform, status: HyperkeyStatus, needs_ax: bool) -> bool {
+    platform.is_macos() && (needs_ax || status == HyperkeyStatus.NeedsAccessibility)
+}
+
+/// Only persistent failures override the parent Settings › Hotkeys row summary; transient
+/// `Pending`/`Ready` steps and brief `Off`/`Active` lag stay quiet.
+priv fn hyperkey_state_label(c: HyperkeyConfig, status: HyperkeyStatus) -> str {
+    if !hyperkey_status_is_issue(status) { return "" }
+    if c.enabled { "Not active" } else { "Restore failed" }
+}
+
+/// One `hidutil` UserKeyMapping entry: HID usage `src` sends `dst` instead.
+@derive(Eq, Copy)
+pub struct HidKeyMapping {
+    pub src: u64
+    pub dst: u64
+}
+
+priv const HEX_NOT_A_DIGIT: u64 = 16
+
+/// The number after `key` in `block` (`Key = 30064771129;` or `"Key":0x700000039`), decimal or 0x hex.
+priv fn hyperkey_number_after(block: str, key: str) -> Option<u64> {
+    let at = (try std.text.find(block, key)).ok() ?? return .None
+    let i: u64 = at + key.len()
+    while i < block.len() && !std.text.is_ascii_digit(block.byte(i)) {
+        let b = block.byte(i)
+        if b != ' ' && b != '=' && b != ':' && b != '"' && b != '\t' { return .None }
+        i = i + 1
+    }
+    if i >= block.len() { return .None }
+    let hex = i + 1 < block.len() && block.byte(i) == '0' && (block.byte(i + 1) == 'x' || block.byte(i + 1) == 'X')
+    if hex { i = i + 2 }
+    let v: u64 = 0
+    let digits: u64 = 0
+    while i < block.len() && digits < 16 {
+        let b = block.byte(i)
+        let d: u64 = if std.text.is_ascii_digit(b) {
+            (b - '0').to_u64()
+        } else if hex && b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if hex && b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            HEX_NOT_A_DIGIT
+        }
+        if d == HEX_NOT_A_DIGIT { break }
+        v = if hex { v * 16 + d } else { v * 10 + d }
+        digits = digits + 1
+        i = i + 1
+    }
+    if digits == 0 { .None } else { .Some(v) }
+}
+
+/// Every `{Src, Dst}` pair in `hidutil property --get UserKeyMapping` output, in order; `(null)` or
+/// anything unreadable yields none.
+priv fn hyperkey_parse_mappings(raw: str) -> Vec<HidKeyMapping> {
+    let out: Vec<HidKeyMapping> = []
+    for block in std.text.split(raw, "{") {
+        let src = hyperkey_number_after(block, "HIDKeyboardModifierMappingSrc")
+        let dst = hyperkey_number_after(block, "HIDKeyboardModifierMappingDst")
+        if src is .Some(s) && dst is .Some(d) {
+            out.push(HidKeyMapping { src: s, dst: d })
+        }
+    }
+    out
+}
+
+/// The `hidutil property --set` document for `maps`, usages in hex as Apple's TN2450 writes them.
+priv fn hyperkey_mapping_json(maps: Vec<HidKeyMapping>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(32 + maps.len() * 96)
+    buf.push_str(HYPERKEY_JSON_PREFIX)
+    for i: u64 in 0..maps.len() {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_str("{\"HIDKeyboardModifierMappingSrc\":0x")
+        buf.push_hex(maps[i].src, 0, std.enc.Case.Upper)
+        buf.push_str(",\"HIDKeyboardModifierMappingDst\":0x")
+        buf.push_hex(maps[i].dst, 0, std.enc.Case.Upper)
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    bytes_into_str(buf)
+}
+
+/// What `hidutil` runs to turn Hyperkey's key into F18 (`apply`) and to put things back (`restore`).
+pub struct HyperkeyRemap {
+    pub apply: str
+    pub restore: str
+}
+
+/// A verified service baseline has already replayed any pending undo, so preserve
+/// it exactly. For legacy raw hidutil input, remove stale Hyperkey entries first.
+priv fn hyperkey_remap(config: HyperkeyConfig, current: str, verified: bool) -> HyperkeyRemap {
+    let base: Vec<HidKeyMapping> = []
+    for m in hyperkey_parse_mappings(current) {
+        let owned_key = hyperkey_is_owned_usage(m.src)
+        // A recovered service snapshot is already clean. Even a Caps → F18
+        // entry belongs to the user when no live undo identifies it as ours.
+        if verified || !owned_key || m.dst != HID_USAGE_F18 { base.push(m) }
+    }
+    let src = config.key.hid_usage()
+    let apply: Vec<HidKeyMapping> = []
+    for m in base {
+        if m.src != src { apply.push(m) }
+    }
+    apply.push(HidKeyMapping { src, dst: HID_USAGE_F18 })
+    HyperkeyRemap { apply: hyperkey_mapping_json(apply), restore: hyperkey_mapping_json(base) }
+}
+
+/// Whether `doc` is a UserKeyMapping document `hyperkey_mac.m` would run: the fixed prefix, at most
+/// `HYPERKEY_JSON_MAX` bytes of digits, letters and JSON punctuation (no spaces, quotes only as keys).
+priv fn hyperkey_json_is_safe(doc: str) -> bool {
+    if doc.len() <= HYPERKEY_JSON_PREFIX.len() || doc.len() > HYPERKEY_JSON_MAX || !doc.starts_with(HYPERKEY_JSON_PREFIX) { return false }
+    if doc.byte(doc.len() - 1) != '}' { return false }
+    for i: u64 in 0..doc.len() {
+        let b = doc.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '{' || b == '}' || b == '[' || b == ']' || b == '"' || b == ':' || b == ','
+        if !ok { return false }
+    }
+    true
+}

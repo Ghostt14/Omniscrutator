@@ -1,0 +1,525 @@
+/// Typesetting for plugin detail content: a title, a subtitle, Markdown and typed metadata become
+/// positioned text, fills and symbols. Every line breaks at a measured width, after a space, a slash
+/// or a hyphen, and inside a word only when the word is wider than the column.
+namespace switchblade
+
+/// True when `text[i]` starts a CJK scalar that may break on either side in a wrapped line.
+@budget(max_heap_allocs: 0)
+priv fn doc_is_cjk_break(text: str, i: u64, n: u64) -> bool {
+    if text.byte(i) < 0xE0 { return false }
+    let cp: u32 = std.text.decode_char_bounded(text, i, n).c
+    (cp >= 0x2E80 && cp <= 0x312F)
+        || (cp >= 0x31A0 && cp <= 0x31BF)
+        || (cp >= 0x31F0 && cp <= 0x31FF)
+        || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0xFF01 && cp <= 0xFF9F)
+        || (cp >= 0x20000 && cp <= 0x3FFFF)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn doc_next_scalar(s: str, at: u64) -> u64 {
+    let step: u64 = std.text.scalar_len(s.byte(at))
+    if step == 0 || at + step > s.len() { at + 1 } else { at + step }
+}
+
+priv const DOC_LINE_H: f32 = 19.0
+priv const DOC_CODE_LINE_H: f32 = 17.0
+priv const DOC_PARA_GAP: f32 = 9.0
+priv const DOC_HEAD_GAP: f32 = 14.0
+priv const DOC_RULE_GAP: f32 = 13.0
+priv const DOC_LIST_LEVEL_W: f32 = 14.0
+priv const DOC_BULLET_W: f32 = 13.0
+priv const DOC_QUOTE_X: f32 = 12.0
+priv const DOC_CODE_PAD_X: f32 = 11.0
+priv const DOC_CODE_PAD_Y: f32 = 8.0
+priv const DOC_CHIP_PAD: f32 = 4.0
+priv const DOC_META_ROW_H: f32 = 23.0
+priv const DOC_META_GAP: f32 = 16.0
+priv const DOC_TAG_H: f32 = 19.0
+priv const DOC_TAG_GAP: f32 = 5.0
+priv const DOC_TITLE_LINES: u64 = 3
+/// Bounds on what one plugin view can make the host typeset.
+priv const DOC_MAX_BYTES: u64 = 131072
+priv const DOC_MAX_LINES: u64 = 4096
+priv const DOC_MAX_PIECE_BYTES: u64 = 256
+priv const DOC_MAX_INLINE_BYTES: u64 = 4096
+priv const DOC_MAX_LABEL_BYTES: u64 = 1024
+priv const DOC_NO_LIMIT: u64 = 1_000_000
+
+/// One drawn piece of a document, in document coordinates. A non-empty `url` is a link target.
+pub enum DocItem {
+    Text { rect: ui.Rect, text: str, style: DocStyle, align: u8, url: str }
+    Fill { rect: ui.Rect, radius: f32, tone: GlassTone }
+    Symbol { rect: ui.Rect, name: str, ink: Ink, url: str }
+}
+
+@derive(Eq, Copy)
+pub struct DocStyle {
+    pub size: f32
+    pub weight: u8 = 0
+    pub ink: Ink = Ink.Text
+    /// Inline code: the run sits on a small tonal chip.
+    pub chip: bool = false
+}
+
+/// A typeset document. `side` is a second column that scrolls until its own end.
+pub struct PluginDoc {
+    pub body: Vec<DocItem> = []
+    pub body_h: f32 = 0.0
+    pub side: Vec<DocItem> = []
+    pub side_h: f32 = 0.0
+}
+
+/// A styled stretch of one paragraph.
+priv struct DocSpan {
+    text: str
+    style: DocStyle
+    url: str = ""
+}
+
+/// The smallest piece a line can break around. `glued` pieces continue the word before them.
+priv struct DocAtom {
+    text: str
+    span: u64
+    w: f32
+    vis_w: f32
+    glued: bool
+}
+
+/// The column being filled.
+priv struct DocCx {
+    out: Vec<DocItem> = []
+    x: f32 = 0.0
+    w: f32 = 0.0
+    y: f32 = 0.0
+    lines: u64 = 0
+    /// URL schemes the plugin's manifest lets it open; links outside them are drawn as text.
+    open: Vec<str> = []
+}
+
+/// The first `DOC_MAX_LABEL_BYTES` of a one-line label, more than any column can show.
+priv fn doc_label(s: str) -> str {
+    if s.len() <= DOC_MAX_LABEL_BYTES { s.clone() } else { s[0..std.text.floor_char_boundary(s, DOC_MAX_LABEL_BYTES)].clone() }
+}
+
+/// End of the piece of `text` that starts at `from`: just past its break opportunity, or
+/// `DOC_MAX_PIECE_BYTES` into a longer run without one. When `allow_cjk` is true, CJK scalars
+/// form their own breakable pieces so mixed lines wrap without leaving trailing gaps.
+@budget(max_heap_allocs: 0)
+priv fn doc_piece_end(text: str, from: u64, allow_cjk: bool) -> u64 {
+    let n = text.len()
+    let i = from
+    if allow_cjk && i < n && doc_is_cjk_break(text, i, n) {
+        i = doc_next_scalar(text, i)
+    } else {
+        while i < n && text.byte(i) != ' ' {
+            if allow_cjk && doc_is_cjk_break(text, i, n) { return i }
+            let b = text.byte(i)
+            i += 1
+            let breaks = b == '/' || b == '-'
+            if breaks && i - from > 1 && i < n && text.byte(i) != b && text.byte(i) != ' ' { return i }
+            if i - from >= DOC_MAX_PIECE_BYTES && std.text.is_char_boundary(text, i) { return i }
+        }
+    }
+    while i < n && text.byte(i) == ' ' { i += 1 }
+    i
+}
+
+priv fn doc_atoms(spans: Vec<DocSpan>) -> Vec<DocAtom> needs { TextMeasure } {
+    let out: Vec<DocAtom> = []
+    let open_word = false
+    for si: u64 in 0..spans.len() {
+        let sp = spans[si]
+        let allow_cjk = !sp.style.chip
+        let at: u64 = 0
+        while at < sp.text.len() {
+            let starts_cjk = allow_cjk && doc_is_cjk_break(sp.text, at, sp.text.len())
+            let end = doc_piece_end(sp.text, at, allow_cjk)
+            let piece: str = sp.text[at..end].clone()
+            let vis = std.text.trim_end(piece)
+            let pad: f32 = if !sp.style.chip { 0.0 } else { (if at == 0 { DOC_CHIP_PAD } else { 0.0 }) + (if end == sp.text.len() { DOC_CHIP_PAD } else { 0.0 }) }
+            let w = view_text_w(piece, sp.style.size, sp.style.weight.to_u64()) + pad
+            let vis_w = if vis.len() == piece.len() { w } else { view_text_w(vis, sp.style.size, sp.style.weight.to_u64()) + pad }
+            out.push(DocAtom { text: piece, span: si, w, vis_w, glued: open_word && !starts_cjk })
+            let last = sp.text.byte(end - 1)
+            open_word = !starts_cjk && last != ' ' && last != '/' && last != '-'
+            at = end
+        }
+    }
+    out
+}
+
+/// Draw `atoms[from..to]` as one line, one text run per span.
+priv fn doc_put_line(mut cx: DocCx, spans: Vec<DocSpan>, atoms: Vec<DocAtom>, from: u64, to: u64, x0: f32, line_h: f32) needs { TextMeasure } {
+    let x = x0
+    let i = from
+    while i < to {
+        let si = atoms[i].span
+        let text: str = ""
+        while i < to && atoms[i].span == si {
+            text.push(atoms[i].text)
+            i += 1
+        }
+        if i == to { text = std.text.trim_end(text) }
+        let sp = spans[si]
+        let w = view_text_w(text, sp.style.size, sp.style.weight.to_u64())
+        if sp.style.chip {
+            cx.out.push(.Fill { rect: ui.Rect.new(x, cx.y + (line_h - 17.0) * 0.5, w + DOC_CHIP_PAD * 2.0, 17.0), radius: RADIUS_ICON, tone: GlassTone.ChipActive })
+            x += DOC_CHIP_PAD
+        }
+        if text.len() > 0 {
+            cx.out.push(.Text { rect: ui.Rect.new(x, cx.y, w, line_h), text, style: sp.style, align: 0, url: sp.url.clone() })
+        }
+        x += w + (if sp.style.chip { DOC_CHIP_PAD } else { 0.0 })
+    }
+    cx.y += line_h
+    cx.lines += 1
+}
+
+/// Set `spans` as one paragraph from `x0` to the column's right edge. Line `max_lines` ends in `…`
+/// when text remains.
+priv fn doc_put_spans(mut cx: DocCx, spans: Vec<DocSpan>, x0: f32, line_h: f32, max_lines: u64) needs { TextMeasure } {
+    let avail = std.num.max(cx.x + cx.w - x0, 24.0)
+    let atoms = doc_atoms(spans)
+    let line: u64 = 1
+    let from: u64 = 0
+    while from < atoms.len() && cx.lines < DOC_MAX_LINES {
+        if line == max_lines {
+            let rest: str = ""
+            for i: u64 in from..atoms.len() { rest.push(atoms[i].text) }
+            let style = spans[atoms[from].span].style
+            let shown = view_fit_text(std.text.trim_end(rest), avail, style.size, style.weight.to_u64())
+            let last: Vec<DocSpan> = [DocSpan { text: shown, style }]
+            let pieces = doc_atoms(last)
+            doc_put_line(mut cx, last, pieces, 0, pieces.len(), x0, line_h)
+            return ()
+        }
+        let x: f32 = 0.0
+        let to = from
+        while to < atoms.len() {
+            // A word runs through every piece glued to its first.
+            let end = to + 1
+            while end < atoms.len() && atoms[end].glued { end += 1 }
+            let word_w = atoms[end - 1].vis_w
+            for i: u64 in to..(end - 1) { word_w += atoms[i].w }
+            if x + word_w > avail {
+                if to == from { to = doc_fill_line(mut atoms, spans, from, end, avail) }
+                break ()
+            }
+            for i: u64 in to..end { x += atoms[i].w }
+            to = end
+        }
+        doc_put_line(mut cx, spans, atoms, from, to, x0, line_h)
+        from = to
+        line += 1
+    }
+}
+
+/// Fill one line from a word wider than the column, `atoms[from..end]`, and return where it stops.
+priv fn doc_fill_line(mut atoms: Vec<DocAtom>, spans: Vec<DocSpan>, from: u64, end: u64, avail: f32) -> u64 needs { TextMeasure } {
+    let x: f32 = 0.0
+    for i: u64 in from..end {
+        if x + atoms[i].vis_w > avail {
+            let cut = doc_split_atom(mut atoms, i, avail - x, i == from, spans[atoms[i].span].style)
+            return if cut || i == from { i + 1 } else { i }
+        }
+        x += atoms[i].w
+    }
+    end
+}
+
+/// Cut `atoms[at]` at the last character that fits `room`; `force` keeps at least one. False when
+/// nothing was cut.
+priv fn doc_split_atom(mut atoms: Vec<DocAtom>, at: u64, room: f32, force: bool, style: DocStyle) -> bool needs { TextMeasure } {
+    let whole = atoms[at].text.clone()
+    let budget = room - (if style.chip { DOC_CHIP_PAD * 2.0 } else { 0.0 })
+    let fit = view_fit_prefix_end(whole, whole.len(), budget, style.size, style.weight.to_u64())
+    let cut = std.num.min(if force { std.num.max(fit, std.text.scalar_len(whole.byte(0))) } else { fit }, whole.len())
+    if cut == 0 || cut >= whole.len() { return false }
+    let head: str = whole[0..cut].clone()
+    let tail: str = whole[cut..whole.len()].clone()
+    let tail_w = view_text_w(tail, style.size, style.weight.to_u64())
+    let tail_vis = view_text_w(std.text.trim_end(tail), style.size, style.weight.to_u64())
+    let span = atoms[at].span
+    atoms[at] = DocAtom { text: head, span, w: room, vis_w: room, glued: atoms[at].glued }
+    (try atoms.insert(at + 1, DocAtom { text: tail, span, w: tail_w, vis_w: tail_vis, glued: false })).ok() is .Some(_)
+}
+
+/// `url` when the host may open it for this plugin, else `""` so the text draws plain.
+priv fn doc_link_target(cx: DocCx, url: str) -> str {
+    if url.len() > 0 && plugin.web_url_valid(url) && plugin.url_scheme_allowed(url, cx.open) { url.clone() } else { "" }
+}
+
+/// Inline Markdown in `base`, with bold runs one step stronger and links in the link ink.
+priv fn doc_md_spans(cx: DocCx, text: str, base: DocStyle) -> Vec<DocSpan> {
+    // Finding inline markers costs the square of the line length, so a huge line stays literal.
+    if text.len() > DOC_MAX_INLINE_BYTES { return [DocSpan { text: text.clone(), style: base }] }
+    let out: Vec<DocSpan> = []
+    for run in md_inline_runs(text, true) {
+        let url = doc_link_target(cx, run.url)
+        let style = match run.style {
+            MdStyle.Plain => base
+            MdStyle.Strong => DocStyle { size: base.size, weight: std.num.max(base.weight, 1), ink: Ink.Title }
+            MdStyle.Emphasis => DocStyle { size: base.size, weight: if base.weight == 0 { WEIGHT_ITALIC } else { WEIGHT_ITALIC_MEDIUM }, ink: base.ink }
+            MdStyle.StrongEmphasis => DocStyle { size: base.size, weight: WEIGHT_ITALIC_MEDIUM, ink: Ink.Title }
+            MdStyle.Code => DocStyle { size: TYPE_MICRO, weight: 4, ink: Ink.Text, chip: true }
+        }
+        if url.len() > 0 { style.ink = Ink.Link }
+        out.push(DocSpan { text: run.text.clone(), style, url })
+    }
+    out
+}
+
+/// One hard-wrapped, syntax-coloured source line of a code block.
+priv fn doc_put_code_line(mut cx: DocCx, line: str, dialect: SyntaxDialect, mut in_block: bool, cols: u64) needs { TextMeasure } {
+    let src = std.text.replace(line, "\t", "    ")
+    let toks = syntax_tokenize_line(src, dialect, mut in_block)
+    let max_w = std.num.max(cx.w - DOC_CODE_PAD_X * 2.0, 1.0)
+    let at: u64 = 0
+    loop {
+        let end = if at < src.len() {
+            clip_fit_wrap_cut(src, at, cols, max_w, TYPE_MICRO, 4)
+        } else {
+            at
+        }
+        let x = cx.x + DOC_CODE_PAD_X
+        for tk in toks {
+            let s = std.num.max(tk.start, at)
+            let e = std.num.min(tk.end, end)
+            if e <= s { continue }
+            let text: str = src[s..e].clone()
+            let w = view_text_w(text, TYPE_MICRO, 4)
+            cx.out.push(.Text { rect: ui.Rect.new(x, cx.y, w, DOC_CODE_LINE_H), text, style: DocStyle { size: TYPE_MICRO, weight: 4, ink: syntax_tok_ink(tk.tok) }, align: 0, url: "" })
+            x += w
+        }
+        cx.y += DOC_CODE_LINE_H
+        cx.lines += 1
+        at = end
+        if at >= src.len() || cx.lines >= DOC_MAX_LINES { break }
+    }
+}
+
+/// Close the code block opened at `top` with its surface.
+priv fn doc_put_code_surface(mut cx: DocCx, top: f32) {
+    cx.y += DOC_CODE_PAD_Y
+    cx.out.push(.Fill { rect: ui.Rect.new(cx.x, top, cx.w, cx.y - top), radius: RADIUS_CONTROL, tone: GlassTone.Control })
+}
+
+priv fn doc_put_rule(mut cx: DocCx) {
+    cx.out.push(.Fill { rect: ui.Rect.new(cx.x, snap_half_pt(cx.y), cx.w, RULE_W), radius: 0.0, tone: GlassTone.Track })
+    cx.y += RULE_W
+}
+
+priv fn doc_heading_style(level: u64) -> DocStyle {
+    DocStyle { size: if level <= 1 { TYPE_HEADLINE } else if level == 2 { TYPE_LABEL } else { TYPE_BODY }, weight: 2, ink: Ink.Title }
+}
+
+/// True when Markdown heading `text` only repeats `title`.
+priv fn doc_repeats_title(text: str, title: str) -> bool {
+    text.len() <= DOC_MAX_INLINE_BYTES && std.text.lower(std.text.trim(md_plain_text(text))) == std.text.lower(std.text.trim(title))
+}
+
+/// Set Markdown `md`. A leading heading that repeats `title` is left out.
+priv fn doc_put_markdown(mut cx: DocCx, md: str, title: str) needs { TextMeasure } {
+    let src: str = if md.len() > DOC_MAX_BYTES { md[0..std.text.floor_char_boundary(md, DOC_MAX_BYTES)].clone() } else { md.clone() }
+    let body = DocStyle { size: TYPE_BODY }
+    let started = false
+    let gap: f32 = 0.0
+    let fence_open: Option<(f32, MdFence)> = .None
+    let dialect = SyntaxDialect.Generic
+    let in_block = false
+    let cols = std.num.max(((cx.w - DOC_CODE_PAD_X * 2.0) / std.num.max(view_text_w("0", TYPE_MICRO, 4), 1.0)).to_u64(), 8)
+    for raw in std.text.split(src, "\n") {
+        if cx.lines >= DOC_MAX_LINES { break () }
+        let line = strip_cr(raw)
+        if fence_open is .Some((top, open)) {
+            if md_fence_closes(open, line) {
+                doc_put_code_surface(mut cx, top)
+                fence_open = .None
+                gap = DOC_PARA_GAP
+            } else {
+                let code = md_strip_fence_indent(line, open.indent)
+                doc_put_code_line(mut cx, code, dialect, mut in_block, cols)
+            }
+            continue
+        }
+        let block = md_block(line)
+        if block is .Blank {
+            if started { gap = std.num.max(gap, DOC_PARA_GAP) }
+            continue
+        }
+        if !started && block is .Heading { level: _, text } && doc_repeats_title(text, title) { continue }
+        if block is .Heading { .. } && started { gap = DOC_HEAD_GAP }
+        cx.y += gap
+        gap = 0.0
+        started = true
+        match block {
+            .Fence { fence, lang } => {
+                if cx.lines > 0 && gap == 0.0 { cx.y += 2.0 }
+                fence_open = .Some((cx.y, fence))
+                dialect = syntax_from_fence_lang(lang)
+                in_block = false
+                cx.y += DOC_CODE_PAD_Y
+            }
+            .Rule => {
+                cx.y += DOC_RULE_GAP - DOC_PARA_GAP
+                doc_put_rule(mut cx)
+                gap = DOC_RULE_GAP
+            }
+            .Heading { level, text } => {
+                let style = doc_heading_style(level)
+                let x0 = cx.x
+                doc_put_spans(mut cx, doc_md_spans(cx, text, style), x0, style.size + 7.0, DOC_NO_LIMIT)
+                gap = 4.0
+            }
+            .Bullet { level, text } => {
+                let x0 = cx.x + 2.0 + level.to_f32() * DOC_LIST_LEVEL_W
+                doc_put_list_item(mut cx, x0, "•", DOC_BULLET_W, text)
+            }
+            .Ordered { level, marker, text } => {
+                let x0 = cx.x + level.to_f32() * DOC_LIST_LEVEL_W
+                doc_put_list_item(mut cx, x0, marker, std.num.max(view_text_w(marker, TYPE_BODY, WEIGHT_TABULAR.to_u64()) + 6.0, 18.0), text)
+            }
+            .Quote { depth, text } => {
+                let d = std.num.clamp(depth, 1, 4)
+                let top = cx.y
+                let x0 = cx.x + d.to_f32() * DOC_QUOTE_X
+                doc_put_spans(mut cx, doc_md_spans(cx, text, DocStyle { size: TYPE_BODY, ink: Ink.Quiet }), x0, DOC_LINE_H, DOC_NO_LIMIT)
+                let bar_h = std.num.max(cx.y - top, DOC_LINE_H * 0.5)
+                for bi: u64 in 0..d {
+                    cx.out.push(.Fill { rect: ui.Rect.new(cx.x + bi.to_f32() * DOC_QUOTE_X, top, 2.0, bar_h), radius: 1.0, tone: GlassTone.ControlLit })
+                }
+            }
+            .Para { text } => {
+                let x0 = cx.x
+                doc_put_spans(mut cx, doc_md_spans(cx, text, body), x0, DOC_LINE_H, DOC_NO_LIMIT)
+            }
+            .Blank => ()
+        }
+    }
+    if fence_open is .Some((top, _)) { doc_put_code_surface(mut cx, top) }
+}
+
+/// A list marker at `x0` with its text hanging `marker_w` to the right.
+priv fn doc_put_list_item(mut cx: DocCx, x0: f32, marker: str, marker_w: f32, text: str) needs { TextMeasure } {
+    cx.out.push(.Text { rect: ui.Rect.new(x0, cx.y, marker_w, DOC_LINE_H), text: marker.clone(), style: DocStyle { size: TYPE_BODY, weight: WEIGHT_TABULAR, ink: Ink.Faint }, align: 0, url: "" })
+    doc_put_spans(mut cx, doc_md_spans(cx, text, DocStyle { size: TYPE_BODY }), x0 + marker_w, DOC_LINE_H, DOC_NO_LIMIT)
+    cx.y += 2.0
+}
+
+priv const DOC_META_LABEL: DocStyle = DocStyle { size: TYPE_MICRO, weight: 1, ink: Ink.Faint }
+priv const DOC_META_VALUE: DocStyle = DocStyle { size: TYPE_CHIP, weight: 0, ink: Ink.Text }
+
+/// One value of a metadata row between `x` and `right`: right-aligned in a table, left-aligned in a sidebar.
+priv fn doc_put_meta_value(mut cx: DocCx, text: str, icon: str, url: str, x: f32, right: f32, stacked: bool) needs { TextMeasure } {
+    let target = doc_link_target(cx, url)
+    let is_link = target.len() > 0
+    let style = if is_link { DocStyle { size: TYPE_CHIP, ink: Ink.Link } } else { DOC_META_VALUE }
+    let lead: f32 = if ext_icon_known(icon) { 16.0 } else { 0.0 }
+    let tail: f32 = if is_link { 13.0 } else { 0.0 }
+    let room = right - x - lead - tail
+    let shown = if is_link { view_fit_text_middle(text, room, style.size, 0) } else { view_fit_text(text, room, style.size, 0) }
+    let w = view_text_w(shown, style.size, 0)
+    let tx = if stacked { x + lead } else { right - tail - w }
+    if lead > 0.0 {
+        cx.out.push(.Symbol { rect: ui.Rect.new(tx - lead, cx.y + 3.0, 11.0, 11.0), name: icon.clone(), ink: Ink.Quiet, url: "" })
+    }
+    cx.out.push(.Text { rect: ui.Rect.new(tx, cx.y, w, 17.0), text: shown, style, align: 0, url: target.clone() })
+    if is_link {
+        cx.out.push(.Symbol { rect: ui.Rect.new(tx + w + 4.0, cx.y + 4.5, 8.0, 8.0), name: "arrow.up.right", ink: Ink.Link, url: target })
+    }
+}
+
+/// Pills that fill rows between `x` and `right`, each row on the value's side.
+priv fn doc_put_tags(mut cx: DocCx, tags: Vec<str>, x: f32, right: f32, stacked: bool) needs { TextMeasure } {
+    let from: u64 = 0
+    while from < tags.len() {
+        let widths: Vec<f32> = []
+        let row_w: f32 = 0.0
+        let to = from
+        while to < tags.len() {
+            let w = std.num.min(view_text_w(tags[to], TYPE_MICRO, 1).ceil() + 14.0, right - x)
+            if to > from && row_w + DOC_TAG_GAP + w > right - x { break () }
+            row_w += w + (if to > from { DOC_TAG_GAP } else { 0.0 })
+            widths.push(w)
+            to += 1
+        }
+        let tx = if stacked { x } else { right - row_w }
+        for i: u64 in from..to {
+            let r = ui.Rect.new(tx, cx.y - 1.0, widths[i - from], DOC_TAG_H)
+            cx.out.push(.Fill { rect: r, radius: DOC_TAG_H * 0.5, tone: GlassTone.ChipActive })
+            cx.out.push(.Text { rect: ui.Rect.new(r.x + 4.0, r.y + 1.5, r.w - 8.0, 16.0), text: view_fit_text(tags[i], r.w - 12.0, TYPE_MICRO, 1), style: DocStyle { size: TYPE_MICRO, weight: 1, ink: Ink.Quiet }, align: 1, url: "" })
+            tx += r.w + DOC_TAG_GAP
+        }
+        from = to
+        if from < tags.len() { cx.y += DOC_TAG_H + DOC_TAG_GAP }
+    }
+}
+
+/// Set metadata `rows`: a label/value table, or with `stacked` a sidebar of labels over values.
+priv fn doc_put_meta(mut cx: DocCx, rows: Vec<plugin.MetaRow>, stacked: bool) needs { TextMeasure } {
+    for i: u64 in 0..rows.len() {
+        let title: str = match rows[i] {
+            .Label { title, .. } | .Link { title, .. } | .Tags { title, .. } => title.clone()
+            .Separator => {
+                if i > 0 && i + 1 < rows.len() {
+                    cx.y += 3.0
+                    doc_put_rule(mut cx)
+                    cx.y += 9.0
+                }
+                continue
+            }
+        }
+        let right = cx.x + cx.w
+        let label = view_fit_text(title, if stacked { cx.w } else { cx.w * 0.4 }, TYPE_MICRO, 1)
+        let label_w = view_text_w(label, TYPE_MICRO, 1)
+        if label.len() > 0 {
+            cx.out.push(.Text { rect: ui.Rect.new(cx.x, cx.y, label_w, 17.0), text: label, style: DOC_META_LABEL, align: 0, url: "" })
+        }
+        let x = if stacked || label_w == 0.0 { cx.x } else { cx.x + label_w + 14.0 }
+        if stacked && label_w > 0.0 { cx.y += 17.0 }
+        match rows[i] {
+            .Label { text, icon, .. } => doc_put_meta_value(mut cx, text, icon, "", x, right, stacked)
+            .Link { text, url, .. } => doc_put_meta_value(mut cx, text, "", url, x, right, stacked)
+            .Tags { tags, .. } => {
+                if stacked { cx.y += 3.0 }
+                doc_put_tags(mut cx, tags, x, right, stacked)
+            }
+            .Separator => ()
+        }
+        cx.y += if stacked { DOC_META_ROW_H + 4.0 } else { DOC_META_ROW_H }
+    }
+}
+
+/// The document of a list item's detail pane: title, subtitle, body, then metadata under a hairline.
+priv fn plugin_doc_for_item(it: plugin.ListItem, w: f32, open: Vec<str>) -> PluginDoc needs { TextMeasure } {
+    let cx = DocCx { w, open: open.clone() }
+    doc_put_spans(mut cx, [DocSpan { text: std.text.trim(doc_label(it.title)), style: DocStyle { size: TYPE_HERO, weight: 2, ink: Ink.Title } }], 0.0, 21.0, DOC_TITLE_LINES)
+    if it.subtitle.len() > 0 {
+        cx.y += 3.0
+        let shown = view_fit_text(doc_label(it.subtitle), w, TYPE_CHIP, 0)
+        cx.out.push(.Text { rect: ui.Rect.new(0.0, cx.y, view_text_w(shown, TYPE_CHIP, 0), 17.0), text: shown, style: DocStyle { size: TYPE_CHIP, ink: Ink.Quiet }, align: 0, url: "" })
+        cx.y += 17.0
+    }
+    cx.y += 12.0
+    let head_y = cx.y
+    doc_put_markdown(mut cx, it.detail_md, it.title)
+    if it.metadata.len() > 0 {
+        cx.y += if cx.y > head_y { DOC_META_GAP } else { 0.0 }
+        doc_put_rule(mut cx)
+        cx.y += 12.0
+        doc_put_meta(mut cx, it.metadata, false)
+    }
+    PluginDoc { body: cx.out, body_h: cx.y }
+}
+
+/// The document of a `DetailView`: its body, with metadata in a column at `side_x`.
+priv fn plugin_doc_for_detail(dv: plugin.DetailView, title: str, w: f32, side_x: f32, side_w: f32, open: Vec<str>) -> PluginDoc needs { TextMeasure } {
+    let cx = DocCx { w, open: open.clone() }
+    doc_put_markdown(mut cx, dv.markdown, title)
+    let side = DocCx { x: side_x, w: side_w, open: open.clone() }
+    if dv.metadata.len() > 0 { doc_put_meta(mut side, dv.metadata, true) }
+    PluginDoc { body: cx.out, body_h: cx.y, side: side.out, side_h: side.y }
+}

@@ -1,0 +1,239 @@
+namespace switchblade
+
+test "Import appends without rewriting comments, rejects duplicate triggers and skips unsupported fields" {
+    let items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Hello", keyword: ";hi", value: "A\tB\nC" },
+        MigrationItem { kind: MigrationKind.Snippet, name: "Different", keyword: ";HI", value: "Other" },
+        MigrationItem { kind: MigrationKind.Snippet, name: "Unknown", keyword: "", value: "{foo}", warning: "Unsupported field" },
+    ]
+    let before = "# Keep\r\n# existing text"
+    let plan = import_plan(items, true, before)
+    assert plan.ready == 1 && plan.skipped == 2 && plan.triggers == 1
+    assert plan.after.starts_with("$before\r\n")
+    assert SnippetStore.decode_tsv(plan.after).items[0].content == "A\tB\nC"
+    let repeated = import_plan(items, true, plan.after)
+    assert repeated.ready == 0 && repeated.after == plan.after
+}
+
+test "Quicklinks without a keyword get a previewed keyword and survive reload" {
+    let items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Quicklink, name: "Reference", keyword: "", value: "https://example.org/{query}" },
+        MigrationItem { kind: MigrationKind.Quicklink, name: "Bad", keyword: "bad", value: "file:///tmp" },
+    ]
+    let before = "# Tools\n"
+    let plan = import_plan(items, false, before)
+    assert plan.ready == 1 && plan.skipped == 1
+    assert plan.review.contains("example")
+    assert merge_quicklinks_tsv(plan.after).len() == merge_quicklinks_tsv(before).len() + 1
+    assert import_plan(items, false, plan.after).ready == 0
+    assert import_plan(items, true, before).after == before
+}
+
+test "Import and undo compare the exact destination, preserving intervening edits" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-import-${std.sys.Process.pid()}"
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let file = "quicklinks.tsv"
+            let original = "# Keep\n"
+            let after = "# Keep\nwiki\tWiki\thttps://example.org\tglobe\n"
+            assert save_config_if_unchanged(home, file, .None, original)
+            assert !save_config_if_unchanged(home, file, .None, after)
+            assert save_config_if_unchanged(home, file, .Some(original.clone()), after)
+            assert save_config_if_unchanged(home, file, .Some(after.clone()), original)
+            assert host_read_config_text(home, file) == original
+            assert !save_config_if_unchanged(home, file, .Some(after), "")
+            assert host_read_config_text(home, file) == original
+            let stat = std.sys.Fs.lstat(host_config_path(home, file))?
+            if !std.os.windows() { assert (stat.mode & 511u16) == 384u16 }
+        }
+    }
+}
+
+test "Preview skips padded triggers and unknown format letters, preserves quoted text and named browsers" {
+    let trigger = "{\"name\":\"T\",\"text\":\"Thanks\",\"keyword\":\"ty \"}"
+    let date = mig_t_snip_json("Date", "{date format=\"yyyy-'W'ww\"}")
+    let time = mig_t_snip_json("Time", "{time format=\"h:mm a zzz\"}")
+    let ok = mig_t_snip_json("Valid", "{date format=\"yyyy 'year'\"}")
+    let sn = import_plan(import_items("[$trigger,$date,$time,$ok]").items, true, "")
+    assert sn.ready == 1 && sn.skipped == 3 && sn.triggers == 0
+    let link = "{\"name\":\"Docs\",\"link\":\"https://example.org/\",\"keyword\":\"docs2\",\"openWith\":\"Safari\"}"
+    let bad = mig_t_link_json("My folder", "~/Downloads")
+    let links = import_items("[$link,$bad]")
+    assert links.rejected == 1 && links.skips[0].contains("My folder") && links.skips[0].contains("HTTPS")
+    let plan = import_plan(links.items, false, "")
+    assert plan.ready == 1 && plan.review.contains("Open in Safari")
+    assert quicklink_parse_line(plan.after) is .Some(QuicklinkTsvRow { app: "Safari", .. })
+    assert import_items(bad).rejected == 1
+    let second = std.text.replace(std.text.replace(link, "docs2", "docs3"), "Safari", "Firefox")
+    assert import_plan(import_items("[$link,$second]").items, false, "").ready == 2
+    let malformed = import_items("{\"snippets\":[$trigger],\"quicklinks\":\"bad\"}")
+    assert malformed.rejected == 0 && malformed.items.len() == 0
+    let empty = import_items("{\"name\":\"My snippet\",\"text\":\"\"}")
+    assert empty.rejected == 1 && empty.skips[0].contains("My snippet")
+    let archive = import_items("ALFRED\n{\"alfredsnippet\":{\"name\":\"Greeting\",\"snippet\":\"Hi\",\"keyword\":\"ty\\t\"}}\n")
+    assert archive.rejected == 1 && archive.skips[0].contains("Greeting")
+}
+
+test "Review counts malformed siblings and keeps manual and named snippets out of global expansion" {
+    let valid = mig_t_link_json("Link", "https://example.org/?org={argument name=\"Team\"}&q={Query}")
+    let batch = import_items("[$valid,{}]")
+    assert batch.rejected == 1 && batch.items.len() == 1
+    let links = import_plan(batch.items, false, "")
+    assert links.ready == 1 && links.triggers == 0
+    assert links.after.contains("{query}") && tpl_has_args(links.after)
+    let disabled = "{\"alfredsnippet\":{\"name\":\"Hi\",\"snippet\":\"Hello\",\"keyword\":\";hi\",\"dontautoexpand\":true}}"
+    let named = "{\"alfredsnippet\":{\"name\":\"Name\",\"snippet\":\"Hello {argument name=\\\"Who\\\"}\",\"keyword\":\";name\"}}"
+    let other = import_items("ALFRED\n$disabled\n$named\n{}\n")
+    let plan = import_plan(other.items, true, "")
+    assert other.rejected == 1 && plan.ready == 2 && plan.triggers == 0
+    assert snippet_encode_expander_tsv(SnippetStore.decode_tsv(plan.after)).len() == 0
+}
+
+test "import_plan excludes templates over 16384 UTF-8 bytes from the 512-trigger limit" {
+    let existing = "SWITCHBLADE_SNIPPETS_V1\n"
+    for i: u64 in 0..512 {
+        existing.push(";item$i\tItem$i\ttext.quote\tHi\n")
+    }
+    let exact_body = std.text.repeat("a", 16_384)
+    let over_body = std.text.repeat("a", 16_385)
+
+    let exact_items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Exact", keyword: ";exact", value: exact_body.clone() },
+    ]
+    let exact_solo = import_plan(exact_items, true, "")
+    assert exact_solo.ready == 1 && exact_solo.triggers == 1
+    let exact_full = import_plan(exact_items, true, existing)
+    assert exact_full.ready == 1 && exact_full.triggers == 1
+    assert exact_full.review.contains("Only the first 512")
+
+    let over_items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Over", keyword: ";over", value: over_body.clone() },
+    ]
+    let over_solo = import_plan(over_items, true, "")
+    assert over_solo.ready == 1 && over_solo.triggers == 0
+    let over_full = import_plan(over_items, true, existing)
+    assert over_full.ready == 1 && over_full.triggers == 0
+    assert !over_full.review.contains("Only the first 512")
+
+    // An oversized template followed by 512 short snippets keeps all 513 saved with no overflow warning.
+    let batch: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Note", keyword: ";note", value: over_body.clone() },
+    ]
+    for i: u64 in 0..512 {
+        batch.push(MigrationItem { kind: MigrationKind.Snippet, name: "Item$i", keyword: ";item$i", value: "Hi" })
+    }
+    let plan = import_plan(batch, true, "")
+    assert plan.ready == 513 && plan.triggers == 512
+    assert !plan.review.contains("Only the first 512")
+
+    // An existing oversized snippet does not consume one of the 512 trigger slots either.
+    let existing_with_over = "SWITCHBLADE_SNIPPETS_V1\n;big\tBig\ttext.quote\t$over_body\n"
+    for i: u64 in 0..511 {
+        existing_with_over.push(";item$i\tItem$i\ttext.quote\tHi\n")
+    }
+    let one_more: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Last", keyword: ";last", value: "Hi" },
+    ]
+    let fits = import_plan(one_more, true, existing_with_over)
+    assert fits.ready == 1 && fits.triggers == 1
+    assert !fits.review.contains("Only the first 512")
+}
+
+test "Snippet import skips keywords padded with Unicode whitespace such as NBSP" {
+    let raw = "[{\"name\":\"Greeting\",\"text\":\"Hello\",\"keyword\":\";hi\\u00a0\"}]"
+    let framed = "J\n$raw"
+    let decoded = launcher_import_decode_framed(std.bytes.of_str(framed).view_of())
+    let batch = import_items(decoded)
+    assert batch.items.len() == 1 && batch.items[0].warning.contains("whitespace")
+    assert batch.items[0].keyword == ";hi"
+    let plan = import_plan(batch.items, true, "")
+    assert plan.ready == 0 && plan.skipped == 1 && plan.triggers == 0
+
+    let plain = import_plan(import_items(std.text.replace(raw, "\\u00a0", "")).items, true, "")
+    assert plain.ready == 1 && plain.skipped == 0 && plain.triggers == 1
+
+    // Leading NBSP, narrow NBSP, ideographic space, and NEL are also skipped.
+    let leading = "[{\"name\":\"Lead\",\"text\":\"Hello\",\"keyword\":\"\\u00a0;hi\"}]"
+    let nnbsp = "[{\"name\":\"Narrow\",\"text\":\"Hello\",\"keyword\":\";hi\\u202f\"}]"
+    let ideo = "[{\"name\":\"Ideo\",\"text\":\"Hello\",\"keyword\":\";hi\\u3000\"}]"
+    let nel = "[{\"name\":\"Nel\",\"text\":\"Hello\",\"keyword\":\";hi\\u0085\"}]"
+    for sample in [leading, nnbsp, ideo, nel] {
+        let p = import_plan(import_items(sample).items, true, "")
+        assert p.ready == 0 && p.skipped == 1 && p.triggers == 0
+    }
+
+    // Alfred snippets share the same check.
+    let alfred = "ALFRED\n{\"alfredsnippet\":{\"name\":\"Hi\",\"snippet\":\"Hello\",\"keyword\":\";hi\\u00a0\"}}\n"
+    let ap = import_plan(import_items(alfred).items, true, "")
+    assert ap.ready == 0 && ap.skipped == 1 && ap.triggers == 0
+}
+
+test "Quicklink import generates unique keywords past 98 links from one host" {
+    for count in [99u64, 100u64] {
+        let csv = std.bytes.Bytes.with_capacity(count * 40)
+        csv.push_str("name,url\n")
+        for i: u64 in 1..(count + 1) {
+            csv.push_str("Doc $i,https://example.org/$i\n")
+        }
+        let batch = import_csv_decode(bytes_into_str(csv), "links.csv")
+        assert batch.issue.len() == 0 && batch.items.len() == count
+        let plan = import_plan(batch.items, false, "")
+        assert plan.ready == count && plan.skipped == 0
+        assert plan.after.contains("example99\tDoc 99\thttps://example.org/99\tglobe")
+        if count == 100 {
+            assert plan.after.contains("example100\tDoc 100\thttps://example.org/100\tglobe")
+        }
+    }
+    // Explicitly supplied duplicate keywords still conflict and skip.
+    let dup = import_csv_decode("name,keyword,url\nOne,dup,https://example.org/1\nTwo,dup,https://example.org/2\n", "dup.csv")
+    let dp = import_plan(dup.items, false, "")
+    assert dp.ready == 1 && dp.skipped == 1 && dp.review.contains("Keyword already in use")
+}
+
+test "Repeated snippet import deduplicates names padded with Unicode whitespace (#2039)" {
+    let raw = "[{\"name\":\"Welcome\\u00a0\",\"text\":\"Hello there\"},{\"name\":\"\\u202fSignoff\\u3000\",\"text\":\"Cheers\"},{\"name\":\"Plain \",\"text\":\"Thanks\"}]"
+    let batch = import_items(raw)
+    assert batch.items.len() == 3
+    assert batch.items[0].name == "Welcome"
+    assert batch.items[1].name == "Signoff"
+    assert batch.items[2].name == "Plain"
+
+    let first = import_plan(batch.items, true, "")
+    assert first.ready == 3 && first.skipped == 0
+    let saved = SnippetStore.decode_tsv(first.after)
+    assert saved.items.len() == 3
+
+    let second = import_plan(import_items(raw).items, true, first.after)
+    assert second.ready == 0 && second.skipped == 3 && second.after == first.after
+    assert second.review.contains("Already saved")
+
+    let third = import_plan(import_items(raw).items, true, second.after)
+    assert third.ready == 0 && third.skipped == 3 && third.after == first.after
+
+    // Same trimmed name with different text still imports.
+    let diff = import_plan(import_items("[{\"name\":\"Welcome\\u00a0\",\"text\":\"Different body\"}]").items, true, first.after)
+    assert diff.ready == 1 && diff.skipped == 0
+
+    // Direct items with untrimmed Unicode whitespace also match trimmed and legacy untrimmed rows.
+    let direct: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Welcome\u{00a0}", keyword: "", value: "Hello there" },
+    ]
+    assert import_plan(direct, true, first.after).ready == 0
+    let legacy_tsv = "SWITCHBLADE_SNIPPETS_V1\n\tWelcome\u{00a0}\ttext.quote\tHello there\n"
+    let against_legacy = import_plan([MigrationItem { kind: MigrationKind.Snippet, name: "Welcome", keyword: "", value: "Hello there" }], true, legacy_tsv)
+    assert against_legacy.ready == 0 && against_legacy.skipped == 1 && against_legacy.review.contains("Already saved")
+
+    // A name containing only Unicode whitespace is rejected.
+    let blank = import_items("[{\"name\":\"\\u00a0\\u3000\",\"text\":\"Body\"}]")
+    assert blank.items.len() == 0 && blank.rejected == 1
+
+    // Quicklink import also rejects keywords that collide under Unicode case-folding.
+    let folded_links: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Quicklink, name: "Micro", keyword: "\u{00b5}t", value: "https://example.org/micro?q={query}" },
+        MigrationItem { kind: MigrationKind.Quicklink, name: "Greek", keyword: "\u{03bc}t", value: "https://example.org/greek?q={query}" },
+    ]
+    let lp = import_plan(folded_links, false, "")
+    assert lp.ready == 1 && lp.skipped == 1 && lp.review.contains("Keyword already in use")
+}

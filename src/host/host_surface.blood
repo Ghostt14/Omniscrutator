@@ -1,0 +1,598 @@
+/// Panel surface, rendering, glass knobs, hotkey, and CoreText measurement wrappers over
+/// `ui.WindowHost` (window, Metal, glass, hotkeys) and `switchblade_host.DesktopHost` (panel lifecycle,
+/// Knobs HUD, active text measurement).
+namespace switchblade
+
+@derive(Eq, Copy)
+pub struct HostHandle {
+    pub raw: u64
+}
+
+/// `xs` as an owned string, or None when it is not valid UTF-8.
+priv fn host_try_utf8(xs: [u8]) -> Option<str> {
+    try { .Some(std.bytes.to_str(xs)?.clone()) } catch { std.Malformed {} => .None }
+}
+
+/// Convert `buf[0..len]` to UTF-8. Valid UTF-8 takes the zero-extra-work fast path (trimming up to
+/// 3 trailing bytes if a fixed buffer split a multi-byte scalar); malformed interior bytes are
+/// replaced with U+FFFD so one bad byte never wipes a multi-row TSV payload.
+pub fn host_bytes_to_str(buf: [u8], len: u64, single_line: bool) -> str {
+    let clamped = std.num.min(len, buf.len())
+    let end = clamped
+    if single_line {
+        for i in 0..clamped {
+            if buf[i] == '\n' || buf[i] == '\r' { end = i; break () }
+        }
+    }
+    if end == 0 { return "" }
+    let fast: Option<str> = loop (trim_n: u64 = 0, cur: u64 = end) {
+        if host_try_utf8(buf[0..cur]) is .Some(s) {
+            break .Some(s)
+        } else if trim_n < 3 && cur > 0 {
+            continue(trim_n + 1, cur - 1)
+        } else {
+            break .None
+        }
+    }
+    if fast is .Some(s) { return s }
+    let slice = buf[0..end]
+    let out = std.bytes.Bytes.with_capacity(end + 16)
+    let i: u64 = 0
+    while i < end {
+        let w: u64 = try { std.bytes.utf8_step(slice, i)? } catch { std.Malformed { .. } => 0 }
+        if w > 0 {
+            out.push_bytes(slice[i..(i + w)])
+            i = i + w
+        } else {
+            out.push_str("\u{fffd}")
+            i = i + 1
+        }
+    }
+    bytes_into_str(out)
+}
+
+/// One byte-buffer read op over `switchblade_host.DesktopHost`, paired with its default capacity contract.
+@derive(Copy)
+pub enum HostReadOp {
+    ScanApps
+    WatchDrainApps
+    WatchDrainFiles
+    RunningApps
+    AppsForFile
+    AppIconPath
+    ListProcesses
+    ClipboardPollImage
+    ReadClipboardImage
+    DropRead
+    ReadClipboard
+    ReadClipboardForPaste
+    ClipboardSource
+    AxReadContext
+    ReadActiveBrowserTab
+    CameraScanRead
+    EmojiSemanticQuery
+    DictLookup
+    DictRead
+    TranslateRead
+    WeatherLocale
+    ScheduleRead
+    ContactsRead
+    SysmonRead
+    ScanScripts
+    ScriptRead
+    ScreenOcrRead
+    ScreenCaptureRead
+    AudioRead
+    AudioReadPassive
+    CameraDevices
+    CameraSnap
+    MediaRead
+    TabsRead
+    WindowsRead
+    WindowMetricsRead { scan: u64 }
+    UninstallRead
+    BluetoothRead
+    MenuItemsRequest { reuse: u64, prefetch: bool }
+    MenuItemsRead
+    HyperkeyMapping
+    SummonHotkeyTrigger
+    HotkeyTrigger { id: u64 }
+    StorageRead
+    UpdateEnv
+    CtlTake
+    CtlCall
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostReadOp.default_cap(op: HostReadOp) -> u64 {
+    match op {
+        HostReadOp.ClipboardSource | HostReadOp.EmojiSemanticQuery | HostReadOp.WeatherLocale | HostReadOp.SummonHotkeyTrigger | HostReadOp.HotkeyTrigger { .. } => 260
+        HostReadOp.AppIconPath | HostReadOp.ClipboardPollImage | HostReadOp.ReadClipboardImage | HostReadOp.CameraSnap => 1024
+        HostReadOp.CameraDevices => 2048
+        HostReadOp.CameraScanRead | HostReadOp.MediaRead | HostReadOp.UpdateEnv | HostReadOp.ScreenCaptureRead => 4096
+        HostReadOp.ReadActiveBrowserTab | HostReadOp.WindowMetricsRead { .. } => WINDOW_METRICS_BUF_CAP
+        HostReadOp.AppsForFile | HostReadOp.AudioRead | HostReadOp.AudioReadPassive | HostReadOp.DropRead => 16384
+        HostReadOp.AxReadContext => 20480
+        HostReadOp.RunningApps => 32768
+        HostReadOp.DictLookup | HostReadOp.DictRead | HostReadOp.TranslateRead | HostReadOp.ScanScripts | HostReadOp.ScreenOcrRead => 65536
+        HostReadOp.CtlTake => CTL_TAKE_MAX_CAP
+        HostReadOp.ScriptRead => 73728
+        HostReadOp.WatchDrainFiles => 131072
+        HostReadOp.TabsRead => TABS_READ_BUF_CAP
+        HostReadOp.WindowsRead => WINDOWS_READ_BUF_CAP
+        HostReadOp.UninstallRead => UNINSTALL_READ_BUF_CAP
+        HostReadOp.BluetoothRead => BLUETOOTH_READ_BUF_CAP
+        HostReadOp.MenuItemsRequest { .. } => 2048
+        HostReadOp.MenuItemsRead => MENU_ITEMS_READ_BUF_CAP
+        HostReadOp.HyperkeyMapping => HYPERKEY_READ_BUF_CAP
+        HostReadOp.ReadClipboard | HostReadOp.ReadClipboardForPaste => 262144
+        HostReadOp.ScanApps | HostReadOp.WatchDrainApps => 1_048_576
+        HostReadOp.ListProcesses | HostReadOp.StorageRead | HostReadOp.ScheduleRead => 524288
+        HostReadOp.CtlCall => CTL_CALL_BUF_CAP
+        HostReadOp.ContactsRead => CONTACTS_READ_BUF_CAP
+        HostReadOp.SysmonRead => SYSMON_READ_CAP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn HostReadOp.is_single_line(op: HostReadOp) -> bool {
+    match op {
+        HostReadOp.AppIconPath | HostReadOp.ClipboardPollImage | HostReadOp.ReadClipboardImage | HostReadOp.ClipboardSource
+        | HostReadOp.ReadActiveBrowserTab | HostReadOp.CameraScanRead | HostReadOp.EmojiSemanticQuery | HostReadOp.CameraSnap
+        | HostReadOp.WeatherLocale | HostReadOp.SummonHotkeyTrigger | HostReadOp.HotkeyTrigger { .. } | HostReadOp.MenuItemsRequest { .. } => true
+        HostReadOp.ScanApps | HostReadOp.WatchDrainApps | HostReadOp.WatchDrainFiles | HostReadOp.RunningApps | HostReadOp.AppsForFile
+        | HostReadOp.ListProcesses | HostReadOp.ReadClipboard | HostReadOp.ReadClipboardForPaste | HostReadOp.DropRead | HostReadOp.AxReadContext
+        | HostReadOp.DictLookup | HostReadOp.DictRead | HostReadOp.TranslateRead
+        | HostReadOp.ScheduleRead | HostReadOp.ScanScripts | HostReadOp.ScriptRead | HostReadOp.ScreenOcrRead | HostReadOp.ScreenCaptureRead
+        | HostReadOp.StorageRead | HostReadOp.AudioRead | HostReadOp.AudioReadPassive | HostReadOp.CameraDevices | HostReadOp.MediaRead | HostReadOp.TabsRead | HostReadOp.WindowsRead | HostReadOp.UninstallRead | HostReadOp.BluetoothRead
+        | HostReadOp.MenuItemsRead | HostReadOp.HyperkeyMapping
+        | HostReadOp.UpdateEnv | HostReadOp.CtlTake | HostReadOp.CtlCall | HostReadOp.WindowMetricsRead { .. } | HostReadOp.ContactsRead | HostReadOp.SysmonRead => false
+    }
+}
+
+/// One queued-record drain op over `switchblade_host.DesktopHost`, paired with its record size and batch limit.
+@derive(Copy)
+pub enum HostDrainOp {
+    Ocr
+    Update
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostDrainOp.default_cap(op: HostDrainOp) -> u64 {
+    match op {
+        HostDrainOp.Ocr => 8192
+        HostDrainOp.Update => 262144
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn HostDrainOp.max_recs(op: HostDrainOp) -> u64 {
+    match op {
+        HostDrainOp.Ocr => 128
+        HostDrainOp.Update => 32
+    }
+}
+
+priv fn host_fill_read_op(op: HostReadOp, host: u64, a: str, b: str, mut buf: [u8]) -> u64 needs { switchblade_host.DesktopHost } {
+    match op {
+        HostReadOp.ScanApps => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.scan_apps(ab.view_of(), mut buf) }
+        HostReadOp.WatchDrainApps => switchblade_host.DesktopHost.watch_drain_apps(host, mut buf)
+        HostReadOp.WatchDrainFiles => switchblade_host.DesktopHost.watch_drain_files(host, mut buf)
+        HostReadOp.RunningApps => switchblade_host.DesktopHost.running_apps(mut buf)
+        HostReadOp.AppsForFile => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.apps_for_file(ab.view_of(), mut buf) }
+        HostReadOp.AppIconPath => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.app_icon_path(ab.view_of(), mut buf) }
+        HostReadOp.ListProcesses => switchblade_host.DesktopHost.list_processes(host, mut buf)
+        HostReadOp.ClipboardPollImage => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.clipboard_poll_image(host, ab.view_of(), mut buf) }
+        HostReadOp.ReadClipboardImage => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.read_clipboard_image(host, ab.view_of(), mut buf) }
+        HostReadOp.DropRead => switchblade_host.DesktopHost.drop_read(host, mut buf)
+        HostReadOp.ReadClipboard => switchblade_host.DesktopHost.read_clipboard(host, mut buf)
+        HostReadOp.ReadClipboardForPaste => switchblade_host.DesktopHost.read_clipboard_for_paste(host, mut buf)
+        HostReadOp.ClipboardSource => switchblade_host.DesktopHost.clipboard_source(host, mut buf)
+        HostReadOp.AxReadContext => switchblade_host.DesktopHost.ax_read_context(host, mut buf)
+        HostReadOp.ReadActiveBrowserTab => switchblade_host.DesktopHost.read_active_browser_tab(host, mut buf)
+        HostReadOp.CameraScanRead => {
+            let n = switchblade_host.DesktopHost.camera_scan_read(host, mut buf)
+            if n <= 0 { 0 } else { n.to_u64() }
+        }
+        HostReadOp.EmojiSemanticQuery => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.emoji_semantic_query(ab.view_of(), mut buf) }
+        HostReadOp.DictLookup => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.dict_lookup(ab.view_of(), mut buf) }
+        HostReadOp.DictRead => switchblade_host.DesktopHost.dict_read(host, mut buf)
+        HostReadOp.TranslateRead => switchblade_host.DesktopHost.translate_read(host, mut buf)
+        HostReadOp.WeatherLocale => switchblade_host.DesktopHost.weather_locale(mut buf)
+        HostReadOp.ScheduleRead => switchblade_host.DesktopHost.schedule_read(host, mut buf)
+        HostReadOp.ContactsRead => switchblade_host.DesktopHost.contacts_read(host, mut buf)
+        HostReadOp.SysmonRead => switchblade_host.DesktopHost.sysmon_read(host, mut buf)
+        HostReadOp.ScanScripts => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.scan_scripts(ab.view_of(), mut buf) }
+        HostReadOp.ScriptRead => switchblade_host.DesktopHost.script_read(host, mut buf)
+        HostReadOp.ScreenOcrRead => switchblade_host.DesktopHost.screen_ocr_read(host, mut buf)
+        HostReadOp.ScreenCaptureRead => switchblade_host.DesktopHost.screen_capture_read(host, mut buf)
+        HostReadOp.AudioRead => switchblade_host.DesktopHost.audio_read(mut buf)
+        HostReadOp.AudioReadPassive => switchblade_host.DesktopHost.audio_read_passive(mut buf)
+        HostReadOp.CameraDevices => switchblade_host.DesktopHost.camera_devices(host, mut buf)
+        HostReadOp.CameraSnap => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.camera_snap(host, ab.view_of(), mut buf) }
+        HostReadOp.MediaRead => switchblade_host.DesktopHost.media_read(host, mut buf)
+        HostReadOp.TabsRead => switchblade_host.DesktopHost.tabs_read(host, mut buf)
+        HostReadOp.WindowsRead => switchblade_host.DesktopHost.windows_read(host, mut buf)
+        HostReadOp.WindowMetricsRead { scan } => switchblade_host.DesktopHost.window_metrics_read(host, scan, mut buf)
+        HostReadOp.StorageRead => switchblade_host.DesktopHost.storage_read(host, mut buf)
+        HostReadOp.UninstallRead => switchblade_host.DesktopHost.uninstall_read(host, mut buf)
+        HostReadOp.BluetoothRead => switchblade_host.DesktopHost.bluetooth_read(host, mut buf)
+        HostReadOp.MenuItemsRequest { reuse, prefetch } => switchblade_host.DesktopHost.menu_items_request(host, reuse, if prefetch { 1 } else { 0 }, mut buf)
+        HostReadOp.MenuItemsRead => switchblade_host.DesktopHost.menu_items_read(host, mut buf)
+        HostReadOp.HyperkeyMapping => switchblade_host.DesktopHost.hyperkey_read_mapping(host, mut buf)
+        HostReadOp.SummonHotkeyTrigger => switchblade_host.DesktopHost.read_summon_hotkey(host, mut buf)
+        HostReadOp.HotkeyTrigger { id } => switchblade_host.DesktopHost.read_hotkey_trigger(host, id, mut buf)
+        HostReadOp.UpdateEnv => {
+            let n = switchblade_host.DesktopHost.update_env(mut buf)
+            if n >= buf.len() { 0 } else { n }
+        }
+        HostReadOp.CtlTake => switchblade_host.DesktopHost.ctl_take(host, mut buf)
+        HostReadOp.CtlCall => {
+            let ab = std.bytes.of_str(a)
+            let bb = std.bytes.of_str(b)
+            switchblade_host.DesktopHost.ctl_call(ab.view_of(), bb.view_of(), mut buf)
+        }
+    }
+}
+
+/// Reads at or above 128 KiB use a temporary heap `Vec` instead of the thread-local `Arena` so
+/// large one-shot buffers (app scan, processes, contacts, ctl) are freed on return instead of
+/// remaining parked as dirty `Arena` overflow slabs.
+priv const HOST_READ_HEAP_MIN: u64 = 131_072
+
+/// Allocate a `cap`-byte scratch buffer, run `op`, and decode the written prefix as UTF-8 (`""` on 0).
+priv fn host_read_str_args(op: HostReadOp, host: u64, a: str, b: str, cap: u64, single_line: bool) -> str needs { switchblade_host.DesktopHost } {
+    if cap >= HOST_READ_HEAP_MIN {
+        let raw: Vec<u8> = Vec.filled(cap, 0u8)
+        let buf: [u8] = raw.slice_mut(0, cap)
+        let n = host_fill_read_op(op, host, a, b, mut buf)
+        return if n == 0 { "" } else { host_bytes_to_str(buf, n, single_line) }
+    }
+    provide { Arena } {
+        let buf: [u8] = std.slice.new<u8>(cap, 0)
+        let n = host_fill_read_op(op, host, a, b, mut buf)
+        if n == 0 { "" } else { host_bytes_to_str(buf, n, single_line) }
+    }
+}
+
+/// Convenience wrapper over `host_read_str_args` for ops with an explicit buffer cap and no string arguments.
+priv fn host_read_str(op: HostReadOp, host: u64, cap: u64, single_line: bool) -> str needs { switchblade_host.DesktopHost } {
+    host_read_str_args(op, host, "", "", cap, single_line)
+}
+
+/// Run `op` with its contract buffer size and line mode.
+pub fn HostReadOp.read(op: HostReadOp, host: u64) -> str needs { switchblade_host.DesktopHost } {
+    host_read_str_args(op, host, "", "", op.default_cap(), op.is_single_line())
+}
+
+/// Run single-argument `op` with its contract buffer size and line mode.
+pub fn HostReadOp.read_arg(op: HostReadOp, host: u64, a: str) -> str needs { switchblade_host.DesktopHost } {
+    host_read_str_args(op, host, a, "", op.default_cap(), op.is_single_line())
+}
+
+priv fn host_drain_into(op: HostDrainOp, host: u64, mut buf: [u8], cap: u64, max_recs: u64) -> Vec<str> needs { switchblade_host.DesktopHost } {
+    let out: Vec<str> = []
+    let count: u64 = 0
+    while count < max_recs {
+        let n = match op {
+            HostDrainOp.Ocr => switchblade_host.DesktopHost.ocr_drain(host, mut buf)
+            HostDrainOp.Update => switchblade_host.DesktopHost.update_drain(host, mut buf)
+        }
+        if n == 0 { break () }
+        if !(op is HostDrainOp.Update && n >= cap) {
+            let rec = host_bytes_to_str(buf, n, false)
+            if rec.len() > 0 { out.push(rec) }
+        }
+        count = count + 1
+    }
+    out
+}
+
+/// Drain up to `max_recs` wire records through a single `cap`-byte scratch buffer until empty.
+priv fn host_drain_records(op: HostDrainOp, host: u64, cap: u64, max_recs: u64) -> Vec<str> needs { switchblade_host.DesktopHost } {
+    if cap >= HOST_READ_HEAP_MIN {
+        let raw: Vec<u8> = Vec.filled(cap, 0u8)
+        let buf: [u8] = raw.slice_mut(0, cap)
+        return host_drain_into(op, host, mut buf, cap, max_recs)
+    }
+    provide { Arena } {
+        let buf: [u8] = std.slice.new<u8>(cap, 0)
+        host_drain_into(op, host, mut buf, cap, max_recs)
+    }
+}
+
+/// Drain queued wire records using `op`'s contract buffer size and batch limit.
+pub fn HostDrainOp.drain(op: HostDrainOp, host: u64) -> Vec<str> needs { switchblade_host.DesktopHost } {
+    host_drain_records(op, host, op.default_cap(), op.max_recs())
+}
+
+/// Open the floating launcher panel, hidden when `start_hidden` or offscreen when `headless_daemon`,
+/// as a non-activating panel that still takes key (the app the user came from stays active), and attach Switchblade's desktop lifecycle (placement, blur guards, AX, headless CLI, thumbs) to it.
+pub fn host_open_panel(w: u64, h: u64, radius_q4: u64, launch: PanelLaunch) -> Option<HostHandle> needs { ui.WindowHost, switchblade_host.DesktopHost } {
+    let title = std.bytes.of_str("Switchblade")
+    // Capture the foreground target before the first Win32 ShowWindow as well as on later summons.
+    let show_after_attach = std.os.windows() && !launch.start_hidden && !launch.headless_daemon
+    let mode: ui.SurfaceMode = if launch.headless_daemon {
+        .Headless {}
+    } else {
+        .FloatingPanel {
+            start_hidden: launch.start_hidden || show_after_attach,
+            focus: if std.os.windows() { .Activating } else { .NonActivating },
+        }
+    }
+    let raw = ui.WindowHost.open(w, h, title.view_of(), mode.open_bits())
+    if raw == 0 { return .None }
+    let attach_flags: u64 = (if launch.start_hidden { 1 } else { 0 }) | (if launch.headless_daemon { 2 } else { 0 })
+    let _ = switchblade_host.DesktopHost.attach_panel(raw, radius_q4, attach_flags)
+    let panel = HostHandle { raw }
+    if show_after_attach { host_set_visible_raw(raw, true) }
+    .Some(panel)
+}
+
+/// Raw show/hide ordering shared by `host_open_panel` and `Panel.Live`.
+priv fn host_set_visible_raw(raw: u64, visible: bool) needs { ui.WindowHost, switchblade_host.DesktopHost } {
+    if visible {
+        let _ = switchblade_host.DesktopHost.on_set_visible(raw, 1)
+        let _ = ui.WindowHost.set_visible(raw, 1)
+    } else {
+        let _ = ui.WindowHost.set_visible(raw, 0)
+        let _ = switchblade_host.DesktopHost.on_set_visible(raw, 0)
+    }
+}
+
+/// Show or hide the panel. Showing captures the previous frontmost app and places the panel on the
+/// active cursor screen before AppKit orders it front; hiding runs the teardown after AppKit hides it.
+priv fn host_set_visible(host: HostHandle, visible: bool) needs { Panel } {
+    Panel.set_visible(host, visible)
+}
+
+/// Set the panel's native stacking level; false when there is no host or the platform rejects it.
+priv fn host_set_window_level(host: HostHandle, level: ui.WindowLevel) -> bool needs { Panel } {
+    Panel.set_window_level(host, level)
+}
+
+/// Resize the floating panel height in points (56..460) while keeping its top edge pinned.
+priv fn host_set_panel_height(host: HostHandle, h_pt: u64, sync_tx: bool) needs { Panel } {
+    Panel.set_height(host, h_pt, sync_tx)
+}
+
+/// Enable or disable edge/corner drag resizing on the floating panel (macOS; no-op elsewhere).
+priv fn host_set_panel_resizable(host: HostHandle, enabled: bool) needs { Panel } {
+    Panel.set_resizable(host, enabled)
+}
+
+priv fn host_set_dock_icon_visible(host: HostHandle, visible: bool) needs { System } {
+    System.set_dock_icon_visible(host, visible)
+}
+
+priv fn host_set_menu_bar_visible(host: HostHandle, visible: bool) needs { System } {
+    System.set_menu_bar_visible(host, visible)
+}
+
+priv fn host_set_screen_share_private(host: HostHandle, hidden: bool) needs { System } {
+    System.set_screen_share_private(host, hidden)
+}
+
+@derive(Eq, Copy)
+pub enum HapticKind { Alignment, LevelChange, Generic }
+
+/// Perform a trackpad haptic on `host`.
+priv fn host_haptic(host: HostHandle, kind: HapticKind) needs { Notify } {
+    Notify.haptic(host, kind)
+}
+
+/// Register a global hotkey (replacing `hotkey_id`'s previous chord); false when the chord is taken.
+priv fn host_register_hotkey(host: HostHandle, keycode: u64, mods: u32, hotkey_id: u64) -> bool needs { Input } {
+    Input.register_hotkey(host, keycode, mods, hotkey_id)
+}
+
+priv fn host_unregister_hotkey(host: HostHandle, hotkey_id: u64) needs { Input } {
+    Input.unregister_hotkey(host, hotkey_id)
+}
+
+/// Keycode that disarms summon key capture (`DesktopHost.set_summon_keys`).
+priv const SUMMON_KEYS_OFF: u64 = 0xFFFF
+/// Sentinel keycode for the Windows Copilot key (`Win+Shift+F23`), routed through
+/// `DesktopHost.set_summon_keys` because Windows reserves it from `RegisterHotKey` (error 1409).
+priv const SUMMON_KEY_COPILOT: u64 = 0xFFFE
+/// Sentinel keycode for double-tap modifier summon (`mods` holds one portable modifier bit),
+/// routed through `DesktopHost.set_summon_keys` on macOS and Windows (#765).
+priv const SUMMON_KEY_DOUBLE_TAP: u64 = 0xFFFD
+/// Windows-only modifier flag (matches `UI_WIN_MOD_OVERRIDE` in `libs/ui/win/shortcut_win_core.h`)
+/// allowing `blood_ui_register_hotkey` to fall back to the `WH_KEYBOARD_LL` override table when
+/// `RegisterHotKey` fails. Stripped on macOS/Linux and before `set_summon_keys`.
+priv const HOTKEY_MOD_OVERRIDE: u32 = 0x10000
+
+/// Registers the summon hotkey and arms summon key capture on the same chord, so keys typed before
+/// the panel takes focus reach it instead of the app the user came from.
+priv fn host_register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool needs { Input } {
+    Input.register_summon_hotkey(host, keycode, mods)
+}
+
+priv fn host_unregister_summon_hotkey(host: HostHandle) needs { Input } {
+    Input.unregister_summon_hotkey(host)
+}
+
+priv fn host_read_summon_hotkey(host: HostHandle) -> str needs { Input } {
+    Input.read_summon_hotkey(host)
+}
+
+priv fn host_read_hotkey_trigger(host: HostHandle, hotkey_id: u64) -> str needs { Input } {
+    Input.read_hotkey_trigger(host, hotkey_id)
+}
+
+/// Fill `ev_buf` from its start with queued host events, waiting up to `wait_ms`; returns how many it wrote.
+/// The headless CLI script steps once right before the wait, so a proof run replays its events in order.
+priv fn host_poll(host: HostHandle, wait_ms: u64, mut ev_buf: [ui.HostEvent]) -> u64 needs { Panel } {
+    Panel.poll(host, wait_ms, mut ev_buf)
+}
+
+/// True while a TCC prompt, Quick Look, the color panel or the summon grace period must keep the
+/// panel from blur-hiding.
+priv fn host_should_suppress_blur(host: HostHandle) -> bool needs { Panel } {
+    Panel.should_suppress_blur(host)
+}
+
+/// True when a visible floating panel holds key focus (or when headless, hidden, or standard).
+priv fn host_panel_has_key_focus(host: HostHandle) -> bool needs { Panel } {
+    Panel.has_key_focus(host)
+}
+
+/// Order a shown panel front and key again (`makeKeyAndOrderFront:`) without activating the app;
+/// true when it is the key window after (or when there is no native panel).
+priv fn host_reassert_panel_key(host: HostHandle) -> bool needs { Panel } {
+    Panel.reassert_key(host)
+}
+
+/// Begin a native window drag from the current mouse-down event; false outside a drag band.
+priv fn host_start_drag(host: HostHandle) -> bool needs { Panel } {
+    Panel.start_drag(host)
+}
+
+/// Begin a native file-URL drag session for an existing file, folder, or app path.
+priv fn host_start_file_drag(host: HostHandle, path: str) -> bool needs { Panel } {
+    Panel.start_file_drag(host, path)
+}
+
+/// Clear any dragged panel offset and re-center the panel at its default position on the active display.
+priv fn host_reset_panel_position(host: HostHandle) -> bool needs { Panel } {
+    Panel.reset_position(host)
+}
+
+/// Polite screen-reader update for a change in the selected row.
+priv fn host_announce(host: HostHandle, text: str) needs { Notify } {
+    Notify.announce(host, text)
+}
+
+/// Lower Switchblade's virtual media icon runs and present one encoded frame: quads, icon runs, text runs,
+/// strokes and images.
+priv fn host_present_icons(
+    host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, flags: u64,
+) needs { Panel } {
+    Panel.present_icons(host, mut fb, mut icons, mut text, flags)
+}
+
+/// Optional host-side stage timing summary for the most recent presented frame.
+priv fn host_present_diag(host: HostHandle) -> str needs { Panel } {
+    Panel.present_diag(host)
+}
+
+/// Render an encoded frame directly into `offscreen_tex` (`ui.PRESENT_OFFSCREEN`) without touching
+/// `CAMetalLayer` or waking displays, then save a Display-P3 Retina PNG to `path`.
+priv fn host_render_screenshot(
+    host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, path: str,
+) -> bool needs { Panel } {
+    Panel.render_screenshot(host, mut fb, mut icons, mut text, path)
+}
+
+/// True when macOS Accessibility Reduce Motion is enabled.
+priv fn host_should_reduce_motion() -> bool needs { System } {
+    System.should_reduce_motion()
+}
+
+/// Tear down Switchblade's desktop services, then close the `ui.WindowHost` window.
+pub fn host_close(host: HostHandle) needs { ui.WindowHost, switchblade_host.DesktopHost } {
+    let _ = switchblade_host.DesktopHost.detach_panel(host.raw)
+    let _ = ui.WindowHost.close(host.raw)
+}
+
+/// Push the 64-byte Switchblade glass knobs to the Knobs HUD and the derived 28-byte `ui.GlassKnobs` to
+/// the window's native glass.
+priv fn host_sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool needs { Panel } {
+    Panel.sync_glass(host, g, slots)
+}
+
+priv fn host_read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig needs { Panel } {
+    Panel.read_glass(host, fallback)
+}
+
+priv fn host_read_glass_preset_name(host: HostHandle) -> str needs { Panel } {
+    Panel.read_glass_preset_name(host)
+}
+
+priv fn host_toggle_knobs(host: HostHandle, mode: u64) -> bool needs { Panel } {
+    Panel.toggle_knobs(host, mode)
+}
+
+/// Unpacked result of `blood_mac_shader_reload_status`.
+pub struct ShaderReloadStatus {
+    pub gen: u32 = 0
+    pub state: u8 = 0
+    pub elapsed_ms: u32 = 0
+    pub message: str = ""
+}
+
+priv fn unpack_shader_reload_status(packed: u64, msg_buf: [u8]) -> ShaderReloadStatus {
+    let take = std.num.min((packed >> 52) & 0xfff, msg_buf.len())
+    ShaderReloadStatus {
+        gen: (packed & 0xffff_ffff).to_u32(),
+        state: ((packed >> 32) & 0xf).to_u8(),
+        elapsed_ms: ((packed >> 36) & 0xffff).to_u32(),
+        message: if take > 0 { host_bytes_to_str(msg_buf, take, false) } else { "" },
+    }
+}
+
+/// Read the window's bottom-left screen origin in points when available.
+priv fn host_panel_origin(host: HostHandle) -> Option<(f32, f32)> needs { Panel } {
+    Panel.origin(host)
+}
+
+/// Move the window's bottom-left screen origin in points; returns true when accepted.
+priv fn host_set_panel_origin(host: HostHandle, x: f32, y: f32) -> bool needs { Panel } {
+    Panel.set_origin(host, x, y)
+}
+
+/// Set the logical-to-window UI scale factor in milli-units (clamped 750..1600; 1000 = 1.0x).
+priv fn host_set_ui_scale(host: HostHandle, scale_milli: u64) -> bool needs { Panel } {
+    Panel.set_ui_scale(host, scale_milli)
+}
+
+/// Queue an off-thread UI Metal shader recompile from spliced MSL source.
+priv fn host_reload_ui_shaders(host: HostHandle, msl_src: str) -> bool needs { Panel } {
+    Panel.reload_ui_shaders(host, msl_src)
+}
+
+/// Poll the latest UI Metal shader reload generation, state, timing, and diagnostic message.
+priv fn host_ui_shader_reload_status(host: HostHandle) -> ShaderReloadStatus needs { Panel } {
+    Panel.ui_shader_reload_status(host)
+}
+
+/// Measure `text` at `size_milli` sixteenths of a point with the closed shell's owned CoreText atlas.
+priv fn host_measure_pt_w(host: HostHandle, text: str, size_milli: u64, weight: u64) -> f32 needs { Panel } {
+    Panel.measure_pt(host, text, size_milli, weight)
+}
+
+priv fn host_measure_pt(host: HostHandle, text: str, size_milli: u64) -> f32 needs { Panel } {
+    host_measure_pt_w(host, text, size_milli, 0)
+}
+
+/// `TextMeasure` on the process's open shell: CoreText widths from the same atlas the frame draws with.
+pub layer TextMeasure.Live: TextMeasure needs { switchblade_host.DesktopHost } {
+    fn width_pt(text: str, size_x16: u64, weight: u64) -> f32 {
+        if text.len() == 0 { return 0.0 }
+        switchblade_host.DesktopHost.measure_text_active(text, size_x16.to_f32() / 16.0, weight)
+    }
+}
+
+/// Reset local Weather sky-wash damping and clock state when leaving or hiding Weather.
+priv fn host_weather_release(mut gpu: WeatherGPU) {
+    gpu = WeatherGPU {}
+}
+
+priv fn host_weather_sync(host: HostHandle, mut st: LauncherState, now: u64) {
+    let _ = host
+    if !(st.mode is ViewMode.Weather) {
+        if st.scenery.gpu.active {
+            host_weather_release(mut st.scenery.gpu)
+            st.scenery = WeatherScene {}
+        }
+        return
+    }
+    if !weather_scene_enabled(st) { return }
+    let play = !st.headless && !st.panel.reduced_motion
+    let submit = !st.scenery.gpu.active || st.scenery.gpu.dirty || (play && st.scenery.gpu.settling && now >= st.scenery.gpu.last + WX_FRAME_NS)
+    if !submit { return }
+    let hour = st.scenery.selected(st.weather)
+    let params = weather_light(st.weather, hour)
+    st.scenery.step(params, now, play)
+}

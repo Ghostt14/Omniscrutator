@@ -1,0 +1,662 @@
+/// Named window layouts for Switch Window (macOS): pure snapshot parsing, capture of up to 8
+/// resizable current-Space windows with relative [0..10000] frames, private TSV persistence with
+/// no document titles/PIDs/WIDs, name validation/suggestion, and ambiguity-refusing apply planning.
+/// Pure Blood with no host dependencies.
+namespace switchblade
+
+priv const WIN_LAYOUTS_FILE: str = "window-layouts.tsv"
+priv const WIN_LAYOUTS_TSV_HEADER: str = "SWITCHBLADE_WIN_LAYOUTS_V1"
+priv const WIN_LAYOUT_MAX_WINDOWS: u64 = 8
+priv const WIN_LAYOUT_MAX_SAVED: u64 = 16
+priv const WIN_LAYOUT_NAME_MAX: u64 = 48
+priv const WIN_LAYOUT_REL_SCALE: u64 = 10000
+priv const WIN_LAYOUT_SCAN_MAX: u64 = 32
+priv const WIN_LAYOUT_MAX_DISPLAYS: u64 = 16
+priv const WIN_LAYOUT_MAX_ORDINAL: u64 = 64
+
+priv const WFRAME_FLAG_MINIMIZED: u64 = 1
+priv const WFRAME_FLAG_FULLSCREEN: u64 = 2
+priv const WFRAME_FLAG_MOVABLE: u64 = 4
+priv const WFRAME_FLAG_RESIZABLE: u64 = 8
+priv const WFRAME_FLAG_AX_MATCHED: u64 = 16
+priv const WFRAME_FLAG_STANDARD: u64 = 32
+
+/// One on-screen standard window reported by `WINFRAME_V1` `WFRAME` rows (no title persisted).
+pub struct LiveWindowFrame {
+    pub wid: u64 = 0
+    pub pid: u64 = 0
+    pub bundle: str = ""
+    pub app: str = ""
+    pub frame: ui.Rect = ui.Rect.zero()
+    pub minimized: bool = false
+    pub fullscreen: bool = false
+    pub movable: bool = false
+    pub resizable: bool = false
+    pub ax_matched: bool = false
+    pub standard: bool = false
+}
+
+/// Sorted displays plus on-screen current-Space window frames from one `WINFRAME_V1` read.
+pub struct WinLayoutSnapshot {
+    pub incomplete: Vec<str> = []
+    pub displays: Vec<WinDisplay> = []
+    pub windows: Vec<LiveWindowFrame> = []
+}
+
+/// One saved window slot: stable bundle ID, creation-order ordinal, display index, and rect
+/// normalized to [0..WIN_LAYOUT_REL_SCALE] within that display's visible rect.
+pub struct WinLayoutSlot {
+    pub bundle: str = ""
+    pub app: str = ""
+    pub ordinal: u64 = 0
+    pub display_idx: u64 = 0
+    pub rx: u64 = 0
+    pub ry: u64 = 0
+    pub rw: u64 = 0
+    pub rh: u64 = 0
+}
+
+pub struct SavedWindowLayout {
+    pub name: str = ""
+    pub display_count: u64 = 1
+    pub slots: Vec<WinLayoutSlot> = []
+}
+
+pub struct WindowLayoutsStore {
+    pub source: Option<str> = .None
+    pub items: Vec<SavedWindowLayout> = []
+    pub loaded: bool = false
+    /// Set when `window-layouts.tsv` exists but failed to read; blocks saves from overwriting it.
+    pub read_failed: bool = false
+}
+
+/// Full-panel editor that names a freshly captured layout before saving it.
+pub struct WinLayoutEditorState {
+    pub open: bool = false
+    pub draft: str = ""
+    /// True right after opening with a suggested name: typing replaces it, ↵ saves it, ⌫ clears it.
+    pub sel_all: bool = false
+    pub note: str = ""
+    pub summary: str = ""
+    pub display_count: u64 = 0
+    pub slots: Vec<WinLayoutSlot> = []
+    pub skipped_fixed: u64 = 0
+    pub skipped_ambiguous: u64 = 0
+    pub truncated: u64 = 0
+}
+
+/// One validated frame move; `prev` is pushed onto `WindowLayoutState.history` for Restore.
+@derive(Copy)
+pub struct WinLayoutMove {
+    pub pid: u64
+    pub wid: u64
+    pub prev: ui.Rect
+    pub target: ui.Rect
+}
+
+pub struct WinLayoutCapture {
+    pub display_count: u64 = 0
+    pub slots: Vec<WinLayoutSlot> = []
+    pub skipped_fixed: u64 = 0
+    pub skipped_other: u64 = 0
+    pub skipped_ambiguous: u64 = 0
+    pub truncated: u64 = 0
+}
+
+pub enum WinLayoutNameVerdict {
+    Ok { name: str },
+    Empty,
+    Taken,
+}
+
+pub enum WinLayoutApplyPlan {
+    Ready { moves: Vec<WinLayoutMove>, unchanged: u64, missing: u64, fixed: u64 },
+    DisplayMismatch { saved: u64, current: u64 },
+    Ambiguous { count: u64 },
+    NothingToApply { missing: u64, fixed: u64 },
+}
+
+priv struct WlBundleSeen {
+    key: str
+    pid: u64
+    wids: Vec<u64>
+}
+
+priv fn wl_name_key(name: str) -> str {
+    std.text.lower(std.text.trim(name))
+}
+
+priv fn wl_has_str(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+priv fn wl_bundle_short_name(bundle: str) -> str {
+    let last_dot: u64 = 0
+    let found = false
+    for i: u64 in 0..bundle.len() {
+        if bundle.byte(i) == '.' { last_dot = i; found = true }
+    }
+    let tail = if found && last_dot + 1 < bundle.len() { bundle[(last_dot + 1)..bundle.len()] } else { bundle }
+    let t = std.text.trim(tail)
+    if t.len() > 0 { t.clone() } else { "App" }
+}
+
+priv fn wl_app_label(app: str, bundle: str) -> str {
+    let t = std.text.trim(app)
+    if t.len() > 0 { t.clone() } else { wl_bundle_short_name(bundle) }
+}
+
+priv fn wl_is_active_std(w: LiveWindowFrame) -> bool {
+    w.standard && !w.minimized && !w.fullscreen && w.bundle.len() > 0
+}
+
+/// Bundles whose active standard windows cannot be identified unambiguously: missing AX match,
+/// zero/duplicate CGWindowID, or multiple live PIDs sharing one bundle ID.
+priv fn wl_ambiguous_bundles(windows: Vec<LiveWindowFrame>, incomplete: Vec<str>) -> Vec<str> {
+    let ambig = incomplete.clone()
+    let seen: Vec<WlBundleSeen> = []
+    for w in windows {
+        if !wl_is_active_std(w) { continue }
+        let key = std.text.lower(w.bundle)
+        if wl_has_str(ambig, key) { continue }
+        if !w.ax_matched || w.wid == 0 || w.pid == 0 {
+            ambig.push(key)
+            continue
+        }
+        let found = false
+        for i: u64 in 0..seen.len() {
+            if seen[i].key != key { continue }
+            found = true
+            let dup_wid = false
+            for ew in seen[i].wids { if ew == w.wid { dup_wid = true } }
+            if seen[i].pid != w.pid || dup_wid {
+                ambig.push(key.clone())
+            } else {
+                seen[i].wids.push(w.wid)
+            }
+            break ()
+        }
+        if !found {
+            seen.push(WlBundleSeen { key, pid: w.pid, wids: [w.wid] })
+        }
+    }
+    ambig
+}
+
+priv fn wl_to_rel_u64(v: f32, hi: u64) -> u64 {
+    std.num.clamp(v, 0.0, hi.to_f32()).round().to_u64()
+}
+
+/// Express `r` inside `vis` as integer [0..WIN_LAYOUT_REL_SCALE] coordinates with `rx + rw <= scale`.
+priv fn win_layout_rel_from_rect(r: ui.Rect, vis: ui.Rect) -> (u64, u64, u64, u64) {
+    if vis.w <= 0.0 || vis.h <= 0.0 { return (0, 0, WIN_LAYOUT_REL_SCALE, WIN_LAYOUT_REL_SCALE) }
+    let s = WIN_LAYOUT_REL_SCALE.to_f32()
+    let x0 = std.num.clamp((r.x - vis.x) / vis.w, 0.0, 1.0)
+    let y0 = std.num.clamp((r.y - vis.y) / vis.h, 0.0, 1.0)
+    let x1 = std.num.clamp((r.right() - vis.x) / vis.w, x0, 1.0)
+    let y1 = std.num.clamp((r.bottom() - vis.y) / vis.h, y0, 1.0)
+    let rx = wl_to_rel_u64(x0 * s, WIN_LAYOUT_REL_SCALE - 1)
+    let ry = wl_to_rel_u64(y0 * s, WIN_LAYOUT_REL_SCALE - 1)
+    let max_w = WIN_LAYOUT_REL_SCALE - rx
+    let max_h = WIN_LAYOUT_REL_SCALE - ry
+    let rw = std.num.clamp(wl_to_rel_u64((x1 - x0) * s, max_w), 1, max_w)
+    let rh = std.num.clamp(wl_to_rel_u64((y1 - y0) * s, max_h), 1, max_h)
+    (rx, ry, rw, rh)
+}
+
+/// Map normalized [0..WIN_LAYOUT_REL_SCALE] coordinates back into `vis`, clamped to whole points.
+priv fn win_layout_rect_from_rel(rx: u64, ry: u64, rw: u64, rh: u64, vis: ui.Rect) -> ui.Rect {
+    let inv = 1.0 / WIN_LAYOUT_REL_SCALE.to_f32()
+    let raw = ui.Rect {
+        x: vis.x + vis.w * (rx.to_f32() * inv),
+        y: vis.y + vis.h * (ry.to_f32() * inv),
+        w: vis.w * (rw.to_f32() * inv),
+        h: vis.h * (rh.to_f32() * inv),
+    }
+    win_clamp_into(raw, vis)
+}
+
+/// Parse a `WINFRAME_V1` payload, reusing `win_geometry_parse_tsv` for displays and reading any
+/// trailing `WFRAME` rows. Returns None when display metrics are absent or malformed, or when a
+/// bare `WTRUNC` indicates the window scan was unavailable (busy, timed out, or failed).
+priv fn win_layout_parse_snapshot(raw: str) -> Option<WinLayoutSnapshot> {
+    let geom = win_geometry_parse_tsv(raw) ?? return Option<WinLayoutSnapshot>.None
+    let windows: Vec<LiveWindowFrame> = []
+    let incomplete: Vec<str> = []
+    let truncated = false
+    for raw_ln in std.text.split(raw, "\n") {
+        let ln = strip_cr(raw_ln)
+        if ln == "WTRUNC" {
+            truncated = true
+            continue
+        }
+        if ln.starts_with("WAMBIG\t") {
+            incomplete.push(std.text.lower(std.text.trim(ln[7..ln.len()])))
+            continue
+        }
+        if !std.text.starts_with(ln, "WFRAME\t") { continue }
+        let f = std.text.split(ln, "\t")
+        if f.len() < 10 { continue }
+        let wid = std.num.parse_u64(std.text.trim(f[1])) ?? continue
+        let pid = std.num.parse_u64(std.text.trim(f[2])) ?? continue
+        if pid == 0 { continue }
+        let xf = std.num.parse_f64(std.text.trim(f[5])) ?? continue
+        let yf = std.num.parse_f64(std.text.trim(f[6])) ?? continue
+        let wf = std.num.parse_f64(std.text.trim(f[7])) ?? continue
+        let hf = std.num.parse_f64(std.text.trim(f[8])) ?? continue
+        let (x, y, w, h) = (xf.to_f32(), yf.to_f32(), wf.to_f32(), hf.to_f32())
+        if !(w > 0.0 && h > 0.0 && x == x && y == y) { continue }
+        let flags = std.num.parse_u64(std.text.trim(f[9])) ?? continue
+        if windows.len() >= WIN_LAYOUT_SCAN_MAX { break () }
+        windows.push(LiveWindowFrame {
+            wid,
+            pid,
+            bundle: std.text.trim(f[3]).clone(),
+            app: std.text.trim(f[4]).clone(),
+            frame: ui.Rect.new(x, y, w, h),
+            minimized: (flags & WFRAME_FLAG_MINIMIZED) != 0,
+            fullscreen: (flags & WFRAME_FLAG_FULLSCREEN) != 0,
+            movable: (flags & WFRAME_FLAG_MOVABLE) != 0,
+            resizable: (flags & WFRAME_FLAG_RESIZABLE) != 0,
+            ax_matched: (flags & WFRAME_FLAG_AX_MATCHED) != 0,
+            standard: (flags & WFRAME_FLAG_STANDARD) != 0,
+        })
+    }
+    if truncated && windows.len() == 0 && incomplete.len() == 0 {
+        return Option<WinLayoutSnapshot>.None
+    }
+    Option<WinLayoutSnapshot>.Some(WinLayoutSnapshot { displays: geom.displays, windows, incomplete })
+}
+
+/// Privacy-safe synthetic snapshot for `--demo` and tests (single 1440×900 display, 3 resizable
+/// windows plus 1 minimized window).
+pub fn WinLayoutSnapshot.demo() -> WinLayoutSnapshot {
+    WinLayoutSnapshot {
+        displays: [
+            WinDisplay {
+                index: 0,
+                frame: ui.Rect.new(0.0, 0.0, 1440.0, 900.0),
+                visible: ui.Rect.new(0.0, 25.0, 1440.0, 805.0),
+                scale: 2.0,
+            },
+        ],
+        windows: [
+            LiveWindowFrame { wid: 101, pid: 2001, bundle: "com.apple.Terminal", app: "Terminal", frame: ui.Rect.new(0.0, 25.0, 720.0, 805.0), movable: true, resizable: true, ax_matched: true, standard: true },
+            LiveWindowFrame { wid: 102, pid: 2002, bundle: "com.apple.Safari", app: "Safari", frame: ui.Rect.new(720.0, 25.0, 720.0, 402.0), movable: true, resizable: true, ax_matched: true, standard: true },
+            LiveWindowFrame { wid: 103, pid: 2003, bundle: "com.apple.Notes", app: "Notes", frame: ui.Rect.new(720.0, 427.0, 720.0, 403.0), movable: true, resizable: true, ax_matched: true, standard: true },
+            LiveWindowFrame { wid: 105, pid: 2004, bundle: "com.apple.Music", app: "Music", frame: ui.Rect.new(120.0, 90.0, 900.0, 600.0), minimized: true, movable: true, resizable: true, ax_matched: true, standard: true },
+        ],
+    }
+}
+
+/// Capture up to `WIN_LAYOUT_MAX_WINDOWS` resizable current-Space windows in front-to-back order.
+/// Per-bundle ordinals are assigned across all active standard windows by ascending `wid` before
+/// applying the 8-window cap so truncation never shifts ordinals.
+priv fn win_layout_capture(snap: WinLayoutSnapshot) -> WinLayoutCapture {
+    let out = WinLayoutCapture { display_count: snap.displays.len() }
+    if snap.displays.len() == 0 { return out }
+    let ambig = wl_ambiguous_bundles(snap.windows, snap.incomplete)
+    for i: u64 in 0..snap.windows.len() {
+        let w = snap.windows[i]
+        if !w.standard || w.minimized || w.fullscreen {
+            out.skipped_other = out.skipped_other + 1
+            continue
+        }
+        if w.bundle.len() == 0 || !w.ax_matched || w.wid == 0 || w.pid == 0 {
+            out.skipped_ambiguous = out.skipped_ambiguous + 1
+            continue
+        }
+        let bkey = std.text.lower(w.bundle)
+        if wl_has_str(ambig, bkey) {
+            out.skipped_ambiguous = out.skipped_ambiguous + 1
+            continue
+        }
+        if !w.movable || !w.resizable || w.frame.w <= 0.0 || w.frame.h <= 0.0 {
+            out.skipped_fixed = out.skipped_fixed + 1
+            continue
+        }
+        if out.slots.len() >= WIN_LAYOUT_MAX_WINDOWS {
+            out.truncated = out.truncated + 1
+            continue
+        }
+        let ord: u64 = 0
+        for j: u64 in 0..snap.windows.len() {
+            let o = snap.windows[j]
+            if j != i && wl_is_active_std(o) && o.ax_matched && o.wid > 0 && o.wid < w.wid && std.text.lower(o.bundle) == bkey {
+                ord = ord + 1
+            }
+        }
+        let di = win_display_index_for(snap.displays, w.frame)
+        let (rx, ry, rw, rh) = win_layout_rel_from_rect(w.frame, snap.displays[di].visible)
+        out.slots.push(WinLayoutSlot {
+            bundle: w.bundle.clone(),
+            app: wl_app_label(w.app, w.bundle),
+            ordinal: ord,
+            display_idx: di,
+            rx,
+            ry,
+            rw,
+            rh,
+        })
+    }
+    out
+}
+
+/// Unique app names appearing in `slots`, joined with `", "` (capped for display and search keywords).
+priv fn win_layout_summary_apps(slots: Vec<WinLayoutSlot>) -> str {
+    let names: Vec<str> = []
+    for s in slots {
+        let nm = wl_app_label(s.app, s.bundle)
+        if !wl_has_str(names, nm) { names.push(nm) }
+    }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    for i: u64 in 0..names.len() {
+        if i >= 4 {
+            let rest = names.len() - 4
+            buf.push_str(" +$rest")
+            break ()
+        }
+        if i > 0 { buf.push_str(", ") }
+        buf.push_str(names[i])
+    }
+    bytes_into_str(buf)
+}
+
+/// Deterministic suggested layout name derived from the first two distinct apps, disambiguated
+/// against `store` with ` 2`, ` 3`, … when already taken.
+priv fn win_layout_suggest_name(store: WindowLayoutsStore, slots: Vec<WinLayoutSlot>) -> str {
+    let names: Vec<str> = []
+    for s in slots {
+        let nm = wl_app_label(s.app, s.bundle)
+        if !wl_has_str(names, nm) { names.push(nm) }
+    }
+    let base: str = if names.len() == 0 {
+        "Layout"
+    } else if names.len() == 1 {
+        names[0].clone()
+    } else if names.len() == 2 {
+        "${names[0]} + ${names[1]}"
+    } else {
+        let more = names.len() - 2
+        "${names[0]} + ${names[1]} + $more"
+    }
+    let capped = draft_append_capped("", base, WIN_LAYOUT_NAME_MAX)
+    if win_layout_validate_name(store, capped) is WinLayoutNameVerdict.Ok { name } { return name.clone() }
+    let stem = draft_append_capped("", base, WIN_LAYOUT_NAME_MAX - 3)
+    for n: u64 in 2..100 {
+        let cand = draft_append_capped("", "$stem $n", WIN_LAYOUT_NAME_MAX)
+        if win_layout_validate_name(store, cand) is WinLayoutNameVerdict.Ok { name } { return name.clone() }
+    }
+    capped
+}
+
+priv fn win_layout_draft_append(draft: str, text: str) -> str {
+    draft_append_capped(draft, text, WIN_LAYOUT_NAME_MAX)
+}
+
+priv fn win_layout_validate_name(store: WindowLayoutsStore, draft: str) -> WinLayoutNameVerdict {
+    let capped = draft_append_capped("", draft, WIN_LAYOUT_NAME_MAX)
+    let clean = std.text.trim(capped)
+    if clean.len() == 0 { return .Empty }
+    let key = wl_name_key(clean)
+    for it in store.items {
+        if wl_name_key(it.name) == key { return .Taken }
+    }
+    .Ok { name: clean.clone() }
+}
+
+/// Insert or replace a layout (matching case-insensitively by trimmed name). Returns false if the
+/// store is already at `WIN_LAYOUT_MAX_SAVED` and `layout.name` is new, or `layout` has no slots.
+pub fn WindowLayoutsStore.put(mut store: WindowLayoutsStore, layout: SavedWindowLayout) -> bool {
+    let capped = draft_append_capped("", layout.name, WIN_LAYOUT_NAME_MAX)
+    let nm = std.text.trim(capped)
+    if nm.len() == 0 || layout.slots.len() == 0 || layout.display_count == 0 { return false }
+    let key = wl_name_key(nm)
+    let normalized = SavedWindowLayout { name: nm.clone(), display_count: layout.display_count, slots: layout.slots.clone() }
+    for i: u64 in 0..store.items.len() {
+        if wl_name_key(store.items[i].name) == key {
+            store.items[i] = normalized
+            return true
+        }
+    }
+    if store.items.len() >= WIN_LAYOUT_MAX_SAVED { return false }
+    store.items.push(normalized)
+    true
+}
+
+/// Remove the layout at `idx`, returning its name when removed.
+pub fn WindowLayoutsStore.remove_at(mut store: WindowLayoutsStore, idx: u64) -> Option<str> {
+    if idx >= store.items.len() { return .None }
+    let removed = store.items[idx].name.clone()
+    let next: Vec<SavedWindowLayout> = []
+    for i: u64 in 0..store.items.len() {
+        if i != idx { next.push(store.items[i].clone()) }
+    }
+    store.items = next
+    .Some(removed)
+}
+
+/// Encode `store` as `SWITCHBLADE_WIN_LAYOUTS_V1` TSV (`L` and `S` lines). Stores only layout
+/// name, display count, bundle ID, app label, ordinal, display index, and relative coordinates.
+pub fn WindowLayoutsStore.encode_tsv(store: WindowLayoutsStore) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + store.items.len() * 192)
+    buf.push_str(WIN_LAYOUTS_TSV_HEADER)
+    buf.push_byte('\n')
+    for lay in store.items {
+        if lay.slots.len() == 0 { continue }
+        buf.push_str("L\t")
+        tsv_push_escaped(mut buf, lay.name)
+        buf.push_byte('\t')
+        buf.push_u64(lay.display_count)
+        buf.push_byte('\n')
+        for s in lay.slots {
+            buf.push_str("S\t")
+            tsv_push_escaped(mut buf, s.bundle)
+            buf.push_byte('\t')
+            tsv_push_escaped(mut buf, s.app)
+            buf.push_byte('\t')
+            buf.push_u64(s.ordinal)
+            buf.push_byte('\t')
+            buf.push_u64(s.display_idx)
+            buf.push_byte('\t')
+            buf.push_u64(s.rx)
+            buf.push_byte('\t')
+            buf.push_u64(s.ry)
+            buf.push_byte('\t')
+            buf.push_u64(s.rw)
+            buf.push_byte('\t')
+            buf.push_u64(s.rh)
+            buf.push_byte('\n')
+        }
+    }
+    bytes_into_str(buf)
+}
+
+priv fn wl_has_slot_key(slots: Vec<WinLayoutSlot>, bundle_key: str, ordinal: u64) -> bool {
+    for s in slots {
+        if s.ordinal == ordinal && std.text.lower(s.bundle) == bundle_key { return true }
+    }
+    false
+}
+
+/// Decode `SWITCHBLADE_WIN_LAYOUTS_V1` TSV, skipping malformed, out-of-range, duplicate-slot, and
+/// empty layouts. Later layouts with the same name replace earlier ones.
+pub fn WindowLayoutsStore.decode_tsv(raw: str) -> WindowLayoutsStore {
+    let store = WindowLayoutsStore {}
+    if raw.len() == 0 { return store }
+    let cur = SavedWindowLayout {}
+    let has_cur = false
+    for line_raw in std.text.split(raw, "\n") {
+        let line = strip_cr(line_raw)
+        let trimmed = std.text.trim(line)
+        if trimmed.len() == 0 || trimmed.byte(0) == '#' || trimmed == WIN_LAYOUTS_TSV_HEADER { continue }
+        let f = std.text.split(line, "\t")
+        if f.len() == 0 { continue }
+        if f[0] == "L" {
+            if has_cur && cur.slots.len() > 0 {
+                let _ = WindowLayoutsStore.put(mut store, cur)
+            }
+            cur = SavedWindowLayout {}
+            has_cur = false
+            if f.len() < 3 { continue }
+            let nm_raw = draft_append_capped("", tsv_unescape(f[1]), WIN_LAYOUT_NAME_MAX)
+            let nm = std.text.trim(nm_raw).clone()
+            let dcnt = std.num.parse_u64(std.text.trim(f[2])) ?? continue
+            if nm.len() == 0 || dcnt == 0 || dcnt > WIN_LAYOUT_MAX_DISPLAYS { continue }
+            cur = SavedWindowLayout { name: nm, display_count: dcnt, slots: [] }
+            has_cur = true
+        } else if f[0] == "S" && has_cur && f.len() >= 9 {
+            if cur.slots.len() >= WIN_LAYOUT_MAX_WINDOWS { continue }
+            let bundle_raw = tsv_unescape(f[1])
+            let bundle = std.text.trim(bundle_raw).clone()
+            if bundle.len() == 0 { continue }
+            let app = wl_app_label(tsv_unescape(f[2]), bundle)
+            let ordinal = std.num.parse_u64(std.text.trim(f[3])) ?? continue
+            let di = std.num.parse_u64(std.text.trim(f[4])) ?? continue
+            let rx = std.num.parse_u64(std.text.trim(f[5])) ?? continue
+            let ry = std.num.parse_u64(std.text.trim(f[6])) ?? continue
+            let rw = std.num.parse_u64(std.text.trim(f[7])) ?? continue
+            let rh = std.num.parse_u64(std.text.trim(f[8])) ?? continue
+            if ordinal >= WIN_LAYOUT_MAX_ORDINAL || di >= cur.display_count { continue }
+            if rx > WIN_LAYOUT_REL_SCALE || ry > WIN_LAYOUT_REL_SCALE { continue }
+            if rw == 0 || rw > WIN_LAYOUT_REL_SCALE || rh == 0 || rh > WIN_LAYOUT_REL_SCALE { continue }
+            let bkey = std.text.lower(bundle)
+            if wl_has_slot_key(cur.slots, bkey, ordinal) { continue }
+            cur.slots.push(WinLayoutSlot { bundle, app, ordinal, display_idx: di, rx, ry, rw, rh })
+        }
+    }
+    if has_cur && cur.slots.len() > 0 {
+        let _ = WindowLayoutsStore.put(mut store, cur)
+    }
+    store
+}
+
+/// Resolve `layout` against a live `snap`. Refuses the whole apply on display-count mismatch or
+/// ambiguity (empty bundle, duplicate slot, or ambiguous live bundle); skips missing and
+/// non-resizable windows. Never opens or closes apps.
+priv fn win_layout_plan_apply(layout: SavedWindowLayout, snap: WinLayoutSnapshot) -> WinLayoutApplyPlan {
+    let cur_d = snap.displays.len()
+    if layout.display_count == 0 || layout.display_count != cur_d {
+        return .DisplayMismatch { saved: layout.display_count, current: cur_d }
+    }
+    let ambig = wl_ambiguous_bundles(snap.windows, snap.incomplete)
+    let seen_slots: Vec<WinLayoutSlot> = []
+    let ambig_count: u64 = 0
+    for s in layout.slots {
+        if s.bundle.len() == 0 {
+            ambig_count = ambig_count + 1
+            continue
+        }
+        let bkey = std.text.lower(s.bundle)
+        if wl_has_slot_key(seen_slots, bkey, s.ordinal) || wl_has_str(ambig, bkey) {
+            ambig_count = ambig_count + 1
+            continue
+        }
+        seen_slots.push(s.clone())
+    }
+    if ambig_count > 0 {
+        return .Ambiguous { count: ambig_count }
+    }
+    let moves: Vec<WinLayoutMove> = []
+    let unchanged: u64 = 0
+    let missing: u64 = 0
+    let fixed: u64 = 0
+    for s in seen_slots {
+        if s.display_idx >= cur_d { missing = missing + 1; continue }
+        let bkey = std.text.lower(s.bundle)
+        let cands: Vec<u64> = []
+        for i: u64 in 0..snap.windows.len() {
+            let w = snap.windows[i]
+            if wl_is_active_std(w) && w.ax_matched && w.wid > 0 && std.text.lower(w.bundle) == bkey {
+                cands.push(i)
+            }
+        }
+        // Sort same-bundle windows by ascending CGWindowID so focus changes never swap ordinals.
+        for i: u64 in 1..cands.len() {
+            let cur_i = cands[i]
+            let j: u64 = i
+            while j > 0 && snap.windows[cands[j - 1]].wid > snap.windows[cur_i].wid {
+                cands[j] = cands[j - 1]
+                j = j - 1
+            }
+            cands[j] = cur_i
+        }
+        if s.ordinal >= cands.len() { missing = missing + 1; continue }
+        let live = snap.windows[cands[s.ordinal]]
+        if !live.movable || !live.resizable { fixed = fixed + 1; continue }
+        let target = win_layout_rect_from_rel(s.rx, s.ry, s.rw, s.rh, snap.displays[s.display_idx].visible)
+        if win_rects_close(live.frame, target, 1.0) {
+            unchanged = unchanged + 1
+        } else {
+            moves.push(WinLayoutMove { pid: live.pid, wid: live.wid, prev: live.frame, target })
+        }
+    }
+    if moves.len() == 0 && unchanged == 0 {
+        .NothingToApply { missing, fixed }
+    } else {
+        .Ready { moves, unchanged, missing, fixed }
+    }
+}
+
+priv fn wl_plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { "$n $one" } else { "$n $many" }
+}
+
+priv fn wl_push_part(mut buf: std.bytes.Bytes, first: bool, text: str) -> bool {
+    if !first { buf.push_str(", ") }
+    buf.push_str(text)
+    false
+}
+
+/// Concise toast describing an applied layout's moved/unchanged/skipped counts.
+priv fn win_layout_applied_toast(name: str, moved: u64, unchanged: u64, missing: u64, fixed: u64, failed: u64) -> str {
+    let skipped = fixed + failed
+    if moved == 0 && unchanged > 0 && missing == 0 && skipped == 0 {
+        return "\"$name\" already in place"
+    }
+    if moved == 0 && unchanged == 0 {
+        if failed > 0 { return "Couldn't move windows for \"$name\"" }
+        return win_layout_nothing_toast(name, missing, fixed)
+    }
+    let buf = std.bytes.Bytes.with_capacity(96)
+    buf.push_str("Applied \"$name\" (")
+    let first = true
+    if moved > 0 { first = wl_push_part(mut buf, first, "$moved moved") }
+    if unchanged > 0 { first = wl_push_part(mut buf, first, "$unchanged set") }
+    if missing > 0 { first = wl_push_part(mut buf, first, "$missing missing") }
+    if skipped > 0 { first = wl_push_part(mut buf, first, "$skipped skipped") }
+    buf.push_byte(')')
+    bytes_into_str(buf)
+}
+
+priv fn win_layout_nothing_toast(name: str, missing: u64, fixed: u64) -> str {
+    if fixed > 0 && missing > 0 {
+        "\"$name\": $fixed fixed, $missing missing"
+    } else if fixed > 0 {
+        "\"$name\": no resizable matching windows"
+    } else {
+        "\"$name\": no matching open windows"
+    }
+}
+
+/// Concise status line for the save-layout editor header.
+priv fn win_layout_editor_status(ed: WinLayoutEditorState) -> str {
+    let base = wl_plural(ed.slots.len(), "window", "windows")
+    let skip = ed.skipped_fixed + ed.skipped_ambiguous
+    if ed.truncated > 0 {
+        "$base (max $WIN_LAYOUT_MAX_WINDOWS)"
+    } else if skip > 0 {
+        "$base · $skip skipped"
+    } else {
+        base
+    }
+}
+
+/// Concise tip line under the editor's name field.
+priv fn win_layout_editor_tip(ed: WinLayoutEditorState) -> str {
+    let disp = wl_plural(ed.display_count, "display", "displays")
+    if ed.summary.len() > 0 { "${ed.summary} · $disp" } else { disp }
+}

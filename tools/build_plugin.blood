@@ -1,0 +1,714 @@
+/// Build a Switchblade WebAssembly plugin in an isolated staged workspace.
+/// Invoked by `scripts/build-plugin.sh`.
+namespace sb_build_plugin
+
+priv const USAGE: str = "usage: scripts/build-plugin.sh <plugin-dir> [-o <output.wasm>] [--dev]"
+
+priv const ABI_VERSION_FN: str = """
+@export("plugin_abi_version")
+pub fn plugin_abi_version() -> u32 {
+    plugin.PLUGIN_ABI_VERSION
+}
+"""
+
+priv const READ_INIT_CTX: str = """
+let ctx = match plugin.wasm.read_init_context(input_length) {
+        .Ok(c) => c,
+        .Err(message) => {
+            plugin.wasm.write_error(message)
+            return 0u64
+        }
+    }
+"""
+
+priv struct Config {
+    priv root: str,
+    priv blood: str,
+    priv plugin_dir: str,
+    priv pkg_name: str,
+    priv out_path: str,
+    priv profile_flag: str,
+}
+
+priv struct CliArgs {
+    priv plugin_arg: str,
+    priv out_arg: str,
+    priv profile_flag: str,
+}
+
+priv struct GuestSource {
+    priv path: str,
+    priv text: str,
+}
+
+priv struct EntryHeaders {
+    priv draw: str,
+    priv on: str,
+    priv init: str,
+    priv search: str,
+    priv on_action: str,
+    priv run: str,
+}
+
+priv fn err_code(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("build-plugin.sh: $msg")
+    1
+}
+
+priv fn usage_err(msg: str) -> Result<CliArgs, u8> needs { std.sys.Stdio } {
+    if !msg.is_empty() { std.sys.Stdio.eprintln("build-plugin.sh: $msg") }
+    std.sys.Stdio.eprintln(USAGE)
+    .Err(2)
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn is_ns_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+priv fn skip_space(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn matches_at(s: str, pos: u64, needle: str) -> bool {
+    let m = needle.len()
+    if pos + m > s.len() { return false }
+    for i in 0..m {
+        if s.byte(pos + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn has_kind(path: str, want_dir: bool) -> bool needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return false }
+    if want_dir { st.kind is std.sys.FileKind.Dir } else { st.kind is std.sys.FileKind.File }
+}
+
+priv fn write_text(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok() { return true }
+    std.sys.Stdio.eprintln("build-plugin.sh: failed to write $path")
+    false
+}
+
+priv fn mkdir_p(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.make_dir_all(path)).is_ok() { return true }
+    std.sys.Stdio.eprintln("build-plugin.sh: failed to create $path")
+    false
+}
+
+priv fn parse_args(args: Vec<str>) -> Result<CliArgs, u8> needs { std.sys.Stdio } {
+    let plugin_arg: str = ""
+    let out_arg: str = ""
+    let profile_flag: str = "--release"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-o" {
+            if i + 1 >= args.len() { return usage_err("-o requires an output path") }
+            out_arg = args[i + 1].clone()
+            i += 2
+        } else if a == "--dev" {
+            profile_flag = "--dev"
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            std.sys.Stdio.eprintln(USAGE)
+            return .Err(0)
+        } else if a.starts_with("-") {
+            return usage_err("unknown option: $a")
+        } else if !plugin_arg.is_empty() {
+            return usage_err("unexpected extra argument: $a")
+        } else {
+            plugin_arg = a.clone()
+            i += 1
+        }
+    }
+    if plugin_arg.is_empty() { return usage_err("") }
+    .Ok(CliArgs { plugin_arg, out_arg, profile_flag })
+}
+
+priv fn read_package_name(text: str) -> str {
+    for line in text.split("\n") {
+        let i = skip_space(line, 0)
+        if !matches_at(line, i, "name:") { continue }
+        let j = skip_space(line, i + 5)
+        if j >= line.len() || line.byte(j) != '"' { continue }
+        if (try line.find_from("\"", j + 1)).ok() is .Some(end) {
+            return line[j + 1..end].clone()
+        }
+    }
+    ""
+}
+
+priv fn extract_namespace(text: str) -> str {
+    for line in text.split("\n") {
+        let i = skip_space(line, 0)
+        if !matches_at(line, i, "namespace") { continue }
+        let after = i + 9
+        if after >= line.len() || !is_space(line.byte(after)) { continue }
+        let start = skip_space(line, after)
+        let end = start
+        while end < line.len() && is_ns_byte(line.byte(end)) { end += 1 }
+        return line[start..end].clone()
+    }
+    ""
+}
+
+/// Return sorted relative paths of regular `.blood` files, pruning `.blood` and `.build`.
+priv fn walk_blood_files(root_dir: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<str> = []
+    let stack: Vec<str> = [""]
+    while !stack.is_empty() {
+        let .Some(rel_dir) = (try stack.pop()).ok() else { break }
+        let listed = if rel_dir.is_empty() {
+            (try std.sys.Fs.list(root_dir)).ok()
+        } else {
+            (try std.sys.Fs.list("$root_dir/$rel_dir")).ok()
+        }
+        let .Some(entries) = listed else {
+            let shown = if rel_dir.is_empty() { root_dir } else { rel_dir }
+            std.sys.Stdio.eprintln("build-plugin.sh: failed to list $shown")
+            return .None
+        }
+        for e in entries {
+            if e.name == ".blood" || e.name == ".build" { continue }
+            let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+            if e.kind is std.sys.FileKind.Dir {
+                stack.push(rel)
+            } else if e.kind is std.sys.FileKind.File && e.name.ends_with(".blood") {
+                out.push(rel)
+            }
+        }
+    }
+    out.sort()
+    .Some(out)
+}
+
+priv fn copy_blood_tree(src_dir: str, dst_dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !mkdir_p(dst_dir) { return false }
+    let .Some(files) = walk_blood_files(src_dir) else { return false }
+    for rel in files {
+        let dst = "$dst_dir/$rel"
+        if !mkdir_p(std.path.parent(dst) ?? ".") { return false }
+        let src = "$src_dir/$rel"
+        if !(try std.sys.Fs.copy_file(src, dst)).is_ok() {
+            std.sys.Stdio.eprintln("build-plugin.sh: failed to copy $src")
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_raw_export(sources: Vec<GuestSource>) -> bool {
+    let needle = "\"plugin_abi_version\""
+    for src in sources {
+        for line in src.text.split("\n") {
+            let pos: u64 = 0
+            while (try line.find_from("@export(", pos)).ok() is .Some(idx) {
+                let j = skip_space(line, idx + 8)
+                if matches_at(line, j, needle) {
+                    let k = skip_space(line, j + needle.len())
+                    if k < line.len() && line.byte(k) == ')' { return true }
+                }
+                pos = idx + 1
+            }
+        }
+    }
+    false
+}
+
+/// If `s` starts with `pub[[:space:]]+fn[[:space:]]+<name>(` at `pos`, return index after `(`.
+priv fn match_pub_fn_at(s: str, pos: u64, name: str) -> Option<u64> {
+    if !matches_at(s, pos, "pub") || pos + 3 >= s.len() || !is_space(s.byte(pos + 3)) { return .None }
+    let j = skip_space(s, pos + 3)
+    if !matches_at(s, j, "fn") || j + 2 >= s.len() || !is_space(s.byte(j + 2)) { return .None }
+    let k = skip_space(s, j + 2)
+    let after = k + name.len()
+    if !matches_at(s, k, name) || after >= s.len() || s.byte(after) != '(' { return .None }
+    .Some(after + 1)
+}
+
+priv fn strip_brace_clause(s: str, kw: str) -> str {
+    let out: str = ""
+    let pos: u64 = 0
+    while pos < s.len() {
+        let .Some(idx) = (try s.find_from(kw, pos)).ok() else {
+            out.push(s[pos..s.len()])
+            break
+        }
+        let j = skip_space(s, idx + kw.len())
+        if j < s.len() && s.byte(j) == '{' {
+            if (try s.find_from("}", j + 1)).ok() is .Some(close) {
+                out.push(s[pos..idx])
+                pos = close + 1
+                continue
+            }
+        }
+        let next = idx + kw.len()
+        out.push(s[pos..next])
+        pos = next
+    }
+    out
+}
+
+/// Return the header (up to the opening `{` of the body) for `pub fn <name>(` in `ns`, or `""`.
+priv fn fn_header(sources: Vec<GuestSource>, ns: str, name: str) -> str {
+    for src in sources {
+        if extract_namespace(src.text) != ns { continue }
+        let in_fn = false
+        let buf: str = ""
+        for line in src.text.split("\n") {
+            if !in_fn && match_pub_fn_at(line, skip_space(line, 0), name).is_some() {
+                in_fn = true
+            }
+            if in_fn {
+                buf.push(" ")
+                buf.push(line)
+                let stripped = strip_brace_clause(strip_brace_clause(buf, "needs"), "fails")
+                if (try stripped.find(")")).ok() is .Some(cp) {
+                    if (try stripped.find_from("{", cp + 1)).is_ok() { return buf }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn has_fails(hdr: str) -> bool {
+    let pos: u64 = 0
+    while (try hdr.find_from("fails", pos)).ok() is .Some(idx) {
+        if idx > 0 && is_space(hdr.byte(idx - 1)) {
+            let j = skip_space(hdr, idx + 5)
+            if j < hdr.len() && hdr.byte(j) == '{' { return true }
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+priv fn has_empty_run_params(hdr: str) -> bool {
+    let pos: u64 = 0
+    while (try hdr.find_from("pub", pos)).ok() is .Some(idx) {
+        if match_pub_fn_at(hdr, idx, "run") is .Some(after_paren) {
+            let m = skip_space(hdr, after_paren)
+            if m < hdr.len() && hdr.byte(m) == ')' { return true }
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+priv fn take_box(binding: str, ty: str, err_ret: str) -> str {
+    """
+    let $binding = match std.hot.try_box_take<$ty>(handle) {
+            .Some(st) => st,
+            .None => {
+                plugin.wasm.write_error("invalid plugin state handle")
+                return $err_ret
+            }
+        }
+    """
+}
+
+priv fn render_entry_package(pkg_name: str) -> str {
+    """
+    Package {
+        name: "sb-plugin-entry"
+        caps: []
+        deps: [
+            Dep { name: "plugin" }
+            Dep { name: "plugin.wasm", allow_ffi: true }
+            Dep { name: "$pkg_name" }
+        ]
+        ffi: .Some { value: Ffi {
+            symbols: ["plugin_*"]
+            common: Link {
+                ld_flags: ["--allow-undefined", "--export-memory"]
+            }
+        } }
+    }
+    """
+}
+
+priv fn try_block(deep: bool, body: str, err_msg: str, err_val: str) -> str {
+    let indent = if deep { "            " } else { "        " }
+    "try {\n$indent    $body\n$indent} catch {\n$indent    _ => {\n$indent        plugin.wasm.write_error(\"$err_msg\")\n$indent        $err_val\n$indent    }\n$indent}"
+}
+
+priv fn render_stateful_entry(ns: str, hdrs: EntryHeaders) -> str {
+    let box_new = "std.hot.box_new<$ns.State>(move state)"
+    let init_call: str = if !hdrs.init.is_empty() {
+        if has_fails(hdrs.init) {
+            try_block(false, "let state = $ns.init(ctx)?\n            $box_new", "plugin init failed", "0u64")
+        } else {
+            "let state = $ns.init(ctx)\n        $box_new"
+        }
+    } else {
+        let setup = "let state = $ns.State {}\n        let launch = plugin.Event.Launch { trigger: ctx.trigger, selection: ctx.selection, now_ms: ctx.now_ms }"
+        if has_fails(hdrs.on) {
+            let t = try_block(false, "$ns.on(mut state, launch)?\n            $box_new", "plugin launch failed", "0u64")
+            "$setup\n        $t"
+        } else {
+            "$setup\n        $ns.on(mut state, launch)\n        $box_new"
+        }
+    }
+    let on_call: str = if has_fails(hdrs.on) {
+        try_block(true, "$ns.on(mut state, event)?\n                plugin.UPDATE_DIRTY", "plugin update failed", "plugin.UPDATE_ERROR")
+    } else {
+        "$ns.on(mut state, event)\n            plugin.UPDATE_DIRTY"
+    }
+    let take_upd = take_box("state", "$ns.State", "plugin.UPDATE_ERROR")
+    let take_view = take_box("state", "$ns.State", "plugin.VIEW_ERROR")
+    """
+    /// Generated ABI v1 WebAssembly entry shim for `$ns`.
+    namespace sb_plugin_entry
+
+    $ABI_VERSION_FN
+
+    @export("plugin_init")
+    pub fn plugin_init(input_length: u32) -> u64 needs { plugin.wasm.HostAbi } {
+        $READ_INIT_CTX
+        provide { plugin.wasm.Live } {
+            $init_call
+        }
+    }
+
+    @export("plugin_update")
+    pub fn plugin_update(handle: u64, input_length: u32) -> u32 needs { plugin.wasm.HostAbi } {
+        $take_upd
+        let status = match plugin.wasm.read_event(input_length) {
+            .Ok(event) => provide { plugin.wasm.Live } {
+                $on_call
+            },
+            .Err(message) => {
+                plugin.wasm.write_error(message)
+                plugin.UPDATE_ERROR
+            }
+        }
+        std.hot.box_put<$ns.State>(handle, move state)
+        status
+    }
+
+    @export("plugin_view")
+    pub fn plugin_view(handle: u64, slot_id: u32) -> u32 needs { plugin.wasm.HostAbi } {
+        $take_view
+        let rendered: plugin.View = if slot_id == plugin.SLOT_MAIN { $ns.draw(state) } else { plugin.View.None }
+        plugin.wasm.write_view(rendered)
+        std.hot.box_put<$ns.State>(handle, move state)
+        plugin.VIEW_OK
+    }
+    """
+}
+
+priv fn render_search_entry(ns: str, hdrs: EntryHeaders) -> str {
+    let search_expr: str = if has_fails(hdrs.search) {
+        "try { .Ok($ns.search(q)?) } catch { _ => .Err(\"plugin search failed\") }"
+    } else {
+        ".Ok($ns.search(q))"
+    }
+    let action_arm: str = if hdrs.on_action.is_empty() {
+        ""
+    } else if has_fails(hdrs.on_action) {
+        let t = try_block(true, "$ns.on_action(id, item_id)?\n                plugin.UPDATE_UNCHANGED", "plugin action failed", "plugin.UPDATE_ERROR")
+        ".Action { id, item_id } => provide { plugin.wasm.Live } { $t },"
+    } else {
+        ".Action { id, item_id } => provide { plugin.wasm.Live } {\n                $ns.on_action(id, item_id)\n                plugin.UPDATE_UNCHANGED\n            },"
+    }
+    let take_upd = take_box("boxed", "Boxed", "plugin.UPDATE_ERROR").replace(".Some(st) => st", ".Some(b) => b")
+    let take_view = take_box("boxed", "Boxed", "plugin.VIEW_ERROR").replace(".Some(st) => st", ".Some(b) => b")
+    """
+    /// Generated ABI v1 WebAssembly entry shim for stateless search plugin `$ns`.
+    namespace sb_plugin_entry
+
+    priv struct Boxed {
+        query: str
+        view: plugin.View
+    }
+
+    priv fn run_search(q: str) -> Result<plugin.View, str> needs { plugin.wasm.HostAbi } {
+        provide { plugin.wasm.Live } {
+            $search_expr
+        }
+    }
+
+    priv fn trigger_query(trigger: plugin.Trigger) -> str {
+        match trigger {
+            .Command { arg, .. } => arg.clone(),
+            _ => "",
+        }
+    }
+
+    $ABI_VERSION_FN
+
+    @export("plugin_init")
+    pub fn plugin_init(input_length: u32) -> u64 needs { plugin.wasm.HostAbi } {
+        $READ_INIT_CTX
+        let q = trigger_query(ctx.trigger)
+        match run_search(q) {
+            .Ok(view) => std.hot.box_new<Boxed>(Boxed { query: q, view: move view }),
+            .Err(message) => {
+                plugin.wasm.write_error(message)
+                0u64
+            }
+        }
+    }
+
+    @export("plugin_update")
+    pub fn plugin_update(handle: u64, input_length: u32) -> u32 needs { plugin.wasm.HostAbi } {
+        $take_upd
+        let status = match plugin.wasm.read_event(input_length) {
+            .Ok(event) => match event {
+                .Launch { trigger, .. } => {
+                    let q = trigger_query(trigger)
+                    match run_search(q) {
+                        .Ok(v) => { boxed.query = q; boxed.view = move v; plugin.UPDATE_DIRTY }
+                        .Err(m) => { plugin.wasm.write_error(m); plugin.UPDATE_ERROR }
+                    }
+                }
+                .Query { text, composing } => {
+                    if composing {
+                        plugin.UPDATE_UNCHANGED
+                    } else {
+                        match run_search(text) {
+                            .Ok(v) => { boxed.query = text.clone(); boxed.view = move v; plugin.UPDATE_DIRTY }
+                            .Err(m) => { plugin.wasm.write_error(m); plugin.UPDATE_ERROR }
+                        }
+                    }
+                }
+                .Refresh { .. } => {
+                    let q = boxed.query.clone()
+                    match run_search(q) {
+                        .Ok(v) => { boxed.view = move v; plugin.UPDATE_DIRTY }
+                        .Err(m) => { plugin.wasm.write_error(m); plugin.UPDATE_ERROR }
+                    }
+                }
+                $action_arm
+                _ => plugin.UPDATE_UNCHANGED,
+            },
+            .Err(message) => {
+                plugin.wasm.write_error(message)
+                plugin.UPDATE_ERROR
+            }
+        }
+        std.hot.box_put<Boxed>(handle, move boxed)
+        status
+    }
+
+    @export("plugin_view")
+    pub fn plugin_view(handle: u64, slot_id: u32) -> u32 needs { plugin.wasm.HostAbi } {
+        $take_view
+        if slot_id == plugin.SLOT_MAIN {
+            plugin.wasm.write_view(boxed.view)
+        } else {
+            plugin.wasm.write_view(.None)
+        }
+        std.hot.box_put<Boxed>(handle, move boxed)
+        plugin.VIEW_OK
+    }
+    """
+}
+
+priv fn render_run_entry(ns: str, run_hdr: str) -> str {
+    let empty = has_empty_run_params(run_hdr)
+    let run_args: str = if empty { "" } else { "ctx" }
+    let read_ctx: str = if empty { "" } else { READ_INIT_CTX.clone() }
+    let run_body: str = if has_fails(run_hdr) {
+        try_block(false, "$ns.run($run_args)?\n            1u64", "plugin run failed", "0u64")
+    } else {
+        "$ns.run($run_args)\n        1u64"
+    }
+    """
+    /// Generated ABI v1 WebAssembly entry shim for instant command plugin `$ns`.
+    namespace sb_plugin_entry
+
+    $ABI_VERSION_FN
+
+    @export("plugin_init")
+    pub fn plugin_init(input_length: u32) -> u64 needs { plugin.wasm.HostAbi } {
+        let _ = input_length
+        $read_ctx
+        provide { plugin.wasm.Live } {
+            $run_body
+        }
+    }
+
+    @export("plugin_update")
+    pub fn plugin_update(_handle: u64, _input_length: u32) -> u32 {
+        plugin.UPDATE_UNCHANGED
+    }
+
+    @export("plugin_view")
+    pub fn plugin_view(_handle: u64, _slot_id: u32) -> u32 needs { plugin.wasm.HostAbi } {
+        plugin.wasm.write_view(.None)
+        plugin.VIEW_OK
+    }
+    """
+}
+
+priv fn find_namespace(sources: Vec<GuestSource>, preferred_path: str) -> str {
+    for src in sources {
+        if src.path == preferred_path {
+            let ns = extract_namespace(src.text)
+            if !ns.is_empty() { return ns }
+            break
+        }
+    }
+    for src in sources {
+        let ns = extract_namespace(src.text)
+        if !ns.is_empty() { return ns }
+    }
+    ""
+}
+
+priv fn env_without_blood_cpu() -> Option<Vec<str>> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_CPU").is_none() { return .None }
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let k = pair.0
+        if k == "BLOOD_CPU" || k == "BLOOD_PROFILE_STATS_FD"
+            || k == "BLOOD_PROFILE_ALLOC_SITES" || k == "BLOOD_PROFILE_STATS_PPID" {
+            continue
+        }
+        out.push("$k=${pair.1}")
+    }
+    .Some(out)
+}
+
+priv fn is_guest_source(rel: str) -> bool {
+    let base = std.path.file_name_in(std.path.host_flavor(), rel) ?? rel.clone()
+    base != "package.blood" && !base.ends_with("_tests.blood")
+}
+
+priv fn build_in_stage(cfg: Config, stage: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !copy_blood_tree("${cfg.root}/libs/plugin", "$stage/plugin") { return 1 }
+    let plugin_pkg_path = "${cfg.root}/libs/plugin/package.blood"
+    let .Some(raw_pkg) = (try std.sys.Fs.read_text(plugin_pkg_path)).ok() else {
+        return err_code("failed to read $plugin_pkg_path")
+    }
+    if !write_text("$stage/plugin/package.blood", raw_pkg.replace("libs/plugin/", "plugin/")) { return 1 }
+    if !copy_blood_tree("${cfg.root}/plugins/wasm", "$stage/plugin-wasm") { return 1 }
+    if !copy_blood_tree(cfg.plugin_dir, "$stage/guest") { return 1 }
+
+    let .Some(all_guest) = walk_blood_files("$stage/guest") else { return 1 }
+    let sources: Vec<GuestSource> = []
+    for rel in all_guest {
+        if !is_guest_source(rel) { continue }
+        let full = "$stage/guest/$rel"
+        let .Some(text) = (try std.sys.Fs.read_text(full)).ok() else {
+            return err_code("failed to read $full")
+        }
+        sources.push(GuestSource { path: full, text })
+    }
+    if sources.is_empty() {
+        return err_code("no .blood source files found in ${cfg.plugin_dir}")
+    }
+
+    let target_pkg = cfg.pkg_name.clone()
+    if has_raw_export(sources) {
+        if !write_text("$stage/workspace.blood", "Workspace {\n    members: [\"plugin\", \"plugin-wasm\", \"guest\"]\n}\n") {
+            return 1
+        }
+    } else {
+        let preferred = "$stage/guest/plugin.blood"
+        let ns_file = if has_kind(preferred, false) { preferred } else { sources[0].path.clone() }
+        let ns = find_namespace(sources, ns_file)
+        if ns.is_empty() { return err_code("could not find a namespace declaration in ${cfg.plugin_dir}") }
+        let hdrs = EntryHeaders {
+            draw: fn_header(sources, ns, "draw"),
+            on: fn_header(sources, ns, "on"),
+            init: fn_header(sources, ns, "init"),
+            search: fn_header(sources, ns, "search"),
+            on_action: fn_header(sources, ns, "on_action"),
+            run: fn_header(sources, ns, "run"),
+        }
+        let entry_src: str = if !hdrs.draw.is_empty() {
+            if hdrs.on.is_empty() { return err_code("$ns defines pub fn draw, so it must also define pub fn on") }
+            render_stateful_entry(ns, hdrs)
+        } else if !hdrs.search.is_empty() {
+            render_search_entry(ns, hdrs)
+        } else if !hdrs.run.is_empty() {
+            render_run_entry(ns, hdrs.run)
+        } else {
+            return err_code("$ns must define pub fn run, pub fn search, or pub fn on + pub fn draw")
+        }
+        if !mkdir_p("$stage/entry") { return 1 }
+        let ws = "Workspace {\n    members: [\"plugin\", \"plugin-wasm\", \"guest\", \"entry\"]\n}\n"
+        let entry_pkg = "${render_entry_package(cfg.pkg_name)}\n"
+        if !write_text("$stage/workspace.blood", ws) { return 1 }
+        if !write_text("$stage/entry/package.blood", entry_pkg) { return 1 }
+        if !write_text("$stage/entry/entry.blood", "$entry_src\n") { return 1 }
+        target_pkg = "sb-plugin-entry"
+    }
+
+    if !mkdir_p(std.path.parent(cfg.out_path) ?? ".") { return 1 }
+    let cmd = std.sys.command(cfg.blood)
+    std.sys.in_dir(mut cmd, stage)
+    let build_args: Vec<str> = [
+        "--db", "$stage/.blood/store", "build", target_pkg,
+        "--target", "wasm32-unknown-unknown", "--emit", "cdylib",
+        "-o", cfg.out_path.clone(), cfg.profile_flag.clone(),
+    ]
+    for a in build_args { std.sys.arg(mut cmd, a) }
+    cmd.env = env_without_blood_cpu()
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let .Some(out) = (try std.sys.Process.run_status(cmd)).ok() else {
+        return err_code("failed to run ${cfg.blood}")
+    }
+    match out.status {
+        .Code { code } => code,
+        .Signal { number } => if number <= 127 { 128 + number } else { 1 },
+        .Unknown => 1,
+    }
+}
+
+priv fn resolve_caller_pwd() -> str needs { std.sys.Env, std.sys.Fs } {
+    let real_cwd = std.sys.Fs.resolve(".") ?? "."
+    if std.sys.Env.var("PWD") is .Some(pwd) {
+        if !pwd.is_empty() && (std.sys.Fs.resolve(pwd) ?? "") == real_cwd { return pwd }
+    }
+    real_cwd
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cli = match parse_args(std.os.args()) {
+        .Ok(c) => c,
+        .Err(code) => return code,
+    }
+    let caller_pwd = resolve_caller_pwd()
+    if !has_kind(cli.plugin_arg, true) {
+        return err_code("plugin directory not found: ${cli.plugin_arg}")
+    }
+    let raw_plugin = if cli.plugin_arg.starts_with("/") { cli.plugin_arg.clone() } else { "$caller_pwd/${cli.plugin_arg}" }
+    let plugin_dir = std.path.normalize(raw_plugin)
+    let pkg_file = "$plugin_dir/package.blood"
+    if !has_kind(pkg_file, false) { return err_code("missing $pkg_file") }
+    let out_path = if cli.out_arg.is_empty() {
+        "$plugin_dir/plugin.wasm"
+    } else if cli.out_arg.starts_with("/") {
+        cli.out_arg.clone()
+    } else {
+        "$caller_pwd/${cli.out_arg}"
+    }
+    let pkg_text = (try std.sys.Fs.read_text(pkg_file)).ok() ?? ""
+    let pkg_name = read_package_name(pkg_text)
+    if pkg_name.is_empty() { return err_code("could not read package name from $pkg_file") }
+    let root = std.sys.Env.var_non_empty("SB_ROOT") ?? caller_pwd.clone()
+    let blood = std.sys.Env.var_non_empty("SB_BLOOD")
+        ?? (std.sys.Env.var_non_empty("SWITCHBLADE_BLOOD") ?? "blood")
+    let cfg = Config { root, blood, plugin_dir, pkg_name, out_path, profile_flag: cli.profile_flag }
+    let .Some(tmp) = (try std.r#test.TempDir.with_prefix("sb-plugin-build.")).ok() else {
+        return err_code("failed to create staging directory")
+    }
+    let rc = build_in_stage(cfg, tmp.path())
+    tmp.close_quiet()
+    rc
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run() }
+}

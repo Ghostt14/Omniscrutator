@@ -1,0 +1,181 @@
+/// Alarm and reminder span, trailing-clause, invalid-time, and DST-offset helpers.
+namespace switchblade
+
+/// True when `w` is non-empty and every byte is an ASCII digit.
+@budget(max_heap_allocs: 0)
+priv fn alarm_is_digits(w: str) -> bool {
+    if w.len() == 0 { return false }
+    for i: u64 in 0..w.len() {
+        if !std.text.is_ascii_digit(w.byte(i)) { return false }
+    }
+    true
+}
+
+/// True when `w` has the shape of a clock token that `cal_clock_at` rejected (`25:00`, `13pm`, `9:99`).
+/// Outside `at`, a single digit after `:` (such as `1:1`) is left alone so labels stay intact.
+priv fn alarm_is_clock_shaped(w: str, after_at: bool) -> bool {
+    if w.len() == 0 || !std.text.is_ascii_digit(w.byte(0)) { return false }
+    let norm = cal_norm_meridiem(w)
+    let has_mer = std.text.ends_with(norm, "am") || std.text.ends_with(norm, "pm")
+    let core = if has_mer { norm[0..(norm.len() - 2)].clone() } else { norm }
+    if core.len() == 0 { return false }
+    if std.text.find_sub_in(core, 0, core.len(), ":") is .Some(c) {
+        if c == 0 || !alarm_is_digits(core[0..c]) { return false }
+        let right = core[(c + 1)..core.len()]
+        if right.len() == 0 { return after_at }
+        return alarm_is_digits(right) && (right.len() >= 2 || has_mer || after_at)
+    }
+    has_mer && alarm_is_digits(core)
+}
+
+/// True when `lows[idx..]` starts with an unreadable or bare-hour time right after a parsed date,
+/// so `alarm tomorrow at 6` and `alarm tomorrow 25:00` are rejected instead of defaulting to 9:00 AM.
+priv fn alarm_bad_time_at(lows: Vec<str>, idx: u64) -> bool {
+    if idx >= lows.len() { return false }
+    let w = lows[idx].clone()
+    if w == "at" {
+        if idx + 1 >= lows.len() { return false }
+        let nxt = lows[idx + 1].clone()
+        return (alarm_is_digits(nxt) && nxt.len() <= 4) || alarm_is_clock_shaped(nxt, true)
+    }
+    if alarm_is_clock_shaped(w, false) { return true }
+    if alarm_is_digits(w) {
+        if idx + 1 < lows.len() && cal_meridiem_word(lows[idx + 1]) is .Some { return true }
+        if idx + 1 == lows.len() && w.len() <= 2 { return true }
+    }
+    false
+}
+
+/// True when `lows[idx..]` can introduce a trailing date/time clause in `remind me to <label> <when>`.
+priv fn alarm_is_trailing_start(lows: Vec<str>, idx: u64, today_z: i64) -> bool {
+    let w = lows[idx].clone()
+    if w == "at" || w == "on" || w == "next" || w == "this"
+        || w == "tomorrow" || w == "tmr" || w == "tmrw" || w == "today" {
+        return true
+    }
+    if dt_weekday_from_name(w) is .Some || dt_month_from_name(w) is .Some { return true }
+    if cal_clock_word(w) is .Some { return true }
+    if idx + 1 < lows.len() && dt_month_from_name(lows[idx + 1]) is .Some
+        && (dt_parse_ordinal_day(w) is .Some || alarm_is_digits(w)) {
+        return true
+    }
+    !(cal_numeric_date(w, today_z) is CalDate.Miss)
+}
+
+/// Skip an optional ASCII case-insensitive `and` word followed by whitespace.
+@budget(max_heap_allocs: 0)
+priv fn timer_skip_and(s: str, pos: u64) -> u64 {
+    if pos + 4 <= s.len()
+        && (s.byte(pos) == 'a' || s.byte(pos) == 'A')
+        && (s.byte(pos + 1) == 'n' || s.byte(pos + 1) == 'N')
+        && (s.byte(pos + 2) == 'd' || s.byte(pos + 2) == 'D')
+        && (s.byte(pos + 3) == ' ' || s.byte(pos + 3) == '\t')
+    {
+        return skip_spaces(s, pos + 3)
+    }
+    pos
+}
+
+/// Byte offset of the next digit run after a duration unit (attached, spaced, after `, `, or joined by `and`).
+@budget(max_heap_allocs: 0)
+priv fn alarm_next_span_pos(s: str, end: u64) -> Option<u64> {
+    if end >= s.len() { return .None }
+    let b = s.byte(end)
+    if std.text.is_ascii_digit(b) { return .Some(end) }
+    if b == ' ' || b == '\t' {
+        let next = timer_skip_and(s, skip_spaces(s, end))
+        if next < s.len() && std.text.is_ascii_digit(s.byte(next)) { return .Some(next) }
+        return .None
+    }
+    if b == ',' {
+        let after = skip_spaces(s, end + 1)
+        if after > end + 1 {
+            let next = timer_skip_and(s, after)
+            if next < s.len() && std.text.is_ascii_digit(s.byte(next)) { return .Some(next) }
+        }
+    }
+    .None
+}
+
+/// Parse a relative duration after `in `: optional months/weeks/days runs followed by an optional
+/// unit-bearing sub-day `timer_read_span` (e.g. `2 weeks`, `1 day 12 hours`, `2d 4h`), up to `ALARM_MAX_S`.
+priv fn alarm_read_in_span(s: str, at: u64, now_s: i64, tz_offset_s: i64) -> Option<(i64, u64)> {
+    let start = skip_spaces(s, at)
+    let base_z = dt_floor_div(now_s + tz_offset_s, DT_DAY_S)
+    let total: i64 = 0
+    let long_runs: u64 = 0
+    let end: u64 = start
+    let i: u64 = start
+    let scanning: bool = true
+    while scanning {
+        scanning = false
+        if timer_read_digits(s, i) is .Some((n, num_end)) {
+            if num_end < s.len() && (s.byte(num_end) == '.' || s.byte(num_end) == ':') { break () }
+            let u_start = skip_spaces(s, num_end)
+            let u_end = u_start
+            while u_end < s.len() && std.text.is_ascii_alpha(s.byte(u_end)) { u_end = u_end + 1 }
+            let at_bound = u_end == s.len() || std.text.is_ascii_space(s.byte(u_end))
+                || timer_is_sep_at(s, u_end) || std.text.is_ascii_digit(s.byte(u_end))
+            if u_end > u_start && at_bound {
+                let unit = std.text.lower(s[u_start..u_end])
+                let add_days: Option<i64> = match unit {
+                    "d" | "day" | "days" => .Some(n)
+                    "w" | "wk" | "wks" | "week" | "weeks" => .Some(n * 7)
+                    "mo" | "mos" | "month" | "months" => {
+                        if n > 12 { return .None }
+                        .Some(dt_add_months(base_z, n) - base_z)
+                    }
+                    "y" | "yr" | "yrs" | "year" | "years" => return .None
+                    _ => .None
+                }
+                if add_days is .Some(days) {
+                    if days > 366 { return .None }
+                    total = total + days * DT_DAY_S
+                    if total > ALARM_MAX_S { return .None }
+                    base_z = base_z + days
+                    long_runs = long_runs + 1
+                    end = u_end
+                    if alarm_next_span_pos(s, end) is .Some(next) {
+                        i = next
+                        scanning = true
+                    }
+                }
+            }
+        }
+    }
+    if long_runs == 0 { return timer_read_span(s, start) }
+    if alarm_next_span_pos(s, end) is .Some(next) {
+        if timer_scan_run(s, next) is .Some((_, _, _, has_unit)) && has_unit {
+            let (sub, sub_end) = timer_read_span(s, next) ?? return .None
+            total = total + sub
+            end = sub_end
+        }
+    }
+    if total < 1 || total > ALARM_MAX_S { .None } else { .Some((total, end)) }
+}
+
+/// Apply the target instant's local UTC offset to a parsed entry. Wall-clock alarms and reminders
+/// keep their typed local clock across DST changes; elapsed durations keep their exact `ends_s` and
+/// only record `due_tz_s` for display.
+priv fn timer_entry_with_target_tz(entry: TimerEntrySpec, now_s: i64, tz_offset_s: i64, target_tz_s: Option<i64>) -> Option<TimerEntrySpec> {
+    let off = match target_tz_s {
+        .Some(v) => v
+        .None => return .Some(TimerEntrySpec {
+            kind: entry.kind, secs: entry.secs, ends_s: entry.ends_s, label: entry.label.clone(),
+            wall_clock: entry.wall_clock, due_tz_s: entry.due_tz_s,
+        })
+    }
+    if entry.wall_clock {
+        let wall_s = entry.ends_s + tz_offset_s
+        let ends_s = wall_s - off
+        if ends_s <= now_s || ends_s - now_s > ALARM_MAX_S { return .None }
+        return .Some(TimerEntrySpec {
+            kind: entry.kind, secs: ends_s - now_s, ends_s, label: entry.label.clone(),
+            wall_clock: true, due_tz_s: .Some(off),
+        })
+    }
+    .Some(TimerEntrySpec {
+        kind: entry.kind, secs: entry.secs, ends_s: entry.ends_s, label: entry.label.clone(),
+        wall_clock: false, due_tz_s: .Some(off),
+    })
+}

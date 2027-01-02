@@ -1,0 +1,555 @@
+/// Regression tests for the persistent Scratchpad quick-note view, command, hotkey, and UI snapshot.
+namespace switchblade
+
+priv fn sp_test_type(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, text: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for ch: u32 in text.chars() {
+        if ch == '\n' {
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now_ns)
+        } else {
+            app_handle_text(mut st, mut vs, host, ch.to_i32(), now_ns)
+        }
+    }
+}
+
+priv fn sp_test_matches(cmds: Vec<SystemCmd>, query: str) -> bool {
+    let rows = build_root_rows(
+        CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [],
+        UsageStore.new(), OverrideStore.new(), query, SearchScope.Root,
+        RootQueryContext { now_s: 1_795_608_000, tz_offset_s: 0, limit: 12 },
+    )
+    for r in rows {
+        if r.kind is DisplayRowKind.Command && cmd_at(cmds, r.cmd_id).action is SystemAction.OpenScratchpad {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sp_test_live_state(home: str) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.demo = false
+    st.headless = false
+    st.visible = true
+    st.home = home.clone()
+    st.catalog.cmds = builtin_commands()
+    st
+}
+
+test "scratchpad command is searchable, cross-platform, and wired for mode parsing and deep links" {
+    let cmds = builtin_commands()
+    assert cmd_slug(SystemAction.OpenScratchpad) == "cmd:scratchpad"
+    assert cmd_support(SystemAction.OpenScratchpad) is PlatformSupport.All
+    assert system_action_view(SystemAction.OpenScratchpad) is .Some(ViewMode.Scratchpad)
+    for q in ["scratchpad", "note", "notes", "quick note", "jot"] {
+        assert sp_test_matches(cmds, q)
+    }
+    assert cmd_test_top_action(cmds, "scratchpad") is .Some(SystemAction.OpenScratchpad)
+    assert cmd_test_top_action(cmds, "quick note") is .Some(SystemAction.OpenScratchpad)
+    assert cmd_test_top_action(cmds, "jot") is .Some(SystemAction.OpenScratchpad)
+
+    assert ctl_mode_name(ViewMode.Scratchpad) == "scratchpad"
+    for alias in ["scratchpad", "note", "notes", "quick-note", "quick_note"] {
+        assert ViewMode.parse(alias) is .Some(ViewMode.Scratchpad)
+    }
+    // Deep links may open Scratchpad, but must never overwrite the saved note via `?q=`.
+    assert deep_link_view_policy(ViewMode.Scratchpad) is DeepLinkViewPolicy.Open { accepts_query: false, accepts_tab: false }
+    assert deep_link_action_policy(SystemAction.OpenScratchpad) is DeepLinkPolicy.Open
+}
+
+test "scratchpad saves multiline UTF-8 and emoji privately, reloads, and Esc closes without clearing" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let tmp = "${std.sys.temp_dir()}/sb-scratchpad-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all(tmp)?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let note_path = host_data_path(home, SCRATCHPAD_FILE)
+
+            let vs = LauncherViewState.new()
+            let st = sp_test_live_state(home)
+            app_run_system_action(mut st, mut vs, host, SystemAction.OpenScratchpad, 1000)
+            assert st.mode is ViewMode.Scratchpad && st.query == "" && !st.input.query_sel_all
+            // Opening an empty note does not create a file until edited.
+            assert (try std.sys.Fs.stat(note_path)).ok() is .None
+
+            // Type multiline UTF-8 + emoji, Shift+Return, and Tab (2 spaces).
+            sp_test_type(mut st, mut vs, host, "Café 🦊\n", 1100)
+            app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 1150)
+            sp_test_type(mut st, mut vs, host, "日本語", 1200)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_SHIFT, 1250)
+            sp_test_type(mut st, mut vs, host, "line 3 ✨", 1300)
+
+            let want = "Café 🦊\n  日本語\nline 3 ✨"
+            assert st.query == want
+            assert !st.live.scratchpad.dirty && !st.live.scratchpad.save_failed
+            assert (std.sys.Fs.read_text(note_path) ?? "") == want
+            if !std.os.windows() {
+                assert (std.sys.Fs.lstat(note_path)?.mode & 511u16) == 384u16
+            }
+
+            // Vertical and line-edge navigation stays on UTF-8 boundaries.
+            app_handle_key(mut st, mut vs, host, KEY_UP, 0, 1350)
+            app_handle_key(mut st, mut vs, host, KEY_HOME, 0, 1360)
+            assert st.query.is_char_boundary(st.input.query_cursor)
+            let line2_start = "Café 🦊\n".len()
+            assert st.input.query_cursor == line2_start
+            app_handle_key(mut st, mut vs, host, KEY_END, 0, 1370)
+            assert st.input.query_cursor == "Café 🦊\n  日本語".len()
+
+            // Esc from Root-opened Scratchpad returns to Root and preserves + saves the note.
+            app_set_query_plain(mut st, "$want!")
+            st.live.scratchpad.dirty = true
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1400)
+            assert st.mode is ViewMode.Root && st.visible
+            assert (std.sys.Fs.read_text(note_path) ?? "") == "$want!"
+
+            // Reload in a fresh LauncherState: text restored, caret at end, not selected-all.
+            let vs2 = LauncherViewState.new()
+            let st2 = sp_test_live_state(home)
+            app_enter_mode(mut st2, mut vs2, host, ViewMode.Scratchpad)
+            assert st2.query == "$want!"
+            assert st2.input.query_cursor == st2.query.len()
+            assert st2.input.query_anchor == st2.query.len()
+            assert !st2.input.query_sel_all
+
+            // External edits (including CRLF) are picked up on the next open when clean.
+            app_enter_mode(mut st2, mut vs2, host, ViewMode.Root)
+            assert host_write_private_data(home, SCRATCHPAD_FILE, "external\r\nedit")
+            app_enter_mode(mut st2, mut vs2, host, ViewMode.Scratchpad)
+            assert st2.query == "external\nedit"
+
+            // Hiding and re-summoning within the grace period does not select-all the note.
+            app_hide(mut st2, host)
+            app_summon(mut st2, mut vs2, host, std.sys.Clock.now())
+            assert st2.mode is ViewMode.Scratchpad && !st2.input.query_sel_all
+        }
+    }
+}
+
+test "scratchpad refuses to overwrite an unreadable non-UTF-8 file" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let tmp = "${std.sys.temp_dir()}/sb-scratchpad-bad-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let note_path = host_data_path(home, SCRATCHPAD_FILE)
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let bad: Vec<u8> = [0xff, 0xfe, 0x00, 0x41]
+            std.sys.Fs.write(note_path, bad)?
+
+            let vs = LauncherViewState.new()
+            let st = sp_test_live_state(home)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+            assert st.live.scratchpad.read_failed
+            assert sp_status_caption(st.live.scratchpad, "0 characters · 0 words").0 == "Unreadable · Read-only"
+
+            sp_test_type(mut st, mut vs, host, "do not clobber", 2000)
+            assert st.query == "" && !st.live.scratchpad.dirty
+            app_hide(mut st, host)
+            let after = std.sys.Fs.read(note_path)?
+            assert after == bad
+        }
+    }
+}
+
+test "scratchpad stays read-only when unreadable and recovers after repair (#1253)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let tmp = "${std.sys.temp_dir()}/sb-scratchpad-repair-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let note = host_data_path(home, SCRATCHPAD_FILE)
+            let bad: Vec<u8> = [0xff, 0xfe, 0x00, 0x41]
+
+            for type_first: bool in [false, true] {
+                std.sys.Fs.write(note, bad)?
+                let vs = LauncherViewState.new()
+                let st = sp_test_live_state(home)
+                app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+                assert st.live.scratchpad.read_failed
+                assert !app_scratchpad_editing(st)
+                if type_first {
+                    app_handle_text(mut st, mut vs, host, 'x', 1000)
+                    app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1010)
+                    app_scratchpad_ime(mut st, mut vs, host, false, "ni")
+                    app_scratchpad_ime(mut st, mut vs, host, true, "ni")
+                }
+                assert st.query == "" && st.live.scratchpad.marked == "" && !st.live.scratchpad.dirty
+                app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+                assert std.sys.Fs.read(note)? == bad
+
+                std.sys.Fs.write(note, std.bytes.of_str("repaired note"))?
+                app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+                assert !st.live.scratchpad.read_failed && !st.live.scratchpad.dirty
+                assert st.query == "repaired note"
+                app_handle_text(mut st, mut vs, host, '!', 2000)
+                app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+                assert std.sys.Fs.read_text(note)? == "repaired note!"
+            }
+
+            // A previously loaded note that turns unreadable rejects Clear Note, Undo, and Cut.
+            let vs = LauncherViewState.new()
+            let st = sp_test_live_state(home)
+            std.sys.Fs.write(note, std.bytes.of_str("keep me"))?
+            app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+            app_handle_text(mut st, mut vs, host, '!', 3000)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            std.sys.Fs.write(note, bad)?
+            app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+            assert st.live.scratchpad.read_failed && st.query == "keep me!"
+            let acts = build_scratchpad_actions(st.live.scratchpad, st.query, true)
+            for a in acts {
+                assert !(a.kind is RowActionKind.ScratchpadClear | RowActionKind.ScratchpadUndo)
+            }
+            app_exec_scratchpad_action(mut st, mut vs, host, RowActionKind.ScratchpadClear, 3100)
+            app_exec_scratchpad_action(mut st, mut vs, host, RowActionKind.ScratchpadUndo, 3200)
+            st.input.query_anchor = 0
+            st.input.query_cursor = st.query.len()
+            app_handle_key(mut st, mut vs, host, 'x', MOD_CMD, 3300)
+            assert st.query == "keep me!" && !st.live.scratchpad.dirty && st.overlay.toast == "Copied"
+            assert std.sys.Fs.read(note)? == bad
+        }
+    }
+}
+
+test "scratchpad Copy All, Clear Note with undo, redo, and Open in Editor" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let tmp = "${std.sys.temp_dir()}/sb-scratchpad-act-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all(tmp)?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let note_path = host_data_path(home, SCRATCHPAD_FILE)
+
+            let vs = LauncherViewState.new()
+            let st = sp_test_live_state(home)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+
+            // Empty live note offers Open in Editor only; invoking it creates the file and hides.
+            let empty_acts = build_scratchpad_actions(st.live.scratchpad, st.query, true)
+            assert empty_acts.len() == 1 && empty_acts[0].kind is RowActionKind.OpenInEditor
+            app_exec_scratchpad_action(mut st, mut vs, host, RowActionKind.OpenInEditor, 1000)
+            assert !st.visible && (try std.sys.Fs.stat(note_path)).ok() is .Some
+
+            st.visible = true
+            app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+            sp_test_type(mut st, mut vs, host, "hello\nworld", 1100)
+
+            // ⌘⇧C copies all.
+            app_handle_key(mut st, mut vs, host, 'c', MOD_CMD | MOD_SHIFT, 1200)
+            assert st.overlay.toast == "Copied note"
+
+            // ⌘K exposes Copy All, Open in Editor, Undo, and destructive Clear Note.
+            app_open_actions(mut st, host)
+            assert st.overlay.actions.open && st.overlay.actions.all_items.len() == 4
+            assert st.overlay.actions.all_items[0].kind is RowActionKind.ScratchpadCopyAll
+            assert st.overlay.actions.all_items[1].kind is RowActionKind.OpenInEditor
+            assert st.overlay.actions.all_items[2].kind is RowActionKind.ScratchpadUndo
+            assert st.overlay.actions.all_items[3].kind is RowActionKind.ScratchpadClear
+            assert action_is_destructive(RowActionKind.ScratchpadClear)
+            // Esc closes the ⌘K popover without leaving Scratchpad.
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1250)
+            assert !st.overlay.actions.open && st.mode is ViewMode.Scratchpad && st.query == "hello\nworld"
+
+            // Clear Note clears and persists empty, then ⌘Z restores and re-persists, ⌘⇧Z redoes.
+            app_dispatch_picked_action(mut st, mut vs, host, RowActionKind.ScratchpadClear, 0, 1300)
+            assert st.query == ""
+            assert std.text.contains(st.overlay.toast, "Cleared note")
+            assert (std.sys.Fs.read_text(note_path) ?? "x") == ""
+
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 1400)
+            assert st.query == "hello\nworld"
+            assert (std.sys.Fs.read_text(note_path) ?? "") == "hello\nworld"
+
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD | MOD_SHIFT, 1500)
+            assert st.query == ""
+            assert (std.sys.Fs.read_text(note_path) ?? "x") == ""
+
+            // Undo action from ⌘K also restores.
+            app_dispatch_picked_action(mut st, mut vs, host, RowActionKind.ScratchpadUndo, 0, 1600)
+            assert st.query == "hello\nworld"
+
+            // Empty backspace does not accidentally pop back to Root.
+            app_dispatch_picked_action(mut st, mut vs, host, RowActionKind.ScratchpadClear, 0, 1700)
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 1750)
+            assert st.mode is ViewMode.Scratchpad
+        }
+    }
+}
+
+test "scratchpad never reads or writes disk in demo or headless runs" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let tmp = "${std.sys.temp_dir()}/sb-scratchpad-iso-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let note_path = host_data_path(home, SCRATCHPAD_FILE)
+            assert host_write_private_data(home, SCRATCHPAD_FILE, "real-private-note")
+
+            // --demo uses the sample note, keeps edits in memory, and never reads/overwrites disk.
+            let vs_d = LauncherViewState.new()
+            let demo_st = test_launcher(ViewMode.Root, true)
+            demo_st.demo = true
+            demo_st.headless = false
+            demo_st.home = home.clone()
+            app_enter_mode(mut demo_st, mut vs_d, host, ViewMode.Scratchpad)
+            assert demo_st.query == scratchpad_demo_text()
+            assert !std.text.contains(demo_st.query, "real-private-note")
+            sp_test_type(mut demo_st, mut vs_d, host, "\n- extra", 1000)
+            app_exec_scratchpad_action(mut demo_st, mut vs_d, host, RowActionKind.OpenInEditor, 1050)
+            assert demo_st.overlay.toast == "Unavailable in preview"
+            app_handle_key(mut demo_st, mut vs_d, host, KEY_ESCAPE, 0, 1100)
+            assert (std.sys.Fs.read_text(note_path) ?? "") == "real-private-note"
+            app_enter_mode(mut demo_st, mut vs_d, host, ViewMode.Scratchpad)
+            assert demo_st.query.ends_with("\n- extra")
+
+            // --headless (non-demo) starts empty and never reads/overwrites disk.
+            let vs_h = LauncherViewState.new()
+            let hl_st = test_launcher(ViewMode.Root, false)
+            hl_st.demo = false
+            hl_st.headless = true
+            hl_st.home = home.clone()
+            app_enter_mode(mut hl_st, mut vs_h, host, ViewMode.Scratchpad)
+            assert hl_st.query == ""
+            sp_test_type(mut hl_st, mut vs_h, host, "ephemeral", 1200)
+            app_hide(mut hl_st, host)
+            assert (std.sys.Fs.read_text(note_path) ?? "") == "real-private-note"
+
+            // Also verify no file is created when none existed.
+            let tmp2 = "$tmp-empty"
+            let _ = std.sys.Fs.remove_tree(tmp2) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp2) ?? () }
+            let home2 = resolve_store_home("/Users/demo", tmp2)
+            let hl2 = test_launcher(ViewMode.Root, false)
+            hl2.demo = false
+            hl2.headless = true
+            hl2.home = home2.clone()
+            app_enter_mode(mut hl2, mut vs_h, host, ViewMode.Scratchpad)
+            sp_test_type(mut hl2, mut vs_h, host, "no file", 1300)
+            app_hide(mut hl2, host)
+            assert (try std.sys.Fs.stat(host_data_path(home2, SCRATCHPAD_FILE))).ok() is .None
+        }
+    }
+}
+
+test "scratchpad global hotkey opens, toggles closed, and Esc hides while saving" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let tmp = "${std.sys.temp_dir()}/sb-scratchpad-hk-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all(tmp)?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let note_path = host_data_path(home, SCRATCHPAD_FILE)
+
+            let vs = LauncherViewState.new()
+            let st = sp_test_live_state(home)
+            st.visible = false
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:scratchpad", 45, MOD_CTRL | MOD_CMD, "⌃⌘N")
+
+            // First press summons directly into Scratchpad as a standalone hotkey view.
+            app_run_custom_hotkey(mut st, mut vs, host, 0, 1000)
+            assert st.visible && st.mode is ViewMode.Scratchpad && st.panel.opened_via_hotkey
+            sp_test_type(mut st, mut vs, host, "jot from hotkey", 1100)
+
+            // Second press while open toggles the panel hidden and keeps the note saved.
+            app_run_custom_hotkey(mut st, mut vs, host, 0, 1200)
+            assert !st.visible && st.panel.reset_to_root_on_show
+            assert (std.sys.Fs.read_text(note_path) ?? "") == "jot from hotkey"
+
+            // Third press reopens with the saved note; a single Esc hides without clearing it.
+            app_run_custom_hotkey(mut st, mut vs, host, 0, 1300)
+            assert st.visible && st.mode is ViewMode.Scratchpad && st.panel.opened_via_hotkey
+            assert st.query == "jot from hotkey"
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1400)
+            assert !st.visible && st.mode is ViewMode.Root && !st.panel.opened_via_hotkey
+            assert (std.sys.Fs.read_text(note_path) ?? "") == "jot from hotkey"
+        }
+    }
+}
+
+test "scratchpad UI snapshot audits cleanly and redacts private live text" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+
+        // Demo sample note.
+        let snap_demo = snap_render(mut st, ViewMode.Scratchpad)
+        assert ui_warnings_json(snap_demo.audit_warnings) == "[]"
+        if snap_find(snap_demo, "scratchpad:editor") is .Some(ed) {
+            assert ed.value == scratchpad_demo_text()
+            assert ed.rect == sp_text_rect()
+        } else { assert false }
+
+        // Empty note (placeholder).
+        app_set_query_plain(mut st, "")
+        app_scratchpad_sync(mut st)
+        let snap_empty = snap_render(mut st, ViewMode.Scratchpad)
+        assert ui_warnings_json(snap_empty.audit_warnings) == "[]"
+
+        // Long overflowing multiline note (scrollbar visible).
+        let long = ""
+        for i: u64 in 0..40 {
+            long.push("Line ${i + 1}: quick scratchpad check with wrapping and scrolling\n")
+        }
+        app_set_query_plain(mut st, long)
+        app_scratchpad_sync(mut st)
+        assert sp_max_scroll(st.live.scratchpad.pane) > 0.0
+        let snap_long = snap_render(mut st, ViewMode.Scratchpad)
+        assert ui_warnings_json(snap_long.audit_warnings) == "[]"
+
+        // Non-demo without --allow-private redacts the editor value and query.
+        let priv_st = test_launcher(ViewMode.Scratchpad, false)
+        priv_st.demo = false
+        priv_st.headless = true
+        priv_st.rt.allow_private = false
+        app_set_query_plain(mut priv_st, "top secret note")
+        let snap_priv = snap_render(mut priv_st, ViewMode.Scratchpad)
+        assert ui_warnings_json(snap_priv.audit_warnings) == "[]"
+        if snap_find(snap_priv, "scratchpad:editor") is .Some(ed) {
+            assert ed.value == REDACTED_CLIP
+        } else { assert false }
+        assert !std.text.contains(ui_snapshot_json(snap_priv), "top secret note")
+    }
+}
+
+test "scratchpad reloads external edits on re-summon when clean and preserves unsaved edits" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let tmp = "${std.sys.temp_dir()}/sb-scratchpad-reload-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all(tmp)?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let note_path = host_data_path(home, SCRATCHPAD_FILE)
+
+            let vs = LauncherViewState.new()
+            let st = sp_test_live_state(home)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+            sp_test_type(mut st, mut vs, host, "buy milk", 1000)
+
+            // Cmd+E saves the note, opens it in the external editor, and hides the panel.
+            app_handle_key(mut st, mut vs, host, 'e', MOD_CMD, 1100)
+            assert !st.visible && !st.live.scratchpad.dirty
+            assert std.sys.Fs.read_text(note_path)? == "buy milk"
+
+            // External editor appends a line (with CRLF) while the panel is hidden.
+            std.sys.Fs.write(note_path, std.bytes.of_str("buy milk\r\nadded in the editor\r\n"))?
+
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.mode is ViewMode.Scratchpad && !st.input.query_sel_all
+            assert st.query == "buy milk\nadded in the editor\n"
+            assert st.input.query_cursor == st.query.len()
+
+            // Typing afterward appends to the reloaded text instead of overwriting the external edit.
+            app_handle_text(mut st, mut vs, host, '!', 2000)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            assert std.sys.Fs.read_text(note_path)? == "buy milk\nadded in the editor\n!"
+
+            // Unsaved text (e.g. a failed flush before hiding) is kept on re-summon.
+            app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+            app_hide(mut st, host)
+            st.live.scratchpad.text = "unsaved local draft"
+            st.live.scratchpad.cursor = st.live.scratchpad.text.len()
+            st.live.scratchpad.dirty = true
+            st.live.scratchpad.save_failed = true
+            std.sys.Fs.write(note_path, std.bytes.of_str("older disk copy"))?
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.mode is ViewMode.Scratchpad
+            assert st.query == "unsaved local draft"
+            assert st.live.scratchpad.dirty && st.live.scratchpad.save_failed
+
+            // If the file becomes unreadable while hidden and clean, re-summon warns and stays read-only.
+            st.live.scratchpad.dirty = false
+            st.live.scratchpad.save_failed = false
+            app_hide(mut st, host)
+            let bad: Vec<u8> = [0xff, 0xfe, 0x00, 0x41]
+            std.sys.Fs.write(note_path, bad)?
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.live.scratchpad.read_failed
+            assert std.text.contains(st.overlay.toast, "unreadable")
+        }
+    }
+}
+
+test "ctl run while Scratchpad is open preserves the saved note across commands (#2043)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let td = std.r#test.TempDir.with_prefix("sb-sp-ctl-run")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/fixture", td.path().clone())
+            let note_path = host_data_path(home, SCRATCHPAD_FILE)
+
+            let vs = LauncherViewState.new()
+            let st = sp_test_live_state(home)
+            st.platform = Platform.MacOS
+            let initial = "alpha line\nbeta line"
+            assert host_write_private_data(home, SCRATCHPAD_FILE, initial)
+
+            // Mode-switching commands by slug and by title must never overwrite the note.
+            let targets: Vec<str> = ["cmd:emoji", "Emoji", "cmd:clipboard", "cmd:settings", "cmd:search_files", "cmd:scratchpad"]
+            let tick: u64 = 1_000
+            for cmd in targets {
+                app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
+                assert st.query == initial
+                let req = "{\"op\":\"run\",\"command\":${jstr(cmd)}}"
+                assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, req, tick))
+                assert !st.live.scratchpad.query_detached
+                assert st.live.scratchpad.text == initial
+                assert std.sys.Fs.read_text(note_path)? == initial
+                tick = tick + 1_000
+            }
+
+            // Re-entering Scratchpad after cmd:scratchpad keeps the note in the editor.
+            assert st.mode is ViewMode.Scratchpad && st.query == initial
+
+            // An in-place command keeps Scratchpad open with its text and caret restored.
+            st.input.query_cursor = 5
+            st.input.query_anchor = 5
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"cmd:toggle_dock_icon\"}", tick))
+            assert st.mode is ViewMode.Scratchpad && st.query == initial
+            assert st.input.query_cursor == 5 && st.input.query_anchor == 5
+            assert !st.live.scratchpad.query_detached
+            assert std.sys.Fs.read_text(note_path)? == initial
+            tick = tick + 1_000
+
+            // Pending unsynced edits in st.query are flushed before the command runs.
+            let edited = "alpha line\nbeta line\ngamma"
+            app_set_query_plain(mut st, edited)
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"cmd:emoji\"}", tick))
+            assert st.mode is ViewMode.Emoji
+            assert std.sys.Fs.read_text(note_path)? == edited
+            assert st.live.scratchpad.text == edited
+
+            // Demo mode preserves the in-memory note across ctl run as well.
+            let demo_vs = LauncherViewState.new()
+            let demo_st = test_launcher(ViewMode.Root, true)
+            demo_st.platform = Platform.MacOS
+            demo_st.catalog.cmds = builtin_commands()
+            demo_st.visible = true
+            app_enter_mode(mut demo_st, mut demo_vs, host, ViewMode.Scratchpad)
+            let demo_note = demo_st.query.clone()
+            assert demo_note.len() > 0
+            assert ctl_response_is_ok(ctl_dispatch_live(mut demo_st, mut demo_vs, host, "{\"op\":\"run\",\"command\":\"cmd:emoji\"}", 20_000))
+            assert demo_st.mode is ViewMode.Emoji
+            app_enter_mode(mut demo_st, mut demo_vs, host, ViewMode.Scratchpad)
+            assert demo_st.query == demo_note
+        }
+    }
+}

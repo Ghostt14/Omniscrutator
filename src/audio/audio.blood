@@ -1,0 +1,336 @@
+/// CoreAudio output and input devices, system volume and mute: the TSV the host reads, demo devices,
+/// the Audio view's filtered list, the Root preview line and the SF Symbols each device draws with.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub struct AudioDeviceId {
+    pub raw: u32
+}
+
+@derive(Eq, Copy)
+pub enum AudioDirection {
+    Output,
+    Input,
+}
+
+@derive(Eq, Copy)
+pub enum AudioTransport {
+    BuiltIn,
+    Bluetooth,
+    Usb,
+    AirPlay,
+    Virtual,
+    Other,
+}
+
+pub struct AudioDevice {
+    pub id: AudioDeviceId
+    pub direction: AudioDirection
+    pub is_default: bool
+    pub transport: AudioTransport
+    pub name: str
+    pub name_lower: str
+    /// 1, 2, … among same-direction devices sharing this exact name (two Studio Displays); 0 when
+    /// the name is unique.
+    pub dup_ordinal: u32 = 0
+    /// Opaque 32-char lowercase hex SHA-256 prefix (128 bits) of the domain-separated CoreAudio
+    /// device UID; empty for legacy 6-column rows, non-macOS hosts, and synthetic fixtures.
+    pub uid_hash: str = ""
+    /// Opaque 32-char lowercase hex fingerprint of a physical device container (for example,
+    /// Windows DEVPKEY_Device_ContainerId) used solely to pair output and input endpoints of one
+    /// headset without affecting per-endpoint identity or ignore lists.
+    pub group_hash: str = ""
+}
+
+pub struct AudioState {
+    pub volume_pct: u32 = 50
+    pub muted: bool = false
+    /// The default output exposes a volume control (some HDMI and aggregate devices do not).
+    pub has_volume: bool = true
+    pub devices: Vec<AudioDevice> = []
+    /// Indices into `devices` the Audio list shows: Outputs first, then Inputs.
+    pub filtered: Vec<u64> = []
+    /// True once a snapshot (demo or host TSV) has been applied, so an empty list stays empty.
+    pub loaded: bool = false
+    /// Host-reported reason audio control is unavailable (for example, missing `pactl` on Linux).
+    pub error: str = ""
+    /// Monotonic timestamp (ns) of the last live CoreAudio read.
+    pub fetched_ns: u64 = 0
+    /// Opaque UID hashes hidden from the Audio list, Root commands, and device cycling.
+    pub ignored: AudioIgnoredStore = AudioIgnoredStore {}
+    /// When true, the Audio view includes ignored devices so they can be restored.
+    pub show_ignored: bool = false
+}
+
+/// Exact byte length of the opaque lowercase hex UID fingerprint emitted by `audio_mac.m` (128 bits).
+priv const AUDIO_UID_HASH_LEN: u64 = 32
+/// One step of ← / → in the Audio view, in percent.
+priv const AUDIO_KEY_STEP: i64 = 5
+/// One step of the Volume Up and Volume Down commands, in percent.
+priv const AUDIO_CMD_STEP: i64 = 10
+
+/// True when `s` is a valid fixed-width opaque lowercase hex UID fingerprint (never a raw UID).
+@budget(max_heap_allocs: 0)
+priv fn audio_is_uid_hash(s: str) -> bool {
+    if s.len() != AUDIO_UID_HASH_LEN { return false }
+    for i: u64 in 0..AUDIO_UID_HASH_LEN {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+pub fn AudioState.new() -> AudioState {
+    AudioState {}
+}
+
+priv fn audio_dev(id: u32, direction: AudioDirection, is_default: bool, transport: AudioTransport, name: str) -> AudioDevice {
+    AudioDevice { id: AudioDeviceId { raw: id }, direction, is_default, transport, name: name.clone(), name_lower: std.text.lower(name) }
+}
+
+/// The transport a `DEV` row's transport column names.
+priv fn audio_transport_from_wire(w: str) -> AudioTransport {
+    if w == "builtin" { AudioTransport.BuiltIn }
+    else if w == "bluetooth" { AudioTransport.Bluetooth }
+    else if w == "usb" { AudioTransport.Usb }
+    else if w == "airplay" { AudioTransport.AirPlay }
+    else if w == "virtual" { AudioTransport.Virtual }
+    else { AudioTransport.Other }
+}
+
+/// Synthetic desk setup for --demo and --headless-render proofs: two Studio Displays (so their
+/// identically named speakers and microphones read 1 and 2), the first display's speakers and a
+/// Shure MV7 active, at 65%.
+pub fn AudioState.demo() -> AudioState {
+    let a = AudioState {
+        volume_pct: 65,
+        loaded: true,
+        devices: [
+            audio_dev(71, AudioDirection.Output, true, AudioTransport.Usb, "Studio Display Speakers"),
+            audio_dev(72, AudioDirection.Output, false, AudioTransport.Usb, "Studio Display Speakers"),
+            audio_dev(52, AudioDirection.Output, false, AudioTransport.BuiltIn, "Mac Studio Speakers"),
+            audio_dev(88, AudioDirection.Output, false, AudioTransport.Bluetooth, "AirPods Pro"),
+            audio_dev(94, AudioDirection.Input, true, AudioTransport.Usb, "Shure MV7"),
+            audio_dev(73, AudioDirection.Input, false, AudioTransport.Usb, "Studio Display Microphone"),
+            audio_dev(74, AudioDirection.Input, false, AudioTransport.Usb, "Studio Display Microphone"),
+        ],
+    }
+    audio_number_duplicates(mut a.devices)
+    AudioState.rebuild_filtered(mut a, "")
+    a
+}
+
+/// Number devices that share an exact name within one direction 1, 2, … in CoreAudio order, so
+/// two Studio Displays' speakers stay distinguishable; a unique name keeps 0.
+priv fn audio_number_duplicates(mut devs: Vec<AudioDevice>) {
+    for i: u64 in 0..devs.len() {
+        let total: u32 = 0
+        let upto: u32 = 0
+        for j: u64 in 0..devs.len() {
+            if devs[j].direction == devs[i].direction && devs[j].name == devs[i].name {
+                total = total + 1
+                if j <= i { upto = upto + 1 }
+            }
+        }
+        devs[i].dup_ordinal = if total > 1 { upto } else { 0 }
+    }
+}
+
+/// Replace volume, mute and devices with the host's TSV; rows with no id or name are skipped.
+pub fn AudioState.parse_tsv(mut a: AudioState, raw: str) {
+    let devs: Vec<AudioDevice> = []
+    a.error = ""
+    for raw_line in std.text.split(raw, "\n") {
+        let line = strip_cr(raw_line)
+        if line.len() == 0 { continue }
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols.len() >= 2 && cols[0] == "ERROR" && cols[1].len() > 0 {
+            a.error = cols[1].clone()
+            a.volume_pct = 0
+            a.muted = false
+            a.has_volume = false
+        } else if cols.len() >= 4 && cols[0] == "VOL" {
+            let pct = std.num.parse_u64(cols[1]) ?? 0
+            a.volume_pct = std.num.min(pct, 100).to_u32()
+            a.muted = cols[2] == "1"
+            a.has_volume = cols[3] == "1"
+        } else if cols.len() >= 6 && cols[0] == "DEV" {
+            let id = std.num.parse_u64(cols[1]) ?? 0
+            if id > 0 && id <= 4294967295 && cols[5].len() > 0 {
+                let dir = if cols[2] == "in" { AudioDirection.Input } else { AudioDirection.Output }
+                let dev = audio_dev(id.to_u32(), dir, cols[3] == "1", audio_transport_from_wire(cols[4]), cols[5])
+                if cols.len() >= 7 && audio_is_uid_hash(cols[6]) { dev.uid_hash = cols[6].clone() }
+                if cols.len() >= 8 && audio_is_uid_hash(cols[7]) { dev.group_hash = cols[7].clone() }
+                devs.push(dev)
+            }
+        }
+    }
+    audio_number_duplicates(mut devs)
+    a.devices = devs
+    a.loaded = true
+}
+
+/// True when `term`'s bytes appear in `hay` in order.
+priv fn audio_subseq(hay: str, term: str) -> bool {
+    let j: u64 = 0
+    for i: u64 in 0..hay.len() {
+        if j < term.len() && hay.byte(i) == term.byte(j) { j = j + 1 }
+    }
+    j == term.len()
+}
+
+/// What a query matches a device against: its name, direction and transport words.
+priv fn audio_haystack(d: AudioDevice) -> str {
+    let dir = if d.direction is AudioDirection.Input { "input mic microphone" } else { "output speaker" }
+    let tr = match d.transport {
+        AudioTransport.BuiltIn => "built-in"
+        AudioTransport.Bluetooth => "bluetooth"
+        AudioTransport.Usb => "usb"
+        AudioTransport.AirPlay => "airplay"
+        AudioTransport.Virtual => "virtual"
+        AudioTransport.Other => ""
+    }
+    "${d.name_lower} $dir $tr"
+}
+
+/// True when `d` carries an ignored opaque UID hash.
+pub fn AudioState.is_ignored(a: AudioState, d: AudioDevice) -> bool {
+    AudioIgnoredStore.contains(a.ignored, d.uid_hash)
+}
+
+/// Number of currently connected device rows whose UID hash is ignored.
+pub fn AudioState.ignored_device_count(a: AudioState) -> u64 {
+    let n: u64 = 0
+    for d in a.devices {
+        if AudioState.is_ignored(a, d) { n = n + 1 }
+    }
+    n
+}
+
+/// Refilter the list for `query`: Outputs first, then Inputs, each in CoreAudio order. Ignored
+/// devices are skipped unless `show_ignored` is enabled. Every term must appear as a substring;
+/// when no device matches that way, as an in-order subsequence.
+pub fn AudioState.rebuild_filtered(mut a: AudioState, query: str) {
+    let terms = split_query_terms(std.text.trim(query))
+    let exact: Vec<u64> = []
+    let loose: Vec<u64> = []
+    for pass: u64 in 0..2 {
+        for i: u64 in 0..a.devices.len() {
+            let want_input = pass == 1
+            if !a.show_ignored && AudioState.is_ignored(a, a.devices[i]) { continue }
+            if (a.devices[i].direction is AudioDirection.Input) == want_input {
+                let hay = audio_haystack(a.devices[i])
+                let all_exact: bool = true
+                let all_loose: bool = true
+                for t in terms {
+                    if !std.text.contains(hay, t) { all_exact = false }
+                    if !audio_subseq(hay, t) { all_loose = false }
+                }
+                if all_exact { exact.push(i) }
+                if all_loose { loose.push(i) }
+            }
+        }
+    }
+    a.filtered = if exact.len() > 0 { exact } else { loose }
+}
+
+/// The Audio list's sections at rest: `Output` and `Input` over each direction the list holds.
+/// A query flattens the list (none), as on Root.
+pub fn AudioState.sections(a: AudioState, query: str) -> Vec<ListSection> {
+    let out: Vec<ListSection> = []
+    if std.text.trim(query).len() == 0 {
+        for row: u64 in 0..a.filtered.len() {
+            let dir = a.devices[a.filtered[row]].direction
+            if row == 0 || a.devices[a.filtered[row - 1]].direction != dir {
+                out.push(ListSection { start_row: row, title: if dir is AudioDirection.Input { "Input" } else { "Output" } })
+            }
+        }
+    }
+    out
+}
+
+/// The index into `devices` of the default device for `direction`.
+pub fn AudioState.default_index(a: AudioState, direction: AudioDirection) -> Option<u64> {
+    for i: u64 in 0..a.devices.len() {
+        if a.devices[i].is_default && a.devices[i].direction == direction { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+/// Mark device `idx` the default of its direction, as a confirmed host switch would (demo runs).
+pub fn AudioState.set_default_local(mut a: AudioState, idx: u64) {
+    if idx < a.devices.len() {
+        let dir = a.devices[idx].direction
+        for i: u64 in 0..a.devices.len() {
+            if a.devices[i].direction == dir { a.devices[i].is_default = i == idx }
+        }
+    }
+}
+
+/// Set the volume as the host would: clamped to 100, and any level above 0 unmutes.
+pub fn AudioState.set_volume_local(mut a: AudioState, pct: u32) {
+    a.volume_pct = std.num.min(pct, 100)
+    if a.volume_pct > 0 { a.muted = false }
+}
+
+/// A device's name without a trailing " Speakers" or " Speaker" (`Studio Display Speakers` → `Studio Display`).
+priv fn audio_short_name(name: str) -> str {
+    let n = name.len()
+    if n > 9 && std.text.ends_with(name, " Speakers") {
+        name[0..(n - 9)].clone()
+    } else if n > 8 && std.text.ends_with(name, " Speaker") {
+        name[0..(n - 8)].clone()
+    } else {
+        name.clone()
+    }
+}
+
+/// The volume as a toast or label: `Muted` or `65%`.
+pub fn AudioState.volume_label(a: AudioState) -> str {
+    if a.muted { "Muted" } else { "${a.volume_pct}%" }
+}
+
+/// The live subtitle on Root's Audio & Volume row: `Studio Display · 65%` or `… · Muted`; empty
+/// before CoreAudio has been read.
+pub fn AudioState.root_preview(a: AudioState) -> str {
+    match AudioState.default_index(a, AudioDirection.Output) {
+        .Some(i) => {
+            let name = audio_short_name(a.devices[i].name)
+            if a.muted || a.has_volume { "$name · ${AudioState.volume_label(a)}" } else { name }
+        }
+        .None => ""
+    }
+}
+
+/// The SF Symbol a device row's tile draws.
+priv fn audio_device_symbol(dev: AudioDevice) -> str {
+    if dev.direction is AudioDirection.Input {
+        "mic.fill"
+    } else if std.text.contains(dev.name_lower, "airpods") {
+        "airpodspro"
+    } else if std.text.contains(dev.name_lower, "headphone") || dev.transport is AudioTransport.Bluetooth {
+        "headphones"
+    } else if std.text.contains(dev.name_lower, "display") {
+        "display"
+    } else {
+        match dev.transport {
+            AudioTransport.Usb => "cable.connector"
+            AudioTransport.Virtual => "waveform"
+            AudioTransport.AirPlay => "airplayaudio"
+            AudioTransport.BuiltIn | AudioTransport.Bluetooth | AudioTransport.Other => "speaker.wave.2.fill"
+        }
+    }
+}
+
+/// The speaker symbol for a volume level: slashed when muted or silent, one to three waves above.
+priv fn audio_volume_symbol(pct: u32, muted: bool) -> str {
+    if muted || pct == 0 { "speaker.slash.fill" }
+    else if pct < 34 { "speaker.wave.1.fill" }
+    else if pct < 67 { "speaker.wave.2.fill" }
+    else { "speaker.wave.3.fill" }
+}
+
+/// `cur` moved by `delta` percent, clamped to 0..100.
+priv fn audio_volume_step(cur: u32, delta: i64) -> u32 {
+    std.num.clamp(cur.to_i64() + delta, 0, 100).to_u32()
+}

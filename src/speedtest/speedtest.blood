@@ -1,0 +1,357 @@
+/// Tagged asynchronous measurements. Keep only formatted numbers and validated
+/// connection labels in state; never copy connection metadata to the clipboard.
+namespace switchblade
+
+priv const SPEEDTEST_URI: str = "ext:speedtest/run"
+priv const SPEEDTEST_TIMEOUT_S: u64 = 120
+/// A dropped script FIFO record must not leave the panel permanently busy. Allow
+/// the host's termination grace and delivery time before retiring the generation.
+priv const SPEEDTEST_DELIVERY_S: u64 = SPEEDTEST_TIMEOUT_S + 5
+
+@derive(Copy)
+pub enum SpeedPhase { Idle, Running, Complete, Partial, Failed }
+
+pub struct SpeedMetrics {
+    pub down: str = ""
+    pub up: str = ""
+    pub latency: str = ""
+    pub isp: str = ""
+    pub asn_name: str = ""
+    pub server: str = ""
+    pub location: str = ""
+}
+
+pub struct SpeedTest {
+    pub phase: SpeedPhase = SpeedPhase.Idle
+    pub generation: u64 = 0
+    pub start_ns: u64 = 0
+    pub elapsed_s: u64 = 0
+    pub fallback: bool = false
+    pub metrics: SpeedMetrics = SpeedMetrics {}
+    pub advice: str = ""
+}
+
+pub fn SpeedTest.tag(s: SpeedTest) -> str { "speedtest:${s.start_ns}:${s.generation}" }
+
+pub fn SpeedTest.has_results(s: SpeedTest) -> bool { s.phase is SpeedPhase.Complete | SpeedPhase.Partial }
+
+pub fn SpeedTest.begin(mut s: SpeedTest, now_ns: u64, fallback: bool) -> bool {
+    if s.phase is SpeedPhase.Running { return false }
+    s = SpeedTest { phase: SpeedPhase.Running, generation: s.generation + 1, start_ns: now_ns, fallback }
+    true
+}
+
+priv fn speed_value(number: str, factor: f64) -> str {
+    let v = (std.num.parse_f64(number) ?? return "") * factor
+    if !(v > 0.0 && v < 1000000.0) { return "" }
+    if v < 0.01 { return "<0.01" }
+    fmt_decimal_trimmed(v, if v >= 1000.0 { 1 } else { 2 })
+}
+
+priv fn speed_text_metric(raw: str, latency: bool) -> str {
+    let t = std.text.trim(raw)
+    let end: u64 = 0
+    while end < t.len() && (std.text.is_ascii_digit(t.byte(end)) || t.byte(end) == '.' || t.byte(end) == ',') {
+        end = end + 1
+    }
+    if end == 0 { return "" }
+    let rest = std.text.trim(t[end..t.len()])
+    let unit = for i: u64 in 0..rest.len() {
+        let b = rest.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '/') { break rest[0..i].clone() }
+    } else { rest.clone() }
+    let factor: f64 = match unit {
+        "ms" | "millisecond" | "milliseconds" => if latency { 1.0 } else { return "" }
+        "seconds" => if latency { 1000.0 } else { return "" }
+        "mbps" | "mbit/s" => if latency { return "" } else { 1.0 }
+        "kbps" | "kbit/s" => if latency { return "" } else { 0.001 }
+        "gbps" | "gbit/s" => if latency { return "" } else { 1000.0 }
+        "bps" | "bit/s" => if latency { return "" } else { 0.000001 }
+        _ => return ""
+    }
+    speed_value(std.text.replace(t[0..end].clone(), ",", "."), factor)
+}
+
+priv fn speed_set(mut dst: str, value: str) {
+    if value.len() > 0 { dst = value.clone() }
+}
+
+// Display names, not free-form tool output. Exclude address literals (including
+// embedded ones), URLs, terminal escapes and directional/line controls.
+priv fn speed_name(raw: str) -> str {
+    let name = std.text.trim(raw)
+    if name.len() == 0 || name.len() > 128 || std.text.lower(name) == "unknown" { return "" }
+    let letter = false
+    for c: u32 in name.chars() {
+        if c >= 0xa0 {
+            if c == 0xad || c == 0x061c || (c >= 0x200b && c <= 0x206f) || c >= 0xfeff { return "" }
+            letter = true
+        } else if std.text.is_ascii_alpha(c.to_u8()) {
+            letter = true
+        } else if !std.text.is_ascii_digit(c.to_u8()) && c != ' ' && c != '-' && c != '.' &&
+            c != ',' && c != '&' && c != '\'' && c != '+' && c != '(' && c != ')' {
+            return ""
+        }
+    }
+    for i: u64 in 1..name.len() {
+        if name.byte(i) == '.' && i + 1 < name.len() && std.text.is_ascii_digit(name.byte(i - 1)) &&
+            std.text.is_ascii_digit(name.byte(i + 1)) { return "" }
+    }
+    if letter { name } else { "" }
+}
+
+priv fn speed_endpoint(raw: str) -> str {
+    let host = if raw.contains("://") { link_extract_host(raw) } else { link_extract_host("https://$raw") }
+    if preview_host_is_public(host) { speed_name(host) } else { "" }
+}
+
+priv fn speed_json(mut m: SpeedMetrics, doc: std.json.Value, live: bool) {
+    // Apple --json emits progress and final events (the final object may be
+    // pretty-printed across lines and use -c's bits/s fields). A progress event
+    // is never a successful final result, even on exit 0.
+    let event = json_str(doc, "event_type")
+    if event == "progress" && !live { return () }
+    if event.len() > 0 && event != "progress" && event != "final" { return () }
+    speed_set(mut m.server, speed_endpoint(json_str(doc, "test_endpoint")))
+    speed_set(mut m.asn_name, speed_name(json_str(doc, "client_asn_name")))
+    speed_set(mut m.isp, speed_name(json_str(doc, "isp")))
+    speed_set(mut m.down, speed_value(json_num_text(doc, "downlink_capacity_mbps") ?? "", 1.0))
+    speed_set(mut m.up, speed_value(json_num_text(doc, "uplink_capacity_mbps") ?? "", 1.0))
+    speed_set(mut m.latency, speed_value(json_num_text(doc, "idle_latency_ms") ?? "", 1.0))
+    // Apple -c uses bits/s. Ignore loaded latency, RPM, jitter and error lists.
+    speed_set(mut m.down, speed_value(json_num_text(doc, "dl_throughput") ?? "", 0.000001))
+    speed_set(mut m.up, speed_value(json_num_text(doc, "ul_throughput") ?? "", 0.000001))
+    speed_set(mut m.latency, speed_value(json_num_text(doc, "base_rtt") ?? "", 1.0))
+    if json_get(doc, "server") is .Some(server) {
+        if json_get(doc, "client") is .Some(client) {
+            // Python speedtest-cli: server.name is the city, not the sponsor.
+            speed_set(mut m.isp, speed_name(json_str(client, "isp")))
+            speed_set(mut m.server, speed_name(json_str(server, "sponsor")))
+            speed_set(mut m.location, speed_name(json_str(server, "name")))
+            speed_set(mut m.down, speed_value(json_num_text(doc, "download") ?? "", 0.000001))
+            speed_set(mut m.up, speed_value(json_num_text(doc, "upload") ?? "", 0.000001))
+            speed_set(mut m.latency, speed_value(json_num_text(doc, "ping") ?? "", 1.0))
+        } else {
+            // Ookla bandwidth is in bytes/s.
+            speed_set(mut m.server, speed_name(json_str(server, "name")))
+            speed_set(mut m.location, speed_name(json_str(server, "location")))
+            if json_get(doc, "download") is .Some(down) {
+                speed_set(mut m.down, speed_value(json_num_text(down, "bandwidth") ?? "", 0.000008))
+            }
+            if json_get(doc, "upload") is .Some(up) {
+                speed_set(mut m.up, speed_value(json_num_text(up, "bandwidth") ?? "", 0.000008))
+            }
+            if json_get(doc, "ping") is .Some(ping) {
+                speed_set(mut m.latency, speed_value(json_num_text(ping, "latency") ?? "", 1.0))
+            }
+        }
+    }
+}
+
+priv fn speed_server(mut m: SpeedMetrics, raw: str) {
+    let end = (try std.text.find(raw, " (id:")).ok() ?? raw.len()
+    let t = std.text.trim(raw[0..end])
+    if t.ends_with(")") && (try std.text.rfind(t, " (")).ok() is .Some(p) {
+        speed_set(mut m.server, speed_name(t[0..p]))
+        speed_set(mut m.location, speed_name(t[(p + 2)..(t.len() - 1)]))
+    } else if (try std.text.rfind(t, " - ")).ok() is .Some(p) {
+        speed_set(mut m.server, speed_name(t[0..p]))
+        speed_set(mut m.location, speed_name(t[(p + 3)..t.len()]))
+    } else {
+        speed_set(mut m.server, speed_name(t))
+    }
+}
+
+priv fn speed_line(mut m: SpeedMetrics, line: str, live: bool) {
+    // Some terminals prefix a redraw with an ANSI clear-line sequence.
+    let clean = std.text.replace(std.text.replace(line, "\x1b[2K", ""), "\x1b[K", "")
+    let t = std.text.trim(clean)
+    if t.starts_with("{") {
+        if json_parse(t) is .Some(doc) { speed_json(mut m, doc, live) }
+        return ()
+    }
+    if t.starts_with("Testing from ") {
+        let end = (try std.text.rfind(t, " (")).ok() ?? return ()
+        if end > 13 { speed_set(mut m.isp, speed_name(t[13..end])) }
+        return ()
+    }
+    let p = (try std.text.find(t, ":")).ok() ?? return ()
+    if t.starts_with("Hosted by ") {
+        let end = (try std.text.find(t, " [")).ok() ?? p
+        if end > 10 { speed_server(mut m, t[10..end]) }
+    }
+    let label = std.text.lower(std.text.trim(t[0..p]))
+    let raw = std.text.trim(t[(p + 1)..t.len()])
+    let value = std.text.lower(raw)
+    if label == "download" || label == "downlink capacity" {
+        speed_set(mut m.down, speed_text_metric(value, false))
+    } else if label == "upload" || label == "uplink capacity" {
+        speed_set(mut m.up, speed_text_metric(value, false))
+    } else if label == "idle latency" || label == "latency" || label == "ping" || label.starts_with("hosted by ") {
+        speed_set(mut m.latency, speed_text_metric(value, true))
+    } else if label == "isp" {
+        speed_set(mut m.isp, speed_name(raw))
+    } else if label == "server" {
+        speed_server(mut m, raw)
+    } else if label == "test endpoint" {
+        speed_set(mut m.server, speed_endpoint(raw))
+    } else if live && (label == "downlink" || label == "uplink") {
+        // Older Apple tools redraw both directions on one terminal line.
+        let rates = std.text.replace(value, "capacity ", "")
+        if label == "downlink" {
+            speed_set(mut m.down, speed_text_metric(rates, false))
+            if (try std.text.find(rates, "uplink:")).ok() is .Some(i) {
+                speed_set(mut m.up, speed_text_metric(rates[(i + 7)..rates.len()], false))
+            }
+        } else {
+            speed_set(mut m.up, speed_text_metric(rates, false))
+        }
+    }
+}
+
+/// Return the exclusive end byte of the balanced `{ ... }` object starting at
+/// `start`, ignoring braces inside JSON strings and honoring backslash escapes.
+priv fn speed_json_end(output: str, start: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    let i = start
+    while i < output.len() {
+        let b = output.byte(i)
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' {
+            depth = depth + 1
+        } else if b == '}' {
+            depth = depth - 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn speed_text_lines(mut m: SpeedMetrics, text: str, live: bool) {
+    if text.len() == 0 { return () }
+    for line in std.text.split(std.text.replace(text, "\r", "\n"), "\n") {
+        speed_line(mut m, line, live)
+    }
+}
+
+priv fn speed_read(mut m: SpeedMetrics, output: str, live: bool) {
+    // Apple --json can mix single-line progress events with a pretty-printed
+    // multi-line final object, and stderr diagnostics may surround either.
+    let text_start: u64 = 0
+    let i: u64 = 0
+    while i < output.len() {
+        if output.byte(i) == '{' {
+            if speed_json_end(output, i) is .Some(end) {
+                if json_parse(output[i..end]) is .Some(doc) {
+                    speed_text_lines(mut m, output[text_start..i], live)
+                    speed_json(mut m, doc, live)
+                    i = end
+                    text_start = end
+                    continue
+                }
+                i = end
+                continue
+            }
+            break
+        }
+        i = i + 1
+    }
+    speed_text_lines(mut m, output[text_start..output.len()], live)
+}
+
+priv fn speedtest_metrics(output: str) -> SpeedMetrics {
+    let m = SpeedMetrics {}
+    speed_read(mut m, output, false)
+    m
+}
+
+pub fn SpeedTest.progress(mut s: SpeedTest, res: ScriptRunResult) -> bool {
+    if !(s.phase is SpeedPhase.Running) || res.path != "${s.tag()}:live" { return false }
+    speed_read(mut s.metrics, res.output, true)
+    true
+}
+
+pub fn SpeedTest.fail_run(mut s: SpeedTest, advice: str) {
+    s.phase = SpeedPhase.Failed
+    s.metrics = SpeedMetrics {}
+    s.advice = advice.clone()
+}
+
+priv const SPEEDTEST_WIN_ADVICE: str = "Check your internet connection or install the Ookla Speedtest CLI (winget install Ookla.Speedtest.CLI)."
+
+priv fn speedtest_missing_advice(platform: Platform) -> str {
+    if platform.is_windows() {
+        SPEEDTEST_WIN_ADVICE
+    } else {
+        "Check that networkQuality or speedtest is installed, then reload extensions."
+    }
+}
+
+pub fn SpeedTest.tool_name(s: SpeedTest) -> str { if s.fallback || std.os.windows() { "speedtest" } else { "networkQuality" } }
+
+priv fn speed_error(s: SpeedTest, code: u32, output: str) -> str {
+    let tool = s.tool_name()
+    if code == EXT_EXIT_TIMED_OUT { return "Timed out after two minutes. Check your internet connection." }
+    if code == 127 {
+        if std.os.windows() { return SPEEDTEST_WIN_ADVICE }
+        return "Couldn’t start $tool. Check that it’s installed and executable."
+    }
+    let low = std.text.lower(output)
+    if s.fallback && (low.contains("license") || low.contains("gdpr")) {
+        return "Run speedtest in Terminal to review Ookla’s terms."
+    }
+    if low.contains("offline") || low.contains("not connected") {
+        return "You appear to be offline. Reconnect to the internet."
+    }
+    "$tool exited with code $code."
+}
+
+pub fn SpeedTest.finish(mut s: SpeedTest, res: ScriptRunResult, now_ns: u64) -> bool {
+    if !(s.phase is SpeedPhase.Running) || res.path != s.tag() { return false }
+    if now_ns >= s.start_ns { s.elapsed_s = (now_ns - s.start_ns) / 1_000_000_000 }
+    if res.exit_code != 0 {
+        let advice = speed_error(s, res.exit_code, res.output)
+        SpeedTest.fail_run(mut s, advice)
+    } else {
+        // A long run can push the initial ISP/server lines out of the host's
+        // bounded tail. Preserve labels, but only publish final measurements.
+        let final = speedtest_metrics(res.output)
+        s.metrics.down = final.down
+        s.metrics.up = final.up
+        s.metrics.latency = final.latency
+        speed_set(mut s.metrics.isp, final.isp)
+        speed_set(mut s.metrics.asn_name, final.asn_name)
+        speed_set(mut s.metrics.server, final.server)
+        speed_set(mut s.metrics.location, final.location)
+        let m = s.metrics
+        if m.down.len() > 0 && m.up.len() > 0 && m.latency.len() > 0 {
+            s.phase = SpeedPhase.Complete
+        } else if m.down.len() > 0 || m.up.len() > 0 || m.latency.len() > 0 {
+            s.phase = SpeedPhase.Partial
+            s.advice = "The test didn’t return all three measurements."
+        } else {
+            SpeedTest.fail_run(mut s, "No usable measurements. Check your internet connection.")
+        }
+    }
+    true
+}
+
+pub fn SpeedTest.summary(s: SpeedTest) -> str {
+    let parts: Vec<str> = []
+    if s.metrics.down.len() > 0 { parts.push("Download: ${s.metrics.down} Mbps") }
+    if s.metrics.up.len() > 0 { parts.push("Upload: ${s.metrics.up} Mbps") }
+    if s.metrics.latency.len() > 0 { parts.push("Idle latency: ${s.metrics.latency} ms") }
+    std.text.join(parts, " · ")
+}

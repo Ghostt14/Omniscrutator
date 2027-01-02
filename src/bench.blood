@@ -1,0 +1,373 @@
+/// Microsecond benchmark, deterministic JSON perf telemetry, and --explain ranking inspector.
+namespace switchblade
+
+@derive(std.Json)
+pub struct BenchJsonMetrics {
+    pub summon_p50_us: u64,
+    pub root_14q_sum_us: u64,
+    pub root_empty_us: u64,
+    pub root_run_us: u64,
+    pub root_safr_us: u64,
+    pub root_smac_us: u64,
+    pub calc_ns: u64,
+    pub convert_ns: u64,
+    pub emoji_ns: u64,
+    pub root_encode_ns: u64,
+    pub arrow_step_ns: u64,
+    pub hl_encode_ns: u64,
+    pub present_100x_us: u64,
+}
+
+@derive(std.Json)
+pub struct BenchJsonReport {
+    pub schema: str,
+    pub version: str,
+    pub channel: str,
+    pub platform: str,
+    pub metrics: BenchJsonMetrics,
+}
+
+priv const BENCH_ROOT_QUERIES: [str; 14] = [
+    "", "a", "run", "rune", "ocr", "saf", "safr",
+    "theme", "set", "pref", "smac", "main.blood", "switchblade main", "zzzzzz",
+]
+
+priv const BENCH_FIXTURE_FILES: [(str, str); 8] = [
+    ("item", ".txt"),
+    ("main", ".blood"),
+    ("switchblade", ".blood"),
+    ("smoke_mac", ".m"),
+    ("safari_notes", ".md"),
+    ("ocr_capture", ".png"),
+    ("glass_theme", ".ts"),
+    ("settings_theme", ".blood"),
+]
+
+priv fn bench_print(msg: str) needs { std.os.Libc } {
+    let _ = std.os.print("$msg\n") ?? ()
+}
+
+priv fn bench_pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn match_class_name(c: MatchClass) -> str {
+    match c {
+        MatchClass.Exact => "Exact"
+        MatchClass.PrefixWord => "PrefWord"
+        MatchClass.Prefix => "Prefix"
+        MatchClass.Acronym => "Acronym"
+        MatchClass.WholeWord => "WholeWord"
+        MatchClass.WordPrefix => "WordPref"
+        MatchClass.TypoSwap => "TypoSwap"
+        MatchClass.Substring => "Substr"
+        MatchClass.TightFuzzy => "TightFzy"
+        MatchClass.LooseFuzzy => "LooseFzy"
+        MatchClass.PathOnly => "PathOnly"
+        MatchClass.TypoOsa1 => "TypoOSA1"
+        MatchClass.None => "None"
+    }
+}
+
+/// Print a detailed RankReceipt breakdown for a query (--explain <query>).
+priv fn run_explain(home: str, custom_roots: Vec<str>, query: str) -> u8 needs { AppServices, std.os.Libc, DarwinIoPolicy, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let platform = Platform.detect()
+    let cat = host_scan_apps_catalog(home)
+    let win_env = if platform.is_windows() { WinEnv.from_env() } else { WinEnv {} }
+    let idx = index_files_soa_live(home, custom_roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES, win_env, FileIgnoreFilter { platform }, [], XdgDirsEnv {})
+    let cmds = builtin_commands_for(platform)
+    let emojis = builtin_emojis()
+    let qls = merge_quicklinks_tsv(load_quicklinks_tsv_raw(home))
+    let usage = load_usage_store(home)
+    let overrides = load_override_store(home)
+    let now_s = now_epoch_s()
+    let tz = host_tz_offset_s()
+    let direct_path: Option<DirectPathHit> = if platform.is_windows() { win_resolve_direct_path(query, home, true, true, win_env) } else { .None }
+    let ctx = RootQueryContext { now_s, tz_offset_s: tz, platform, limit: 12, panes: settings_panes_for(platform), has_calc_history: load_calc_history(home).items.len() > 0, direct_path }
+
+    let t0 = std.perf.now_ns()
+    let rows = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, overrides, query, SearchScope.Root, ctx)
+    let dt_us = (std.perf.now_ns() - t0) / 1000
+    bench_print("switchblade --explain \"$query\"  (${cat.apps.len()} apps, ${idx.entries.len()} files, ${dt_us} us)")
+    let n = std.num.min(rows.len(), 10)
+    for i: u64 in 0..n {
+        let r = rows[i]
+        let rc = r.receipt
+        let post = rc.prior_cb + rc.health_cb + rc.frecency_cb + rc.lexical_cb + rc.affinity_cb
+        let num = i + 1
+        let tcol = bench_pad(r.title, 26)
+        let kcol = bench_pad(r.kind_label, 12)
+        let ccol = bench_pad(match_class_name(rc.class), 10)
+        let sub_s = if r.subtitle.len() > 0 { " [${r.subtitle}]" } else { "" }
+        let run_s = if r.is_running { " ●" } else { "" }
+        bench_print("  #$num $tcol $kcol S${rc.stratum} $ccol post=$post (pri=${rc.prior_cb} hlt=${rc.health_cb} frc=${rc.frecency_cb} lex=${rc.lexical_cb} aff=${rc.affinity_cb}) hl=${rc.hl_mask64}$run_s$sub_s")
+    }
+    0
+}
+
+priv fn bench_root_query_p50(
+    cat: CatalogIndex,
+    idx: SearchIndex,
+    cmds: Vec<SystemCmd>,
+    emojis: Vec<EmojiEntry>,
+    qls: Vec<Quicklink>,
+    usage: UsageStore,
+    overrides: OverrideStore,
+    query: str,
+    now_s: i64,
+    rounds: u64,
+) -> (u64, str, str, u64) {
+    let samples: Vec<u64> = Vec.with_capacity(rounds)
+    let top1 = "<none>"
+    let top_cls = "-"
+    let top_s: u64 = 0
+    let ctx = RootQueryContext { now_s, tz_offset_s: 0, limit: MAX_RESULTS }
+    for _ in 0..rounds {
+        let t0 = std.perf.now_ns()
+        let rows = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, overrides, query, SearchScope.Root, ctx)
+        samples.push((std.perf.now_ns() - t0) / 1000)
+        if rows.len() > 0 {
+            top1 = rows[0].title.clone()
+            top_cls = match_class_name(rows[0].receipt.class)
+            top_s = rows[0].receipt.stratum
+        }
+    }
+    samples.sort()
+    (samples[rounds / 2], top1, top_cls, top_s)
+}
+
+priv fn bench_root_query(
+    cat: CatalogIndex,
+    idx: SearchIndex,
+    cmds: Vec<SystemCmd>,
+    emojis: Vec<EmojiEntry>,
+    qls: Vec<Quicklink>,
+    usage: UsageStore,
+    overrides: OverrideStore,
+    query: str,
+    now_s: i64,
+    rounds: u64,
+) needs { std.os.Libc } {
+    let terms = split_query_terms(query)
+    let fstat = if terms.len() > 0 { search_files_two_phase(idx, terms, false, 1, 5) } else { FileSearchTwoPhase { hits: [], stage1_survivors: 0, stage2_dp_rows: 0 } }
+    let (p50, top1, top_cls, top_s) = bench_root_query_p50(cat, idx, cmds, emojis, qls, usage, overrides, query, now_s, rounds)
+    let q_col = bench_pad(if query.len() == 0 { "<empty>" } else { query }, 14)
+    let us_col = bench_pad("$p50 us", 10)
+    let t_col = bench_pad(top1, 22)
+    let c_col = bench_pad("S$top_s/$top_cls", 13)
+    bench_print("  $q_col p50=$us_col #1=$t_col $c_col (files: s1=${fstat.stage1_survivors} dp=${fstat.stage2_dp_rows})")
+}
+
+priv fn bench_measure_micros(emojis: Vec<EmojiEntry>, usage: UsageStore, now_s: i64) -> (u64, u64, u64) {
+    let tc1 = std.perf.now_ns()
+    for _ in 0..1000 { let _ = eval_calc("(24 * 60) + 3.5 ^ 2") }
+    let calc_ns = (std.perf.now_ns() - tc1) / 1000
+    let tv0 = std.perf.now_ns()
+    for _ in 0..1000 { let _ = eval_convert("72 f to c") }
+    let conv_ns = (std.perf.now_ns() - tv0) / 1000
+    let te0 = std.perf.now_ns()
+    for _ in 0..1000 { let _ = search_emojis(emojis, "fire", usage, now_s, 32) }
+    let emoji_ns = (std.perf.now_ns() - te0) / 1000
+    (calc_ns, conv_ns, emoji_ns)
+}
+
+priv fn bench_measure_frames(now_s: i64) -> Option<(u64, u64, u64, u64)> needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost } {
+    let host = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) ?? return Option<(u64, u64, u64, u64)>.None
+    let st = ma_demo_state()
+    let vs = LauncherViewState.new()
+    LauncherViewState.settle_motion(mut vs)
+    let opts = FrameOptions { mode: ViewMode.Root, headless: false, reduced_motion: false }
+    let t_base: u64 = 10_000_000_000
+
+    // Warm CoreText font + width caches and glyph/icon atlases
+    for w: u64 in 0..8 {
+        render_launcher(mut vs, st, opts, now_s, t_base + w * 8_333_333)
+        host_present_icons(host, mut vs.buffers, mut vs.icons, mut vs.text, PRESENT_KIND_REBUILD)
+    }
+
+    // 1. Steady Root frame encode (500x avg)
+    let tf0 = std.perf.now_ns()
+    for f: u64 in 0..500 {
+        render_launcher(mut vs, st, opts, now_s, t_base + (f + 10) * 8_333_333)
+    }
+    let frame_ns = (std.perf.now_ns() - tf0) / 500
+
+    // 2. Root ↓/↑ arrow step + frame encode (500x avg)
+    let lv = root_viewport(st)
+    let ta0 = std.perf.now_ns()
+    for f: u64 in 0..500 {
+        let ts = t_base + (f + 600) * 8_333_333
+        app_step_list(mut st, mut vs, lv, KEY_DOWN, KeyMods {}, ts)
+        render_launcher(mut vs, st, opts, now_s, ts)
+    }
+    let arrow_ns = (std.perf.now_ns() - ta0) / 500
+
+    // 3. Highlighted query Root frame encode ("sa" with hl_mask64 spans, 500x avg)
+    st.query = "sa"
+    st.rows = build_root_rows(
+        st.catalog.cat, st.idx, st.catalog.cmds, st.catalog.emojis, st.catalog.quicklinks, [], [], [],
+        st.catalog.usage, st.overrides, st.query, SearchScope.Root,
+        RootQueryContext { now_s, tz_offset_s: 0, limit: MAX_RESULTS },
+    )
+    st.selected = 0
+    st.scroll_y = 0.0
+    for w: u64 in 0..4 {
+        render_launcher(mut vs, st, opts, now_s, t_base + (w + 1200) * 8_333_333)
+    }
+    let th0 = std.perf.now_ns()
+    for f: u64 in 0..500 {
+        render_launcher(mut vs, st, opts, now_s, t_base + (f + 1300) * 8_333_333)
+    }
+    let hl_ns = (std.perf.now_ns() - th0) / 500
+
+    // 4. Offscreen Metal/wgpu present + text run shaping (100x p50)
+    let pres_samples: Vec<u64> = Vec.with_capacity(100)
+    for f: u64 in 0..100 {
+        let tp0 = std.perf.now_ns()
+        render_launcher(mut vs, st, opts, now_s, t_base + (f + 2000) * 8_333_333)
+        host_present_icons(host, mut vs.buffers, mut vs.icons, mut vs.text, PRESENT_KIND_REBUILD)
+        pres_samples.push((std.perf.now_ns() - tp0) / 1000)
+    }
+    pres_samples.sort()
+    let pres_us = pres_samples[50]
+
+    host_close(host)
+    Option<(u64, u64, u64, u64)>.Some((frame_ns, arrow_ns, hl_ns, pres_us))
+}
+
+priv fn bench_frame_pipeline(now_s: i64) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc } {
+    if bench_measure_frames(now_s) is .Some((frame_ns, arrow_ns, hl_ns, pres_us)) {
+        bench_print("  frame-benchmarks (500x avg): root_encode=${frame_ns / 1000}us (${frame_ns}ns)  arrow_step=${arrow_ns / 1000}us (${arrow_ns}ns)  hl_encode=${hl_ns / 1000}us (${hl_ns}ns)  present_100x=${pres_us}us")
+    }
+}
+
+/// Run catalog scan, two-phase file search, and full Root ranking benchmarks on local data.
+priv fn run_benchmarks(home: str, custom_roots: Vec<str>) -> u8 needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, DarwinIoPolicy, std.sys.Fs, std.sys.Clock } {
+    bench_print("switchblade v2 benchmark (Blood arm64 native — Stratified Centibit Engine)")
+    let tc0 = std.perf.now_ns()
+    let cat = host_scan_apps_catalog(home)
+    let cat_us = (std.perf.now_ns() - tc0) / 1000
+    let t0 = std.perf.now_ns()
+    let win_env = if std.os.windows() { WinEnv.from_home(home) } else { WinEnv {} }
+    let idx = index_files_soa_live(home, custom_roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES, win_env, FileIgnoreFilter { platform: Platform.detect() }, [], XdgDirsEnv {})
+    let idx_ms = (std.perf.now_ns() - t0) / 1_000_000
+    let cnt = format_u64_commas(idx.entries.len())
+    bench_print("  catalog scan    : ${cat.apps.len()} apps in ${cat_us} us")
+    bench_print("  index_files_soa : $cnt files in ${idx_ms} ms")
+    bench_print("")
+    let cmds = builtin_commands()
+    let emojis = builtin_emojis()
+    let qls = builtin_quicklinks()
+    let usage = UsageStore.new()
+    let overrides = OverrideStore.new()
+    let now_s = now_epoch_s()
+    bench_print("  cold Root pipeline (p50 of 15 runs across ${cat.apps.len()} apps + $cnt files):")
+    for q in BENCH_ROOT_QUERIES {
+        bench_root_query(cat, idx, cmds, emojis, qls, usage, overrides, q, now_s, 15)
+    }
+    bench_print("")
+    let (calc_ns, conv_ns, emoji_ns) = bench_measure_micros(emojis, usage, now_s)
+    bench_print("  micro-benchmarks (1000x avg): calc=${calc_ns}ns  convert=${conv_ns}ns  emoji=${emoji_ns}ns")
+    bench_frame_pipeline(now_s)
+    0
+}
+
+priv fn bench_summon_fixture() -> (SearchIndex, UsageStore, OverrideStore) {
+    let entries: Vec<FileEntry> = Vec.with_capacity(40000)
+    let usage = UsageStore.new()
+    let overrides = OverrideStore.new()
+    for i: u64 in 0..40000 {
+        let name = "item$i.txt"
+        entries.push(new_entry_prelowered(name, name, IndexDir { path: "/fixture", lower: "/fixture", disp: "/fixture" }, false, 1))
+        if i < 1000 {
+            UsageStore.record_launch(mut usage, "file:/fixture/$name", "", 1000)
+        }
+        if i < 16 { let _ = OverrideStore.toggle_pin(mut overrides, "file:/fixture/$name") }
+    }
+    (SearchIndex.from_entries(entries), usage, overrides)
+}
+
+priv fn bench_root_fixture_index() -> SearchIndex {
+    let entries: Vec<FileEntry> = Vec.with_capacity(40000)
+    for i: u64 in 0..40000 {
+        let spec = BENCH_FIXTURE_FILES[i % 8]
+        let name = "${spec.0}_${i / 8}${spec.1}"
+        entries.push(new_entry_prelowered(name, name, IndexDir { path: "/fixture", lower: "/fixture", disp: "/fixture" }, false, 1))
+    }
+    SearchIndex.from_entries(entries)
+}
+
+/// Repeatable empty-screen workload: the maximum file index and near-cap usage, no private data.
+priv fn run_summon_benchmark() -> u8 needs { std.os.Libc } {
+    let (idx, usage, overrides) = bench_summon_fixture()
+    bench_print("summon fixture: 40000 files, 1000 usage rows, 16 pins, 12 demo apps; CPU rows only")
+    bench_root_query(CatalogIndex.demo(), idx, builtin_commands(), [], [], usage, overrides, "", 1000, 31)
+    0
+}
+
+priv fn run_benchmarks_cli(options: CliOptions, user_home: str) -> u8 needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, DarwinIoPolicy, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    if options.bench_screens { return run_benchmarks_screens(options.bench_screens_json) }
+    if options.bench_json { return run_benchmarks_json() }
+    if options.bench { let _ = run_benchmarks(user_home, host_resolve_custom_roots(options.custom_roots)) }
+    if options.bench && options.bench_summon { let _ = std.os.print("\n") ?? () }
+    if options.bench_summon { let _ = run_summon_benchmark() }
+    0
+}
+
+/// Deterministic synthetic-fixture benchmark suite emitted as a single JSON object (`--bench-json`).
+priv fn run_benchmarks_json() -> u8 needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc } {
+    let cat = CatalogIndex.demo()
+    let cmds = builtin_commands()
+    let emojis = builtin_emojis()
+    let qls = builtin_quicklinks()
+    let now_s: i64 = 1795600000
+
+    let (sum_idx, sum_usage, sum_ov) = bench_summon_fixture()
+    let (summon_p50_us, _, _, _) = bench_root_query_p50(cat, sum_idx, cmds, [], [], sum_usage, sum_ov, "", 1000, 31)
+
+    let root_idx = bench_root_fixture_index()
+    let empty_usage = UsageStore.new()
+    let empty_ov = OverrideStore.new()
+    let root_14q_sum_us: u64 = 0
+    let root_empty_us: u64 = 0
+    let root_run_us: u64 = 0
+    let root_safr_us: u64 = 0
+    let root_smac_us: u64 = 0
+    for q in BENCH_ROOT_QUERIES {
+        let (p50, _, _, _) = bench_root_query_p50(cat, root_idx, cmds, emojis, qls, empty_usage, empty_ov, q, now_s, 15)
+        root_14q_sum_us = root_14q_sum_us + p50
+        if q == "" { root_empty_us = p50 }
+        else if q == "run" { root_run_us = p50 }
+        else if q == "safr" { root_safr_us = p50 }
+        else if q == "smac" { root_smac_us = p50 }
+    }
+
+    let (calc_ns, convert_ns, emoji_ns) = bench_measure_micros(emojis, empty_usage, now_s)
+    let (root_encode_ns, arrow_step_ns, hl_encode_ns, present_100x_us) = bench_measure_frames(now_s) ?? (0, 0, 0, 0)
+
+    let report = BenchJsonReport {
+        schema: "switchblade.bench.v1",
+        version: SWITCHBLADE_VERSION.clone(),
+        channel: SWITCHBLADE_BUILD_CHANNEL.clone(),
+        platform: if std.os.windows() { "windows" } else if std.os.linux() { "linux" } else { "macos" },
+        metrics: BenchJsonMetrics {
+            summon_p50_us,
+            root_14q_sum_us,
+            root_empty_us,
+            root_run_us,
+            root_safr_us,
+            root_smac_us,
+            calc_ns,
+            convert_ns,
+            emoji_ns,
+            root_encode_ns,
+            arrow_step_ns,
+            hl_encode_ns,
+            present_100x_us,
+        },
+    }
+    bench_print(std.json.encode<BenchJsonReport>(report))
+    0
+}

@@ -1,0 +1,552 @@
+/// Unified zero-allocation Centibit Log-Odds matcher: validated word boundaries, length-scaled
+/// contiguous scoring, acronym matching, anchored affine-gap Smith-Waterman DP, gated TypoSwap/OSA-1,
+/// and packed 64-bit stratified RankKey.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum MatchClass {
+    Exact,
+    PrefixWord,
+    Prefix,
+    Acronym,
+    WholeWord,
+    WordPrefix,
+    TypoSwap,
+    Substring,
+    TightFuzzy,
+    LooseFuzzy,
+    PathOnly,
+    TypoOsa1,
+    None,
+}
+
+@derive(Copy)
+pub struct MatchReceipt {
+    pub class: MatchClass = MatchClass.None
+    pub lexical_cb: i64 = 0
+    pub hl_mask64: u64 = 0
+}
+
+pub struct RankReceipt {
+    pub rank_key: u64 = 0
+    pub stratum: u64 = 0
+    pub prior_cb: i64 = 0
+    pub health_cb: i64 = 0
+    pub frecency_cb: i64 = 0
+    pub lexical_cb: i64 = 0
+    pub affinity_cb: i64 = 0
+    pub hl_mask64: u64 = 0
+    pub class: MatchClass = MatchClass.None
+}
+
+/// Validated word-start bitmask for bytes 0..63: allows delimiter boundaries everywhere, and
+/// camelCase boundaries only inside clean alphabetic tokens (no digits, <= 4 capitals, len <= 24)
+/// so random base62 hashes never trigger false acronyms.
+priv fn compute_word_starts(raw: str) -> u64 {
+    let rb: [u8] = raw
+    let n = std.num.min(rb.len, 64)
+    let mask: u64 = 0
+    let i = 0
+    while i < n {
+        while i < n && is_word_sep(rb[i]) { i = i + 1 }
+        if i >= n { break () }
+        let start = i
+        mask = mask | (1 << start)
+        let has_digit = false
+        let caps: u64 = 0
+        let j = i
+        while j < n && !is_word_sep(rb[j]) {
+            let b = rb[j]
+            if std.text.is_ascii_digit(b) { has_digit = true }
+            else if std.text.is_ascii_upper(b) { caps = caps + 1 }
+            j = j + 1
+        }
+        let tok_len = j - start
+        if !has_digit && caps <= 4 && tok_len <= 24 {
+            let k = start + 1
+            while k < j {
+                if std.text.is_ascii_upper(rb[k]) && std.text.is_ascii_lower(rb[k - 1]) {
+                    mask = mask | (1 << k)
+                }
+                k = k + 1
+            }
+        }
+        i = j
+    }
+    mask
+}
+
+/// Word-start bitmask aligned to `low`'s byte offsets: preserves camelCase boundaries from `raw`
+/// when folding keeps the same byte length, and falls back to `low` when folding changes it.
+@inline
+priv fn compute_word_starts_for(raw: str, low: str) -> u64 {
+    if raw.len() == low.len() { compute_word_starts(raw) } else { compute_word_starts(low) }
+}
+
+@inline
+priv fn m_bit_set(mask: u64, pos: u64) -> bool {
+    pos < 64 && ((mask >> pos) & 1) != 0
+}
+
+@inline
+priv fn m_is_word_end(raw: str, end_pos: u64, ws_mask: u64) -> bool {
+    if end_pos >= raw.len() {
+        true
+    } else if is_word_sep(raw.byte(end_pos)) {
+        true
+    } else {
+        m_bit_set(ws_mask, end_pos)
+    }
+}
+
+@inline
+priv fn m_span_mask(start: u64, len: u64) -> u64 {
+    if start >= 64 || len == 0 { return 0 }
+    let avail = 64 - start
+    let clen = std.num.min(len, avail)
+    let bits = if clen >= 64 { SWAR_ALL } else { (1 << clen) - 1 }
+    bits << start
+}
+
+priv fn match_class_is_contiguous(c: MatchClass) -> bool {
+    match c {
+        MatchClass.Exact | MatchClass.PrefixWord | MatchClass.Prefix | MatchClass.WholeWord | MatchClass.WordPrefix | MatchClass.Substring => true,
+        MatchClass.Acronym | MatchClass.TypoSwap | MatchClass.TightFuzzy | MatchClass.LooseFuzzy | MatchClass.PathOnly | MatchClass.TypoOsa1 | MatchClass.None => false,
+    }
+}
+
+/// Fast length-scaled contiguous scorer using 8-byte SWAR find_sub_from and exact highlight mask.
+@inline
+priv fn match_contiguous(raw: str, low: str, ws_mask: u64, term: str) -> MatchReceipt {
+    match_contiguous_len(raw.len(), low, ws_mask, term)
+}
+
+/// Same as `match_contiguous` when the caller already has `raw.len()` without slicing `raw`.
+priv fn match_contiguous_len(raw_len: u64, low: str, ws_mask: u64, term: str) -> MatchReceipt {
+    let tl = term.len()
+    let nl = low.len()
+    if tl == 0 || tl > nl { return MatchReceipt {} }
+    if low == term {
+        let tli = tl.to_i64()
+        return MatchReceipt { class: MatchClass.Exact, lexical_cb: 220 + tli * 270 + 260 + 180 + 60 * tli - 90, hl_mask64: m_span_mask(0, raw_len) }
+    }
+    let first_pos = find_sub_from(low, term, 0) ?? return MatchReceipt {}
+    let tli = tl.to_i64()
+    let base = tli * 180 + (if tli > 1 { (tli - 1) * 90 } else { 0 })
+    let best_cb: i64 = -1
+    let best_cls = MatchClass.Substring
+    let best_pos = first_pos
+    let cur = first_pos
+    let done = false
+    while !done {
+        let ws = m_bit_set(ws_mask, cur)
+        let we = m_is_word_end(low, cur + tl, ws_mask)
+        let (cls, b): (MatchClass, i64) = if cur == 0 {
+            (if we { MatchClass.PrefixWord } else { MatchClass.Prefix }, 260 + (if we { 180 } else { 0 }))
+        } else if ws {
+            let p_pen = std.num.min(cur * 8, 120).to_i64()
+            (if we { MatchClass.WholeWord } else { MatchClass.WordPrefix }, 220 + (if we { 180 } else { 0 }) - p_pen)
+        } else {
+            let p_pen = std.num.min(cur * 10, 160).to_i64()
+            (MatchClass.Substring, 0 - p_pen)
+        }
+        let cb = base + b
+        if cb > best_cb {
+            best_cb = cb
+            best_cls = cls
+            best_pos = cur
+        }
+        if cur == 0 && we {
+            done = true
+        } else if find_sub_from(low, term, cur + 1) is .Some(np) {
+            cur = np
+        } else {
+            done = true
+        }
+    }
+    let hl = if raw_len == nl { m_span_mask(best_pos, tl) } else { 0 }
+    MatchReceipt { class: best_cls, lexical_cb: best_cb, hl_mask64: hl }
+}
+
+/// Validated acronym match where every query byte hits a validated word_starts boundary in order.
+/// Shares `match_contiguous_len`'s length-scaled base with a +240 bonus (between `Prefix` +260 and
+/// `WordPrefix` +220) so acronyms stay below literal title prefixes of the same length while still
+/// beating non-boundary `TightFuzzy`, `Substring`, and `LooseFuzzy`.
+priv fn match_acronym(low: str, ws_mask: u64, term: str) -> MatchReceipt {
+    let lb: [u8] = low
+    let tb: [u8] = term
+    let tl = tb.len
+    let m = std.num.min(lb.len, 64)
+    if tl < 2 || tl > m || ws_mask == 0 { return MatchReceipt {} }
+    let ti = 0
+    let hl: u64 = 0
+    let prev_idx: i64 = -1
+    let gaps = 0
+    let bits = ws_mask
+    while bits != 0 && ti < tl {
+        let si = bits.trailing_zeros()
+        if si >= m { break () }
+        if lb[si] == tb[ti] {
+            hl = hl | (1 << si)
+            if prev_idx >= 0 { gaps = gaps + (si - prev_idx.to_u64() - 1) }
+            prev_idx = si.to_i64()
+            ti = ti + 1
+        }
+        bits = bits & (bits - 1)
+    }
+    if ti < tl { return MatchReceipt {} }
+    let tli = tl.to_i64()
+    let base = tli * 180 + (tli - 1) * 90
+    let g_pen = std.num.min(gaps * 5, 160).to_i64()
+    MatchReceipt { class: MatchClass.Acronym, lexical_cb: base + 240 - g_pen, hl_mask64: hl }
+}
+
+/// Finds the earliest word-start anchor `j0` matching `term.byte(0)` and verifies `term[1..]`
+/// appears in order after `j0`. Returns `m` when no anchored subsequence exists.
+priv fn m_first_ws_anchor_subseq(low: str, m: u64, ws_mask: u64, term: str) -> u64 {
+    let lb: [u8] = low
+    let tb: [u8] = term
+    let tl = tb.len
+    let c0 = tb[0]
+    let max_j0 = m - tl
+    let bits = ws_mask | 1
+    let first_j0 = m
+    while bits != 0 {
+        let j = bits.trailing_zeros()
+        if j > max_j0 { break () }
+        if lb[j] == c0 {
+            first_j0 = j
+            break ()
+        }
+        bits = bits & (bits - 1)
+    }
+    if first_j0 >= m { return m }
+    let ti: u64 = 1
+    let si = first_j0 + 1
+    while si < m && ti < tl {
+        if lb[si] == tb[ti] { ti = ti + 1 }
+        si = si + 1
+    }
+    if ti == tl { first_j0 } else { m }
+}
+
+/// Matches the caller `min_lex = 210 * len` floor so accepted LooseFuzzy app matches reach ranking,
+/// where unlearned LooseFuzzy stays in Stratum 2 below every Stratum-3 match class.
+priv const LOOSE_FUZZY_MIN_PER_BYTE: i64 = 210
+
+/// Rejects loose-fuzzy jumps that cross a word separator into a mid-word byte (e.g. `ff` -> `Font Info`),
+/// while allowing single compound words (`ff` -> `Firefox`) and jumps onto word starts (`sysm` -> `System Monitor`).
+priv fn m_loose_span_clean(low: str, ws_mask: u64, hl: u64) -> bool {
+    let lb: [u8] = low
+    let bits = hl
+    let prev: u64 = 64
+    while bits != 0 {
+        let j = bits.trailing_zeros()
+        if prev < 64 && j > prev + 1 && !m_bit_set(ws_mask, j) {
+            for k: u64 in (prev + 1)..j {
+                if is_word_sep(lb[k]) { return false }
+            }
+        }
+        prev = j
+        bits = bits & (bits - 1)
+    }
+    true
+}
+
+/// Anchored affine-gap Smith-Waterman DP over capped <= 64 bytes, enforcing word-boundary start
+/// (j0 in ws_mask) and bounded internal gaps so scattered mid-word subsequences never hijack Stratum 3.
+priv fn match_fuzzy_dp(low: str, ws_mask: u64, term: str, is_file: bool, allow_loose: bool) -> MatchReceipt {
+    let tl = term.len()
+    let m = std.num.min(low.len(), 64)
+    if tl < 2 || tl > 32 || tl > m { return MatchReceipt {} }
+    let first_j0 = m_first_ws_anchor_subseq(low, m, ws_mask, term)
+    if first_j0 >= m { return MatchReceipt {} }
+    if tl <= 8 {
+        let bt: [u8; 512] = [255; 512]
+        match_fuzzy_dp_run(low, m, ws_mask, term, first_j0, is_file, allow_loose, mut bt)
+    } else {
+        let bt: [u8; 2048] = [255; 2048]
+        match_fuzzy_dp_run(low, m, ws_mask, term, first_j0, is_file, allow_loose, mut bt)
+    }
+}
+
+priv fn match_fuzzy_dp_run(low: str, m: u64, ws_mask: u64, term: str, first_j0: u64, is_file: bool, allow_loose: bool, mut bt: [u8]) -> MatchReceipt {
+    let lb: [u8] = low
+    let tb: [u8] = term
+    let tl = tb.len
+    let neg: i32 = -30000
+    let live: i32 = -15000
+    let prev_m: [i32; 64] = [neg; 64]
+    let cur_m: [i32; 64] = [neg; 64]
+
+    let tc0 = tb[0]
+    let max_j0 = m - tl
+    let row_min: u64 = m
+    let row_max: u64 = 0
+    let anchor_bits = (ws_mask | 1) & (SWAR_ALL << first_j0)
+    while anchor_bits != 0 {
+        let j = anchor_bits.trailing_zeros()
+        if j > max_j0 { break () }
+        if lb[j] == tc0 {
+            let b_ws: i32 = if j == 0 { 260 } else { 220 }
+            let p_pen: i32 = if j == 0 { 0 } else { std.num.min(j * 6, 120).to_i32() }
+            prev_m[j] = 180 + b_ws - p_pen
+            bt[j] = 0
+            if j < row_min { row_min = j }
+            row_max = j
+        }
+        anchor_bits = anchor_bits & (anchor_bits - 1)
+    }
+    if row_min > row_max { return MatchReceipt {} }
+
+    for i: u64 in 1..tl {
+        let tc = tb[i]
+        let row_off = i * 64
+        let j_lo = std.num.max(i, row_min + 1)
+        let j_hi = std.num.min(m - (tl - 1 - i), row_max + 14)
+        let next_min: u64 = m
+        let next_max: u64 = 0
+        for j: u64 in j_lo..j_hi {
+            cur_m[j] = neg
+            if lb[j] == tc {
+                let b_ws: i32 = if ((ws_mask >> j) & 1) != 0 { 220 } else { 0 }
+                let best_v: i32 = neg
+                let best_src: u8 = 255
+                if prev_m[j - 1] > live {
+                    let v = prev_m[j - 1] + 270 + (b_ws / 2)
+                    if v > best_v {
+                        best_v = v
+                        best_src = (j - 1).to_u8()
+                    }
+                }
+                if j >= 2 {
+                    let win_start = if j > 13 { j - 13 } else { 0 }
+                    let p = std.num.max(std.num.max(i - 1, row_min), win_start)
+                    let p_hi = std.num.min(j - 1, row_max + 1)
+                    while p < p_hi {
+                        let pm = prev_m[p]
+                        if pm > live {
+                            let gap = j - p - 1
+                            let gcap = std.num.min(gap, 12).to_i32()
+                            let v = pm + 180 + b_ws - (75 + 20 * gcap)
+                            if v > best_v {
+                                best_v = v
+                                best_src = p.to_u8()
+                            }
+                        }
+                        p = p + 1
+                    }
+                }
+                if best_v > live {
+                    cur_m[j] = best_v
+                    bt[row_off + j] = best_src
+                    if j < next_min { next_min = j }
+                    next_max = j
+                }
+            }
+        }
+        if next_min > next_max { return MatchReceipt {} }
+        for j: u64 in row_min..(row_max + 1) { prev_m[j] = neg }
+        for j: u64 in next_min..(next_max + 1) { prev_m[j] = cur_m[j] }
+        row_min = next_min
+        row_max = next_max
+    }
+
+    let best_end: u64 = 0
+    let best_sc: i32 = 0
+    for j: u64 in row_min..(row_max + 1) {
+        if prev_m[j] > best_sc {
+            best_sc = prev_m[j]
+            best_end = j
+        }
+    }
+    if best_sc <= 0 { return MatchReceipt {} }
+
+    let hl: u64 = 0
+    let cur_j: u64 = best_end
+    let last_j: u64 = best_end
+    let total_gaps: u64 = 0
+    let jumps: u64 = 0
+    let valid = true
+    let k = tl
+    while k > 0 {
+        let i = k - 1
+        if cur_j >= 64 {
+            valid = false
+            break ()
+        }
+        hl = hl | (1 << cur_j)
+        if i + 1 < tl {
+            let g = last_j - cur_j - 1
+            if g > 0 {
+                total_gaps = total_gaps + g
+                jumps = jumps + 1
+            }
+        }
+        last_j = cur_j
+        if i > 0 {
+            let nxt = bt[i * 64 + cur_j]
+            if nxt == 255 {
+                valid = false
+                break ()
+            }
+            cur_j = nxt.to_u64()
+        }
+        k = i
+    }
+    let half_tl = tl / 2
+    let max_gaps: u64 = if is_file { 8 } else if half_tl > 2 { half_tl } else { 2 }
+    if !valid || !m_bit_set(ws_mask, last_j) {
+        MatchReceipt { class: MatchClass.LooseFuzzy, lexical_cb: 0, hl_mask64: 0 }
+    } else if total_gaps <= max_gaps && (!is_file || jumps <= 2) {
+        MatchReceipt { class: MatchClass.TightFuzzy, lexical_cb: best_sc.to_i64(), hl_mask64: hl }
+    } else if allow_loose && total_gaps <= 8 && jumps <= 2 && m_loose_span_clean(low, ws_mask, hl) {
+        let floor = LOOSE_FUZZY_MIN_PER_BYTE * tl.to_i64()
+        let gap_bonus = (8 - total_gaps).to_i64() * 5
+        let anchor_bonus: i64 = if last_j == 0 { 16 } else { 0 }
+        let jump_bonus = (2 - jumps).to_i64() * 4
+        MatchReceipt { class: MatchClass.LooseFuzzy, lexical_cb: floor + gap_bonus + anchor_bonus + jump_bonus, hl_mask64: hl }
+    } else {
+        MatchReceipt { class: MatchClass.LooseFuzzy, lexical_cb: 0, hl_mask64: 0 }
+    }
+}
+
+@inline
+priv fn match_tight_fuzzy_dp(low: str, ws_mask: u64, term: str, is_file: bool) -> MatchReceipt {
+    match_fuzzy_dp(low, ws_mask, term, is_file, false)
+}
+
+/// Anchored compound-word abbreviation fallback for app titles (e.g. `ff`/`ffx`/`fx` -> `Firefox`,
+/// `sb` -> `Switchblade`, `tb` -> `Thunderbird`, `ps` -> `Photoshop`).
+priv fn match_loose_fuzzy_app(low: str, ws_mask: u64, term: str) -> MatchReceipt {
+    let d = match_fuzzy_dp(low, ws_mask, term, false, true)
+    if (d.class is MatchClass.LooseFuzzy) && d.lexical_cb > 0 { d } else { MatchReceipt {} }
+}
+
+/// Full matcher on one field: contiguous fast path, then Acronym fast path, else anchored TightFuzzy DP.
+priv fn match_sw_full(raw: str, low: str, ws_mask: u64, term: str, is_file: bool) -> MatchReceipt {
+    let c = match_contiguous(raw, low, ws_mask, term)
+    if c.lexical_cb > 0 {
+        c
+    } else if term.len() <= 1 || term.len() > low.len() {
+        MatchReceipt {}
+    } else {
+        let a = match_acronym(low, ws_mask, term)
+        let r = if a.lexical_cb > 0 { a } else { match_tight_fuzzy_dp(low, ws_mask, term, is_file) }
+        if r.lexical_cb > 0 {
+            if raw.len() == low.len() { r } else { MatchReceipt { hl_mask64: 0, ..r } }
+        } else {
+            MatchReceipt {}
+        }
+    }
+}
+
+@inline
+priv fn m_eq_from(a: str, a_off: u64, b: str, b_off: u64, len: u64) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    ab[a_off..(a_off + len)] == bb[b_off..(b_off + len)]
+}
+
+/// Exact single adjacent transposition check between equal-length slices a[0..n] and b[b_off..b_off+n].
+priv fn m_is_adj_swap(a: str, b: str, b_off: u64, n: u64) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let i = 0
+    while i < n && ab[i] == bb[b_off + i] { i = i + 1 }
+    if i + 1 >= n {
+        false
+    } else if ab[i] == bb[b_off + i + 1] && ab[i + 1] == bb[b_off + i] {
+        m_eq_from(a, i + 2, b, b_off + i + 2, n - (i + 2))
+    } else {
+        false
+    }
+}
+
+/// Optimal String Alignment (Damerau-Levenshtein) distance <= 1 between a and b[b_off..b_off+b_len].
+priv fn osa_dist_le1_slice(a: str, b: str, b_off: u64, b_len: u64) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let la = ab.len
+    if la > b_len + 1 || b_len > la + 1 {
+        false
+    } else {
+        let i = 0
+        while i < la && i < b_len && ab[i] == bb[b_off + i] { i = i + 1 }
+        if la == b_len {
+            if i == la {
+                true
+            } else if m_eq_from(a, i + 1, b, b_off + i + 1, la - (i + 1)) {
+                true
+            } else if i + 1 < la && ab[i] == bb[b_off + i + 1] && ab[i + 1] == bb[b_off + i] {
+                m_eq_from(a, i + 2, b, b_off + i + 2, la - (i + 2))
+            } else {
+                false
+            }
+        } else if la > b_len {
+            m_eq_from(a, i + 1, b, b_off + i, b_len - i)
+        } else {
+            m_eq_from(a, i, b, b_off + i + 1, la - i)
+        }
+    }
+}
+
+/// Stratum-3 TypoSwap (|term| >= 5): catches single adjacent-character transposition on title prefix (e.g. opnecode -> OpenCode).
+priv fn match_typo_swap(low: str, term: str) -> MatchReceipt {
+    let tl = term.len()
+    if tl < 5 || tl > low.len() {
+        MatchReceipt {}
+    } else if m_is_adj_swap(term, low, 0, tl) {
+        let tli = tl.to_i64()
+        MatchReceipt { class: MatchClass.TypoSwap, lexical_cb: tli * 180 + (tli - 1) * 90 + 260 - 350, hl_mask64: m_span_mask(0, tl) }
+    } else {
+        MatchReceipt {}
+    }
+}
+
+/// Stratum-2 gated OSA-1 typo fallback (|term| >= 4): checks full title, title prefixes, and words >= 4 chars.
+priv fn match_typo_osa1(low: str, term: str) -> MatchReceipt {
+    let tl = term.len()
+    if tl < 4 || low.len() < 4 { return MatchReceipt {} }
+    if osa_dist_le1_slice(term, low, 0, low.len()) {
+        return MatchReceipt { class: MatchClass.TypoOsa1, lexical_cb: 1000, hl_mask64: m_span_mask(0, low.len()) }
+    }
+    if tl <= low.len() && osa_dist_le1_slice(term, low, 0, tl) {
+        return MatchReceipt { class: MatchClass.TypoOsa1, lexical_cb: 1000, hl_mask64: m_span_mask(0, tl) }
+    }
+    if tl > 4 && tl - 1 <= low.len() && osa_dist_le1_slice(term, low, 0, tl - 1) {
+        return MatchReceipt { class: MatchClass.TypoOsa1, lexical_cb: 1000, hl_mask64: m_span_mask(0, tl - 1) }
+    }
+    if tl + 1 <= low.len() && osa_dist_le1_slice(term, low, 0, tl + 1) {
+        return MatchReceipt { class: MatchClass.TypoOsa1, lexical_cb: 1000, hl_mask64: m_span_mask(0, tl + 1) }
+    }
+    let lb: [u8] = low
+    let nl = lb.len
+    let i = 0
+    while i < nl {
+        while i < nl && is_word_sep(lb[i]) { i = i + 1 }
+        let st = i
+        while i < nl && !is_word_sep(lb[i]) { i = i + 1 }
+        let wlen = i - st
+        if wlen >= 4 {
+            if osa_dist_le1_slice(term, low, st, wlen) {
+                return MatchReceipt { class: MatchClass.TypoOsa1, lexical_cb: 1000, hl_mask64: m_span_mask(st, wlen) }
+            }
+            if tl <= wlen && osa_dist_le1_slice(term, low, st, tl) {
+                return MatchReceipt { class: MatchClass.TypoOsa1, lexical_cb: 1000, hl_mask64: m_span_mask(st, tl) }
+            }
+        }
+    }
+    MatchReceipt {}
+}
+
+/// Pack (stratum 0..15, posterior_cb, lexical_cb, health_cb, tie) into one descending-comparable u64 RankKey.
+@inline
+priv fn pack_rank_key(stratum: u64, posterior_cb: i64, lexical_cb: i64, health_cb: i64, tie: u64) -> u64 {
+    let s = stratum & 15
+    let p = std.num.clamp(posterior_cb + 32768, 0, 65535).to_u64()
+    let l = std.num.clamp(lexical_cb, 0, 65535).to_u64()
+    let h = std.num.clamp(health_cb, 0, 4095).to_u64()
+    let t = tie & 65535
+    (s << 60) | (p << 44) | (l << 28) | (h << 16) | t
+}

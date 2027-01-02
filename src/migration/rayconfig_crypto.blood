@@ -1,0 +1,346 @@
+/// Pure-Blood decryption for encrypted Raycast 2.x (`RAYCFG3\n`) and Raycast X v1/v2 `.rayconfig`
+/// backups: RFC 7914 scrypt (`N=16384, r=8, p=1, dkLen=32`) via `std.crypto.scrypt_into`, plus
+/// AES-256-GCM (NIST SP 800-38D, empty AAD, 16-byte tag) for 12-byte IVs (`std.crypto.aes_gcm_open`)
+/// and 16-byte IVs (FIPS 197 AES-256 + GHASH `J0`, since `std.crypto.aes_gcm_open` only accepts
+/// 96-bit nonces). Tags are verified in constant time before any plaintext is produced, and key
+/// material is wiped on every exit path via `std.mem.volatile_zero`.
+namespace switchblade
+
+priv const RC_SCRYPT_LOG_N: u8 = 14
+priv const RC_SCRYPT_R: u32 = 8
+priv const RC_SCRYPT_P: u32 = 1
+priv const RC_KEY_BYTES: u64 = 32
+priv const RC_GCM_TAG_BYTES: u64 = 16
+priv const RC_GCM_IV12_BYTES: u64 = 12
+priv const RC_GCM_IV16_BYTES: u64 = 16
+priv const RC_MAX_SALT_BYTES: u64 = 64
+priv const RC_GHASH_R: u64 = 0xe100_0000_0000_0000
+
+/// FIPS 197 forward AES S-box.
+priv const RC_AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+]
+
+priv const RC_AES_RCON: [u8; 7] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40]
+
+/// 4-bit GF(2^128) reduction table for NIST SP 800-38D polynomial `x^128 + x^7 + x^2 + x + 1`.
+priv const RC_GHASH_RED: [u64; 16] = [
+    0x0000, 0x1c20, 0x3840, 0x2460, 0x7080, 0x6ca0, 0x48c0, 0x54e0,
+    0xe100, 0xfd20, 0xd940, 0xc560, 0x9180, 0x8da0, 0xa9c0, 0xb5e0,
+]
+
+/// Overwrite all initialized bytes of `buf` using a volatile zero store.
+priv fn rc_wipe_bytes(mut buf: std.bytes.Bytes) {
+    let n = buf.len()
+    if n > 0 {
+        let s: [u8] = buf.slice_mut(0, n)
+        std.mem.volatile_zero(mut s)
+    }
+}
+
+@inline
+priv fn rc_load_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+@inline
+priv fn rc_load_u64_be(b: [u8], off: u64) -> u64 {
+    (rc_load_u32_be(b, off).to_u64() << 32) | rc_load_u32_be(b, off + 4).to_u64()
+}
+
+@inline
+priv fn rc_store_u32_be(mut b: [u8], off: u64, v: u32) {
+    b[off] = ((v >> 24) & 0xff).to_u8()
+    b[off + 1] = ((v >> 16) & 0xff).to_u8()
+    b[off + 2] = ((v >> 8) & 0xff).to_u8()
+    b[off + 3] = (v & 0xff).to_u8()
+}
+
+@inline
+priv fn rc_store_u64_be(mut b: [u8], off: u64, v: u64) {
+    rc_store_u32_be(mut b, off, (v >> 32).to_u32())
+    rc_store_u32_be(mut b, off + 4, (v & 0xffff_ffff).to_u32())
+}
+
+@inline
+priv fn rc_aes_xtime(x: u8) -> u8 {
+    let sh = ((x.to_u32() << 1) & 0xff).to_u8()
+    if (x & 0x80) != 0 { sh ^ 0x1b } else { sh }
+}
+
+@inline
+priv fn rc_aes_sub_word(w: u32) -> u32 {
+    let b0 = RC_AES_SBOX[((w >> 24) & 0xff).to_u64()].to_u32()
+    let b1 = RC_AES_SBOX[((w >> 16) & 0xff).to_u64()].to_u32()
+    let b2 = RC_AES_SBOX[((w >> 8) & 0xff).to_u64()].to_u32()
+    let b3 = RC_AES_SBOX[(w & 0xff).to_u64()].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+/// FIPS 197 §5.2 AES-256 key schedule (15 round keys = 60 big-endian words).
+priv fn rc_aes256_expand_key(key: [u8], mut rk: [u32; 60]) {
+    for i: u64 in 0..8 {
+        rk[i] = rc_load_u32_be(key, i * 4)
+    }
+    for i: u64 in 8..60 {
+        let temp = rk[i - 1]
+        if i % 8 == 0 {
+            let rot = temp.rotate_left(8)
+            let rc = RC_AES_RCON[i / 8 - 1].to_u32() << 24
+            temp = rc_aes_sub_word(rot) ^ rc
+        } else if i % 8 == 4 {
+            temp = rc_aes_sub_word(temp)
+        }
+        rk[i] = rk[i - 8] ^ temp
+    }
+}
+
+@inline
+priv fn rc_aes_add_rk(mut st: [u8; 16], rk: [u32; 60], round: u64) {
+    let base = round * 4
+    for c: u64 in 0..4 {
+        let w = rk[base + c]
+        let o = c * 4
+        st[o] = st[o] ^ ((w >> 24) & 0xff).to_u8()
+        st[o + 1] = st[o + 1] ^ ((w >> 16) & 0xff).to_u8()
+        st[o + 2] = st[o + 2] ^ ((w >> 8) & 0xff).to_u8()
+        st[o + 3] = st[o + 3] ^ (w & 0xff).to_u8()
+    }
+}
+
+@inline
+priv fn rc_aes_sub_shift(mut st: [u8; 16]) {
+    for i: u64 in 0..16 { st[i] = RC_AES_SBOX[st[i].to_u64()] }
+    // Row 1: left by 1
+    let t1 = st[1]
+    st[1] = st[5]; st[5] = st[9]; st[9] = st[13]; st[13] = t1
+    // Row 2: left by 2
+    let t2 = st[2]; st[2] = st[10]; st[10] = t2
+    let t6 = st[6]; st[6] = st[14]; st[14] = t6
+    // Row 3: left by 3 (right by 1)
+    let t15 = st[15]
+    st[15] = st[11]; st[11] = st[7]; st[7] = st[3]; st[3] = t15
+}
+
+@inline
+priv fn rc_aes_mix_cols(mut st: [u8; 16]) {
+    for c: u64 in 0..4 {
+        let o = c * 4
+        let a0 = st[o]; let a1 = st[o + 1]; let a2 = st[o + 2]; let a3 = st[o + 3]
+        let sum = a0 ^ a1 ^ a2 ^ a3
+        st[o] = a0 ^ sum ^ rc_aes_xtime(a0 ^ a1)
+        st[o + 1] = a1 ^ sum ^ rc_aes_xtime(a1 ^ a2)
+        st[o + 2] = a2 ^ sum ^ rc_aes_xtime(a2 ^ a3)
+        st[o + 3] = a3 ^ sum ^ rc_aes_xtime(a3 ^ a0)
+    }
+}
+
+/// FIPS 197 §5.1 AES-256 single-block encryption.
+priv fn rc_aes256_encrypt_block(rk: [u32; 60], src: [u8; 16], mut dst: [u8; 16]) {
+    for i: u64 in 0..16 { dst[i] = src[i] }
+    rc_aes_add_rk(mut dst, rk, 0)
+    for round: u64 in 1..14 {
+        rc_aes_sub_shift(mut dst)
+        rc_aes_mix_cols(mut dst)
+        rc_aes_add_rk(mut dst, rk, round)
+    }
+    rc_aes_sub_shift(mut dst)
+    rc_aes_add_rk(mut dst, rk, 14)
+}
+
+@inline
+priv fn rc_ghash_shr1(hi: u64, lo: u64) -> (u64, u64) {
+    let lsb = lo & 1
+    let nlo = (lo >> 1) | (hi << 63)
+    let nhi = (hi >> 1) ^ (if lsb != 0 { RC_GHASH_R } else { 0 })
+    (nhi, nlo)
+}
+
+/// Build the 16-entry 4-bit Shoup table for GHASH subkey `h` (SP 800-38D big-endian bit order).
+priv fn rc_ghash_init_table(h: [u8; 16], mut tbl_hi: [u64; 16], mut tbl_lo: [u64; 16]) {
+    tbl_hi[0] = 0; tbl_lo[0] = 0
+    tbl_hi[8] = rc_load_u64_be(h, 0); tbl_lo[8] = rc_load_u64_be(h, 8)
+    let (h4, l4) = rc_ghash_shr1(tbl_hi[8], tbl_lo[8])
+    tbl_hi[4] = h4; tbl_lo[4] = l4
+    let (h2, l2) = rc_ghash_shr1(h4, l4)
+    tbl_hi[2] = h2; tbl_lo[2] = l2
+    let (h1, l1) = rc_ghash_shr1(h2, l2)
+    tbl_hi[1] = h1; tbl_lo[1] = l1
+    for i: u64 in 1..16 {
+        if i == 1 || i == 2 || i == 4 || i == 8 { continue }
+        let hi: u64 = 0
+        let lo: u64 = 0
+        if (i & 8) != 0 { hi = hi ^ tbl_hi[8]; lo = lo ^ tbl_lo[8] }
+        if (i & 4) != 0 { hi = hi ^ tbl_hi[4]; lo = lo ^ tbl_lo[4] }
+        if (i & 2) != 0 { hi = hi ^ tbl_hi[2]; lo = lo ^ tbl_lo[2] }
+        if (i & 1) != 0 { hi = hi ^ tbl_hi[1]; lo = lo ^ tbl_lo[1] }
+        tbl_hi[i] = hi; tbl_lo[i] = lo
+    }
+}
+
+/// XOR one 16-byte block into `acc` and multiply by `H` in GF(2^128).
+priv fn rc_ghash_update_block(mut acc: [u8; 16], blk: [u8; 16], tbl_hi: [u64; 16], tbl_lo: [u64; 16]) {
+    for i: u64 in 0..16 { acc[i] = acc[i] ^ blk[i] }
+    let z_hi: u64 = 0
+    let z_lo: u64 = 0
+    let idx: u64 = 16
+    while idx > 0 {
+        idx -= 1
+        let byte = acc[idx]
+        let lo_n = (byte & 0x0f).to_u64()
+        let rem0 = z_lo & 0x0f
+        z_lo = (z_lo >> 4) | (z_hi << 60)
+        z_hi = (z_hi >> 4) ^ (RC_GHASH_RED[rem0] << 48)
+        z_hi = z_hi ^ tbl_hi[lo_n]
+        z_lo = z_lo ^ tbl_lo[lo_n]
+
+        let hi_n = (byte >> 4).to_u64()
+        let rem1 = z_lo & 0x0f
+        z_lo = (z_lo >> 4) | (z_hi << 60)
+        z_hi = (z_hi >> 4) ^ (RC_GHASH_RED[rem1] << 48)
+        z_hi = z_hi ^ tbl_hi[hi_n]
+        z_lo = z_lo ^ tbl_lo[hi_n]
+    }
+    rc_store_u64_be(mut acc, 0, z_hi)
+    rc_store_u64_be(mut acc, 8, z_lo)
+}
+
+@inline @overflow(wrap)
+priv fn rc_gcm_inc32(mut ctr: [u8; 16]) {
+    let v = rc_load_u32_be(ctr, 12) + 1
+    rc_store_u32_be(mut ctr, 12, v)
+}
+
+/// NIST SP 800-38D AES-256-GCM open for a 16-byte IV and empty AAD.
+/// Verifies `tag` in constant time before decrypting or allocating plaintext.
+priv fn rc_aes256_gcm_open_iv16(key: [u8], iv: [u8], ct: [u8], tag: [u8]) -> Option<Vec<u8>> {
+    if key.len() != RC_KEY_BYTES || iv.len() != RC_GCM_IV16_BYTES || tag.len() != RC_GCM_TAG_BYTES {
+        return .None
+    }
+    if ct.len() > std.crypto.AES_GCM_MAX_LEN { return .None }
+
+    let rk: [u32; 60] = [0; 60]
+    defer std.mem.volatile_zero_slice(mut rk)
+    let h: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut h)
+    let tbl_hi: [u64; 16] = [0; 16]
+    defer std.mem.volatile_zero_slice(mut tbl_hi)
+    let tbl_lo: [u64; 16] = [0; 16]
+    defer std.mem.volatile_zero_slice(mut tbl_lo)
+    let j0: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut j0)
+    let ek_j0: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut ek_j0)
+    let s: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut s)
+    let blk: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut blk)
+
+    rc_aes256_expand_key(key, mut rk)
+    let zero: [u8; 16] = [0; 16]
+    rc_aes256_encrypt_block(rk, zero, mut h)
+    rc_ghash_init_table(h, mut tbl_hi, mut tbl_lo)
+
+    // J0 = GHASH_H(IV || 0^64 || [len(IV)*8]_64) for 128-bit IV.
+    for i: u64 in 0..16 { blk[i] = iv[i] }
+    rc_ghash_update_block(mut j0, blk, tbl_hi, tbl_lo)
+    for i: u64 in 0..16 { blk[i] = 0 }
+    rc_store_u64_be(mut blk, 8, RC_GCM_IV16_BYTES * 8)
+    rc_ghash_update_block(mut j0, blk, tbl_hi, tbl_lo)
+
+    // S = GHASH_H(C || 0^u || [0]_64 || [len(C)*8]_64) (empty AAD).
+    let off: u64 = 0
+    while off + 16 <= ct.len() {
+        for i: u64 in 0..16 { blk[i] = ct[off + i] }
+        rc_ghash_update_block(mut s, blk, tbl_hi, tbl_lo)
+        off += 16
+    }
+    if off < ct.len() {
+        let rem = ct.len() - off
+        for i: u64 in 0..rem { blk[i] = ct[off + i] }
+        for i: u64 in rem..16 { blk[i] = 0 }
+        rc_ghash_update_block(mut s, blk, tbl_hi, tbl_lo)
+    }
+    for i: u64 in 0..16 { blk[i] = 0 }
+    rc_store_u64_be(mut blk, 8, ct.len() * 8)
+    rc_ghash_update_block(mut s, blk, tbl_hi, tbl_lo)
+
+    rc_aes256_encrypt_block(rk, j0, mut ek_j0)
+    for i: u64 in 0..16 { s[i] = s[i] ^ ek_j0[i] }
+    if !std.crypto.ct_eq_fixed(s, tag) { return .None }
+
+    // P = GCTR_K(inc32(J0), C).
+    let ks: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut ks)
+    let out: Vec<u8> = Vec.with_capacity(ct.len())
+    let pos: u64 = 0
+    while pos < ct.len() {
+        rc_gcm_inc32(mut j0)
+        rc_aes256_encrypt_block(rk, j0, mut ks)
+        let take = std.num.min(16, ct.len() - pos)
+        for i: u64 in 0..take {
+            out.push(ct[pos + i] ^ ks[i])
+        }
+        pos += take
+    }
+    .Some(out)
+}
+
+/// Derive a 32-byte key with Raycast 2.x's scrypt parameters (`N=16384, r=8, p=1`) and decrypt
+/// an AES-256-GCM payload (12- or 16-byte IV, 16-byte tag, empty AAD) strictly in memory.
+priv fn rc_decrypt_rayconfig(ct: [u8], tag: [u8], iv: [u8], salt: [u8], password: [u8]) -> Result<Vec<u8>, str> {
+    if tag.len() != RC_GCM_TAG_BYTES || salt.len() == 0 || salt.len() > RC_MAX_SALT_BYTES {
+        return .Err(RAYCONFIG_INVALID_ISSUE)
+    }
+    if iv.len() != RC_GCM_IV12_BYTES && iv.len() != RC_GCM_IV16_BYTES {
+        return .Err(RAYCONFIG_INVALID_ISSUE)
+    }
+    if ct.len() == 0 { return .Err(RAYCONFIG_INVALID_ISSUE) }
+    let params = (try std.crypto.ScryptParams.new(RC_SCRYPT_LOG_N, RC_SCRYPT_R, RC_SCRYPT_P)).ok()
+        ?? return .Err(RAYCONFIG_INVALID_ISSUE)
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    if (try std.crypto.scrypt_into(password, salt, params, mut key)).is_err() {
+        return .Err(RAYCONFIG_INVALID_ISSUE)
+    }
+    if iv.len() == RC_GCM_IV12_BYTES {
+        let sealed = std.bytes.Bytes.with_capacity(ct.len() + tag.len())
+        sealed.push_bytes(ct)
+        sealed.push_bytes(tag)
+        let plain = std.bytes.Bytes.with_capacity(ct.len())
+        defer rc_wipe_bytes(mut plain)
+        let aad: [u8; 0] = []
+        match try std.crypto.aes_gcm_open(key, iv, aad, sealed.view_of(), mut plain) {
+            .Ok(()) => {
+                let out: Vec<u8> = Vec.with_capacity(plain.len())
+                out.push_bytes(plain.view_of())
+                .Ok(out)
+            }
+            .Err(std.crypto.AeadError.BadTag) => .Err(RAYCONFIG_WRONG_PASSWORD_ISSUE)
+            .Err(_) => .Err(RAYCONFIG_INVALID_ISSUE)
+        }
+    } else {
+        match rc_aes256_gcm_open_iv16(key, iv, ct, tag) {
+            .Some(out) => .Ok(out)
+            .None => .Err(RAYCONFIG_WRONG_PASSWORD_ISSUE)
+        }
+    }
+}

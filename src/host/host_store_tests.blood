@@ -1,0 +1,151 @@
+/// Regression tests for symlink-preserving atomic config saves (#131).
+namespace switchblade
+
+test "saving symlinked config files updates the target and keeps symlinks intact" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-cfg-symlink-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let dots = "$tmp/dotfiles"
+            let store = "$tmp/store"
+            let cfg = "$store/config"
+            std.sys.Fs.make_dir_all(dots)?
+            std.sys.Fs.make_dir_all(cfg)?
+            let home = resolve_store_home("/Users/demo", store)
+
+            let snip_init = "SWITCHBLADE_SNIPPETS_V1\n;a\tA\t\tone\n"
+            let ql_init = "x\tX\thttps://x.test/{query}\n"
+            let ov_init = "# switchblade-overrides v2\nW\t1\n"
+            std.sys.Fs.write("$dots/snippets.tsv", std.bytes.of_str(snip_init))?
+            std.sys.Fs.write("$dots/quicklinks.tsv", std.bytes.of_str(ql_init))?
+            std.sys.Fs.write("$dots/overrides.tsv", std.bytes.of_str(ov_init))?
+
+            // Absolute symlink, relative symlink, and a two-hop symlink chain.
+            std.sys.Fs.symlink("$dots/snippets.tsv", "$cfg/snippets.tsv")?
+            std.sys.Fs.symlink("../../dotfiles/quicklinks.tsv", "$cfg/quicklinks.tsv")?
+            std.sys.Fs.symlink("$dots/overrides.tsv", "$tmp/ov-hop.tsv")?
+            std.sys.Fs.symlink("$tmp/ov-hop.tsv", "$cfg/overrides.tsv")?
+
+            // 1. save_snippets_tsv_raw (save_config_if_unchanged -> 0600 private write)
+            let snip_next = "SWITCHBLADE_SNIPPETS_V1\n;a\tA\t\tone\n;b\tB\t\ttwo\n"
+            assert save_snippets_tsv_raw(home, snip_next, .Some(snip_init.clone()))
+            assert std.sys.Fs.lstat("$cfg/snippets.tsv")?.kind is std.sys.FileKind.Symlink
+            assert std.sys.Fs.read_text("$dots/snippets.tsv")? == snip_next
+            assert (std.sys.Fs.lstat("$dots/snippets.tsv")?.mode & 511u16) == 384u16
+
+            // 2. save_config_if_unchanged on relative symlink (quicklinks.tsv)
+            let ql_next = "x\tX\thttps://x.test/{query}\ny\tY\thttps://y.test/\n"
+            assert save_config_if_unchanged(home, "quicklinks.tsv", .Some(ql_init.clone()), ql_next)
+            assert std.sys.Fs.lstat("$cfg/quicklinks.tsv")?.kind is std.sys.FileKind.Symlink
+            assert std.sys.Fs.read_text("$dots/quicklinks.tsv")? == ql_next
+            assert (std.sys.Fs.lstat("$dots/quicklinks.tsv")?.mode & 511u16) == 384u16
+
+            // 3. host_write_config_text (Store.Live.write_config) through two-hop chain (overrides.tsv)
+            let ov_next = "# switchblade-overrides v2\nW\t1\nP\tsnip:;a\n"
+            assert host_write_config_text(home, "overrides.tsv", ov_next)
+            assert std.sys.Fs.lstat("$cfg/overrides.tsv")?.kind is std.sys.FileKind.Symlink
+            assert std.sys.Fs.lstat("$tmp/ov-hop.tsv")?.kind is std.sys.FileKind.Symlink
+            assert std.sys.Fs.read_text("$dots/overrides.tsv")? == ov_next
+            assert (std.sys.Fs.lstat("$dots/overrides.tsv")?.mode & 511u16) == 384u16
+
+            // 4. app_save_bindings also preserves the overrides.tsv symlink and writes 0600.
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.overrides = load_override_store(home)
+            OverrideStore.set_alias(mut st.overrides, "aa", "snip:;a")
+            assert app_save_bindings(st)
+            assert std.sys.Fs.lstat("$cfg/overrides.tsv")?.kind is std.sys.FileKind.Symlink
+            assert std.sys.Fs.read_text("$dots/overrides.tsv")?.contains("A\taa\tsnip:;a")
+            assert (std.sys.Fs.lstat("$dots/overrides.tsv")?.mode & 511u16) == 384u16
+
+            // 5. Directory-level symlink of config/ keeps working.
+            let dir_store = "$tmp/dir-store"
+            std.sys.Fs.make_dir_all(dir_store)?
+            std.sys.Fs.symlink(dots, "$dir_store/config")?
+            let dir_home = resolve_store_home("/Users/demo", dir_store)
+            assert host_write_config_text(dir_home, "weather.tsv", "city\tPortland\n")
+            assert std.sys.Fs.lstat("$dir_store/config")?.kind is std.sys.FileKind.Symlink
+            assert std.sys.Fs.read_text("$dots/weather.tsv")? == "city\tPortland\n"
+            assert (std.sys.Fs.lstat("$dots/weather.tsv")?.mode & 511u16) == 384u16
+        }
+    }
+}
+
+test "config writes refuse dangling symlinks, symlink loops, directory targets, and symlinked password files" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-cfg-symlink-bad-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let store = "$tmp/store"
+            let cfg = "$store/config"
+            let target_dir = "$tmp/real-dir"
+            std.sys.Fs.make_dir_all(cfg)?
+            std.sys.Fs.make_dir_all(target_dir)?
+            let home = resolve_store_home("/Users/demo", store)
+
+            // Dangling symlink: refused, link kept, target not created.
+            let missing = "$tmp/does-not-exist.tsv"
+            std.sys.Fs.symlink(missing, "$cfg/snippets.tsv")?
+            assert !save_snippets_tsv_raw(home, "SWITCHBLADE_SNIPPETS_V1\n", .None)
+            assert !host_write_config_text(home, "snippets.tsv", "SWITCHBLADE_SNIPPETS_V1\n")
+            assert std.sys.Fs.lstat("$cfg/snippets.tsv")?.kind is std.sys.FileKind.Symlink
+            assert !std.sys.Fs.exists(missing)?
+
+            // Symlink loop: refused, links kept.
+            std.sys.Fs.symlink("$cfg/loop-b.tsv", "$cfg/loop-a.tsv")?
+            std.sys.Fs.symlink("$cfg/loop-a.tsv", "$cfg/loop-b.tsv")?
+            assert !host_write_config_text(home, "loop-a.tsv", "x\n")
+            assert !save_config_if_unchanged(home, "loop-a.tsv", .None, "x\n")
+            assert std.sys.Fs.lstat("$cfg/loop-a.tsv")?.kind is std.sys.FileKind.Symlink
+
+            // Symlink to a directory: refused, link kept.
+            std.sys.Fs.symlink(target_dir, "$cfg/overrides.tsv")?
+            assert !host_write_config_text(home, "overrides.tsv", "# x\n")
+            assert !host_write_private_config(home, "overrides.tsv", "# x\n")
+            assert std.sys.Fs.lstat("$cfg/overrides.tsv")?.kind is std.sys.FileKind.Symlink
+
+            // Symlinked gif.tsv is never followed by config target resolution.
+            let gif_target = "$tmp/gif-secret.tsv"
+            std.sys.Fs.write(gif_target, std.bytes.of_str("klipy_key\tkeep\n"))?
+            std.sys.Fs.symlink(gif_target, "$cfg/$GIF_CONFIG_FILE")?
+            assert host_resolve_config_target(home, GIF_CONFIG_FILE) is .None
+            assert !host_write_private_config(home, GIF_CONFIG_FILE, "klipy_key\tnope\n")
+            assert !host_write_config_text(home, GIF_CONFIG_FILE, "klipy_key\tnope\n")
+            assert std.sys.Fs.lstat("$cfg/$GIF_CONFIG_FILE")?.kind is std.sys.FileKind.Symlink
+            assert std.sys.Fs.read_text(gif_target)? == "klipy_key\tkeep\n"
+        }
+    }
+}
+
+test "store_read_private_checked refuses symlinks, dangling symlinks, and directories" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-priv-lstat-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/dir")?
+            let real = "$tmp/real.tsv"
+            std.sys.Fs.write(real, std.bytes.of_str("ok\n"))?
+            std.sys.Fs.symlink(real, "$tmp/link.tsv")?
+            std.sys.Fs.symlink("$tmp/missing.tsv", "$tmp/dangling.tsv")?
+
+            assert Store.read_private_checked("$tmp/missing.tsv") is ConfigRead.Missing
+            assert Store.read_private_checked(real) == ConfigRead.Text { text: "ok\n" }
+            assert Store.read_private_checked("$tmp/link.tsv") is ConfigRead.Failed
+            assert Store.read_private_checked("$tmp/dangling.tsv") is ConfigRead.Failed
+            assert Store.read_private_checked("$tmp/dir") is ConfigRead.Failed
+            assert Store.read_private("$tmp/link.tsv") == ""
+
+            assert Store.read_private_bytes("$tmp/missing.tsv") is BytesRead.Missing
+            assert Store.read_private_bytes(real) == BytesRead.Data { bytes: ['o', 'k', '\n'] }
+            assert Store.read_private_bytes("$tmp/link.tsv") is BytesRead.Failed
+            assert Store.read_private_bytes("$tmp/dangling.tsv") is BytesRead.Failed
+            assert Store.read_private_bytes("$tmp/dir") is BytesRead.Failed
+        }
+    }
+}

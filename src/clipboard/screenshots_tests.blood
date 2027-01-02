@@ -1,0 +1,722 @@
+/// Unit tests for macOS Search Screenshots parsing, ranking, demo fixtures, and Root scope flow.
+namespace switchblade
+
+priv fn ss_test_has_action(cmds: Vec<SystemCmd>, target: SystemAction) -> bool {
+    for c in cmds {
+        if c.action == target { return true }
+    }
+    false
+}
+
+test "screenshots_parse_tsv sorts recent first, deduplicates paths, and handles ERR/invalid" {
+    let raw = std.text.join([
+        "OK\t3\trecent\t4",
+        "R\t1700000100\t1280\t720\t100000\told.png\t/Users/demo/Desktop/old.png",
+        "R\t1700000300\t2560\t1440\t500000\tnew.png\t/Users/demo/Desktop/new.png",
+        "R\t1700000200\t800\t600\t50000\tdup.png\t/Users/demo/Desktop/new.png",
+        "R\t1700000200\t800\t600\t50000\tbad.png\trelative/path.png",
+    ], "\n")
+    match screenshots_parse_tsv(raw) {
+        ScreenshotParseResult.Ready { resp } => {
+            assert resp.seq == 3 && (resp.kind is ScreenshotResponseKind.Recent)
+            assert resp.items.len() == 2
+            assert resp.items[0].name == "new.png" && resp.items[0].width == 2560
+            assert resp.items[1].name == "old.png"
+        }
+        _ => assert false
+    }
+    if screenshots_parse_tsv("ERR\t7\tunavailable\n") is ScreenshotParseResult.Unavailable { seq } {
+        assert seq == 7
+    } else {
+        assert false
+    }
+    assert screenshots_parse_tsv("") is ScreenshotParseResult.Invalid
+    assert screenshots_parse_tsv("BAD\t1\trecent\n") is ScreenshotParseResult.Invalid
+}
+
+test "ScreenshotsState ignores stale sequence responses and preserves recent on search error" {
+    let s = ScreenshotsState { active: true, in_flight: true, req_seq: 2 }
+    assert !ScreenshotsState.apply_response(mut s, screenshots_parse_tsv("OK\t1\trecent\t1\nR\t100\t0\t0\t0\ta.png\t/Users/demo/a.png\n"))
+    assert s.in_flight && !s.loaded_recent
+    assert ScreenshotsState.apply_response(mut s, screenshots_parse_tsv("OK\t2\trecent\t1\nR\t200\t100\t80\t1024\ta.png\t/Users/demo/Desktop/a.png\n"))
+    assert !s.in_flight && s.loaded_recent && s.recent.len() == 1
+    assert !ScreenshotsState.apply_response(mut s, screenshots_parse_tsv("OK\t2\tsearch\t0\n"))
+    assert s.remote.len() == 0 && s.recent.len() == 1
+    s.req_seq = 3
+    s.in_flight = true
+    s.remote_query = "zebra"
+    s.remote = [screenshot_make_item("/Users/demo/Desktop/invoice.png", "invoice.png", 100, 0, 0, 0, "")]
+    assert !ScreenshotsState.apply_response(mut s, screenshots_parse_tsv("ERR\t2\tunavailable\n"))
+    assert s.in_flight && s.remote.len() == 1
+    assert ScreenshotsState.apply_response(mut s, screenshots_parse_tsv("ERR\t3\tunavailable\n"))
+    assert !s.in_flight && !s.unavailable && s.recent.len() == 1 && s.remote.len() == 0
+}
+
+priv layer ScreenshotLookupErr2: Lookup {
+    fn dict_lookup(query: str) -> str { let _ = query; "" }
+    fn dict_request(host: HostHandle, query: str) -> bool { let _ = host; let _ = query; false }
+    fn dict_read(host: HostHandle) -> str { let _ = host; "" }
+    fn emoji_semantic_init(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; false }
+    fn emoji_semantic_query(host: HostHandle, query: str) -> str { let _ = host; let _ = query; "" }
+    fn ocr_image(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn ocr_worker(path: str, join_newline: bool) -> u8 { let _ = path; let _ = join_newline; 1 }
+    fn ocr_drain(host: HostHandle) -> Vec<str> { let _ = host; [] }
+    fn screen_ocr(host: HostHandle) -> bool { let _ = host; false }
+    fn screen_ocr_read(host: HostHandle) -> str { let _ = host; "" }
+    fn screen_capture(host: HostHandle, mode: u64, home: str) -> bool { let _ = host; let _ = mode; let _ = home; false }
+    fn screen_capture_read(host: HostHandle) -> str { let _ = host; "" }
+    fn screenshots_search(host: HostHandle, seq: u64, query: str) -> bool { let _ = host; let _ = seq; let _ = query; true }
+    fn screenshots_read(host: HostHandle) -> str { let _ = host; "ERR\t2\tunavailable\n" }
+    fn translate_available() -> bool { false }
+    fn translate_request(host: HostHandle, seq: u64, src: str, dst: str, text: str) -> bool { let _ = host; let _ = seq; let _ = src; let _ = dst; let _ = text; false }
+    fn translate_read(host: HostHandle) -> str { let _ = host; "" }
+}
+
+test "Search Screenshots discards prior remote hits on dispatch, Spotlight error, and rejected search" {
+    let host = HostHandle { raw: 1 }
+    let st = test_launcher(ViewMode.Root, false)
+    st.platform = Platform.MacOS
+    st.scope = SearchScope.Files
+    st.screenshots = ScreenshotsState { active: true, loaded_recent: true }
+
+    provide { ScreenshotLookupErr2 } {
+        app_set_query_plain(mut st, "invoice")
+        app_screenshots_dispatch(mut st, host, "invoice")
+        assert ScreenshotsState.apply_response(mut st.screenshots, screenshots_parse_tsv("OK\t1\tsearch\t1\nR\t100\t0\t0\t0\tinvoice.png\t/fixtures/invoice.png\n"))
+        app_rebuild_screenshot_rows(mut st, host, 100, 1)
+        assert st.rows.len() == 1 && st.rows[0].title == "invoice.png"
+
+        // Empty recent list: failed Spotlight search for "zebra" must not resurrect "invoice.png".
+        app_set_query_plain(mut st, "zebra")
+        app_rebuild_screenshot_rows(mut st, host, 100, 2)
+        assert st.rows.len() == 0
+        app_screenshots_tick(mut st, host, 100, 200_000_000)
+        assert !st.screenshots.in_flight && st.screenshots.remote_query == "zebra" && st.screenshots.remote.len() == 0
+        assert st.rows.len() == 0
+
+        // A later successful search shows its own hits, and dispatching a new query clears remote immediately.
+        app_set_query_plain(mut st, "alpha")
+        app_screenshots_dispatch(mut st, host, "alpha")
+        assert ScreenshotsState.apply_response(mut st.screenshots, screenshots_parse_tsv("OK\t3\tsearch\t1\nR\t120\t0\t0\t0\talpha.png\t/fixtures/alpha.png\n"))
+        app_rebuild_screenshot_rows(mut st, host, 130, 300_000_000)
+        assert st.rows.len() == 1 && st.rows[0].title == "alpha.png"
+
+        st.screenshots.recent = [screenshot_make_item("/fixtures/beta-local.png", "beta-local.png", 140, 0, 0, 0, "")]
+        app_set_query_plain(mut st, "beta")
+        app_screenshots_dispatch(mut st, host, "beta")
+        assert st.screenshots.in_flight && st.screenshots.remote.len() == 0
+        app_rebuild_screenshot_rows(mut st, host, 150, 400_000_000)
+        assert st.rows.len() == 1 && st.rows[0].title == "beta-local.png" && st.rows[0].kind_label == "Screenshot"
+        assert ScreenshotsState.apply_response(mut st.screenshots, screenshots_parse_tsv("ERR\t4\tunavailable\n"))
+        app_rebuild_screenshot_rows(mut st, host, 150, 400_000_001)
+        assert st.rows.len() == 1 && st.rows[0].title == "beta-local.png"
+    }
+
+    // Synchronous dispatch rejection also clears prior remote hits and marks the view dirty.
+    provide { AppTest } {
+        st.screenshots.remote_query = "beta"
+        st.screenshots.remote = [screenshot_make_item("/fixtures/beta-old.png", "beta-old.png", 160, 0, 0, 0, "")]
+        app_set_query_plain(mut st, "gamma")
+        app_rebuild_screenshot_rows(mut st, host, 170, 500_000_000)
+        st.dirty = false
+        app_screenshots_tick(mut st, host, 170, 700_000_000)
+        assert !st.screenshots.in_flight && st.screenshots.remote_query == "gamma" && st.screenshots.remote.len() == 0
+        assert st.rows.len() == 0 && st.dirty
+    }
+}
+
+test "screenshots_build_rows merges name matches ahead of deduplicated Spotlight text hits" {
+    let s = ScreenshotsState {
+        active: true,
+        loaded_recent: true,
+        remote_query: "invoice",
+        recent: [
+            screenshot_make_item("/Users/demo/Desktop/invoice-march.png", "invoice-march.png", 1000, 1000, 500, 2000, ""),
+            screenshot_make_item("/Users/demo/Desktop/random.png", "random.png", 2000, 1000, 500, 2000, ""),
+        ],
+        remote: [
+            screenshot_make_item("/Users/demo/Desktop/invoice-march.png", "invoice-march.png", 1000, 1000, 500, 2000, ""),
+            screenshot_make_item("/Users/demo/Desktop/receipt-scan.png", "receipt-scan.png", 1500, 1000, 500, 2000, ""),
+        ],
+    }
+    let rows = screenshots_build_rows(s, "invoice", "/Users/demo", 1600, 10, false)
+    assert rows.len() == 2
+    assert rows[0].title == "invoice-march.png" && rows[0].kind_label == "Screenshot" && rows[0].uri_key == ""
+    assert rows[1].title == "receipt-scan.png" && rows[1].kind_label == "Text match" && rows[1].uri_key == ""
+    assert rows[1].subtitle == "~/Desktop · 1m ago · 1000×500"
+    let no_dims = screenshot_make_item("/Users/demo/Desktop/plain.png", "", 1580, 0, 0, 2048, "")
+    assert no_dims.name == "plain.png" && screenshot_subtitle(no_dims, "/Users/demo", 1600) == "~/Desktop · Just now · 2 KB"
+}
+
+test "Search Screenshots command enters demo scope, filters text, reuses file actions, and pops cleanly" {
+    assert cmd_slug(SystemAction.SearchScreenshots) == "cmd:search_screenshots"
+    assert cmd_support(SystemAction.SearchScreenshots) is PlatformSupport.MacOnly
+    assert !ss_test_has_action(builtin_commands_for(Platform.Linux), SystemAction.SearchScreenshots)
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 1_000_000_000)
+            assert screenshots_is_active(st) && st.rows.len() == 4
+            assert st.rows[0].entry_id.raw == SCREENSHOT_ENTRY_SENTINEL && st.rows[0].uri_key == ""
+            let acts = build_actions_for_row(st.rows[0], st.idx, st.catalog.usage, st.overrides, "", 1_797_400_000, Platform.MacOS)
+            assert acts.len() == 9 && (acts[0].kind is RowActionKind.Open) && (acts[2].kind is RowActionKind.QuickLook)
+            assert (acts[8].kind is RowActionKind.MoveToTrash) && acts[8].title == "Move to Trash" && acts[8].symbol == "trash" && acts[8].shortcut == "⌘⌫" && acts[8].divider_before
+            assert action_is_destructive(RowActionKind.MoveToTrash)
+            assert filter_actions(acts, "delete")[0].kind is RowActionKind.MoveToTrash
+            assert root_entry_path(st.idx, st.rows[0]) == st.rows[0].copy_text
+            app_set_query_plain(mut st, "502")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() == 1 && st.rows[0].kind_label == "Text match"
+            // Opening a screenshot hides without writing to usage history.
+            let usage_before = st.catalog.usage.stats.len()
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.Open, 2_000_000_000)
+            assert st.catalog.usage.stats.len() == usage_before && !st.visible && !screenshots_is_active(st)
+            // Re-enter and exit with pop_root_pill (Esc/Backspace).
+            app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 3_000_000_000)
+            assert screenshots_is_active(st)
+            assert app_pop_root_pill(mut st, mut vs, host)
+            assert !screenshots_is_active(st) && (st.scope is SearchScope.Root)
+            // Null host returns false/empty safely.
+            assert !host_screenshots_search(host, 1, "")
+            assert host_screenshots_read(host) == ""
+        }
+    }
+}
+
+test "screenshots_wait_ms debounces live typing without idle wakeups" {
+    let st = test_launcher(ViewMode.Root, false)
+    st.platform = Platform.MacOS
+    st.visible = true
+    assert screenshots_wait_ms(st, 60_000, 1_000_000_000) == 60_000
+    st.scope = SearchScope.Files
+    st.screenshots.active = true
+    st.screenshots.due_ns = 1_050_000_000
+    assert screenshots_wait_ms(st, 60_000, 1_000_000_000) == 50
+    st.screenshots.due_ns = 0
+    st.screenshots.in_flight = true
+    assert screenshots_wait_ms(st, 60_000, 1_000_000_000) == SCREENSHOTS_POLL_WAIT_MS
+}
+
+priv layer ScreenshotTrashShellOk: Shell {
+    fn open_url(url: str) -> bool { let _ = url; false }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool {
+        prog == "/usr/bin/trash" && proc_args.len() == 2 && proc_args[0] == "-s" && proc_args[1].starts_with("/")
+    }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments; let _ = timeout_ms; false }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; open_dialog_decode_target(0) }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; false }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool {
+        let _ = host; let _ = req_id; let _ = data; let _ = max_w; let _ = max_h; let _ = dest_path; false
+    }
+}
+
+priv layer ScreenshotTrashShellFail: Shell {
+    fn open_url(url: str) -> bool { let _ = url; false }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args; false }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments; let _ = timeout_ms; false }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; open_dialog_decode_target(0) }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; false }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool {
+        let _ = host; let _ = req_id; let _ = data; let _ = max_w; let _ = max_h; let _ = dest_path; false
+    }
+}
+
+test "screenshot_trash_path_ok rejects relative, traversal, NUL, and already-trashed paths" {
+    assert screenshot_trash_path_ok("/Users/demo/Desktop/shot.png")
+    assert !screenshot_trash_path_ok("")
+    assert !screenshot_trash_path_ok("/")
+    assert !screenshot_trash_path_ok("Desktop/shot.png")
+    assert !screenshot_trash_path_ok("/Users/demo/../shot.png")
+    assert !screenshot_trash_path_ok("/Users/demo/..")
+    assert !screenshot_trash_path_ok("/Users/demo/.Trash/shot.png")
+    assert !screenshot_trash_path_ok("/Users/demo/Desktop/a\x00b.png")
+}
+
+test "Move to Trash in Search Screenshots removes rows via ⌘K, clamps selection, and stays open" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.visible = true
+        app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 1_000)
+        assert st.rows.len() == 4
+        let first_path = st.rows[0].copy_text.clone()
+
+        // Non-empty ⌘K filter query: ⌘⌫ clears the filter instead of trashing the screenshot.
+        app_open_actions(mut st, host)
+        app_set_actions_query(mut st, host, "delete")
+        assert st.overlay.actions.filtered[0].kind is RowActionKind.MoveToTrash
+        app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 1_100)
+        assert st.overlay.actions.open && st.overlay.actions.query == "" && st.rows.len() == 4
+
+        // Empty ⌘K filter query: ⌘⌫ dispatches Move to Trash and keeps Search Screenshots open.
+        app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 1_200)
+        assert !st.overlay.actions.open && st.visible && screenshots_is_active(st)
+        assert st.rows.len() == 3 && st.screenshots.recent.len() == 3
+        assert !st.rows.any(|r: DisplayRow| -> bool { r.copy_text == first_path })
+        assert st.overlay.toast == "Moved to Trash"
+
+        // Trashing the last row clamps selection; trashing down to empty resets selection and scroll.
+        st.selected = 2
+        app_exec_root_action(mut st, mut vs, host, 2, RowActionKind.MoveToTrash, 1_300)
+        assert st.rows.len() == 2 && st.selected == 1 && screenshots_is_active(st)
+        app_exec_root_action(mut st, mut vs, host, 1, RowActionKind.MoveToTrash, 1_400)
+        assert st.rows.len() == 1 && st.selected == 0
+        st.scroll_y = 24.0
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.MoveToTrash, 1_500)
+        assert st.rows.len() == 0 && st.selected == 0 && st.scroll_y == 0.0 && screenshots_is_active(st)
+    }
+}
+
+test "live Move to Trash invokes /usr/bin/trash -s, clears recent and remote, and keeps row on failure" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, AppTest } {
+        let tmp = "${std.sys.temp_dir()}/sb-ss-trash-${std.sys.Process.pid()}"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        std.sys.Fs.make_dir_all(tmp)?
+        let shot = "$tmp/shot.png"
+        let keep = "$tmp/keep.png"
+        let subdir = "$tmp/folder.png"
+        let link = "$tmp/link.png"
+        let missing = "$tmp/missing.png"
+        std.sys.Fs.write(shot, std.bytes.of_str("png"))?
+        std.sys.Fs.write(keep, std.bytes.of_str("png"))?
+        std.sys.Fs.make_dir_all(subdir)?
+        std.sys.Fs.symlink(keep, link)?
+
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.platform = Platform.MacOS
+        st.visible = true
+        st.scope = SearchScope.Files
+        st.screenshots = ScreenshotsState {
+            active: true,
+            loaded_recent: true,
+            remote_query: "shot",
+            recent: [
+                screenshot_make_item(shot, "shot.png", 500, 100, 100, 3, ""),
+                screenshot_make_item(keep, "keep.png", 400, 100, 100, 3, ""),
+                screenshot_make_item(subdir, "folder.png", 300, 0, 0, 0, ""),
+                screenshot_make_item(link, "link.png", 200, 0, 0, 0, ""),
+                screenshot_make_item(missing, "missing.png", 100, 0, 0, 0, ""),
+            ],
+            remote: [
+                screenshot_make_item(shot, "shot.png", 500, 100, 100, 3, ""),
+            ],
+        }
+        st.rows = screenshots_build_rows(st.screenshots, "", tmp, 600, MAX_RESULTS, false)
+        assert st.rows.len() == 5
+
+        // Failure keeps the row, cached lists, and selection untouched.
+        provide { ScreenshotTrashShellFail } {
+            st.selected = 0
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.MoveToTrash, 100)
+            assert st.rows.len() == 5 && st.screenshots.recent.len() == 5 && st.screenshots.remote.len() == 1
+            assert st.selected == 0 && st.overlay.toast == "Couldn't move to Trash"
+        }
+
+        // Directories, symlinks, and missing files fail closed without trashing.
+        provide { ScreenshotTrashShellOk } {
+            for idx: u64 in 2..5 {
+                st.selected = idx
+                app_exec_root_action(mut st, mut vs, host, idx, RowActionKind.MoveToTrash, 200 + idx)
+                assert st.rows.len() == 5 && st.overlay.toast == "Couldn't move to Trash"
+            }
+            // Regular file succeeds via `/usr/bin/trash -s <path>` and drops from both recent and remote.
+            st.selected = 0
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.MoveToTrash, 300)
+            assert st.rows.len() == 4 && st.screenshots.recent.len() == 4 && st.screenshots.remote.len() == 0
+            assert st.rows[0].copy_text == keep && st.visible && screenshots_is_active(st)
+            assert st.overlay.toast == "Moved to Trash"
+        }
+    }
+}
+
+priv fn ss_test_make_items(n: u64) -> Vec<ScreenshotItem> {
+    let out: Vec<ScreenshotItem> = []
+    for i: u64 in 0..n {
+        let name = "shot-$i.png"
+        out.push(screenshot_make_item("/fixtures/$name", name, 10_000 - i * 10, 1920, 1080, 100_000, "token-$i"))
+    }
+    out
+}
+
+priv fn ss_test_find_el(els: Vec<UiElement>, ref_id: str) -> Option<UiElement> {
+    for e in els {
+        if e.ref_id == ref_id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+test "OverrideStore persists screenshots_grid only when enabled" {
+    let def = OverrideStore.new()
+    assert !def.screenshots_grid
+    let def_tsv = OverrideStore.encode_tsv(def)
+    assert !def_tsv.contains("SG\t")
+    assert !OverrideStore.decode_tsv(def_tsv).screenshots_grid
+
+    def.screenshots_grid = true
+    let on_tsv = OverrideStore.encode_tsv(def)
+    assert on_tsv.contains("SG\t1\n")
+    assert OverrideStore.decode_tsv(on_tsv).screenshots_grid
+}
+
+test "Search Screenshots toggles list and grid via Cmd+G, Cmd+K, and header pill, and remembers choice" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.visible = true
+
+        // Cmd+G outside Search Screenshots does nothing.
+        app_handle_key(mut st, mut vs, host, 'g', MOD_CMD, 100)
+        assert !st.overrides.screenshots_grid && !screenshots_is_grid(st)
+
+        app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 200)
+        assert screenshots_is_active(st) && !screenshots_is_grid(st)
+
+        // Cmd+G switches to grid view.
+        app_handle_key(mut st, mut vs, host, 'g', MOD_CMD, 300)
+        assert screenshots_is_grid(st) && st.overrides.screenshots_grid
+
+        // Leaving and re-entering remembers grid view; plain Root stays non-grid.
+        assert app_pop_root_pill(mut st, mut vs, host)
+        assert !screenshots_is_active(st) && !screenshots_is_grid(st) && st.overrides.screenshots_grid
+        app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 400)
+        assert screenshots_is_grid(st)
+
+        // Cmd+K offers "Switch to List View" and Cmd+G inside Cmd+K dispatches it.
+        app_open_actions(mut st, host)
+        assert st.overlay.actions.open
+        let toggle_act = actions_find_shortcut(st.overlay.actions, "⌘G")
+        assert toggle_act is .Some(a) && (a.kind is RowActionKind.ToggleScreenshotsView) && a.title == "Switch to List View"
+        app_handle_key(mut st, mut vs, host, 'g', MOD_CMD, 500)
+        assert !st.overlay.actions.open && !screenshots_is_grid(st)
+
+        // Header segmented toggle switches to grid (right) and back to list (left).
+        app_encode_frame(mut st, mut vs, 600)
+        let gr = screenshots_view_toggle_seg_rect(true)
+        let lr = screenshots_view_toggle_seg_rect(false)
+        app_handle_mouse_down(mut st, mut vs, host, gr.x + gr.w * 0.5, gr.y + gr.h * 0.5, 0, 700)
+        assert screenshots_is_grid(st)
+        // Clicking the already-active segment stays in grid view.
+        app_handle_mouse_down(mut st, mut vs, host, gr.x + gr.w * 0.5, gr.y + gr.h * 0.5, 0, 750)
+        assert screenshots_is_grid(st)
+        app_handle_mouse_down(mut st, mut vs, host, lr.x + lr.w * 0.5, lr.y + lr.h * 0.5, 0, 800)
+        assert !screenshots_is_grid(st)
+
+        // Empty Search Screenshots still offers the view toggle in Cmd+K.
+        app_set_query_plain(mut st, "no-such-capture")
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows.len() == 0
+        app_open_actions(mut st, host)
+        assert st.overlay.actions.filtered.len() == 1
+        assert st.overlay.actions.filtered[0].kind is RowActionKind.ToggleScreenshotsView
+        assert st.overlay.actions.filtered[0].title == "Switch to Grid View"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 900)
+        assert !st.overlay.actions.open && screenshots_is_grid(st)
+    }
+}
+
+test "Search Screenshots grid 2D arrow navigation, partial last row, scroll, and caret keys" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.visible = true
+        app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 1_000)
+        st.overrides.screenshots_grid = true
+        st.screenshots.recent = ss_test_make_items(5)
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows.len() == 5 && st.selected == 0
+
+        // ModeListInfo reports item count (5) while the viewport holds tile rows (2).
+        if app_mode_list_info(st) is .Some(info) {
+            assert info.count == 5 && info.viewport.count == 2
+        } else {
+            assert false
+        }
+
+        // Bounds at (0, 0).
+        app_handle_key(mut st, mut vs, host, KEY_LEFT, 0, 1_100)
+        assert st.selected == 0
+        app_handle_key(mut st, mut vs, host, KEY_UP, 0, 1_150)
+        assert st.selected == 0
+
+        // Move across row 0: 0 -> 1 -> 2, then down clamps to last item (4) in partial row 1.
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 1_200)
+        assert st.selected == 1
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 1_250)
+        assert st.selected == 2
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 1_300)
+        assert st.selected == 4
+        // Bounds at last item.
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 1_350)
+        assert st.selected == 4
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 1_400)
+        assert st.selected == 4
+        // Up from 4 (col 1) lands on 1 (col 1); left from 3 wraps back to 2.
+        app_handle_key(mut st, mut vs, host, KEY_UP, 0, 1_450)
+        assert st.selected == 1
+        st.selected = 3
+        app_handle_key(mut st, mut vs, host, KEY_LEFT, 0, 1_500)
+        assert st.selected == 2
+
+        // Modified left/right with empty query must not step the grid.
+        app_handle_key(mut st, mut vs, host, KEY_LEFT, MOD_ALT, 1_550)
+        assert st.selected == 2
+
+        // Non-empty query with matches: plain arrows move the grid; Alt+Left moves the caret.
+        app_set_query_plain(mut st, "shot")
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows.len() == 5 && st.selected == 0 && st.input.query_cursor == 4
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 1_600)
+        assert st.selected == 1 && st.input.query_cursor == 4
+        app_handle_key(mut st, mut vs, host, KEY_LEFT, MOD_ALT, 1_650)
+        assert st.selected == 1 && st.input.query_cursor == 0
+
+        // Non-empty query with zero matches: plain Left moves the caret to edit the query.
+        app_set_query_plain(mut st, "zzzz")
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows.len() == 0 && st.input.query_cursor == 4
+        app_handle_key(mut st, mut vs, host, KEY_LEFT, 0, 1_700)
+        assert st.input.query_cursor == 3
+
+        // Overflowing grid (10 items = 4 rows): page_rows is 2 and stepping down scrolls into view.
+        app_set_query_plain(mut st, "")
+        st.screenshots.recent = ss_test_make_items(10)
+        app_refresh_results(mut st, mut vs, host)
+        assert screenshots_grid_viewport(10).page_rows() == 2
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 1_800)
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 1_850)
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 1_900)
+        assert st.selected == 9 && st.scroll_y > 0.0
+
+        // Toggling back to list keeps selection 9 and reveals it cleanly.
+        app_handle_key(mut st, mut vs, host, 'g', MOD_CMD, 1_950)
+        assert !screenshots_is_grid(st) && st.selected == 9
+        assert st.scroll_y <= root_viewport(st).max_scroll()
+    }
+}
+
+test "Search Screenshots grid hit-testing, click activation, filtering, trash, and visible-only thumbs" {
+    let lv = screenshots_grid_viewport(4)
+    let t0 = screenshot_tile_rect(lv, 0.0, 0)
+    let t1 = screenshot_tile_rect(lv, 0.0, 1)
+    let t3 = screenshot_tile_rect(lv, 0.0, 3)
+    let missing_t4 = screenshot_tile_rect(lv, 0.0, 4)
+    assert hit_test_screenshot_tile(t0.x + 10.0, t0.y + 10.0, 0.0, 4) == .Some(0)
+    assert hit_test_screenshot_tile(t1.x + 10.0, t1.y + 10.0, 0.0, 4) == .Some(1)
+    assert hit_test_screenshot_tile(t3.x + 10.0, t3.y + 10.0, 0.0, 4) == .Some(3)
+    // Horizontal gap, vertical gap, trailing empty slot, and outside viewport all miss.
+    assert hit_test_screenshot_tile(t0.right() + 2.0, t0.y + 10.0, 0.0, 4) is .None
+    assert hit_test_screenshot_tile(t0.x + 10.0, t0.bottom() + 2.0, 0.0, 4) is .None
+    assert hit_test_screenshot_tile(missing_t4.x + 10.0, missing_t4.y + 10.0, 0.0, 4) is .None
+    assert hit_test_screenshot_tile(t0.x + 10.0, LIST_TOP - 2.0, 0.0, 4) is .None
+    assert hit_test_screenshot_tile(t0.x + 10.0, t0.y + 10.0, 0.0, 0) is .None
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.visible = true
+        st.overrides.screenshots_grid = true
+        app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 1_000)
+        assert app_hit_mode_row(st, t1.x + 20.0, t1.y + 20.0) == .Some(1)
+
+        // Demo frame renders no ICON_THUMB requests and emits non-overlapping snapshot elements.
+        app_encode_frame(mut st, mut vs, 1_100)
+        let demo_thumbs: u64 = 0
+        for ic in vs.icons {
+            if (ic.kind & 0x7f) == ICON_THUMB { demo_thumbs = demo_thumbs + 1 }
+        }
+        assert demo_thumbs == 0
+        if query_search_rect(st, vs) is .Some(sr) {
+            assert sr.right() < screenshots_view_toggle_rect().x
+        } else {
+            assert false
+        }
+        let snap = build_ui_snapshot(st, vs)
+        assert ss_test_find_el(snap.elements, "screenshots:view_list") is .Some(el) && !el.selected
+        assert ss_test_find_el(snap.elements, "screenshots:view_grid") is .Some(eg) && eg.selected
+        assert ss_test_find_el(snap.elements, "screenshot:0") is .Some(s0) && (s0.role is UiRole.Tile) && s0.selected
+        assert ss_test_find_el(snap.elements, "screenshot:3") is .Some
+
+        // Filtering resets selection and surfaces empty state in snapshot.
+        st.selected = 3
+        app_set_query_plain(mut st, "502")
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows.len() == 1 && st.selected == 0 && st.scroll_y == 0.0
+        assert screenshot_tile_meta(st.rows[0]).starts_with("Text match")
+        app_set_query_plain(mut st, "no-match-xyz")
+        app_refresh_results(mut st, mut vs, host)
+        let empty_snap = build_ui_snapshot(st, vs)
+        assert ss_test_find_el(empty_snap.elements, "empty:screenshots") is .Some
+
+        // Trash in grid view stays open, clamps selection and scroll.
+        app_set_query_plain(mut st, "")
+        app_refresh_results(mut st, mut vs, host)
+        st.selected = 3
+        app_exec_root_action(mut st, mut vs, host, 3, RowActionKind.MoveToTrash, 1_200)
+        assert screenshots_is_grid(st) && st.rows.len() == 3 && st.selected == 2 && st.scroll_y == 0.0
+
+        // Clicking a tile activates it (opens and hides the launcher).
+        app_handle_mouse_down(mut st, mut vs, host, t1.x + 20.0, t1.y + 20.0, 0, 1_300)
+        assert !st.visible && !screenshots_is_active(st)
+
+        // Live grid with 15 items only emits ICON_THUMB (THUMB_CARD) for visible rows, never ICON_IMAGE_FILE.
+        let live_st = test_launcher(ViewMode.Root, false)
+        live_st.platform = Platform.MacOS
+        live_st.visible = true
+        live_st.scope = SearchScope.Files
+        live_st.overrides.screenshots_grid = true
+        live_st.screenshots = ScreenshotsState { active: true, loaded_recent: true, recent: ss_test_make_items(15) }
+        live_st.rows = screenshots_build_rows(live_st.screenshots, "", "/fixtures", 10_000, MAX_RESULTS, false)
+        app_encode_frame(mut live_st, mut vs, 1_400)
+        let thumbs: u64 = 0
+        let full_imgs: u64 = 0
+        for ic in vs.icons {
+            let base = ic.kind & 0x7f
+            if base == ICON_THUMB { thumbs = thumbs + 1 }
+            if base == ICON_IMAGE_FILE { full_imgs = full_imgs + 1 }
+        }
+        assert thumbs > 0 && thumbs <= 9 && full_imgs == 0
+    }
+}
+
+priv fn ss_test_has_ov_quad(vs: LauncherViewState, rect: ui.Rect, clip: ui.Rect) -> bool {
+    for q in vs.buffers.quads {
+        if uh_rect_from_simd(q.rect) == rect && uh_rect_from_simd(q.clip) == clip {
+            return (q.flags & ui.QUAD_OVERLAY) != 0 && (q.flags & ui.QUAD_FROST) == 0
+        }
+    }
+    false
+}
+
+priv fn ss_test_has_icon(vs: LauncherViewState, txt: str, symbol: str, rect: ui.Rect, clip: ui.Rect) -> bool {
+    for ic in vs.icons {
+        let off = ic.byte_off.to_u64()
+        let len = ic.byte_len.to_u64()
+        if txt[off..(off + len)] == symbol && uh_rect_from_simd(ic.rect) == rect && uh_rect_from_simd(ic.clip) == clip {
+            return (ic.kind & RUN_OV) != 0
+        }
+    }
+    false
+}
+
+priv fn ss_test_has_label(vs: LauncherViewState, txt: str, label: str, rect: ui.Rect, clip: ui.Rect) -> bool {
+    for tr in vs.buffers.runs {
+        let off = tr.byte_off.to_u64()
+        let len = tr.byte_len.to_u64()
+        if txt[off..(off + len)] == label && uh_rect_from_simd(tr.rect) == rect && uh_rect_from_simd(tr.clip) == clip {
+            return (tr.align & RUN_OV) != 0
+        }
+    }
+    false
+}
+
+priv fn ss_test_assert_header_overlay(vs: LauncherViewState, pill_w: f32, grid: bool, want_frost: bool) {
+    let full = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    let has_frost = false
+    for q in vs.buffers.quads {
+        if q.flags == (LAYER_OV_FROST_UP | ui.QUAD_FROST) {
+            let fr = uh_rect_from_simd(q.rect)
+            assert fr.y <= HEADER_PILL_Y && fr.bottom() >= HEADER_PILL_Y + HEADER_PILL_H
+            has_frost = true
+        }
+    }
+    assert has_frost == want_frost
+
+    let txt = bytes_into_str(vs.text)
+    let pill = SCOPE_PILL_RECT.with_w(pill_w)
+    assert ss_test_has_ov_quad(vs, pill, full)
+    let pill_icon = ui.Rect { x: pill.x + 9.0, y: pill.y + 7.0, w: 14.0, h: 14.0 }
+    assert ss_test_has_icon(vs, txt, SCREENSHOTS_PILL_SYMBOL, pill_icon, full)
+    let pill_lbl = ui.Rect { x: pill.x + 28.0, y: pill.y + 4.0, w: pill.w - 36.0, h: 20.0 }
+    assert ss_test_has_label(vs, txt, SCREENSHOTS_PILL_TITLE, pill_lbl, full)
+
+    let track = screenshots_view_toggle_rect()
+    let active = screenshots_view_toggle_seg_rect(grid)
+    assert ss_test_has_ov_quad(vs, track, full)
+    assert ss_test_has_ov_quad(vs, active, full)
+    let lr = screenshots_view_toggle_seg_rect(false)
+    let gr = screenshots_view_toggle_seg_rect(true)
+    let li = ui.Rect { x: lr.x + (lr.w - 14.0) * 0.5, y: lr.y + (lr.h - 14.0) * 0.5, w: 14.0, h: 14.0 }
+    let gi = ui.Rect { x: gr.x + (gr.w - 14.0) * 0.5, y: gr.y + (gr.h - 14.0) * 0.5, w: 14.0, h: 14.0 }
+    assert ss_test_has_icon(vs, txt, "list.bullet", li, full)
+    assert ss_test_has_icon(vs, txt, "square.grid.2x2", gi, full)
+}
+
+test "Search Screenshots header pill and list/grid toggle stay above scroll frost and clickable" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.visible = true
+        app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 1_000)
+        st.screenshots.recent = ss_test_make_items(24)
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows.len() == 24 && st.scroll_y == 0.0
+
+        // At rest in list view: no top scroll frost yet, header controls on overlay layer.
+        app_encode_frame(mut st, mut vs, 1_100)
+        let pill_w = vs.scope_pill_w
+        assert pill_w > 0.0
+        ss_test_assert_header_overlay(vs, pill_w, false, false)
+
+        // Move selection past the last visible row in list view.
+        for step: u64 in 0..12 {
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 1_200 + step * 10)
+        }
+        assert st.selected == 12 && st.scroll_y > 0.0
+        app_encode_frame(mut st, mut vs, 1_500)
+        assert vs.scope_pill_w == pill_w
+        ss_test_assert_header_overlay(vs, pill_w, false, true)
+        let list_snap = build_ui_snapshot(st, vs)
+        assert list_snap.audit_warnings.len() == 0
+
+        // Clicking the grid segment while scrolled switches to grid view and stays scrolled.
+        let gr = screenshots_view_toggle_seg_rect(true)
+        app_handle_mouse_down(mut st, mut vs, host, gr.x + gr.w * 0.5, gr.y + gr.h * 0.5, 0, 1_600)
+        assert screenshots_is_grid(st) && st.selected == 12 && st.scroll_y > 0.0
+        app_encode_frame(mut st, mut vs, 1_700)
+        assert vs.scope_pill_w == pill_w
+        ss_test_assert_header_overlay(vs, pill_w, true, true)
+        let grid_snap = build_ui_snapshot(st, vs)
+        assert grid_snap.audit_warnings.len() == 0
+
+        // Clicking the list segment while scrolled in grid view switches back to list view.
+        let lr = screenshots_view_toggle_seg_rect(false)
+        app_handle_mouse_down(mut st, mut vs, host, lr.x + lr.w * 0.5, lr.y + lr.h * 0.5, 0, 1_800)
+        assert !screenshots_is_grid(st) && st.scroll_y > 0.0
+
+        // Clicking the scope pill while scrolled still exits Search Screenshots.
+        let pill = SCOPE_PILL_RECT.with_w(pill_w)
+        app_handle_mouse_down(mut st, mut vs, host, pill.x + pill.w * 0.5, pill.y + pill.h * 0.5, 0, 1_900)
+        assert !screenshots_is_active(st)
+    }
+}

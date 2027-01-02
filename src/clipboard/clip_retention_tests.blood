@@ -1,0 +1,642 @@
+/// Regression tests for 1 Hour (`1h`) and 1 Day (`1d`) clipboard retention and wall-clock expiry
+/// without new copies (including across sleep and restart), deferred Settings pruning, and
+/// fail-closed guards for locked, unreadable, or partially decoded clipboard stores (#1527).
+namespace switchblade
+
+priv fn cr_live_state(home: str, ret: ClipRetention) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.home = home.clone()
+    st.overrides.clip_retention = ret
+    st.clipboard = ClipboardHistory.new()
+    st.clipboard.retention = ret
+    ClipboardHistory.set_recording(mut st.clipboard, true)
+    st
+}
+
+priv fn cr_has_clip_row(rows: Vec<DisplayRow>, needle: str) -> bool {
+    for r in rows {
+        if (r.kind is DisplayRowKind.Clipboard) && r.title.contains(needle) { return true }
+    }
+    false
+}
+
+test "clipboard.retention config spec exposes 1h and 1d before 7d and keeps 3m default (#1527)" {
+    assert SETTING_ROW_COUNT == 70
+    assert CONFIG_SPEC_COUNT == 61
+    assert config_allowed(ConfigKey.ClipRetention, Platform.MacOS) == ["1h", "1d", "7d", "30d", "3m", "1y", "forever"]
+    assert cfg_retention_slug(ClipRetention.Hour) == "1h"
+    assert cfg_retention_slug(ClipRetention.Day) == "1d"
+    assert cfg_retention_slug(ClipRetention.Quarter) == "3m"
+    assert OverrideStore.new().clip_retention == ClipRetention.Quarter
+    assert ClipboardHistory.new().retention == ClipRetention.Quarter
+
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-ret-cfg")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let def_get = cfg_test_data(ctl_dispatch_offline(home, cfg_test_get_req("clipboard.retention")))
+            assert json_str(def_get, "value") == "3m"
+
+            for (slug, want) in [("1h", ClipRetention.Hour), ("1d", ClipRetention.Day)] {
+                assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.retention", "\"$slug\"")))
+                let got = cfg_test_data(ctl_dispatch_offline(home, cfg_test_get_req("clipboard.retention")))
+                assert json_str(got, "value") == slug
+                assert load_override_store(home).clip_retention == want
+            }
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.retention", "\"2h\"")))
+            assert load_override_store(home).clip_retention == ClipRetention.Day
+
+            let reset_req = "{\"op\":\"config.reset\",\"key\":\"clipboard.retention\"}"
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, reset_req))
+            assert load_override_store(home).clip_retention == ClipRetention.Quarter
+        }
+    }
+}
+
+test "1h and 1d retention prune across sleep via wall clock with zero new copies and clean PNGs (#1527)" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-ret-sleep")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let img_dir = host_data_path(home, "clip-images")
+        std.sys.Fs.make_dir_all(img_dir)?
+        let old_img = "$img_dir/old.png"
+        let fresh_img = "$img_dir/fresh.png"
+        let pin_img = "$img_dir/pin.png"
+        let host = HostHandle { raw: 0 }
+
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let t0: i64 = 1_800_000_000
+            let frozen_ns: u64 = 5_000_000_000
+            let st = cr_live_state(home, ClipRetention.Hour)
+            std.sys.Fs.write(old_img, std.bytes.of_str("old-png"))?
+            std.sys.Fs.write(fresh_img, std.bytes.of_str("fresh-png"))?
+            std.sys.Fs.write(pin_img, std.bytes.of_str("pin-png"))?
+
+            assert ClipboardHistory.record_image(mut st.clipboard, pin_img, 16, 16, t0)
+            let pin_id = st.clipboard.items[0].id
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, pin_id)
+            assert ClipboardHistory.record_image(mut st.clipboard, old_img, 16, 16, t0)
+            assert ClipboardHistory.record(mut st.clipboard, "expired-hour-note", t0)
+            assert ClipboardHistory.record_image(mut st.clipboard, fresh_img, 16, 16, t0 + 1)
+            assert app_save_clipboard(st)
+
+            // One second before the 1h cutoff: nothing is pruned.
+            app_tick_clocks(mut st, host, t0 + 3_599, frozen_ns)
+            assert st.clipboard.items.len() == 4
+            assert std.sys.Fs.exists(old_img)?
+
+            // Jump wall clock across sleep to exact 1h cutoff while monotonic now_ns stays frozen.
+            app_tick_clocks(mut st, host, t0 + 3_600, frozen_ns)
+            assert st.clipboard.items.len() == 2
+            assert !std.sys.Fs.exists(old_img)?
+            assert std.sys.Fs.exists(fresh_img)?
+            assert std.sys.Fs.exists(pin_img)?
+            let reloaded = load_clipboard_history(home)
+            assert reloaded.items.len() == 2
+
+            // Switch to 1d and verify restart pruning drops expired unpinned items and PNGs.
+            st.overrides.clip_retention = ClipRetention.Day
+            st.clipboard.retention = ClipRetention.Day
+            save_override_store(home, st.overrides)
+            assert ClipboardHistory.record(mut st.clipboard, "day-fresh-note", t0 + 10)
+            assert app_save_clipboard(st)
+
+            let boot_st = test_launcher(ViewMode.Root, false)
+            boot_st.home = home.clone()
+            boot_st.overrides = load_override_store(home)
+            assert boot_st.overrides.clip_retention == ClipRetention.Day
+            boot_st.clipboard = load_clipboard_history(home)
+            app_clip_apply_limits(mut boot_st, host, t0 + 1 + 86_400)
+            assert boot_st.clipboard.items.len() == 2
+            assert !std.sys.Fs.exists(fresh_img)?
+            assert std.sys.Fs.exists(pin_img)?
+            assert boot_st.clipboard.items[0].text == "day-fresh-note"
+            assert boot_st.clipboard.items[1].pinned
+        }
+    }
+}
+
+test "expired clips vanish on opening Clipboard, sleep resume, Root search, Latest Clip, and Paste Deck (#1527)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let now_s = now_epoch_s()
+
+        // 1. Opening Clipboard History and resuming within monotonic grace window after sleep.
+        let st = cr_live_state("", ClipRetention.Hour)
+        assert ClipboardHistory.record(mut st.clipboard, "pinned-keep", now_s - 7_200)
+        let pid = st.clipboard.items[0].id
+        assert ClipboardHistory.toggle_pin(mut st.clipboard, pid)
+        assert ClipboardHistory.record(mut st.clipboard, "stale-hour-clip", now_s - 3_700)
+        app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+        assert st.clipboard.items.len() == 1 && st.clipboard.items[0].pinned
+        assert st.input.clip_indices.len() == 1
+
+        // Simulate hiding Clipboard, sleeping past 1h (monotonic clock barely moves), and summoning.
+        assert ClipboardHistory.record(mut st.clipboard, "slept-past-cutoff", now_s - 4_000)
+        app_refresh_clip_keep_local(mut st, .None, now_s - 4_000)
+        assert st.input.clip_indices.len() == 2
+        st.visible = false
+        st.panel.last_hidden_ns = std.sys.Clock.now()
+        app_summon(mut st, mut vs, host, std.sys.Clock.now())
+        assert st.mode is ViewMode.Clipboard
+        assert st.clipboard.items.len() == 1 && st.clipboard.items[0].pinned
+        assert st.input.clip_indices.len() == 1
+
+        // 2. Root search with clipboard items enabled and Latest Clip widget on empty Root.
+        let root_st = cr_live_state("", ClipRetention.Day)
+        root_st.overrides.clip_in_search = true
+        root_st.live.widgets_cfg = WidgetConfig.from_slug_list("clipboard")
+        assert ClipboardHistory.record(mut root_st.clipboard, "vanished-quartz-token", now_s - 86_500)
+        app_set_query_plain(mut root_st, "vanished-quartz")
+        app_rebuild_rows(mut root_st, host)
+        assert root_st.clipboard.items.len() == 0
+        assert !cr_has_clip_row(root_st.rows, "vanished-quartz")
+
+        assert ClipboardHistory.record(mut root_st.clipboard, "stale-widget-clip", now_s - 90_000)
+        app_enter_mode(mut root_st, mut vs, host, ViewMode.Root)
+        assert root_st.clipboard.items.len() == 0
+        assert !root_widgets_shows(root_st.live.root_widgets, WidgetKind.Clipboard)
+
+        // 3. Opening Paste Deck while already in Clipboard prunes expired queued cards.
+        let deck_st = cr_live_state("", ClipRetention.Hour)
+        deck_st.mode = ViewMode.Clipboard
+        deck_st.visible = true
+        assert ClipboardHistory.record(mut deck_st.clipboard, "stale-deck-card", now_s - 3_605)
+        let stale_id = deck_st.clipboard.items[0].id
+        let _ = clip_stack_push(mut deck_st.clipboard, stale_id)
+        assert ClipboardHistory.record(mut deck_st.clipboard, "fresh-deck-card", now_s - 60)
+        let fresh_id = deck_st.clipboard.items[0].id
+        let _ = clip_stack_push(mut deck_st.clipboard, fresh_id)
+        assert deck_st.clipboard.paste_stack.len() == 2
+        app_open_paste_deck(mut deck_st, mut vs, host, false, 1_000_000_000)
+        assert deck_st.clipboard.items.len() == 1 && deck_st.clipboard.items[0].id == fresh_id
+        assert deck_st.clipboard.paste_stack == [fresh_id]
+        assert deck_st.overlay.paste_deck.session_total == 1
+    }
+}
+
+test "live wall-clock prune stays deferred while cycling Retention in Settings (#1527)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let now_s = now_epoch_s()
+        let st = cr_live_state("", ClipRetention.Forever)
+        st.visible = true
+        assert ClipboardHistory.record(mut st.clipboard, "pinned-two-hours", now_s - 7_200)
+        let pid = st.clipboard.items[0].id
+        assert ClipboardHistory.toggle_pin(mut st.clipboard, pid)
+        assert ClipboardHistory.record(mut st.clipboard, "two-hours-old", now_s - 7_200)
+        assert ClipboardHistory.record(mut st.clipboard, "two-days-old", now_s - 2 * 86_400)
+
+        app_return_to_settings(mut st, mut vs, host, SettingRow.ClipRetention)
+        app_settings_step_clip(mut st, host, SettingRow.ClipRetention, true, 10)
+        assert st.overrides.clip_retention == ClipRetention.Hour
+        assert st.panel.settings.pending_clip_prune
+        assert !app_clip_prune_expired(mut st, now_s + 10)
+        app_tick_clocks(mut st, host, now_s + 20, 20)
+        assert st.clipboard.items.len() == 3
+
+        // Step to 1 Day and hide: only the 2-day-old unpinned clip is removed.
+        app_settings_step_clip(mut st, host, SettingRow.ClipRetention, true, 30)
+        assert st.overrides.clip_retention == ClipRetention.Day
+        assert st.clipboard.items.len() == 3
+        app_hide(mut st, host)
+        assert !st.panel.settings.pending_clip_prune
+        assert st.clipboard.retention == ClipRetention.Day
+        assert st.clipboard.items.len() == 2
+        assert st.clipboard.items[0].text == "two-hours-old"
+        assert st.clipboard.items[1].pinned
+    }
+}
+
+test "wall-clock retention prune fails closed when locked, keyless, unreadable, or truncated (#1527)" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-ret-lock")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let tsv_path = host_data_path(home, "clipboard.tsv")
+        let img_path = "${host_data_path(home, "clip-images")}/clip-locked.png"
+        let orig_png = cc_fake_png(0x22)
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let now_s = now_epoch_s()
+
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            assert Store.write_private_bytes(img_path, orig_png.view_of())
+            let st = cr_live_state(home, ClipRetention.Hour)
+            assert ClipboardHistory.record_image(mut st.clipboard, img_path, 8, 8, now_s - 7_200)
+            assert app_set_clip_encrypt(mut st, true) is .Ok(true)
+            let saved_tsv = std.sys.Fs.read(tsv_path)?
+            let saved_img = std.sys.Fs.read(img_path)?
+
+            // 1. Encrypted store locked (read_failed = true).
+            MemKeyCtl.set_available(false)
+            let (h_locked, _) = load_clipboard_history_with_key(home, true)
+            assert h_locked.read_failed && h_locked.locked_reason == CLIP_ENC_ERR_LOCKED_UNAVAIL
+            let locked_st = cr_live_state(home, ClipRetention.Hour)
+            locked_st.overrides.clip_encrypt = true
+            locked_st.clipboard = h_locked
+            locked_st.clipboard.retention = ClipRetention.Hour
+            assert !app_clip_prune_expired(mut locked_st, now_s)
+            app_enter_mode(mut locked_st, mut vs, host, ViewMode.Clipboard)
+            assert std.sys.Fs.read(tsv_path)? == saved_tsv
+            assert std.sys.Fs.read(img_path)? == saved_img
+
+            // 2. Encryption active without a loaded key (even if read_failed is false).
+            let nokey_st = cr_live_state(home, ClipRetention.Hour)
+            nokey_st.overrides.clip_encrypt = true
+            assert ClipboardHistory.record_image(mut nokey_st.clipboard, img_path, 8, 8, now_s - 7_200)
+            assert !app_clip_prune_expired(mut nokey_st, now_s)
+            assert nokey_st.clipboard.items.len() == 1
+            assert nokey_st.clipboard.evicted_image_paths.len() == 0
+            assert std.sys.Fs.read(tsv_path)? == saved_tsv
+            assert std.sys.Fs.read(img_path)? == saved_img
+
+            // 3. Unreadable plaintext file (read_failed = true) and skipped_rows > 0.
+            let bad_utf8: Vec<u8> = [0xff, 0xfe, 0x02]
+            std.sys.Fs.write(tsv_path, bad_utf8)?
+            let bad_st = cr_live_state(home, ClipRetention.Hour)
+            bad_st.clipboard = load_clipboard_history(home)
+            bad_st.clipboard.retention = ClipRetention.Hour
+            assert bad_st.clipboard.read_failed
+            ClipboardHistory.set_recording(mut bad_st.clipboard, true)
+            assert ClipboardHistory.record_image(mut bad_st.clipboard, img_path, 8, 8, now_s - 7_200)
+            assert !app_clip_prune_expired(mut bad_st, now_s)
+            assert std.sys.Fs.read(tsv_path)? == bad_utf8
+            assert std.sys.Fs.read(img_path)? == saved_img
+
+            let skip_st = cr_live_state(home, ClipRetention.Hour)
+            assert ClipboardHistory.record_image(mut skip_st.clipboard, img_path, 8, 8, now_s - 7_200)
+            skip_st.clipboard.skipped_rows = 1
+            assert !app_clip_prune_expired(mut skip_st, now_s)
+            assert skip_st.clipboard.items.len() == 1
+            assert skip_st.clipboard.evicted_image_paths.len() == 0
+            assert std.sys.Fs.read(tsv_path)? == bad_utf8
+            assert std.sys.Fs.read(img_path)? == saved_img
+        }
+    }
+}
+
+test "prune_expired compacts in order, queues victim files in order, and skips reconcile on no-op" {
+    let h = ClipboardHistory.new()
+    h.retention = ClipRetention.Hour
+    let now_s: i64 = 100_000
+    let old_s: i64 = now_s - 3_600
+    let fresh_s: i64 = now_s - 10
+
+    let id1 = clip_next_id(mut h)
+    h.items.push(clip_make_image_entry(id1, "/fixture/exp1.png", 8, 8, 10, old_s))
+    let id2 = clip_next_id(mut h)
+    let pin = clip_make_image_entry(id2, "/fixture/pin.png", 8, 8, 10, old_s)
+    pin.pinned = true
+    h.items.push(pin)
+    let id3 = clip_next_id(mut h)
+    h.items.push(clip_make_entry(id3, "fresh-a", fresh_s))
+    let id4 = clip_next_id(mut h)
+    h.items.push(clip_make_image_entry(id4, "/fixture/exp2.png", 8, 8, 10, old_s - 50))
+    let id5 = clip_next_id(mut h)
+    h.items.push(clip_make_entry(id5, "exp-text", old_s))
+    let id6 = clip_next_id(mut h)
+    h.items.push(clip_make_entry(id6, "fresh-b", fresh_s))
+
+    let _ = clip_stack_push(mut h, id1)
+    let _ = clip_stack_push(mut h, id3)
+    let _ = clip_stack_push(mut h, id4)
+    let rev0 = h.stack_revision
+
+    // No-op before cutoff and under Forever leave stack_revision and items untouched.
+    assert ClipboardHistory.prune_expired(mut h, old_s + 3_500) == 0
+    assert h.stack_revision == rev0 && h.evicted_image_paths.len() == 0
+    h.retention = ClipRetention.Forever
+    assert ClipboardHistory.prune_expired(mut h, now_s + 1_000_000) == 0
+    assert h.stack_revision == rev0
+
+    h.retention = ClipRetention.Hour
+    assert ClipboardHistory.prune_expired(mut h, now_s) == 3
+    assert h.items.len() == 3
+    assert h.items[0].id == id2 && h.items[1].id == id3 && h.items[2].id == id6
+    assert h.evicted_image_paths == ["/fixture/exp1.png", "/fixture/exp2.png"]
+    assert h.paste_stack == [id3] && h.stack_revision == rev0 + 1
+}
+
+test "stale Pin Entry action from Cmd+K does not unpin another clip after expiry (#2066)" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-pin-expire")?
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.home = resolve_store_home("/fixture", td.path().clone())
+            st.clipboard = clip_test_history()
+            st.clipboard.retention = ClipRetention.Hour
+            st.overrides.clip_retention = ClipRetention.Hour
+            let base_s = now_epoch_s()
+
+            assert ClipboardHistory.record(mut st.clipboard, "anchor", base_s - 5_000)
+            let anchor_id = st.clipboard.items[0].id
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, anchor_id)
+            assert ClipboardHistory.record(mut st.clipboard, "fleeting", base_s - 3_595)
+            let fleeting_id = st.clipboard.items[0].id
+            app_refresh_clip_keep(mut st, .Some(fleeting_id))
+            assert app_save_clipboard(st)
+
+            app_open_actions(mut st, host)
+            app_set_actions_query(mut st, host, "pin entry")
+            assert st.overlay.actions.open && st.overlay.actions.filtered[0].title == "Pin Entry"
+            assert st.overlay.actions.filtered[0].payload_idx == fleeting_id.raw.to_u64()
+
+            // Expire the targeted clip while Cmd+K remains open; selection shifts to anchor.
+            app_clip_prune_tick(mut st, host, base_s + 5)
+            assert st.clipboard.items.len() == 1
+            assert app_selected_clip_id(st) == .Some(anchor_id)
+            assert st.overlay.actions.open
+
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 5_000_000_000)
+            assert !st.overlay.actions.open
+            assert ClipboardHistory.is_pinned(st.clipboard, anchor_id)
+
+            app_clip_prune_tick(mut st, host, base_s + 6)
+            let disk = load_clipboard_history(st.home)
+            assert !disk.read_failed && disk.items.len() == 1 && disk.items[0].pinned
+
+            // Control: Pin Entry invoked before expiry still pins its intended clip.
+            assert ClipboardHistory.record(mut st.clipboard, "timely", base_s - 3_500)
+            let timely_id = st.clipboard.items[0].id
+            app_refresh_clip_keep(mut st, .Some(timely_id))
+            app_open_actions(mut st, host)
+            app_set_actions_query(mut st, host, "pin entry")
+            app_clip_prune_tick(mut st, host, base_s + 50)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 6_000_000_000)
+            assert ClipboardHistory.is_pinned(st.clipboard, timely_id)
+            assert ClipboardHistory.is_pinned(st.clipboard, anchor_id)
+        }
+    }
+}
+
+test "held Cmd+P ignores MOD_REPEAT so unpinning in Pinned does not hit the next clip (#2067)" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-pin-repeat")?
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.home = resolve_store_home("/fixture", td.path().clone())
+            st.clipboard = clip_test_history()
+            st.clipboard.retention = ClipRetention.Hour
+            st.overrides.clip_retention = ClipRetention.Hour
+            let base_s = now_epoch_s()
+
+            assert ClipboardHistory.record(mut st.clipboard, "older", base_s - 4_000)
+            let older_id = st.clipboard.items[0].id
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, older_id)
+            assert ClipboardHistory.record(mut st.clipboard, "newer", base_s)
+            let newer_id = st.clipboard.items[0].id
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, newer_id)
+            st.input.clip_filter = ClipFilter.Pinned
+            app_refresh_clip_keep(mut st, .Some(newer_id))
+            assert app_save_clipboard(st)
+
+            let ev = ui.HostEvent { kind: ui.EV_KEY, a: 'p', mods: MOD_CMD, ..host_event_zero() }
+            app_dispatch_event(mut st, mut vs, host, ev, 1_000)
+            assert !ClipboardHistory.is_pinned(st.clipboard, newer_id)
+            assert ClipboardHistory.is_pinned(st.clipboard, older_id)
+            assert app_selected_clip_id(st) == .Some(older_id)
+
+            // Auto-repeat in the list and inside Cmd+K must both be ignored.
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { mods: MOD_CMD | MOD_REPEAT, ..ev }, 400_000_000)
+            assert ClipboardHistory.is_pinned(st.clipboard, older_id)
+            app_open_actions(mut st, host)
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { mods: MOD_CMD | MOD_REPEAT, ..ev }, 500_000_000)
+            assert st.overlay.actions.open && ClipboardHistory.is_pinned(st.clipboard, older_id)
+            ActionsMenuState.close(mut st.overlay.actions)
+
+            app_clip_prune_tick(mut st, host, base_s + 1)
+            let disk = load_clipboard_history(st.home)
+            assert !disk.read_failed && disk.items.len() == 2 && disk.items[1].pinned
+
+            // A deliberate fresh press still unpins the next clip.
+            app_dispatch_event(mut st, mut vs, host, ev, 900_000_000)
+            assert !ClipboardHistory.is_pinned(st.clipboard, older_id)
+        }
+    }
+}
+
+test "Paste Deck cancels an active drag when the dragged top card expires (#2069)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Clipboard, false)
+        st.clipboard = clip_test_history()
+        st.clipboard.retention = ClipRetention.Hour
+
+        assert ClipboardHistory.record(mut st.clipboard, "head", 1_000)
+        let head = st.clipboard.items[0].id
+        assert ClipboardHistory.record(mut st.clipboard, "mid", 1_200)
+        let mid = st.clipboard.items[0].id
+        assert ClipboardHistory.record(mut st.clipboard, "tail", 1_400)
+        let tail = st.clipboard.items[0].id
+        assert clip_stack_push(mut st.clipboard, head) == 1
+        assert clip_stack_push(mut st.clipboard, mid) == 2
+        assert clip_stack_push(mut st.clipboard, tail) == 3
+
+        app_open_paste_deck_inline(mut st, false, 100)
+        let down = ui.HostEvent { kind: 4, a: 375 * 16, b: 190 * 16, ..host_event_zero() }
+        app_dispatch_event(mut st, mut vs, host, down, 110)
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 3, a: 290 * 16, ..down }, 120)
+        assert st.overlay.paste_deck.dragging && st.overlay.paste_deck.drag_clip_id == .Some(head)
+
+        // Retention tick removes head and clears the drag immediately.
+        app_clip_prune_tick(mut st, host, 4_600)
+        assert st.clipboard.paste_stack == [mid, tail]
+        assert !st.overlay.paste_deck.dragging && st.overlay.paste_deck.drag_clip_id is .None
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 5, a: 290 * 16, ..down }, 130)
+        assert st.clipboard.paste_stack == [mid, tail]
+
+        // Direct stack pruning without a tick still cannot drop or paste the new front card on release.
+        app_dispatch_event(mut st, mut vs, host, down, 200)
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 3, a: 460 * 16, ..down }, 210)
+        assert st.overlay.paste_deck.dragging && st.overlay.paste_deck.drag_clip_id == .Some(mid)
+        assert ClipboardHistory.prune_expired(mut st.clipboard, 4_800) == 1
+        assert st.clipboard.paste_stack == [tail]
+        app_handle_paste_deck_up(mut st, host, 460.0, 190.0, 220)
+        assert !st.overlay.paste_deck.dragging && st.clipboard.paste_stack == [tail]
+
+        // Control: dragging the surviving card left past the threshold still drops it.
+        app_dispatch_event(mut st, mut vs, host, down, 300)
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 3, a: 290 * 16, ..down }, 310)
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 5, a: 290 * 16, ..down }, 320)
+        assert st.clipboard.paste_stack.len() == 0
+    }
+}
+
+test "unpinning at the History Size limit enforces the cap in memory and on disk (#2070)" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-unpin-cap")?
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Clipboard, false)
+            let home = resolve_store_home("/fixture", td.path().clone())
+            st.home = home.clone()
+            st.clipboard = clip_test_history()
+            st.clipboard.max_items = ClipMaxItems.FiveHundred
+            st.overrides.clip_max_items = ClipMaxItems.FiveHundred
+            let base_s = now_epoch_s()
+
+            assert ClipboardHistory.record(mut st.clipboard, "stay-pin", base_s - 600)
+            let stay_pin = st.clipboard.items[0].id
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, stay_pin)
+            assert ClipboardHistory.record(mut st.clipboard, "drop-pin", base_s - 599)
+            let drop_pin = st.clipboard.items[0].id
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, drop_pin)
+            assert ClipboardHistory.record(mut st.clipboard, "fit-pin", base_s - 598)
+            let fit_pin = st.clipboard.items[0].id
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, fit_pin)
+            for i: u64 in 0..499 {
+                assert ClipboardHistory.record(mut st.clipboard, "row-$i", base_s - 500 + i.to_i64())
+            }
+            assert ClipboardHistory.unpinned_count(st.clipboard) == 499
+            assert app_save_clipboard(st)
+
+            // At 499 unpinned, unpinning one reaches 500 without evicting anything.
+            app_refresh_clip_keep(mut st, .Some(fit_pin))
+            app_handle_key(mut st, mut vs, host, 'p', MOD_CMD, 100)
+            assert st.overlay.toast == "Unpinned"
+            assert ClipboardHistory.unpinned_count(st.clipboard) == 500
+            assert clip_find_id(st.clipboard.items, fit_pin) is .Some
+
+            // Save failure while unpinning at 500 rolls back both the pin and any eviction.
+            app_refresh_clip_keep(mut st, .Some(drop_pin))
+            st.home = ""
+            app_handle_key(mut st, mut vs, host, 'p', MOD_CMD, 150)
+            assert st.overlay.toast == CLIP_SAVE_FAILED_TOAST
+            assert ClipboardHistory.is_pinned(st.clipboard, drop_pin)
+            assert ClipboardHistory.unpinned_count(st.clipboard) == 500
+            assert st.clipboard.items.len() == 502
+
+            // Unpinning at 500 trims back to 500 in memory and on disk while keeping other pins.
+            st.home = home
+            app_handle_key(mut st, mut vs, host, 'p', MOD_CMD, 200)
+            assert st.overlay.toast == "Unpinned"
+            assert ClipboardHistory.unpinned_count(st.clipboard) == 500
+            assert ClipboardHistory.is_pinned(st.clipboard, stay_pin)
+            assert ClipboardHistory.enforce_limits(mut st.clipboard) == 0
+
+            let disk = load_clipboard_history(st.home)
+            assert !disk.read_failed && !disk.index_missing && disk.skipped_rows == 0
+            assert ClipboardHistory.unpinned_count(disk) == 500
+            assert disk.items.len() == 501
+        }
+    }
+}
+
+test "stale Delete Entry and per-entry Cmd+K actions do not hit another clip after expiry (#2123)" {
+    let sample = clip_make_entry(ClipId { raw: 42 }, "https://example.com/?utm_source=x", 100)
+    for mode in [ClipEnterAction.Paste, ClipEnterAction.Copy] {
+        let acts = build_clipboard_actions_full_for(sample, 2, Platform.MacOS, mode)
+        for a in acts {
+            if clip_action_targets_entry(a.kind) {
+                assert a.payload_idx == 42
+            } else {
+                assert a.payload_idx == 0
+            }
+        }
+    }
+
+    provide { std.sys.Host, ClipboardSimStore, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-del-expire")?
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { Clipboard.Sim, switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.home = resolve_store_home("/fixture", td.path().clone())
+            st.clipboard = clip_test_history()
+            st.clipboard.retention = ClipRetention.Hour
+            st.overrides.clip_retention = ClipRetention.Hour
+            let base_s = now_epoch_s()
+
+            assert ClipboardHistory.record(mut st.clipboard, "anchor", base_s - 5_000)
+            let anchor_id = st.clipboard.items[0].id
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, anchor_id)
+            assert ClipboardHistory.record(mut st.clipboard, "fleeting", base_s - 3_595)
+            let fleeting_id = st.clipboard.items[0].id
+            app_refresh_clip_keep(mut st, .Some(fleeting_id))
+            assert app_save_clipboard(st)
+
+            // Open Cmd+K on fleeting, filter to Delete Entry, expire fleeting, then press Return.
+            app_open_actions(mut st, host)
+            app_set_actions_query(mut st, host, "delete entry")
+            assert st.overlay.actions.open && st.overlay.actions.filtered[0].kind is RowActionKind.DeleteClip
+            assert st.overlay.actions.filtered[0].payload_idx == fleeting_id.raw.to_u64()
+            app_clip_prune_tick(mut st, host, base_s + 5)
+            assert st.clipboard.items.len() == 1 && app_selected_clip_id(st) == .Some(anchor_id)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 5_000_000_000)
+            assert !st.overlay.actions.open
+            assert st.overlay.toast != "Deleted"
+            let disk = load_clipboard_history(st.home)
+            assert !disk.read_failed && !disk.index_missing && disk.skipped_rows == 0
+            assert disk.items.len() == 1 && disk.items[0].pinned && disk.items[0].text == "anchor"
+
+            // Stale Cmd+Backspace, Cmd+C, Add to Paste Stack, and Save as Snippet also ignore anchor.
+            assert host_write_clipboard(host, "sentinel")
+            let t2 = base_s + 100
+            assert ClipboardHistory.record(mut st.clipboard, "gone-a", t2 - 3_595)
+            let ga = st.clipboard.items[0].id
+            app_refresh_clip_keep(mut st, .Some(ga))
+            app_open_actions(mut st, host)
+            app_clip_prune_tick(mut st, host, t2 + 10)
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 6_000_000_000)
+            assert st.clipboard.items.len() == 1 && st.clipboard.items[0].id == anchor_id
+
+            let t3 = base_s + 200
+            assert ClipboardHistory.record(mut st.clipboard, "gone-b", t3 - 3_595)
+            let gb = st.clipboard.items[0].id
+            app_refresh_clip_keep(mut st, .Some(gb))
+            app_open_actions(mut st, host)
+            app_clip_prune_tick(mut st, host, t3 + 10)
+            app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 7_000_000_000)
+            assert ClipboardSimControl.read_text() == "sentinel"
+
+            let t4 = base_s + 300
+            assert ClipboardHistory.record(mut st.clipboard, "gone-c", t4 - 3_595)
+            let gc = st.clipboard.items[0].id
+            app_refresh_clip_keep(mut st, .Some(gc))
+            app_open_actions(mut st, host)
+            app_set_actions_query(mut st, host, "add to paste stack")
+            app_clip_prune_tick(mut st, host, t4 + 10)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 8_000_000_000)
+            assert st.clipboard.paste_stack.len() == 0
+
+            let t5 = base_s + 400
+            assert ClipboardHistory.record(mut st.clipboard, "gone-d", t5 - 3_595)
+            let gd = st.clipboard.items[0].id
+            app_refresh_clip_keep(mut st, .Some(gd))
+            app_open_actions(mut st, host)
+            app_set_actions_query(mut st, host, "save as snippet")
+            app_clip_prune_tick(mut st, host, t5 + 10)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 9_000_000_000)
+            assert !snip_editor_open(st)
+
+            // Control: Delete Entry before expiry deletes its target and keeps anchor pinned on disk.
+            let t6 = base_s + 500
+            assert ClipboardHistory.record(mut st.clipboard, "timely", t6 - 3_500)
+            let timely_id = st.clipboard.items[0].id
+            app_refresh_clip_keep(mut st, .Some(timely_id))
+            assert app_save_clipboard(st)
+            app_open_actions(mut st, host)
+            app_set_actions_query(mut st, host, "delete entry")
+            app_clip_prune_tick(mut st, host, t6 + 20)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 10_000_000_000)
+            assert st.overlay.toast == "Deleted"
+            let after = load_clipboard_history(st.home)
+            assert !after.read_failed && after.items.len() == 1 && after.items[0].pinned && after.items[0].text == "anchor"
+        }
+    }
+}

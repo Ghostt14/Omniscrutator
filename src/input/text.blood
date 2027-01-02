@@ -1,0 +1,217 @@
+/// Zero-domain text helpers every layer shares: finishing a byte builder, TSV field escaping, CR
+/// stripping, UTF-8-safe truncation, ASCII/numeric/percent scanners, 12-hour clock formatting,
+/// and trimmed decimal and scientific number formatting.
+namespace switchblade
+
+/// Convert a UTF-8 Bytes builder into an owned string in one allocation.
+priv fn bytes_into_str(buf: std.bytes.Bytes) -> str {
+    std.bytes.to_str(buf.view_of()) ?? ""
+}
+
+/// Nibble lookup tables matching the four TSV-escaped bytes: `\t` (0x09), `\n` (0x0a), `\r` (0x0d), `\\` (0x5c).
+priv const TSV_ESC_LO: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 2, 1, 0, 0]
+priv const TSV_ESC_HI: [u8; 16] = [1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+@inline
+priv fn tsv_escape_code(b: u8) -> u8 {
+    if b == '\\' { '\\' } else if b == '\t' { 't' } else if b == '\n' { 'n' } else { 'r' }
+}
+
+/// Append `s` to `buf` as one TSV field: backslash, tab, LF and CR become two-byte backslash escapes.
+priv fn tsv_push_escaped(mut buf: std.bytes.Bytes, s: str) {
+    let d: [u8] = s
+    let n = d.len()
+    let run: u64 = 0
+    while run < n {
+        let i = std.bytes.find_stop_nibble(d, run, n, TSV_ESC_LO, TSV_ESC_HI)
+        if i > run { buf.push_str(s[run..i]) }
+        if i == n { return () }
+        buf.push_byte('\\')
+        buf.push_byte(tsv_escape_code(d[i]))
+        run = i + 1
+    }
+}
+
+/// Append `s` to a UTF-8 `Builder` as one TSV field using the same escapes as [[tsv_push_escaped]].
+priv fn tsv_push_escaped_builder(mut buf: std.text.Builder, s: str) {
+    let d: [u8] = s
+    let n = d.len()
+    let run: u64 = 0
+    while run < n {
+        let i = std.bytes.find_stop_nibble(d, run, n, TSV_ESC_LO, TSV_ESC_HI)
+        if i > run { buf.push_str(s[run..i]) }
+        if i == n { return () }
+        buf.push_byte('\\')
+        buf.push_byte(tsv_escape_code(d[i]))
+        run = i + 1
+    }
+}
+
+/// Reverse `tsv_push_escaped` in O(N) into one Bytes buffer; an unknown or trailing backslash is kept as written.
+priv fn tsv_unescape(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let run = 0
+    let i = 0
+    while i < s.len() {
+        let code = if s.byte(i) == '\\' && i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        if code == '\\' || code == 't' || code == 'n' || code == 'r' {
+            if i > run { buf.push_str(s[run..i]) }
+            buf.push_byte(if code == 't' { '\t' } else if code == 'n' { '\n' } else if code == 'r' { '\r' } else { '\\' })
+            i = i + 2
+            run = i
+        } else {
+            i = i + 1
+        }
+    }
+    if s.len() > run { buf.push_str(s[run..s.len()]) }
+    bytes_into_str(buf)
+}
+
+/// `line` without one trailing CR, so CRLF input parses like LF input.
+priv fn strip_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+        line[0..(line.len() - 1)].clone()
+    } else {
+        line.clone()
+    }
+}
+
+/// The largest byte offset at or below `max_bytes` that falls on a UTF-8 character boundary of `s`.
+@budget(max_heap_allocs: 0)
+priv fn utf8_floor(s: str, max_bytes: u64) -> u64 {
+    let cap: u64 = if max_bytes < s.len() { max_bytes } else { s.len() }
+    loop (at: u64 = cap) {
+        if at == 0 || std.text.is_char_boundary(s, at) {
+            break at
+        } else {
+            continue(at - 1)
+        }
+    }
+}
+
+/// `draft` plus `text` without control characters, cut on a character boundary at `max` bytes:
+/// what a one-line editor well keeps as someone types or pastes.
+priv fn draft_append_capped(draft: str, text: str, max: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(draft.len() + text.len())
+    out.push_str(draft)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= ' ' && b != 0x7f { out.push_byte(b) }
+    }
+    let s = bytes_into_str(out)
+    if s.len() <= max { s } else { s[0..utf8_floor(s, max)].clone() }
+}
+
+/// First byte offset at or after `from` that is not ASCII whitespace.
+@budget(max_heap_allocs: 0)
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    std.text.skip_bytes(s, from, std.text.is_ascii_space)
+}
+
+/// First byte offset at or after `from` equal to `target`, or `None`.
+@budget(max_heap_allocs: 0)
+priv fn find_byte_at(s: str, target: u8, from: u64) -> Option<u64> {
+    std.text.find_byte_from(s, from, |b: u8| -> bool { b == target })
+}
+
+/// Hex digit value `0..=15` for ASCII `0-9`, `a-f`, or `A-F`, else `None`.
+@budget(max_heap_allocs: 0)
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    std.enc.hex_nibble(b)
+}
+
+/// Non-empty ASCII decimal digit run as `u64` (`0..=u64.MAX`), rejecting signs, whitespace, and overflow.
+@budget(max_heap_allocs: 0)
+priv fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0 || !std.text.is_ascii_digit(s.byte(0)) { return .None }
+    let out: Option<u64> = try std.num.parse_u64(s)
+    out
+}
+
+/// Forgiving UTF-8-validated percent decoder: valid `%XX` escapes decode (and `+` becomes `' '`
+/// when `plus_as_space`); invalid `%` sequences stay literal, and non-UTF-8 output falls back to `s`.
+priv fn percent_decode_forgiving(s: str, plus_as_space: bool) -> str {
+    let fast: str = ""
+    let ok = if plus_as_space {
+        (try std.enc.push_percent_decode_form(mut fast, s)).is_ok()
+    } else {
+        (try std.enc.push_percent_decode(mut fast, s)).is_ok()
+    }
+    if ok { return fast }
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if plus_as_space && b == '+' {
+            buf.push_byte(' ')
+            i = i + 1
+        } else if b == '%' && i + 2 < s.len() {
+            match (hex_nibble(s.byte(i + 1)), hex_nibble(s.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    buf.push_byte(hi * 16 + lo)
+                    i = i + 3
+                }
+                _ => { buf.push_byte(b); i = i + 1 }
+            }
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    match (try std.bytes.to_str(buf.view_of())).ok() {
+        .Some(v) => v.clone()
+        .None => s.clone()
+    }
+}
+
+/// Two-digit zero-padded unsigned integer (`0..9` -> `"00".."09"`).
+priv fn fmt_pad2(x: u64) -> str {
+    if x < 10 { "0$x" } else { "$x" }
+}
+
+/// 12-hour clock string (`"12:00 AM"`, `"9:05 AM"`, `"3:45 PM"`) for `h24` (`0..24`) and `min` (`0..60`).
+priv fn fmt_clock12(h24: u64, min: u64) -> str {
+    let h = h24 % 24
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+    let ap = if h < 12 { "AM" } else { "PM" }
+    "$h12:${fmt_pad2(min)} $ap"
+}
+
+/// The end of `raw` once trailing fractional zeros and a bare decimal point are trimmed.
+@budget(max_heap_allocs: 0)
+priv fn fmt_trimmed_end(raw: str) -> u64 {
+    let end: u64 = raw.len()
+    if raw.contains(".") {
+        while end > 0 && raw.byte(end - 1) == '0' { end = end - 1 }
+        if end > 0 && raw.byte(end - 1) == '.' { end = end - 1 }
+    }
+    end
+}
+
+/// `v` with at most `frac_digits` decimals, trailing zeros and a bare point trimmed, never "-0".
+priv fn fmt_decimal_trimmed(v: f64, frac_digits: u8) -> str {
+    let raw: str = ""
+    std.text.push_f64(mut raw, v, frac_digits)
+    let end: u64 = fmt_trimmed_end(raw)
+    let out: str = if end == 0 { "0" } else { raw[0..end].clone() }
+    if out == "-0" { "0" } else { out }
+}
+
+/// `v` in scientific notation (`1.5e-7`): a mantissa in [1, 10) with at most `frac_digits` trimmed
+/// decimals; a mantissa that rounds up to 10 carries into the exponent.
+priv fn fmt_sci(v: f64, frac_digits: u8) -> str {
+    if std.f64.is_nan(v) { return "NaN" }
+    if !std.f64.is_finite(v) { return if v < 0.0 { "-inf" } else { "inf" } }
+    let m: f64 = v.abs()
+    let exp: i64 = 0
+    while m >= 10.0 { m = m * 0.1; exp = exp + 1 }
+    while m > 0.0 && m < 1.0 { m = m * 10.0; exp = exp - 1 }
+    let raw: str = ""
+    std.text.push_f64(mut raw, m, frac_digits)
+    let carried: bool = raw.starts_with("10")
+    let out: str = if v < 0.0 { "-" } else { "" }
+    out.push(if carried { "1" } else { raw[0..fmt_trimmed_end(raw)].clone() })
+    out.push("e")
+    std.text.push_i64(mut out, if carried { exp + 1 } else { exp })
+    out
+}

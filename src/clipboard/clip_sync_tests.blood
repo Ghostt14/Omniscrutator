@@ -1,0 +1,278 @@
+/// Regression tests for shared link-preview file cleanup and link-preview fetch normalization.
+namespace switchblade
+
+priv fn cs_select_text(mut st: LauncherState, text: str) {
+    for i: u64 in 0..st.input.clip_indices.len() {
+        if st.clipboard.items[st.input.clip_indices[i]].text == text { st.selected = i }
+    }
+}
+
+priv fn cs_check_shared_delete(tag: str, keep: str, drop: str) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let tmp = "${std.sys.temp_dir()}/sb-shared-$tag-${std.sys.Process.pid()}"
+    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+    let st = test_launcher(ViewMode.Clipboard, false)
+    st.home = resolve_store_home("/Users/example", tmp)
+    let dir = app_link_preview_cache_dir(st.home)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.make_dir_all(host_data_path(st.home, "clip-images"))?
+    st.clipboard = ClipboardHistory.new()
+    st.clipboard.recording = true
+    let keep_file = lp_media_dest(dir, link_cache_key_hex(keep), "thumb")
+    let drop_file = lp_media_dest(dir, link_cache_key_hex(drop), "thumb")
+    for (url, file) in [(keep.clone(), keep_file.clone()), (drop.clone(), drop_file.clone())] {
+        std.sys.Fs.write(file, std.bytes.of_str("picture"))?
+        assert ClipboardHistory.record(mut st.clipboard, url, 100)
+        assert ClipboardHistory.set_link_preview(mut st.clipboard, url, LinkPreview {
+            status: LinkPreviewStatus.Ready,
+            title: "Post",
+            thumb_path: file.clone(),
+            fetched_at_s: 100,
+        })
+    }
+    app_refresh_clip_keep_at(mut st, .None, 100)
+    cs_select_text(mut st, drop)
+    app_exec_clip_action(mut st, HostHandle { raw: 0 }, RowActionKind.DeleteClip, 10)
+    assert st.overlay.toast == "Deleted"
+    assert st.clipboard.items.len() == 1 && st.clipboard.items[0].text == keep
+    assert std.sys.Fs.exists(keep_file)?
+
+    // Deleting the final clip referencing the file removes it from the cache.
+    cs_select_text(mut st, keep)
+    app_exec_clip_action(mut st, HostHandle { raw: 0 }, RowActionKind.DeleteClip, 20)
+    assert st.clipboard.items.len() == 0
+    assert !std.sys.Fs.exists(keep_file)?
+}
+
+test "deleting one copy of a shared X or YouTube link keeps the cached preview image until the last copy is deleted" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            cs_check_shared_delete("x", "https://x.com/nasa/status/1894028471920384001", "https://x.com/nasa/status/1894028471920384001?s=20")?
+            cs_check_shared_delete("yt", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30s")?
+            cs_check_shared_delete("other", "https://x.com/nasa/status/1894028471920384001", "https://x.com/nasa/status/1894028471920384002")?
+        }
+    }
+}
+
+priv fn cs_fetch_and_apply(raw: str, want_url: str) needs { AppServices, HttpSimControl, std.sys.Clock } {
+    HttpSimControl.reset()
+    let st = test_launcher(ViewMode.Clipboard, false)
+    st.home = resolve_store_home("/Users/example", "/tmp/example-home")
+    st.visible = true
+    st.clipboard = ClipboardHistory.new()
+    st.clipboard.recording = true
+    assert ClipboardHistory.record(mut st.clipboard, raw, 100)
+    app_refresh_clip_keep_at(mut st, .None, 100)
+    assert st.clipboard.items[0].kind is ClipKind.Link
+    let host = HostHandle { raw: 1 }
+    app_maybe_fetch_selected_link(mut st, host, 1_000_000_000, 100)
+    app_maybe_fetch_selected_link(mut st, host, 2_000_000_000, 101)
+    let urls = HttpSimControl.requests().map(|r: HttpSimRequest| -> str { r.url.clone() })
+    assert urls.len() == 1 && urls[0] == want_url
+    assert st.clipboard.items[0].link_meta().status is LinkPreviewStatus.Pending
+    assert st.live.link_in_flight_url == want_url
+
+    // Completed wire record uses the normalized URL and must attach back to the original clip text.
+    let meta = LinkPreview { status: LinkPreviewStatus.Ready, title: "Loaded Post", fetched_at_s: 102 }
+    assert ClipboardHistory.set_link_preview(mut st.clipboard, want_url, meta)
+    assert st.clipboard.items[0].link_meta().status is LinkPreviewStatus.Ready
+    assert st.clipboard.items[0].link_meta().title == "Loaded Post"
+    assert st.clipboard.items[0].text == raw
+}
+
+test "links with trailing whitespace or mixed-case HTTPS scheme fetch and attach previews" {
+    provide { std.sys.Host, HttpSimStore, AppTest } {
+        provide { Http.Sim } {
+            cs_fetch_and_apply("https://example.com/post\n", "https://example.com/post")
+            cs_fetch_and_apply("https://example.com/post ", "https://example.com/post")
+            cs_fetch_and_apply("Https://example.com/post", "https://example.com/post")
+            cs_fetch_and_apply("HTTPS://example.com/post\n", "https://example.com/post")
+            cs_fetch_and_apply("https://example.com/post", "https://example.com/post")
+        }
+    }
+    assert classify_clip_text("https://example.com and more") is ClipKind.Text
+}
+
+test "failed refresh preserves a saved Ready link preview and backs off before retrying" {
+    provide { std.sys.Host, HttpSimStore, AppTest } {
+        provide { Http.Sim } {
+            HttpSimControl.reset()
+            let st = test_launcher(ViewMode.Clipboard, false)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 1 }
+            st.home = resolve_store_home("/Users/example", "/tmp/example-home")
+            st.visible = true
+            st.clipboard = ClipboardHistory.new()
+            st.clipboard.recording = true
+            let url = "https://example.com/post"
+            let thumb = "/tmp/example-home/thumb.png"
+            let now_s = now_epoch_s()
+            let old_s = now_s - 8 * 86_400
+            assert ClipboardHistory.record(mut st.clipboard, url, old_s)
+            assert ClipboardHistory.set_link_preview(mut st.clipboard, url, LinkPreview {
+                status: LinkPreviewStatus.Ready,
+                title: "Quarterly Roadmap",
+                thumb_path: thumb.clone(),
+                fetched_at_s: old_s,
+            })
+            app_refresh_clip_keep_at(mut st, .None, old_s)
+            assert ClipboardHistory.encode_tsv(st.clipboard).contains("Quarterly Roadmap")
+
+            // Selecting the stale link triggers a background refresh while keeping Ready on disk.
+            app_maybe_fetch_selected_link(mut st, host, 1_000_000_000, now_s)
+            app_maybe_fetch_selected_link(mut st, host, 2_000_000_000, now_s)
+            assert HttpSimControl.requests().len() == 1
+            assert st.clipboard.items[0].link_meta().status is LinkPreviewStatus.Ready
+            assert ClipboardHistory.encode_tsv(st.clipboard).contains("Quarterly Roadmap")
+            assert ClipboardHistory.encode_tsv(st.clipboard).contains(thumb)
+
+            // Offline failure keeps the saved title, picture, search blob, and original fetch time.
+            HttpSimControl.push_event(sim_http_err(HttpSimControl.requests()[0].req_id, "network_error"), false)
+            app_http_on_ready(mut st, mut vs, host, 3_000_000_000)
+            assert st.live.link_in_flight_url == ""
+            assert st.clipboard.items[0].link_meta().status is LinkPreviewStatus.Ready
+            assert st.clipboard.items[0].link_meta().title == "Quarterly Roadmap"
+            assert st.clipboard.items[0].link_meta().thumb_path == thumb
+            assert st.clipboard.items[0].link_meta().fetched_at_s == old_s
+            assert st.clipboard.items[0].lower.contains("roadmap")
+            assert ClipboardHistory.encode_tsv(st.clipboard).contains("Quarterly Roadmap")
+            assert ClipboardHistory.encode_tsv(st.clipboard).contains(thumb)
+
+            // Backoff prevents an immediate retry loop; retrying after LINK_NEG_TTL_S is allowed.
+            let failed_s = st.clipboard.items[0].link_meta().refresh_failed_at_s
+            assert failed_s > 0
+            app_maybe_fetch_selected_link(mut st, host, 4_000_000_000, failed_s + 10)
+            assert HttpSimControl.requests().len() == 1
+            app_maybe_fetch_selected_link(mut st, host, 5_000_000_000, failed_s + LINK_NEG_TTL_S + 1)
+            assert HttpSimControl.requests().len() == 2
+
+            // A successful refresh still replaces the old preview and clears the failure backoff.
+            let fresh_s = failed_s + LINK_NEG_TTL_S + 2
+            assert ClipboardHistory.set_link_preview(mut st.clipboard, url, LinkPreview {
+                status: LinkPreviewStatus.Ready,
+                title: "Updated Roadmap",
+                thumb_path: "/tmp/example-home/thumb2.png",
+                fetched_at_s: fresh_s,
+            })
+            assert st.clipboard.items[0].link_meta().title == "Updated Roadmap"
+            assert st.clipboard.items[0].link_meta().refresh_failed_at_s == 0
+            assert st.clipboard.items[0].lower.contains("updated")
+
+            // A link with no prior preview is still marked Failed when its first fetch fails.
+            HttpSimControl.reset()
+            let fresh_url = "https://example.com/never-seen"
+            assert ClipboardHistory.record(mut st.clipboard, fresh_url, fresh_s)
+            app_refresh_clip_keep_at(mut st, .None, fresh_s)
+            cs_select_text(mut st, fresh_url)
+            app_maybe_fetch_selected_link(mut st, host, 6_000_000_000, fresh_s)
+            app_maybe_fetch_selected_link(mut st, host, 7_000_000_000, fresh_s)
+            assert HttpSimControl.requests().len() == 1
+            assert st.clipboard.items[0].link_meta().status is LinkPreviewStatus.Pending
+            HttpSimControl.push_event(sim_http_err(HttpSimControl.requests()[0].req_id, "network_error"), false)
+            app_http_on_ready(mut st, mut vs, host, 8_000_000_000)
+            assert st.clipboard.items[0].link_meta().status is LinkPreviewStatus.Failed
+        }
+    }
+}
+
+test "local image file path clips resolve safely and render a preview while keeping text (#1147)" {
+    let home = "/Users/example"
+    assert clip_local_image_candidate("/tmp/shot.png", Platform.MacOS, home) == .Some("/tmp/shot.png")
+    assert clip_local_image_candidate("  \"~/Pictures/shot 1.HEIC\"  ", Platform.MacOS, home) == .Some("/Users/example/Pictures/shot 1.HEIC")
+    assert clip_local_image_candidate("'~/Desktop/pic.webp'\n", Platform.Linux, home) == .Some("/Users/example/Desktop/pic.webp")
+    assert clip_local_image_candidate(" \"C:/Users/example/a.jpg\" ", Platform.Windows, "C:\\Users\\example") == .Some("C:\\Users\\example\\a.jpg")
+
+    for bad in [
+        "",
+        "   ",
+        "\"\"",
+        "relative/shot.png",
+        "./shot.png",
+        "/.png",
+        "/tmp/.png",
+        "/tmp/notes.txt",
+        "/tmp/shot.png\n/tmp/two.png",
+        "https://example.com/shot.png",
+        "file:///tmp/shot.png",
+        "smb://server/share/shot.png",
+        "//server/share/shot.png",
+        "\\\\server\\share\\shot.png",
+        "/net/server/shot.png",
+        "/Network/Servers/shot.png",
+        "\"/tmp/mismatched.png'",
+    ] {
+        assert clip_local_image_candidate(bad, Platform.MacOS, home) is .None
+    }
+    assert clip_local_image_candidate("\\\\server\\share\\shot.png", Platform.Windows, "C:\\Users\\example") is .None
+    assert clip_local_image_candidate("~/shot.png", Platform.MacOS, "") is .None
+
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let plat = Platform.detect()
+        let tmp = "${std.sys.temp_dir()}/sb-clip-imgpath-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        std.sys.Fs.make_dir_all(tmp)?
+        let img = "$tmp/shot.png"
+        let want_img = if plat.is_windows() { win_normalize_copy_path(img) } else { img.clone() }
+        let empty = "$tmp/empty.png"
+        let dir_img = "$tmp/folder.png"
+        std.sys.Fs.write(img, std.bytes.of_str("png-bytes"))?
+        std.sys.Fs.write(empty, std.bytes.of_str(""))?
+        std.sys.Fs.make_dir_all(dir_img)?
+
+        assert clip_resolve_local_image_path(" \"$img\" ", plat, tmp) == want_img
+        assert clip_resolve_local_image_path("~/shot.png", plat, tmp) == want_img
+        assert clip_resolve_local_image_path(empty, plat, tmp) == ""
+        assert clip_resolve_local_image_path(dir_img, plat, tmp) == ""
+        assert clip_resolve_local_image_path("$tmp/missing.png", plat, tmp) == ""
+
+        let st = test_launcher(ViewMode.Clipboard, false)
+        st.platform = plat
+        st.visible = true
+        st.home = tmp.clone()
+        st.clipboard = ClipboardHistory.new()
+        st.clipboard.recording = true
+        let quoted = "  \"$img\"  "
+        assert ClipboardHistory.record(mut st.clipboard, quoted, 100)
+        app_refresh_clip_keep_at(mut st, .None, 100)
+        st.selected = 0
+
+        // Demo mode never probes local paths.
+        st.demo = true
+        app_sync_selected_clip_image_path(mut st)
+        assert st.clipboard.items[0].preview_image_path == ""
+
+        // Live mode resolves the preview path while keeping kind Text and exact copied text.
+        st.demo = false
+        app_sync_selected_clip_image_path(mut st)
+        assert st.clipboard.items[0].kind is ClipKind.Text
+        assert st.clipboard.items[0].text == quoted
+        assert st.clipboard.items[0].preview_image_path == want_img
+        assert st.clipboard.items[0].image_path == ""
+
+        // Rendering emits ICON_IMAGE_FILE for both the row thumbnail and the split-pane preview card.
+        let vs = LauncherViewState.new()
+        let full = ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H)
+        provide { TextMeasure.Fixed } {
+            let _ = render_clipboard_view(
+                mut vs, st.clipboard, CatalogIndex.new(), st.input.clip_indices,
+                FrameOptions { mode: ViewMode.Clipboard, headless: true, reduced_motion: true },
+                false, "", 0.0, 0, 0.0, GlassConfig {}, ActionsMenuState {}, "", 200, 0, full,
+            )
+        }
+        let saw_mini = false
+        let saw_stage = false
+        for ic in vs.icons {
+            let rw = std.simd.f32x4.to_array(ic.rect)[2]
+            if ic.kind == ICON_IMAGE_FILE && rw < 30.0 { saw_mini = true }
+            if ic.kind == ICON_IMAGE_FILE && rw > 100.0 { saw_stage = true }
+        }
+        assert saw_mini && saw_stage
+
+        // Deleting the clip never queues the user's local image file for unlink, and TSV omits it.
+        let tsv = ClipboardHistory.encode_tsv(st.clipboard)
+        let decoded = ClipboardHistory.decode_tsv(tsv)
+        assert decoded.items[0].image_path == "" && decoded.items[0].preview_image_path == ""
+        let cid = st.clipboard.items[0].id
+        assert ClipboardHistory.delete(mut st.clipboard, cid)
+        assert st.clipboard.evicted_image_paths.len() == 0
+    }
+}

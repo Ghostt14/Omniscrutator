@@ -1,0 +1,306 @@
+/// Contacts controller: first-open TCC prompt + opened-once flag, request/ready plumbing, action
+/// builders and executors, keyboard/click routing, and the birthday merge into Schedule.
+namespace switchblade
+
+/// Reapply even an empty set so revoked access removes synthetic birthdays.
+priv fn app_merge_contacts_birthdays(mut st: LauncherState, now_s: i64) {
+    if st.live.schedule.status is ScheduleStatus.Ready {
+        ScheduleState.apply_birthdays(mut st.live.schedule, st.live.contacts.items, now_s, st.rt.tz_offset_s)
+        ScheduleState.rebuild_rows(mut st.live.schedule, if st.mode is ViewMode.Schedule { st.query } else { "" }, now_s, st.rt.tz_offset_s)
+    }
+}
+
+/// Load demo contacts (non-live), mark Linux unsupported, or request a live native fetch
+/// (CNContactStore on macOS, the Contacts folder on Windows).
+priv fn app_request_contacts(mut st: LauncherState, host: HostHandle, ask_perm: bool) needs { Contacts, std.sys.Clock } {
+    let now_s = now_epoch_s()
+    if !contacts_platform_supported(st.platform) {
+        st.live.contacts.status = ContactsStatus.Unsupported
+        st.live.contacts.truncated = false
+        st.live.contacts.items = []
+        st.live.contacts.search_keys = []
+        st.live.contacts.filtered = []
+        st.dirty = true
+        return ()
+    }
+    if !st.is_live() {
+        st.live.contacts = ContactsState.demo(now_s, st.rt.tz_offset_s)
+        st.live.contacts.filtered = contacts_filter_state(st.live.contacts, st.query)
+        app_merge_contacts_birthdays(mut st, now_s)
+        st.dirty = true
+        return ()
+    }
+    if !(st.live.contacts.status is ContactsStatus.Ready) {
+        st.live.contacts.status = ContactsStatus.Loading
+    }
+    if !host_contacts_request(host, ask_perm) && !(st.live.contacts.status is ContactsStatus.Ready) {
+        st.live.contacts.status = ContactsStatus.Error
+    }
+    st.dirty = true
+}
+
+/// First time the mode opens: persist the opened-once flag (no contact data) and prompt for access.
+priv fn app_contacts_on_enter(mut st: LauncherState, host: HostHandle) needs { Contacts, std.sys.Clock } {
+    if contacts_platform_supported(st.platform) && !st.overrides.contacts_opened {
+        st.overrides.contacts_opened = true
+        st.overrides.contacts_opened_set = true
+        st.live.contacts.opened_dirty = true
+    }
+    let now_s = now_epoch_s()
+    if st.platform.is_macos() || st.live.contacts.opened_dirty || !(st.live.contacts.status is ContactsStatus.Ready) || now_s >= st.live.contacts.fetched_s + 120 {
+        app_request_contacts(mut st, host, true)
+    }
+}
+
+/// Recover from System Settings without treating a focus change as consent to prompt.
+priv fn app_contacts_on_focus(mut st: LauncherState, host: HostHandle) needs { Contacts } {
+    if !st.platform.is_macos() { return () }
+    if st.mode is ViewMode.Contacts || (st.mode is ViewMode.Settings && settings_selected_row(st) is .Some(SettingRow.Contacts)) {
+        let _ = host_contacts_request(host, false)
+    }
+}
+
+/// Open the Contacts mode from a Root contact row, then reveal that contact on frame 0.
+priv fn app_enter_contact_from_root(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, contact_idx: u64) needs { AppServices, std.sys.Clock } {
+    let target_id = if contact_idx < st.live.contacts.items.len() { st.live.contacts.items[contact_idx].id.clone() } else { "" }
+    app_enter_mode(mut st, mut vs, host, ViewMode.Contacts)
+    st.live.contacts.filtered = contacts_filter_state(st.live.contacts, "")
+    if target_id.len() > 0 {
+        let pos: u64 = 0
+        let found = for i: u64 in 0..st.live.contacts.filtered.len() {
+            if st.live.contacts.items[st.live.contacts.filtered[i]].id == target_id {
+                pos = i
+                break true
+            }
+        } else { false }
+        if found {
+            st.selected = pos
+            st.scroll_y = contacts_list_viewport(st.live.contacts.filtered.len()).reveal(0.0, pos)
+            st.dirty = true
+        }
+    }
+}
+
+/// Apply a non-empty Contacts TSV payload: parse, merge birthdays, and update only the active view.
+priv fn app_contacts_apply_tsv(mut st: LauncherState, host: HostHandle, raw: str, now_s: i64) needs { AppServices, std.sys.Clock } {
+    if raw.len() == 0 { return () }
+    let keep = if st.mode is ViewMode.Contacts && st.selected < st.live.contacts.filtered.len() {
+        st.live.contacts.items[st.live.contacts.filtered[st.selected]].id.clone()
+    } else if st.mode is ViewMode.Root && st.selected < st.rows.len() {
+        st.rows[st.selected].uri_key.clone()
+    } else { "" }
+    ContactsState.parse_tsv(mut st.live.contacts, raw, now_s)
+    app_merge_contacts_birthdays(mut st, now_s)
+    if st.mode is ViewMode.Contacts {
+        st.live.contacts.filtered = contacts_filter_state(st.live.contacts, st.query)
+        let n = st.live.contacts.filtered.len()
+        if n == 0 { st.selected = 0 } else if st.selected >= n { st.selected = n - 1 }
+        for i in 0..n {
+            if st.live.contacts.items[st.live.contacts.filtered[i]].id == keep {
+                st.selected = i
+                break ()
+            }
+        }
+        // A removed card or changed phone/email set invalidates an open menu.
+        if st.overlay.actions.open { ActionsMenuState.close(mut st.overlay.actions) }
+        st.scroll_y = contacts_list_viewport(n).reveal(st.scroll_y, st.selected)
+    } else if st.mode is ViewMode.Schedule {
+        let n = st.live.schedule.rows.len()
+        if n == 0 { st.selected = 0 } else if st.selected >= n { st.selected = n - 1 }
+        st.scroll_y = sched_viewport(st.live.schedule).clamp(st.scroll_y)
+    } else if st.mode is ViewMode.Root {
+        let contact = keep.starts_with("contact:")
+        let prev_sel = st.selected
+        let was_visible = root_row_visible(st, prev_sel)
+        app_rebuild_rows(mut st, host)
+        let (sel, close) = watch_restore_root_selection(st.rows, prev_sel, keep, contact || st.overlay.actions.open)
+        st.selected = sel
+        if st.overlay.actions.open && (contact || close) { ActionsMenuState.close(mut st.overlay.actions) }
+        st.scroll_y = root_scroll_after_refresh(st, prev_sel, sel, was_visible)
+    } else if st.mode is ViewMode.Widgets {
+        app_sync_live_widgets(mut st, now_s)
+    }
+    st.dirty = true
+}
+
+/// A Contacts fetch finished: persist the opened-once flag, refresh permissions, and apply the TSV payload.
+priv fn app_contacts_on_ready(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if st.live.contacts.opened_dirty {
+        save_override_store(st.home, st.overrides)
+        st.live.contacts.opened_dirty = false
+    }
+    if st.mode is ViewMode.Settings { app_refresh_settings_permissions(mut st, host, std.sys.Clock.now()) }
+    let raw = host_contacts_read(host)
+    app_contacts_apply_tsv(mut st, host, raw, now_epoch_s())
+}
+
+/// The spec actions, filtered to what a contact carries and to what the platform can open.
+/// macOS adds Messages/FaceTime; Windows opens the local card file and mailto: links.
+priv fn build_contact_actions_flags(platform: Platform, cap: ContactCapability, in_root: bool) -> Vec<RowAction> {
+    let has_email = cap is ContactCapability.EmailOnly || cap is ContactCapability.EmailAndPhone
+    let has_phone = cap is ContactCapability.PhoneOnly || cap is ContactCapability.EmailAndPhone
+    let mod = platform.mod_symbol()
+    let out: Vec<RowAction> = []
+    if in_root {
+        out.push(act_make(RowActionKind.Open, "Show Contact", "person.crop.circle", "↵"))
+    }
+    let open_lbl = if platform.is_windows() { "Open Contact" } else { "Open in Contacts" }
+    out.push(act_make(RowActionKind.ContactOpenInContacts, open_lbl, "arrow.up.forward.app", if in_root { "${mod}O" } else { "↵" }))
+    if has_email {
+        out.push(act_make(RowActionKind.ContactComposeEmail, "Compose Email", "envelope", "${mod}E"))
+        out.push(act_make(RowActionKind.ContactCopyEmail, "Copy Email", "doc.on.doc", "${mod}C"))
+    }
+    if platform.is_macos() && (has_phone || has_email) {
+        out.push(act_make(RowActionKind.ContactMessages, "Messages", "message", "${mod}M"))
+        out.push(act_make(RowActionKind.ContactFaceTimeVideo, "FaceTime Video", "video", ""))
+        out.push(act_make(RowActionKind.ContactFaceTimeAudio, "FaceTime Audio", "phone", ""))
+    }
+    if has_phone {
+        out.push(act_make(RowActionKind.ContactCopyPhone, "Copy Phone", "phone", if has_email { "${mod}⇧C" } else { "${mod}C" }))
+    }
+    out
+}
+
+/// Cmd+K actions for the Contacts view: the selected contact's applicable actions plus always Refresh.
+priv fn build_contacts_view_actions(cs: ContactsState, selected: u64, platform: Platform) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if cs.status is ContactsStatus.Ready && selected < cs.filtered.len() {
+        let c = cs.items[cs.filtered[selected]]
+        out.append_move(move build_contact_actions_flags(platform, contact_capability(ContactPresence { email: c.emails.len() > 0, phone: c.phones.len() > 0 }), false))
+    }
+    let access = contacts_access_label(cs.status, platform)
+    if access.len() > 0 {
+        out.push(act_make(RowActionKind.ContactAccess, access, if cs.status is ContactsStatus.Denied { "gearshape" } else { "person.crop.circle" }, "↵"))
+    }
+    let g_refresh = out.len()
+    out.push(act_make(RowActionKind.ContactRefresh, "Refresh Contacts", "arrow.clockwise", "${platform.mod_symbol()}R"))
+    act_mark_group(mut out, g_refresh)
+    out
+}
+
+/// Execute one applicable contact action against c.
+priv fn app_exec_contact_item_action(mut st: LauncherState, host: HostHandle, c: ContactEntry, act_kind: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match act_kind {
+        RowActionKind.ContactCopyEmail => if c.emails.len() > 0 { app_copy_to_clipboard(mut st, host, c.emails[0].value, "Copied email", now_ns) },
+        RowActionKind.ContactCopyPhone => if c.phones.len() > 0 { app_copy_to_clipboard(mut st, host, c.phones[0].value, "Copied phone number", now_ns) },
+        RowActionKind.ContactComposeEmail => {
+            let email = if c.emails.len() > 0 { c.emails[0].value.clone() } else { "" }
+            match contact_mailto_url(email) {
+                .Some(u) => { app_hide(mut st, host); open_url(u) }
+                .None => ()
+            }
+        },
+        RowActionKind.ContactFaceTimeVideo | RowActionKind.ContactFaceTimeAudio => if st.platform.is_macos() {
+            let handle = if c.phones.len() > 0 { c.phones[0].value.clone() } else if c.emails.len() > 0 { c.emails[0].value.clone() } else { "" }
+            match contact_facetime_url(handle, act_kind is RowActionKind.ContactFaceTimeAudio) {
+                .Some(u) => { app_hide(mut st, host); open_url(u) }
+                .None => ()
+            }
+        },
+        RowActionKind.ContactMessages => if st.platform.is_macos() {
+            let phone = if c.phones.len() > 0 { c.phones[0].value.clone() } else { "" }
+            let email = if c.emails.len() > 0 { c.emails[0].value.clone() } else { "" }
+            match contact_messages_url(phone, email) {
+                .Some(u) => { app_hide(mut st, host); open_url(u) }
+                .None => ()
+            }
+        },
+        RowActionKind.ContactOpenInContacts => {
+            if st.platform.is_windows() {
+                let target = contact_open_target(c)
+                if target.len() > 0 && open_path_ok(target, false) {
+                    app_hide(mut st, host)
+                } else {
+                    app_set_toast(mut st, "Couldn't open contact", now_ns)
+                }
+            } else {
+                let u = contact_addressbook_url(c.id)
+                app_hide(mut st, host)
+                open_url(u)
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn app_contacts_access(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    match st.live.contacts.status {
+        ContactsStatus.NeedsPermission | ContactsStatus.Error => app_request_contacts(mut st, host, true)
+        ContactsStatus.Denied => if st.platform.is_windows() {
+            host_open_contacts_settings()
+        } else {
+            host_request_permission(host, PermissionKind.Contacts)
+        }
+        _ => ()
+    }
+}
+
+/// Resolve the selected contact and dispatch a Contacts-mode action, or refresh.
+priv fn app_exec_contacts_action(mut st: LauncherState, host: HostHandle, act_kind: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if act_kind is RowActionKind.ContactAccess {
+        app_contacts_access(mut st, host)
+        return ()
+    }
+    if act_kind is RowActionKind.ContactRefresh {
+        app_request_contacts(mut st, host, true)
+        app_set_toast(mut st, "Refreshing contacts…", now_ns)
+        return ()
+    }
+    if !(st.live.contacts.status is ContactsStatus.Ready) || st.selected >= st.live.contacts.filtered.len() { return () }
+    let c = st.live.contacts.items[st.live.contacts.filtered[st.selected]]
+    app_exec_contact_item_action(mut st, host, c, act_kind, now_ns)
+}
+
+/// Contacts-mode keys: mod+R refresh, mod+E mod+M mod+O compose/message/open, ↵ primer/open, and list stepping.
+priv fn app_contacts_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if mods.cmd && key == 'r' {
+        app_exec_contacts_action(mut st, host, RowActionKind.ContactRefresh, now_ns)
+    } else if mods.cmd && key == 'e' {
+        app_exec_contacts_action(mut st, host, RowActionKind.ContactComposeEmail, now_ns)
+    } else if st.platform.is_macos() && mods.cmd && key == 'm' {
+        app_exec_contacts_action(mut st, host, RowActionKind.ContactMessages, now_ns)
+    } else if mods.cmd && !mods.shift && key == 'o' {
+        app_exec_contacts_action(mut st, host, RowActionKind.ContactOpenInContacts, now_ns)
+    } else if key == KEY_RETURN {
+        if st.live.contacts.status is ContactsStatus.Ready {
+            app_exec_contacts_action(mut st, host, RowActionKind.ContactOpenInContacts, now_ns)
+        } else {
+            app_contacts_access(mut st, host)
+        }
+    } else {
+        let lv = contacts_list_viewport(st.live.contacts.filtered.len())
+        app_step_list(mut st, mut vs, lv, key, mods, now_ns)
+    }
+}
+
+/// Contacts-mode clicks: primer button and row selection.
+priv fn app_contacts_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32) needs { AppServices, std.sys.Clock } {
+    if contacts_access_label(st.live.contacts.status, st.platform).len() > 0 && hit_test_perm_primer_btn(px, py) {
+        app_contacts_access(mut st, host)
+    } else if hit_test_contact_row(px, py, st.scroll_y, st.live.contacts.filtered.len()) is .Some(row_i) {
+        st.selected = row_i
+        st.dirty = true
+    }
+}
+
+/// Offscreen fixtures for first use, recovery and managed Macs.
+priv fn app_contacts_proof(mut st: LauncherState, fixture: str) {
+    if fixture == "contacts-search" {
+        st.overrides.contacts_opened = true
+        return ()
+    }
+    let (status, bits): (ContactsStatus, u64) = match fixture {
+        "contacts-prompt" => (ContactsStatus.NeedsPermission, 0)
+        "contacts-denied" => (ContactsStatus.Denied, 2)
+        "contacts-restricted" => (ContactsStatus.Restricted, 3)
+        "contacts-limited" => (ContactsStatus.Ready, 4)
+        "contacts-error" => (ContactsStatus.Error, 5)
+        _ => return ()
+    }
+    st.panel.perm_bits = (st.panel.perm_bits - (st.panel.perm_bits & (7 << 6))) | (bits << 6)
+    if status is ContactsStatus.Ready {
+        st.live.contacts.limited = true
+    } else {
+        st.live.contacts = ContactsState { status }
+    }
+}

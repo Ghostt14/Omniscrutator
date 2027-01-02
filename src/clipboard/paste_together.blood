@@ -1,0 +1,292 @@
+/// Pure Paste Together formatting/planning and scoped bulk-queue labels for Paste Deck.
+namespace switchblade
+
+/// Output format when combining queued plain-text clips in FIFO order.
+@derive(Eq, Copy)
+pub enum PasteTogetherFormat {
+    Newline,
+    MarkdownList,
+}
+
+/// Toggle between newline-separated lines and a Markdown bullet list.
+@budget(max_heap_allocs: 0)
+pub fn PasteTogetherFormat.toggle(f: PasteTogetherFormat) -> PasteTogetherFormat {
+    match f {
+        PasteTogetherFormat.Newline => PasteTogetherFormat.MarkdownList
+        PasteTogetherFormat.MarkdownList => PasteTogetherFormat.Newline
+    }
+}
+
+/// Short phrase describing `f` in toasts and labels.
+priv fn paste_together_format_toast(f: PasteTogetherFormat) -> str {
+    match f {
+        PasteTogetherFormat.Newline => "lines"
+        PasteTogetherFormat.MarkdownList => "Markdown list"
+    }
+}
+
+/// Outcome of preparing a `ClipboardHistory.paste_stack` for Paste Together.
+/// Non-text (image) and missing entries block combining rather than being silently skipped.
+pub enum PasteTogetherPrep {
+    Empty,
+    Blocked { image_count: u64, missing_count: u64 },
+    Ready { text: str, count: u64, char_count: u64, line_count: u64 },
+}
+
+/// Delivery outcome used to commit or preserve `paste_stack` atomically.
+@derive(Eq, Copy)
+pub enum PasteTogetherOutcome {
+    Pasted,
+    Pending { ticket: u64 },
+    PrimerOpened,
+    CopiedFallback,
+    Failed,
+}
+
+priv fn pt_text_counts(text: str) -> (u64, u64) {
+    let n = text.len()
+    if n == 0 { return (0, 0) }
+    let chars: u64 = 0
+    let lines: u64 = 1
+    for i: u64 in 0..n {
+        let b = text.byte(i)
+        if (b & 192) != 128 { chars = chars + 1 }
+        if b == '\n' && i + 1 < n { lines = lines + 1 }
+    }
+    (chars, lines)
+}
+
+priv fn pt_push_md_item(mut buf: std.bytes.Bytes, text: str) {
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == '\n' || text.byte(end - 1) == '\r') {
+        end = end - 1
+    }
+    buf.push_str("- ")
+    let i: u64 = 0
+    while i < end {
+        let b = text.byte(i)
+        if b == '\r' && i + 1 < end && text.byte(i + 1) == '\n' {
+            i = i + 1
+            continue
+        }
+        if b == '\n' || b == '\r' {
+            buf.push_byte('\n')
+            if i + 1 < end && text.byte(i + 1) != '\n' && text.byte(i + 1) != '\r' {
+                buf.push_str("  ")
+            }
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+}
+
+/// Inspect and combine `h.paste_stack` in exact FIFO order using plain text only (ignoring RTF/HTML).
+/// Returns `Blocked` without skipping whenever any queued entry is an image or no longer resolves.
+priv fn paste_together_prepare(h: ClipboardHistory, format: PasteTogetherFormat) -> PasteTogetherPrep {
+    let n = h.paste_stack.len()
+    if n == 0 { return PasteTogetherPrep.Empty }
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    let text_count: u64 = 0
+    let image_count: u64 = 0
+    let missing_count: u64 = 0
+    let total_bytes: u64 = 0
+    for sid in h.paste_stack {
+        match clip_find_id(h.items, sid) {
+            .None => { missing_count = missing_count + 1 }
+            .Some(idx) => {
+                if h.items[idx].kind is ClipKind.Image {
+                    image_count = image_count + 1
+                } else {
+                    text_count = text_count + 1
+                    total_bytes = total_bytes + h.items[idx].text.len()
+                    idxs.push(idx)
+                }
+            }
+        }
+    }
+    if image_count > 0 || missing_count > 0 {
+        return PasteTogetherPrep.Blocked { image_count, missing_count }
+    }
+    let buf = std.bytes.Bytes.with_capacity(total_bytes + text_count * 4)
+    for i: u64 in 0..idxs.len() {
+        if i > 0 { buf.push_byte('\n') }
+        match format {
+            PasteTogetherFormat.Newline => buf.push_str(h.items[idxs[i]].text)
+            PasteTogetherFormat.MarkdownList => pt_push_md_item(mut buf, h.items[idxs[i]].text)
+        }
+    }
+    let joined = bytes_into_str(buf)
+    let (char_count, line_count) = pt_text_counts(joined)
+    PasteTogetherPrep.Ready { text: joined, count: text_count, char_count, line_count }
+}
+
+/// Privacy-safe explanation when Paste Together refuses a mixed or stale queue (counts only).
+priv fn paste_together_blocked_msg(image_count: u64, missing_count: u64) -> str {
+    if image_count > 0 && missing_count > 0 {
+        let il = if image_count == 1 { "1 image" } else { "$image_count images" }
+        "Can't paste together: $il and $missing_count missing"
+    } else if image_count > 0 {
+        if image_count == 1 { "Can't paste together: 1 image in queue" }
+        else { "Can't paste together: $image_count images in queue" }
+    } else {
+        if missing_count == 1 { "Can't paste together: 1 missing clip in queue" }
+        else { "Can't paste together: $missing_count missing clips in queue" }
+    }
+}
+
+/// Privacy-safe header summary for a ready Paste Together preview.
+priv fn paste_together_header_meta(count: u64) -> str {
+    if count == 1 { "1 clip · plain text" } else { "$count clips · plain text" }
+}
+
+/// Privacy-safe line/character metadata for a ready Paste Together preview.
+priv fn paste_together_size_meta(line_count: u64, char_count: u64) -> str {
+    let ll = if line_count == 1 { "1 line" } else { "$line_count lines" }
+    let cl = if char_count == 1 { "1 char" } else { "$char_count chars" }
+    "$ll · $cl"
+}
+
+/// Privacy-safe toast describing a Paste Together delivery result.
+priv fn paste_together_outcome_toast(format: PasteTogetherFormat, count: u64, outcome: PasteTogetherOutcome) -> str {
+    let cnt_lbl = if count == 1 { "1 clip" } else { "$count clips" }
+    let fmt_lbl = paste_together_format_toast(format)
+    match outcome {
+        PasteTogetherOutcome.Pending { .. } => ""
+        PasteTogetherOutcome.Pasted => "Pasted $cnt_lbl as $fmt_lbl"
+        PasteTogetherOutcome.PrimerOpened => "Accessibility needed — queue kept"
+        PasteTogetherOutcome.CopiedFallback => "Couldn't paste — copied $cnt_lbl (queue kept)"
+        PasteTogetherOutcome.Failed => "Couldn't paste $cnt_lbl (queue kept)"
+    }
+}
+
+/// Queue up to `max_n` clips referenced by `indices` in exact visible order; returns new stack depth.
+priv fn paste_deck_queue_indices(mut h: ClipboardHistory, indices: Vec<u64>, max_n: u64) -> u64 {
+    let queued: u64 = 0
+    for idx in indices {
+        if queued >= max_n { break () }
+        if idx < h.items.len() {
+            let _ = clip_stack_push(mut h, h.items[idx].id)
+            queued = queued + 1
+        }
+    }
+    h.paste_stack.len()
+}
+
+/// Cached `(filtered, available_count)` visible to the Paste Deck renderer.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_render_avail(deck: PasteDeckState, items_len: u64) -> (bool, u64) {
+    if deck.scoped_ready {
+        (deck.scoped_filtered, std.num.min(deck.scoped_count, items_len))
+    } else {
+        (false, items_len)
+    }
+}
+
+/// Exact empty-deck CTA button label matching the visible bulk-queue scope.
+priv fn paste_deck_queue_btn_label(filtered: bool, avail: u64) -> str {
+    let n = std.num.min(avail, 5)
+    if filtered {
+        if avail == 1 { "Queue 1 matching clip" }
+        else if avail <= 5 { "Queue $n matching clips" }
+        else { "Queue $n of $avail matches" }
+    } else {
+        if n == 1 { "Queue top clip into Deck" }
+        else { "Queue top $n clips into Deck" }
+    }
+}
+
+/// Exact ⌘K action title matching the visible bulk-queue scope.
+priv fn paste_deck_queue_action_label(filtered: bool, avail: u64) -> str {
+    let n = std.num.min(avail, 5)
+    if filtered {
+        if avail == 1 { "Queue 1 Matching Clip" }
+        else if avail <= 5 { "Queue $n Matching Clips" }
+        else { "Queue $n of $avail Matching Clips" }
+    } else {
+        if n == 1 { "Queue Top Clip into Deck" }
+        else { "Queue Top $n Clips into Deck" }
+    }
+}
+
+/// Exact footer hint label matching the visible bulk-queue scope.
+priv fn paste_deck_queue_footer_label(filtered: bool, avail: u64) -> str {
+    let n = std.num.min(avail, 5)
+    if filtered {
+        if avail == 1 { "Queue 1 Match" }
+        else { "Queue $n Matches" }
+    } else {
+        "Queue Top $n"
+    }
+}
+
+/// Empty-deck subtitle reflecting active Clipboard filtering and exact available count (including 0).
+priv fn paste_deck_empty_subtitle(filtered: bool, avail: u64, platform: Platform) -> str {
+    let is_macos = platform.is_macos()
+    let add_key = if is_macos { "⌥↵" } else { "Alt+Enter" }
+    let back_key = if is_macos { "⌘D" } else { "Ctrl+D" }
+    if filtered {
+        if avail == 0 { "0 matching clips · $back_key to change filter" }
+        else if avail == 1 { "1 matching clip · $add_key in Clipboard, or queue below" }
+        else { "$avail matching clips · $add_key in Clipboard, or queue below" }
+    } else if avail > 0 {
+        "Press $add_key on clips in Clipboard, or load recent copies"
+    } else {
+        "Copy text or images first, then press $add_key in Clipboard"
+    }
+}
+
+/// Privacy-safe toast after running the bulk-queue action.
+priv fn paste_deck_queue_toast(filtered: bool, added: u64, avail: u64) -> str {
+    if added == 0 {
+        if avail == 0 {
+            if filtered { "No matching clips to queue" } else { "No clips to queue" }
+        } else if filtered {
+            "Matching clips already in Deck"
+        } else {
+            "Top clips already in Deck"
+        }
+    } else if filtered {
+        if added == 1 { "Queued 1 matching clip into Deck" }
+        else { "Queued $added matching clips into Deck" }
+    } else {
+        if added == 1 { "Queued 1 clip into Deck" }
+        else { "Queued $added clips into Deck" }
+    }
+}
+
+/// Centered Paste Together preview modal card rect inside the Paste Deck stage.
+@budget(max_heap_allocs: 0)
+priv fn pt_card_rect() -> ui.Rect {
+    ui.Rect { x: (PANEL_W - 500.0) * 0.5, y: 92.0, w: 500.0, h: 286.0 }
+}
+
+/// `Newlines` format selector pill inside `pt_card_rect()`.
+@budget(max_heap_allocs: 0)
+priv fn pt_fmt_newline_rect() -> ui.Rect {
+    ui.Rect { x: 145.0, y: 138.0, w: 104.0, h: 26.0 }
+}
+
+/// `Markdown list` format selector pill inside `pt_card_rect()`.
+@budget(max_heap_allocs: 0)
+priv fn pt_fmt_md_rect() -> ui.Rect {
+    ui.Rect { x: 257.0, y: 138.0, w: 132.0, h: 26.0 }
+}
+
+/// Combined plain-text preview well inside `pt_card_rect()`.
+@budget(max_heap_allocs: 0)
+priv fn pt_preview_rect() -> ui.Rect {
+    ui.Rect { x: 145.0, y: 180.0, w: 460.0, h: 134.0 }
+}
+
+/// `Cancel` button inside `pt_card_rect()`.
+@budget(max_heap_allocs: 0)
+priv fn pt_cancel_btn_rect() -> ui.Rect {
+    ui.Rect { x: 359.0, y: 328.0, w: 98.0, h: 32.0 }
+}
+
+/// `Paste` primary button inside `pt_card_rect()`.
+@budget(max_heap_allocs: 0)
+priv fn pt_paste_btn_rect() -> ui.Rect {
+    ui.Rect { x: 467.0, y: 328.0, w: 138.0, h: 32.0 }
+}

@@ -1,0 +1,331 @@
+/// Declarative `ui.slab` bridge for Switchblade views: lays out a `ui.slab.View` inside any
+/// Switchblade viewport rect, translates and clips its presented geometry, exposes zero-duplicate
+/// hit-test and hover queries directly from the laid-out tree, and emits quads, `IconRun`s, and
+/// `TextRun`s straight into `LauncherViewState` via `ui.encode_gpu`.
+namespace switchblade
+
+/// Lightweight text-metrics adapter for `ui.slab.place` (exact CoreText widths pass via `Len.Fixed`).
+@derive(Copy)
+pub struct SlabText {}
+
+impl ui.slab.TextSystem for SlabText {
+    fn empty(_t: SlabText, font: ui.slab.Font) -> ui.slab.Ink {
+        let sc = font.effective_scale()
+        ui.slab.Ink { w: 0.0, h: 16.0 * sc, base: 13.0 * sc }
+    }
+
+    fn line(t: SlabText, font: ui.slab.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.slab.Ink {
+        let from = at.to_u64()
+        let to = from + len.to_u64()
+        let scalars: u64 = 0
+        for i: u64 in from..to {
+            if (bytes[i] & 192u8) != 128u8 { scalars = scalars + 1 }
+        }
+        let ink = ui.slab.TextSystem.empty(t, font)
+        ink.w = 7.4 * font.effective_scale() * scalars.to_f32()
+        ink
+    }
+
+    fn wrap(t: SlabText, font: ui.slab.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.slab.Ink {
+        let one = ui.slab.TextSystem.line(t, font, bytes, at, len)
+        if width <= 0.0 || one.w <= width {
+            one
+        } else {
+            let lines = (one.w / width).ceil()
+            ui.slab.Ink { w: width, h: one.h * lines, base: one.base }
+        }
+    }
+}
+
+/// A laid-out declarative `ui.slab` subtree in Switchblade panel coordinates.
+/// Serves as the single source of truth for rendering, hover tracking, hit-testing, and snapshots.
+pub struct SlabStage {
+    pub decl: ui.slab.Decl
+    pub shown: ui.slab.Shown
+}
+
+/// Reusable `ui.slab` declaration, layout, and presentation buffers shared across stages and frames.
+pub struct SlabScratch {
+    pub view: ui.slab.View<u8>
+    pub laid: ui.slab.Laid
+    pub shown: ui.slab.Shown
+}
+
+pub fn SlabScratch.new(cap: u64) -> SlabScratch {
+    SlabScratch {
+        view: ui.slab.View.new<u8>(cap, 0.0, 0.0),
+        laid: ui.slab.Laid.new(cap),
+        shown: ui.slab.Shown.new(cap),
+    }
+}
+
+/// Reset `sc.view` for a new `viewport`, retaining all backing buffer storage.
+@budget(max_heap_allocs: 0)
+pub fn SlabScratch.begin(mut sc: SlabScratch, viewport: ui.Rect) {
+    sc.view.begin()
+    sc.view.vw = ui.nonneg_f32(viewport.w)
+    sc.view.vh = ui.nonneg_f32(viewport.h)
+}
+
+/// Begin declaring a `ui.slab` tree sized to `viewport` (width/height in panel points).
+priv fn slab_begin(cap: u64, viewport: ui.Rect) -> ui.slab.View<u8> {
+    ui.slab.View.new<u8>(cap, viewport.w, viewport.h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slab_clip_intersect(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    if a.w <= 0.0 && a.h <= 0.0 { return b }
+    if b.w <= 0.0 && b.h <= 0.0 { return a }
+    let x0 = std.num.max(a.x, b.x)
+    let y0 = std.num.max(a.y, b.y)
+    let x1 = std.num.min(a.right(), b.right())
+    let y1 = std.num.min(a.bottom(), b.bottom())
+    ui.Rect.new(x0, y0, std.num.max(x1 - x0, 0.0), std.num.max(y1 - y0, 0.0))
+}
+
+priv fn slab_layout_into(decl: ui.slab.Decl, mut laid: ui.slab.Laid, mut shown: ui.slab.Shown, viewport: ui.Rect, clip: ui.Rect, fade: f32) {
+    let n = decl.len()
+    ui.slab.place(decl, viewport.w, viewport.h, SlabText {}, mut laid)
+    shown.clear()
+    for i: u64 in 0..n {
+        let raw = laid.target[i]
+        let at = ui.Rect {
+            x: snap_half_pt(raw.x + viewport.x),
+            y: snap_half_pt(raw.y + viewport.y),
+            w: raw.w,
+            h: raw.h,
+        }
+        let parent = decl.parent[i]
+        let base_clip = if parent == ui.NO_NODE { clip } else { shown.clip[parent.to_u64()] }
+        let node_clip = if decl.style_of(i).clip_children { slab_clip_intersect(base_clip, at) } else { base_clip }
+        shown.id.push(decl.id[i])
+        shown.kind.push(decl.kind[i])
+        shown.laid.push(at)
+        shown.presented.push(at)
+        shown.clip.push(node_clip)
+        shown.alpha.push(fade)
+        shown.state.push(0u8)
+        shown.style.push(decl.style_of(i))
+    }
+    shown.exiting_from = n.to_u32()
+}
+
+/// Lay out `v` inside `viewport`, translate presented rects to panel coordinates, propagate `clip`
+/// (respecting `Style.clip_children`), and stamp `fade` across all nodes.
+priv fn slab_layout(move v: ui.slab.View<u8>, viewport: ui.Rect, clip: ui.Rect, fade: f32) -> SlabStage {
+    let n = v.decl.len()
+    let laid = ui.slab.Laid.new(n)
+    let shown = ui.slab.Shown.new(n)
+    slab_layout_into(v.decl, mut laid, mut shown, viewport, clip, fade)
+    SlabStage { decl: v.decl, shown }
+}
+
+/// Lay out `sc.view` inside `viewport` into `sc.laid` and `sc.shown`, reusing backing buffers.
+pub fn SlabScratch.layout(mut sc: SlabScratch, viewport: ui.Rect, clip: ui.Rect, fade: f32) {
+    slab_layout_into(sc.view.decl, mut sc.laid, mut sc.shown, viewport, clip, fade)
+}
+
+priv fn slab_rect_of(decl: ui.slab.Decl, shown: ui.slab.Shown, id: ui.Id) -> Option<ui.Rect> {
+    if decl.find(id) is .Some(ix) {
+        Option<ui.Rect>.Some(shown.presented[ix.to_u64()])
+    } else {
+        Option<ui.Rect>.None
+    }
+}
+
+/// Look up the laid-out panel-space rect of node `id`.
+pub fn SlabStage.rect_of(stage: SlabStage, id: ui.Id) -> Option<ui.Rect> {
+    slab_rect_of(stage.decl, stage.shown, id)
+}
+
+/// True when `(px, py)` hits node `id`'s laid-out rect (with forgiving `pad`) inside its clip.
+pub fn SlabStage.hit_test(stage: SlabStage, id: ui.Id, px: f32, py: f32, pad: f32) -> bool {
+    let .Some(ix) = stage.decl.find(id) else { return false }
+    let i = ix.to_u64()
+    if !hit_test_rect(stage.shown.presented[i], pad, px, py) { return false }
+    let c = stage.shown.clip[i]
+    if c.w > 0.0 && c.h > 0.0 { hit_test_rect(c, pad, px, py) } else { true }
+}
+
+/// Register node `id`'s laid-out rect for pointer hover transitions and report whether it is hovered.
+pub fn SlabScratch.track_hover(sc: SlabScratch, mut vs: LauncherViewState, id: ui.Id) -> bool {
+    if slab_rect_of(sc.view.decl, sc.shown, id) is .Some(r) { view_track_hover(mut vs, r) } else { false }
+}
+
+priv fn slab_write_style(mut decl: ui.slab.Decl, node: u64, st: ui.slab.Style) {
+    let slot = decl.intern_style(node.to_u32(), st)
+    decl.style[node] = slot
+}
+
+/// Restyle laid-out node `node`: `ui.encode_gpu` paints `shown.style`, and `decl` keeps the same
+/// style for later reads.
+priv fn slab_restyle(mut decl: ui.slab.Decl, mut shown: ui.slab.Shown, node: u64, st: ui.slab.Style) {
+    slab_write_style(mut decl, node, st)
+    if node < shown.style.len() { shown.style[node] = st }
+}
+
+priv fn slab_set_visual(mut decl: ui.slab.Decl, mut shown: ui.slab.Shown, id: ui.Id, style: ui.slab.Style) {
+    if decl.find(id) is .Some(ix) {
+        let node = ix.to_u64()
+        let cur = decl.style_of(node)
+        slab_restyle(mut decl, mut shown, node, ui.slab.Style { pad: cur.pad, clip_children: cur.clip_children, ..style })
+    }
+}
+
+priv fn slab_set_ink(mut decl: ui.slab.Decl, mut shown: ui.slab.Shown, id: ui.Id, col: ui.Color) {
+    if decl.find(id) is .Some(ix) {
+        let node = ix.to_u64()
+        let cur = decl.style_of(node)
+        slab_restyle(mut decl, mut shown, node, ui.slab.Style { ink_color: Option<ui.Color>.Some(col), ..cur })
+    }
+}
+
+/// Update the visual style of node `id` after layout (e.g. for hover), preserving `pad` and `clip_children`.
+pub fn SlabScratch.set_visual(mut sc: SlabScratch, id: ui.Id, style: ui.slab.Style) {
+    slab_set_visual(mut sc.view.decl, mut sc.shown, id, style)
+}
+
+/// Update only the text/icon `ink_color` of node `id` after layout (e.g. brightening a hovered label).
+pub fn SlabScratch.set_ink(mut sc: SlabScratch, id: ui.Id, col: ui.Color) {
+    slab_set_ink(mut sc.view.decl, mut sc.shown, id, col)
+}
+
+/// Shape metadata indexes a stage-local clip table. Rebase both lanes into the panel
+/// table, dropping invalid references before a later stage can accidentally satisfy one.
+priv fn slab_append_shapes(mut dst: ui.FrameBuffers, src: ui.FrameBuffers) {
+    let base = dst.clips.len().to_u32()
+    for clip in src.clips {
+        if dst.clips.len() == ui.MAX_CLIPS { break }
+        dst.clips.push(clip)
+    }
+    let count = dst.clips.len().to_u32() - base
+    for t in src.tris {
+        let lanes = std.simd.u32x4.to_array(t.meta)
+        if lanes[0] == ui.NO_CLIP { dst.tris.push(t) } else if lanes[0] < count {
+            lanes[0] += base
+            dst.tris.push(ui.TriInst { meta: std.simd.u32x4.from_array(lanes), ..t })
+        }
+    }
+    for s in src.strokes {
+        let ix = ui.canvas.stroke_clip_ix(s)
+        if ix == ui.NO_CLIP { dst.strokes.push(s) } else if ix < count { dst.strokes.push(ui.canvas.styled(s, base + ix, 1.0, false)) }
+    }
+}
+
+priv fn slab_emit(decl: ui.slab.Decl, shown: ui.slab.Shown, mut vs: LauncherViewState) {
+    let ui_th = if vs.th.mode == Theme.Light { ui.Theme.Light } else { ui.Theme.Dark }
+    vs.slab_fb.ensure_for(decl, shown)
+    ui.encode_gpu(decl, shown, ui_th, mut vs.slab_fb)
+    let text_base: u32 = vs.text.len().to_u32()
+    if decl.bytes.len() > 0 { vs.text.push_bytes(decl.bytes.view_of()) }
+    for q in vs.slab_fb.quads { vs.buffers.quads.push(q) }
+    slab_append_shapes(mut vs.buffers, vs.slab_fb)
+    for r in vs.slab_fb.runs {
+        vs.buffers.runs.push(ui.TextRun { byte_off: r.byte_off + text_base, ..r })
+    }
+    for ic in vs.slab_fb.icons {
+        vs.icons.push(ui.IconRun { byte_off: ic.byte_off + text_base, ..ic })
+    }
+    for im in vs.slab_fb.images { vs.buffers.images.push(im) }
+}
+
+/// Encode `sc` via `ui.encode_gpu` into `vs.slab_fb` and merge quads, icons, and text runs into `vs`.
+pub fn SlabScratch.emit(sc: SlabScratch, mut vs: LauncherViewState) {
+    slab_emit(sc.view.decl, sc.shown, mut vs)
+}
+
+/// Semantic `Palette` ink encoded so `ui.encode_gpu` emits bit-exact sRGB bytes on `TextRun` / `IconRun`.
+@budget(max_heap_allocs: 0)
+priv fn slab_ink(th: Palette, ink: Ink, st: State) -> ui.Color {
+    let row = th.ink_row(ink, st)
+    color_rgba(srgb_u8_to_linear(row.r8()), srgb_u8_to_linear(row.g8()), srgb_u8_to_linear(row.b8()), row.a)
+}
+
+/// Declarative text/icon style carrying a semantic `Palette` ink token.
+@budget(max_heap_allocs: 0)
+priv fn slab_text_style(th: Palette, ink: Ink, st: State) -> ui.slab.Style {
+    ui.slab.Style { ink_color: Option<ui.Color>.Some(slab_ink(th, ink, st)) }
+}
+
+/// A Liquid Glass surface or pill style with explicit fill, rim color, optics, corner shape, and
+/// optional overlay frosted backdrop.
+@budget(max_heap_allocs: 0)
+priv fn slab_liquid_glass(glass: ui.Glass, corners: ui.CornerShape, radius: f32, fill: ui.Color, rim_color: ui.Color, rim: ui.GlassRim, overlay: bool, frost: f32) -> ui.slab.Style {
+    ui.slab.Style {
+        radius
+        corners
+        fill_color: Option<ui.Color>.Some(fill)
+        border_color: Option<ui.Color>.Some(rim_color)
+        overlay
+        frost
+        glass
+        glass_rim: Option<ui.GlassRim>.Some(rim)
+    }
+}
+
+/// Liquid Glass keyboard selection pill style matching `view_emit_selection_surface` optics exactly.
+@budget(max_heap_allocs: 0)
+priv fn slab_selection_style(th: Palette, glass: GlassConfig, radius: f32) -> ui.slab.Style {
+    let (fill, rim, glow_s, wash_s) = selection_pill_colors(th, glass)
+    slab_liquid_glass(
+        ui.Glass.Pill,
+        ui.CornerShape.Squircle,
+        radius,
+        fill,
+        rim,
+        ui.GlassRim { width: RULE_W, glow_spread: 5.0, glow: glow_s, sheen: 0.80, corner: 0.25, wash: wash_s },
+        false,
+        0.0,
+    )
+}
+
+/// Whisper-subtle mouse hover surface style matching `view_emit_hover_surface`.
+@budget(max_heap_allocs: 0)
+priv fn slab_hover_style(th: Palette, radius: f32) -> ui.slab.Style {
+    ui.slab.Style {
+        radius,
+        corners: ui.CornerShape.Squircle,
+        fill_color: Option<ui.Color>.Some(view_glass_themed(th, GlassTone.Hover)),
+    }
+}
+
+/// Tactile accent Liquid Glass control pill style matching `view_control_pill`.
+@budget(max_heap_allocs: 0)
+priv fn slab_control_pill_style(th: Palette, corners: ui.CornerShape, radius: f32, w: ControlWeight) -> ui.slab.Style {
+    let solid = w == ControlWeight.Solid
+    slab_liquid_glass(
+        ui.Glass.Pill,
+        corners,
+        radius,
+        view_glass_themed(th, if solid { GlassTone.AccentActive } else { GlassTone.AccentFill }),
+        view_glass_themed(th, if solid { GlassTone.AccentStrong } else { GlassTone.AccentRim }),
+        ui.GlassRim {
+            width: RULE_W,
+            glow_spread: 3.0,
+            glow: if solid { 0.020 } else { 0.014 },
+            sheen: 0.0,
+            corner: 0.0,
+            wash: if solid { 0.040 } else { 0.026 },
+        },
+        false,
+        0.0,
+    )
+}
+
+/// Solid fill container style with explicit `CornerShape` and `radius`.
+@budget(max_heap_allocs: 0)
+priv fn slab_fill_style(corners: ui.CornerShape, radius: f32, fill: ui.Color) -> ui.slab.Style {
+    ui.slab.Style { radius, corners, fill_color: Option<ui.Color>.Some(fill) }
+}
+
+/// Fill + hairline border container style with explicit `CornerShape`, `radius`, and `border_w`.
+@budget(max_heap_allocs: 0)
+priv fn slab_box_style(corners: ui.CornerShape, radius: f32, border_w: f32, fill: ui.Color, rim: ui.Color) -> ui.slab.Style {
+    ui.slab.Style {
+        radius,
+        corners,
+        border_w,
+        fill_color: Option<ui.Color>.Some(fill),
+        border_color: Option<ui.Color>.Some(rim),
+    }
+}

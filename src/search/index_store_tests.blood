@@ -1,0 +1,395 @@
+/// Tests for the compact SearchIndex storage: round trips, sharing, lookup, and split-path matching.
+namespace switchblade
+
+priv fn idxt_has(idx: SearchIndex, path: str) -> bool {
+    idx_lookup(idx, path) is .Some
+}
+
+priv fn idxt_all(idx: SearchIndex) -> Vec<FileEntry> {
+    [idx_materialize(idx, i) for i in 0..idx.entries.len()]
+}
+
+/// Overwrites slot `i` in place, keeping its masks.
+priv fn idxt_replace(mut idx: SearchIndex, i: u64, e: FileEntry) {
+    idx_table_remove(mut idx, i)
+    idx_release(mut idx, i)
+    let packed = idx_encode(mut idx, e)
+    idx.entries[i] = packed
+    idx_table_insert(mut idx, e.path, i)
+}
+
+priv fn ist_entry(name: str, dir: str, home: str, is_dir: bool, depth: u32) -> FileEntry {
+    let disp = format_dir_display(dir, home)
+    new_entry_prelowered(name, idx_lower(name), IndexDir { path: dir.clone(), lower: idx_dir_lower(dir, disp), disp }, is_dir, depth)
+}
+
+priv fn ist_same(a: FileEntry, b: FileEntry) -> bool {
+    a.name == b.name && a.name_lower == b.name_lower && a.path == b.path && a.path_lower == b.path_lower
+        && a.dir_display == b.dir_display && a.ext == b.ext && a.kind_label == b.kind_label
+        && a.kind == b.kind && a.depth == b.depth
+}
+
+priv fn ist_put(mut idx: SearchIndex, e: FileEntry, cap: u64) -> bool {
+    idx_put_capped(mut idx, e, idx_masks_for(e, e.name_lower, 0, 0, 0), cap)
+}
+
+priv fn ist_live_folders(idx: SearchIndex) -> u64 {
+    let n: u64 = 0
+    for f in idx.store.folders { if f.refs > 0 { n = n + 1 } }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ist_scan(idx: SearchIndex, needle: str, path: str) -> u64 {
+    let memo = FolderMatch {}
+    let hits: u64 = 0
+    let has_slash = std.text.contains(needle, "/")
+    for i: u64 in 0..idx.entries.len() {
+        let found = idx_path_lower_contains(idx, i, needle)
+        if found != idx_path_lower_contains_memo(mut memo, idx, i, needle) { return 1000000 }
+        if found != idx_path_lower_contains_memo_opt(mut memo, idx, i, needle, true, has_slash) { return 1000000 }
+        if found { hits = hits + idx_name(idx, i).len() + idx_ext(idx, i).len() + idx_dir_display(idx, i).len() }
+        if idx_path_eq(idx, i, path) && !idx_path_starts_with(idx, i, path) { return 1000000 }
+    }
+    let (cm, bm) = ascii_masks(needle)
+    let _ = cm ^ bm ^ ascii_char_mask(needle) ^ idx_path_hash(path, "") ^ idx_path_hash("/x/", "a")
+    let _ = idx_classify("main.blood", "blood", false)
+    let _ = idx_kind_label(EntryKind.Code, "blood")
+    let _ = is_excluded_dir("node_modules")
+    if SearchIndex.find_path(idx, path) is .Some { hits + 1 } else { hits }
+}
+
+test "compact slots rebuild every field of walked, Windows, Unicode, app, and hand-built entries" {
+    let base = ist_entry("Report.PDF", "/Users/alex/Documents", "/Users/alex", false, 2)
+    let entries: Vec<FileEntry> = [
+        base.clone(),
+        ist_entry("notes", "/Users/alex", "/Users/alex", false, 1),
+        ist_entry("v1.2", "/Users/alex/code", "/Users/alex", true, 2),
+        ist_entry("root.txt", "/", "", false, 1),
+        ist_entry("bare.txt", "", "", false, 1),
+        ist_entry("Drive.txt", "C:\\", "C:\\Users\\alex", false, 1),
+        ist_entry("Budget.xlsx", "C:\\Users\\alex\\Work", "C:\\Users\\alex", false, 2),
+        ist_entry("share.md", "\\\\nas\\share", "C:\\Users\\alex", false, 1),
+        ist_entry("North\\South.txt", "/tmp", "", false, 1),
+        ist_entry("İstanbul.pdf", "/tmp/Ünïcode", "", false, 1),
+        ist_entry("cafe\u{301}.txt", "/tmp", "", false, 1),
+        ist_entry("ΟΔΟΣ.md", "/tmp", "", false, 1),
+        ist_entry("Safari.app", "/Applications", "", true, 0),
+        ist_entry(".app", "/tmp", "", false, 1),
+        ist_entry(std.text.repeat("a", 70000), "/tmp", "", false, 1),
+        FileEntry { path: "relative/odd", ..base.clone() },
+        FileEntry { ext: "", ..base.clone() },
+        FileEntry { kind_label: "Custom", ..base.clone() },
+        FileEntry { kind: EntryKind.Media, ..base.clone() },
+        FileEntry { path_lower: "elsewhere", ..base.clone() },
+    ]
+    let idx = SearchIndex.from_entries(entries)
+    for i: u64 in 0..entries.len() {
+        assert ist_same(idx_materialize(idx, i), entries[i])
+        assert idx_path(idx, i) == entries[i].path
+        assert idx_usage_key(idx, i) == "file:${entries[i].path}"
+        assert idx_name_len(idx, i) == entries[i].name.len()
+        assert idx_path_len(idx, i) == entries[i].path.len()
+        assert idx_ext(idx, i) == entries[i].ext
+        let uk = idx_usage_key(idx, i)
+        let row = row_from_slot_rc(idx, EntryId { raw: i.to_u32() }, move uk, false, RankReceipt {})
+        assert row.title == entries[i].name && row.subtitle == entries[i].dir_display
+        assert row.copy_text == entries[i].path && row.kind_label == idx_entry_kind_label(entries[i])
+    }
+    for i: u64 in 0..12 { assert idx.entries[i].form == IDX_FORM_SPLIT }
+    assert idx.entries[12].form == IDX_FORM_WHOLE
+    assert std.mem.size_of<IndexSlot>() <= 20
+}
+
+test "siblings share one folder and lowercase names are stored once" {
+    let idx = SearchIndex.from_entries([
+        ist_entry("alpha.txt", "/tmp/one", "", false, 1),
+        ist_entry("beta.txt", "/tmp/two", "", false, 1),
+        ist_entry("Gamma", "/tmp/one", "", false, 1),
+    ])
+    assert ist_live_folders(idx) == 2
+    assert idx.entries[0].link == idx.entries[2].link
+    assert idx.store.text == "alpha.txtbeta.txtGammagamma"
+
+    // The same folder under another display string is a separate folder.
+    let other = ist_entry("delta", "/tmp/one", "/tmp", false, 1)
+    assert ist_put(mut idx, other, 100)
+    assert ist_live_folders(idx) == 3
+    assert ist_same(idx_materialize(idx, 3), other)
+}
+
+test "emptied folders are released and reused" {
+    let idx = SearchIndex.from_entries([ist_entry("a.txt", "/tmp/one", "", false, 1)])
+    assert ist_put(mut idx, ist_entry("a.txt", "/tmp/one", "", false, 3), 100)
+    assert idx.store.folders[0].refs == 1
+    assert idx.entries[0].depth == 3
+    assert idx.remove_path("/tmp/one/a.txt")
+    assert ist_live_folders(idx) == 0
+    assert idx.store.folders[0].prefix == ""
+    assert idx.entries[0].depth == 3 && idx.entries[0].kind is EntryKind.Doc
+    assert ist_put(mut idx, ist_entry("b.txt", "/tmp/two", "", false, 1), 100)
+    assert idx.store.folders.len() == 1
+    assert idx_path(idx, 0) == "/tmp/two/b.txt"
+
+    // Evicting the only entry of a folder and inserting into that same folder.
+    let c = ist_entry("c.txt", "/tmp/two", "", false, 1)
+    assert ist_put(mut idx, c, 1)
+    assert ist_same(idx_materialize(idx, 0), c)
+    assert !idxt_has(idx, "/tmp/two/b.txt") && idxt_has(idx, "/tmp/two/c.txt")
+}
+
+test "path lookup survives growth, removal, and reinsertion" {
+    let idx = idx_new_index(0)
+    assert !idxt_has(idx, "/tmp/f0.txt")
+    for i: u64 in 0..2000 { assert ist_put(mut idx, ist_entry("f$i.txt", "/tmp/d${i % 13}", "", false, 1), 5000) }
+    assert idx.len() == 2000
+    for i: u64 in 0..2000 {
+        if i % 3 != 0 { assert idx.remove_path("/tmp/d${i % 13}/f$i.txt") }
+    }
+    for i: u64 in 0..2000 {
+        let found = idx_lookup(idx, "/tmp/d${i % 13}/f$i.txt")
+        if i % 3 == 0 { assert (found ?? 99999).to_u64() == i } else { assert found is .None }
+    }
+    for i: u64 in 0..2000 {
+        if i % 3 == 1 { assert ist_put(mut idx, ist_entry("f$i.txt", "/tmp/d${i % 13}", "", false, 1), 5000) }
+    }
+    for i: u64 in 0..2000 {
+        let path = "/tmp/d${i % 13}/f$i.txt"
+        if idx_lookup(idx, path) is .Some(slot) {
+            assert i % 3 != 2 && idx_path(idx, slot.to_u64()) == path
+        } else {
+            assert i % 3 == 2
+        }
+    }
+    assert idx.entries.len() == 2000
+    assert idx.len() == 2000 - idx.free_slots.len()
+}
+
+test "duplicate paths map to the last slot however they are stored" {
+    let a = ist_entry("a.txt", "/tmp", "", false, 1)
+    let odd = FileEntry { kind_label: "Custom", ..a.clone() }
+    let idx = SearchIndex.from_entries([a.clone(), odd])
+    assert idx.len() == 1
+    assert (idx_lookup(idx, "/tmp/a.txt") ?? 99) == 1
+    idx_clear_slot(mut idx, 0)
+    assert idx.len() == 0 && !idxt_has(idx, "/tmp/a.txt")
+}
+
+test "descendant removal matches prefixes ending inside a name" {
+    let idx = SearchIndex.from_entries([
+        ist_entry("a\\b.txt", "C:\\x", "", false, 1),
+        ist_entry("a.txt", "C:\\x", "", false, 1),
+        ist_entry("c.txt", "C:\\x/a", "", false, 2),
+        ist_entry("d.txt", "C:\\xy", "", false, 1),
+        ist_entry("a\\b.txt", "/tmp/x", "", false, 1),
+        ist_entry("c.txt", "/tmp/x/a", "", false, 2),
+    ])
+    assert idx.remove_path("C:\\x/a")
+    assert idx.free_slots.len() == 2 && idx.free_slots[0] == 0 && idx.free_slots[1] == 2
+    assert idxt_has(idx, "C:\\x/a.txt") && idxt_has(idx, "C:\\xy/d.txt")
+    assert idx.remove_path("/tmp/x/a")
+    assert !idxt_has(idx, "/tmp/x/a/c.txt")
+    assert idxt_has(idx, "/tmp/x/a\\b.txt") == !std.os.windows()
+}
+
+test "split path matching equals substring search over the joined path" {
+    let entries: Vec<FileEntry> = [
+        ist_entry("ab.ba", "/x/aab", "", false, 1),
+        ist_entry("bab", "/x/aab", "", false, 1),
+        ist_entry("a", "/", "", false, 1),
+        ist_entry("aba", "", "", false, 1),
+        ist_entry("é.a", "/x/é", "", false, 1),
+        ist_entry("Ab.app", "/x/aab", "", false, 1),
+    ]
+    let idx = SearchIndex.from_entries(entries)
+    for e in entries {
+        let hay = e.path_lower
+        for lo: u64 in 0..hay.len() {
+            for hi: u64 in (lo + 1)..(hay.len() + 1) {
+                if !hay.is_char_boundary(lo) || !hay.is_char_boundary(hi) { continue }
+                let needle = hay[lo..hi]
+                let memo = FolderMatch {}
+                for i: u64 in 0..entries.len() {
+                    let want = srch_ref_find_sub(entries[i].path_lower, needle, 0) is .Some
+                    assert idx_path_lower_contains(idx, i, needle) == want
+                    assert idx_path_lower_contains_memo(mut memo, idx, i, needle) == want
+                }
+            }
+        }
+        for i: u64 in 0..entries.len() {
+            assert idx_path_starts_with(idx, i, e.path) == entries[i].path.starts_with(e.path)
+        }
+    }
+    assert idx_path_lower_contains(idx, 0, "")
+    assert ist_scan(idx, "aab/a", "/x/aab/bab") > 1
+
+    // Mismatched folder split offset landing mid-UTF-8 must return false without trapping.
+    let u_idx = SearchIndex.from_entries([ist_entry("ab", "/x", "", false, 1)])
+    // Slot 0 has prefix "/x/" (3 bytes) + name "ab" (2 bytes) = 5 bytes.
+    // "/aéx" has bytes: '/' (0), 'a' (1), 0xc3 (2), 0xa9 (3), 'x' (4) -> offset 3 is mid-'é'.
+    assert !idx_path_eq(u_idx, 0, "/aéx")
+    assert !idx_path_starts_with(u_idx, 0, "/aéx")
+    assert !idx_path_starts_with(u_idx, 0, "/aé")
+    assert idx_path_eq(u_idx, 0, "/x/ab")
+    assert idx_path_hash("/x/", "ab") == idx_path_hash("/x/ab", "")
+
+    // Multi-term folder memo matches idx_path_lower_contains when needle is absent from tail.
+    let mm = FolderMatchMulti {}
+    for i: u64 in 0..entries.len() {
+        let want_aab = srch_ref_find_sub(entries[i].path_lower, "aab", 0) is .Some
+        let want_straddle = srch_ref_find_sub(entries[i].path_lower, "b/b", 0) is .Some
+        assert idx_path_lower_contains_multi(mut mm, idx, i, 0, "aab", false) == want_aab
+        assert idx_path_lower_contains_multi(mut mm, idx, i, 1, "b/b", true) == want_straddle
+        assert idx_path_lower_contains_multi(mut mm, idx, i, 64, "aab", false) == want_aab
+    }
+}
+
+test "churn compacts dead names without changing live entries" {
+    let keep = ist_entry("Keep-Me.txt", "/tmp", "", false, 1)
+    let idx = SearchIndex.from_entries([keep.clone()])
+    let stem = std.text.repeat("n", 200)
+    for i: u64 in 0..1000 {
+        let e = ist_entry("$stem$i.txt", "/tmp/churn", "", false, 2)
+        assert ist_put(mut idx, e, 100)
+        assert idx.remove_path(e.path)
+    }
+    let last = ist_entry("Last.txt", "/tmp", "", false, 1)
+    assert ist_put(mut idx, last, 100)
+    assert idx.store.text.len() < 2 * IDX_COMPACT_MIN
+    assert ist_same(idx_materialize(idx, 0), keep)
+    assert ist_same(idx_materialize(idx, 1), last)
+    assert idxt_has(idx, keep.path) && idxt_has(idx, last.path)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ist_has_path_sep_zero_alloc(s: str) -> bool {
+    idx_has_path_sep(s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ist_is_lower_ascii_zero_alloc(s: str) -> bool {
+    idx_is_lower_ascii(s)
+}
+
+priv fn ist_assert_index_parity(a: SearchIndex, b: SearchIndex) {
+    assert a.len() == b.len()
+    assert a.entries.len() == b.entries.len()
+    assert a.store.sep_names == b.store.sep_names
+    assert a.store.text == b.store.text
+    assert a.store.folders.len() == b.store.folders.len()
+    for k: u64 in 0..a.store.folders.len() {
+        let fa = a.store.folders[k]
+        let fb = b.store.folders[k]
+        assert fa.refs == fb.refs && fa.prefix == fb.prefix && fa.lower_prefix == fb.lower_prefix && fa.disp == fb.disp
+        if fa.refs > 0 { assert fa.prefix_fnv == std.hash.fnv1a(fa.prefix) }
+    }
+    for i: u64 in 0..a.entries.len() {
+        let ea = idx_materialize(a, i)
+        let eb = idx_materialize(b, i)
+        assert ist_same(ea, eb)
+        assert a.entries[i].form == b.entries[i].form
+        assert a.name_masks[i] == b.name_masks[i]
+        assert a.name_bigrams[i] == b.name_bigrams[i]
+        assert a.path_masks[i] == b.path_masks[i]
+        assert a.path_bigrams[i] == b.path_bigrams[i]
+        assert a.word_starts[i] == b.word_starts[i]
+        assert a.first_bytes[i] == b.first_bytes[i]
+        assert idx_slot_hash(a, i) == idx_path_hash(ea.path, "")
+        assert idx_slot_hash(a, i) == idx_slot_hash(b, i)
+        if ea.path.len() > 0 {
+            assert SearchIndex.find_path(a, ea.path) == SearchIndex.find_path(b, ea.path)
+        }
+    }
+}
+
+priv fn ist_push_both(mut fast: SearchIndex, mut ref_idx: SearchIndex, mut sdir: IdxScanDir, name: str, is_dir: bool, depth: u32, cap: u64) {
+    let is_low = idx_is_lower_ascii(name)
+    let lower = idx_lower(name)
+    if is_low {
+        assert lower == name
+        idx_push_split(mut fast, mut sdir, name, name, true, is_dir, depth, cap)
+    } else {
+        idx_push_split(mut fast, mut sdir, name, lower, false, is_dir, depth, cap)
+    }
+    idx_push(mut ref_idx, name, lower, sdir.dir, sdir.dir_mask, sdir.dir_bi, sdir.dir_last, is_dir, depth, cap)
+}
+
+test "direct split insert matches FileEntry path across edge cases, duplicates, eviction, and rehash" {
+    assert ist_has_path_sep_zero_alloc("a/b")
+    assert ist_has_path_sep_zero_alloc("a\\b")
+    assert !ist_has_path_sep_zero_alloc("plain_file-1.blood")
+    assert ist_is_lower_ascii_zero_alloc("plain_file-1.blood")
+    assert !ist_is_lower_ascii_zero_alloc("Camel.blood")
+    assert !ist_is_lower_ascii_zero_alloc("café.txt")
+
+    let fast = idx_new_index(0)
+    let ref_idx = idx_new_index(0)
+    // Empty/unused IdxScanDir must not allocate a 0-ref folder.
+    let unused = idx_scan_dir_new("/Users/alex/empty", "/Users/alex")
+    assert unused.folder_id == std.u32.MAX && fast.store.folders.len() == 0
+
+    let dirs: Vec<(str, str)> = [
+        ("/Users/alex/Documents", "/Users/alex"),
+        ("/Users/alex", "/Users/alex"),
+        ("/", ""),
+        ("", ""),
+        ("C:\\", "C:\\Users\\alex"),
+        ("C:\\Users\\alex\\Work", "C:\\Users\\alex"),
+        ("\\\\nas\\share", "C:\\Users\\alex"),
+        ("/tmp/Ünïcode", ""),
+        ("/tmp/trail/", ""),
+    ]
+    let names: Vec<(str, bool)> = [
+        ("alpha.blood", false),
+        ("Report.PDF", false),
+        ("v1.2", true),
+        ("Proj.xcodeproj", false),
+        ("North\\South.txt", false),
+        ("İstanbul.pdf", false),
+        ("cafe\u{301}.txt", false),
+        ("café.txt", false),
+        ("ΟΔΟΣ.md", false),
+        ("Helper.app", false),
+        (".app", false),
+    ]
+    let cap: u64 = 5000
+    for d in dirs {
+        let sdir = idx_scan_dir_new(d.0, d.1)
+        for nm in names {
+            ist_push_both(mut fast, mut ref_idx, mut sdir, nm.0, nm.1, 2, cap)
+        }
+        // Duplicate overwrite in the same directory (including a separator-bearing name and .app).
+        ist_push_both(mut fast, mut ref_idx, mut sdir, "alpha.blood", false, 5, cap)
+        ist_push_both(mut fast, mut ref_idx, mut sdir, "North\\South.txt", false, 4, cap)
+        ist_push_both(mut fast, mut ref_idx, mut sdir, "after_dup.rs", false, 2, cap)
+    }
+    // Oversized name (> IDX_MAX_SPLIT_NAME) falls back to WHOLE slot cleanly.
+    let big_dir = idx_scan_dir_new("/tmp", "")
+    let huge = std.text.repeat("a", 70000)
+    ist_push_both(mut fast, mut ref_idx, mut big_dir, huge, false, 1, cap)
+    ist_push_both(mut fast, mut ref_idx, mut big_dir, "tiny.txt", false, 1, cap)
+
+    // Cross-split-point duplicate: "/tmp/x/" + "a/b.txt" vs "/tmp/x/a/" + "b.txt".
+    let sx = idx_scan_dir_new("/tmp/x", "")
+    ist_push_both(mut fast, mut ref_idx, mut sx, "a/b.txt", false, 2, cap)
+    let sxa = idx_scan_dir_new("/tmp/x/a", "")
+    ist_push_both(mut fast, mut ref_idx, mut sxa, "b.txt", false, 3, cap)
+
+    // Force several idx_table_grow rehashes (64 -> 128 -> 256 -> 512 -> 1024).
+    let bulk = idx_scan_dir_new("/Users/alex/bulk", "/Users/alex")
+    for i: u64 in 0..600 {
+        ist_push_both(mut fast, mut ref_idx, mut bulk, "item_$i.txt", false, 3, cap)
+    }
+    assert fast.store.table.len() >= 1024
+    assert fast.store.sep_names > 0
+    ist_assert_index_parity(fast, ref_idx)
+
+    // Cap eviction parity when sdir hits cap mid-directory (and resets folder_id safely).
+    let ef = idx_new_index(0)
+    let er = idx_new_index(0)
+    let ed = idx_scan_dir_new("/tmp/evict", "")
+    for i: u64 in 0..8 {
+        ist_push_both(mut ef, mut er, mut ed, "e$i.txt", false, if i == 1 { 6 } else { 2 }, 4)
+    }
+    ist_assert_index_parity(ef, er)
+}

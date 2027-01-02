@@ -1,0 +1,477 @@
+/// Snippets: reusable text templates with `{date}`, `{time}`, `{day}`, `{clipboard}`, `{selection}`
+/// and `{cursor}` placeholders (dates and times take `format=` and `offset=` attributes), keyword and
+/// name search, their Root rows, and `SWITCHBLADE_SNIPPETS_V1` TSV persistence.
+namespace switchblade
+
+/// Maximum keyword length (UTF-16 code units) accepted by native auto-expansion.
+priv const SNIPPET_MAX_KEYWORD_UTF16: u64 = 32
+priv const SNIPPETS_TSV_HEADER: str = "SWITCHBLADE_SNIPPETS_V1"
+priv const SNIPPET_DEFAULT_SYMBOL: str = "text.quote"
+
+@derive(Eq, Copy)
+pub struct SnippetId {
+    pub raw: u32
+}
+
+@derive(Eq)
+pub struct Snippet {
+    pub id: SnippetId
+    pub keyword: str
+    pub keyword_lower: str
+    pub name: str
+    pub name_lower: str
+    pub ws_mask: u64
+    pub symbol: str
+    pub content: str
+    /// Disambiguates exact-duplicate keywordless rows (same name and content) in `snippet_key`.
+    pub dup_seq: u32 = 0
+}
+
+pub struct SnippetStore {
+    pub next_id: u32 = 1
+    pub items: Vec<Snippet> = []
+    /// Set when `snippets.tsv` exists on disk but failed an I/O or UTF-8 read; blocks saves from overwriting it.
+    pub read_failed: bool = false
+    /// Exact file last loaded or committed. None denotes a missing file, not an empty one.
+    pub source: Option<str> = Option<str>.None
+}
+
+/// What a placeholder expands to: the local clock (`now_s` shifted by `tz_offset_s`), the clipboard
+/// text, and the text selected in the frontmost app.
+pub struct SnippetExpandContext {
+    pub now_s: i64
+    pub tz_offset_s: i64
+    pub clipboard: str = ""
+    pub selection: str = ""
+}
+
+pub fn SnippetStore.new() -> SnippetStore {
+    SnippetStore {}
+}
+
+/// Six everyday templates for demo runs and a first launch with no `snippets.tsv`.
+pub fn SnippetStore.demo() -> SnippetStore {
+    let st = SnippetStore.new()
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";date", name: "Today's Date", symbol: "calendar", content: "{date}" })
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";standup", name: "Standup Update", symbol: "person.2.wave.2", content: "Standup · {day}, {date}\n\nYesterday:\n- \n\nToday:\n- \n\nBlockers:\n- None" })
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";sig", name: "Email Sign-off", symbol: "signature", content: "Thanks so much,\n\nBest regards" })
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";bug", name: "Bug Report", symbol: "ladybug", content: "**Steps to reproduce**\n1. \n\n**Expected**\n\n**Actual**\n{clipboard}\n\nReported {date} at {time}" })
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";meet", name: "Meeting Notes", symbol: "list.bullet.clipboard", content: "# Meeting Notes · {day} {date} · {time}\n\nAttendees:\n\nNotes:\n- \n\nAction items:\n- [ ] " })
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";due", name: "Follow-up Note", symbol: "clock.badge.checkmark", content: "Follow up · {date format=\"EEE, MMM d\" offset=+1w} at {time format=\"h:mm a\"}\n- {cursor}\n- Context: {clipboard}" })
+    st
+}
+
+/// Append a snippet and return its id; an empty symbol falls back to `text.quote`.
+pub struct SnippetInput { pub keyword: str, pub name: str, pub symbol: str, pub content: str }
+
+/// Smallest unused `dup_seq` for a keywordless snippet among `items` (ignoring `item.id`).
+priv fn snippet_next_dup_seq(items: Vec<Snippet>, item: Snippet) -> u32 {
+    if item.keyword_lower.len() > 0 { return 0 }
+    loop (seq: u32 = 0) {
+        let taken = for s in items {
+            if s.id != item.id && s.keyword_lower.len() == 0 && s.name == item.name && s.content == item.content && s.dup_seq == seq {
+                break true
+            }
+        } else { false }
+        if taken { continue(seq + 1) } else { break seq }
+    }
+}
+
+pub fn SnippetStore.add(mut st: SnippetStore, input: SnippetInput) -> SnippetId {
+    let id = SnippetId { raw: st.next_id }
+    st.next_id = st.next_id + 1
+    let item = snippet_record(id, input)
+    item.dup_seq = snippet_next_dup_seq(st.items, item)
+    st.items.push(item)
+    id
+}
+
+priv fn snippet_record(id: SnippetId, input: SnippetInput) -> Snippet {
+    let kw = std.text.trim(input.keyword)
+    let nm = std.text.trim(input.name)
+    let sym_t = std.text.trim(input.symbol)
+    let name_lower = idx_lower(nm)
+    let ws_mask = if nm.len() == name_lower.len() { compute_word_starts(nm) } else { compute_word_starts(name_lower) }
+    Snippet {
+        id,
+        keyword_lower: std.text.lower(kw),
+        keyword: kw,
+        name_lower,
+        ws_mask,
+        name: nm,
+        symbol: if sym_t.len() > 0 { sym_t.clone() } else { SNIPPET_DEFAULT_SYMBOL },
+        content: input.content.clone(),
+    }
+}
+
+/// Remove snippet `id`; false when no snippet has it.
+pub fn SnippetStore.delete(mut st: SnippetStore, id: SnippetId) -> bool {
+    let before = st.items.len()
+    st.items.retain(|s: Snippet| -> bool { s.id != id })
+    st.items.len() < before
+}
+
+pub fn SnippetStore.index_of(st: SnippetStore, id: SnippetId) -> Option<u64> {
+    for i: u64 in 0..st.items.len() {
+        if st.items[i].id == id { break .Some(i) }
+    } else {
+        Option<u64>.None
+    }
+}
+
+/// Unicode case-folded keyword for search, keeping `keyword_lower` intact for `snip:` keys.
+priv fn snippet_kw_folded(s: Snippet) -> str {
+    if s.keyword_lower.len() == 0 {
+        ""
+    } else if idx_is_lower_ascii(s.keyword_lower) {
+        s.keyword_lower.clone()
+    } else {
+        idx_lower(s.keyword)
+    }
+}
+
+/// How well `s` answers query `q_raw_low` / folded `q_low` (split into `terms`): its exact lowercase
+/// keyword first, then a case-folded keyword match or prefix, then its name, then its text; 0 on miss.
+priv fn snippet_view_score(s: Snippet, q_raw_low: str, q_low: str, terms: Vec<str>) -> i64 {
+    let kw_low = snippet_kw_folded(s)
+    if s.keyword_lower.len() > 0 && s.keyword_lower == q_raw_low {
+        100001
+    } else if kw_low.len() > 0 && kw_low == q_low {
+        100000
+    } else if kw_low.len() > 0 && kw_low.starts_with(q_low) {
+        90000 - kw_low.len().to_i64()
+    } else {
+        let mr = snippet_name_match(s, terms)
+        if mr.lexical_cb > 0 {
+            50000 + mr.lexical_cb
+        } else if std.text.contains(idx_lower(s.content), q_low) {
+            1000
+        } else {
+            0
+        }
+    }
+}
+
+/// Indices into `st.items` that match `query`, best first; every snippet in order for a blank query.
+pub fn SnippetStore.filter(st: SnippetStore, query: str) -> Vec<u64> {
+    let q_trim = std.text.trim(query)
+    let q_low = idx_lower(q_trim)
+    if q_low.len() == 0 {
+        [i for i: u64 in 0..st.items.len()]
+    } else {
+        let q_raw_low = std.text.lower(q_trim)
+        let terms = split_query_terms(q_low)
+        let scored: Vec<(u64, i64)> = []
+        for i: u64 in 0..st.items.len() {
+            let sc = snippet_view_score(st.items[i], q_raw_low, q_low, terms)
+            if sc > 0 {
+                scored.insert_top_k(move (i, sc), st.items.len(), |a: (u64, i64), b: (u64, i64)| -> bool { a.1 > b.1 })
+            }
+        }
+        [pair.0 for pair in scored]
+    }
+}
+
+/// The usage, pin and hotkey key of a snippet: its lowercased keyword, or a stable `snip:#<hex>`
+/// fingerprint of its name and content when it has none. Keywords cannot start with `#`, so
+/// keywordless keys never collide with keyword keys and stay unchanged when earlier rows are removed.
+priv fn snippet_key(s: Snippet) -> str {
+    if s.keyword_lower.len() > 0 {
+        "snip:${s.keyword_lower}"
+    } else {
+        let fp = sched_fnv1a_hex("${s.name.len()}:${s.name}${s.content}")
+        if s.dup_seq == 0 { "snip:#$fp" } else { "snip:#$fp-${s.dup_seq + 1}" }
+    }
+}
+
+priv fn snippet_has_key(st: SnippetStore, key: str) -> bool {
+    for s in st.items { if snippet_key(s) == key { return true } }
+    false
+}
+
+/// The header line, then one `keyword\tname\tsymbol\tcontent` line per snippet with every field escaped.
+pub fn SnippetStore.encode_tsv(st: SnippetStore) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + st.items.len() * 96)
+    buf.push_str(SNIPPETS_TSV_HEADER)
+    buf.push_byte(10)
+    for s in st.items {
+        snippet_push_record(mut buf, s)
+        buf.push_byte('\n')
+    }
+    bytes_into_str(buf)
+}
+
+priv fn snippet_push_record(mut buf: std.bytes.Bytes, s: Snippet) {
+    tsv_push_escaped(mut buf, s.keyword)
+    buf.push_byte('\t')
+    tsv_push_escaped(mut buf, s.name)
+    buf.push_byte('\t')
+    tsv_push_escaped(mut buf, s.symbol)
+    buf.push_byte('\t')
+    tsv_push_escaped(mut buf, s.content)
+}
+
+/// Windows global auto-expansion is opt-in; macOS keeps its historical on-by-default setting.
+@budget(max_heap_allocs: 0)
+priv fn snippet_auto_expand_default(platform: Platform) -> bool {
+    platform.is_macos()
+}
+
+/// Whether global auto-expansion should run now. Windows requires the `QW` opt-in written by its
+/// own Settings toggle, so a synced Mac overrides file (Q=1, no QW) stays disabled. Other platforms
+/// use their explicit `Q` setting or the platform default.
+@budget(max_heap_allocs: 0)
+priv fn snippet_auto_expand_enabled(platform: Platform, overrides: OverrideStore) -> bool {
+    if platform.is_windows() {
+        overrides.snippets_auto_expand_windows_set && overrides.snippets_auto_expand_windows
+    } else if overrides.snippets_auto_expand_set {
+        overrides.snippets_auto_expand
+    } else {
+        snippet_auto_expand_default(platform)
+    }
+}
+
+/// Encode active auto-expanding snippets as `keyword\ttemplate\n` TSV for the mac and Windows hosts
+/// (escaping `\\`, `\t`, `\n`, `\r`, and skipping empty templates or keywords shorter than 2 bytes).
+priv fn snippet_encode_expander_tsv(store: SnippetStore) -> str {
+    let buf = std.bytes.Bytes.with_capacity(store.items.len() * 64)
+    for s in store.items {
+        let kw = std.text.trim(s.keyword)
+        if kw.len() < 2 || s.content.len() == 0 || tpl_has_args(s.content) { continue }
+        tsv_push_escaped(mut buf, kw)
+        buf.push_byte('\t')
+        tsv_push_escaped(mut buf, s.content)
+        buf.push_byte('\n')
+    }
+    bytes_into_str(buf)
+}
+
+/// Parse a native auto-expand candidate (`<keyword_len>\n<template>`) and expand it through the shared
+/// placeholder grammar. None when the header is malformed or the template is empty.
+priv fn snippet_pending_expand(payload: str, ctx: SnippetExpandContext) -> Option<SnippetExpanded> {
+    let nl = (try std.text.find(payload, "\n")).ok() ?? return Option<SnippetExpanded>.None
+    if nl == 0 || nl > 2 || nl + 1 >= payload.len() { return Option<SnippetExpanded>.None }
+    let kw_len = std.num.parse_u64(payload[0..nl]) ?? return Option<SnippetExpanded>.None
+    if kw_len < 2 || kw_len > SNIPPET_MAX_KEYWORD_UTF16 { return Option<SnippetExpanded>.None }
+    let tpl = payload[nl + 1..payload.len()].clone()
+    if tpl_has_args(tpl) { return Option<SnippetExpanded>.None }
+    Option<SnippetExpanded>.Some(snippet_expand_with_cursor(tpl, ctx))
+}
+
+/// Parse `encode_tsv` output. The header, blank and `#` lines are skipped, a line without a name is
+/// dropped, and raw tabs a hand edit left in the content are kept as tabs.
+pub fn SnippetStore.decode_tsv(raw: str) -> SnippetStore {
+    let st = SnippetStore { source: .Some(raw.clone()) }
+    for line in std.text.split(raw, "\n") {
+        if snippet_parse_record(strip_cr(line), st.next_id) is .Some(item) {
+            item.dup_seq = snippet_next_dup_seq(st.items, item)
+            st.items.push(item)
+            st.next_id = st.next_id + 1
+        }
+    }
+    st
+}
+
+priv fn snippet_parse_record(line: str, id: u32) -> Option<Snippet> {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() == 0 || trimmed.byte(0) == '#' || trimmed == SNIPPETS_TSV_HEADER || trimmed == "KNIFE_SNIPPETS_V1" { return .None }
+    let fields = std.text.split(line, "\t")
+    if fields.len() < 4 { return .None }
+    let name = tsv_unescape(fields[1])
+    if std.text.trim(name).len() == 0 { return .None }
+    let content = tsv_unescape(fields[3])
+    for k: u64 in 4..fields.len() {
+        content.push("\t")
+        content.push(tsv_unescape(fields[k]))
+    }
+    .Some(snippet_record(SnippetId { raw: id }, SnippetInput { keyword: tsv_unescape(fields[0]), name: name.clone(), symbol: tsv_unescape(fields[2]), content: content.clone() }))
+}
+
+@derive(Copy)
+pub enum SnippetChange {
+    Append,
+    Replace { index: u64 },
+    Remove { index: u64 },
+}
+
+/// Splice just the changed record into the original file. Count records with the same parser
+/// as load, keeping comments, skipped lines, raw tabs, legacy headers and line endings intact.
+pub fn SnippetStore.changed_tsv(st: SnippetStore, change: SnippetChange) -> Option<str> {
+    let raw = st.source ?? return .Some(SnippetStore.encode_tsv(st))
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 128)
+    let target = match change {
+        SnippetChange.Append => {
+            let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" }
+            if raw.len() == 0 {
+                buf.push_str(SNIPPETS_TSV_HEADER)
+                buf.push_str(eol)
+            } else {
+                buf.push_str(raw)
+                if !raw.ends_with("\n") { buf.push_str(eol) }
+            }
+            snippet_push_record(mut buf, st.items[st.items.len() - 1])
+            buf.push_str(eol)
+            return .Some(bytes_into_str(buf))
+        }
+        SnippetChange.Replace { index } => index
+        SnippetChange.Remove { index } => index
+    }
+    let offset: u64 = 0
+    let row: u64 = 0
+    for part in std.text.split(raw, "\n") {
+        let line = strip_cr(part)
+        let next = std.num.min(raw.len(), offset + part.len() + 1)
+        if snippet_parse_record(line, 0) is Option.Some {
+            if row == target {
+                buf.push_str(raw[0..offset])
+                if change is SnippetChange.Replace { .. } {
+                    snippet_push_record(mut buf, st.items[target])
+                    buf.push_str(raw[(offset + line.len())..next])
+                }
+                buf.push_str(raw[next..raw.len()])
+                return .Some(bytes_into_str(buf))
+            }
+            row = row + 1
+        }
+        offset = next
+    }
+    .None
+}
+
+/// A keyword for a snippet made from `text`: `;` and its first word (up to 12 letters or digits,
+/// lowercased, else `snip`), with a number appended until no snippet uses it.
+pub fn SnippetStore.fresh_keyword(st: SnippetStore, text: str) -> str {
+    let base: str = ";"
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if std.text.is_alphanumeric(d.c) { break () }
+        i = i + d.len
+    }
+    let start = i
+    let count: u64 = 0
+    while i < text.len() && count < 12 {
+        let d = std.text.decode_char(text, i)
+        if !std.text.is_alphanumeric(d.c) { break () }
+        i = i + d.len
+        count = count + 1
+    }
+    base.push(if i > start { std.text.lower(text[start..i]) } else { "snip" })
+    let base_taken = for s in st.items { if s.keyword_lower == base { break true } } else { false }
+    if !base_taken { return base }
+    loop (n: u64 = 2) {
+        let cand: str = "$base$n"
+        let taken = for s in st.items { if s.keyword_lower == cand { break true } } else { false }
+        if taken { continue(n + 1) } else { break cand }
+    }
+}
+
+/// The first non-blank line of `content`, trimmed and cut to 80 bytes.
+priv fn snippet_preview_line(content: str) -> str {
+    let first: str = for ln in std.text.split(content, "\n") {
+        let t = std.text.trim(std.text.replace(ln, "{cursor}", ""))
+        if t.len() > 0 { break t.clone() }
+    } else {
+        ""
+    }
+    if first.len() <= 80 { first } else { "${first[0..utf8_floor(first, 79)]}…" }
+}
+
+/// The placeholders `content` uses, in the fixed order `{date}`, `{time}`, `{day}`, `{clipboard}`,
+/// `{selection}`, `{cursor}`.
+priv fn snippet_tokens(content: str) -> Vec<str> {
+    snippet_present_tokens(content)
+}
+
+/// `content` with every placeholder replaced; any other brace text stays as written and `{cursor}`
+/// disappears (its caret position is dropped with the marker).
+priv fn snippet_expand(content: str, ctx: SnippetExpandContext) -> str {
+    snippet_expand_with_cursor(content, ctx).text
+}
+
+/// Every term of `terms` matched against the snippet's name; the empty receipt when one misses.
+priv fn snippet_name_match(s: Snippet, terms: Vec<str>) -> MatchReceipt {
+    let tot: i64 = 0
+    let hl: u64 = 0
+    let ok: bool = terms.len() > 0
+    for t in terms {
+        let m = match_sw_full(s.name, s.name_lower, s.ws_mask, t, false)
+        if m.lexical_cb <= 0 { ok = false; break () }
+        tot = tot + m.lexical_cb
+        hl = hl | m.hl_mask64
+    }
+    if ok { res_promote_exact_title(s.name, s.name_lower, s.ws_mask, terms, MatchReceipt { class: MatchClass.Prefix, lexical_cb: tot, hl_mask64: hl }) } else { MatchReceipt {} }
+}
+
+priv fn row_from_snippet(s: Snippet, pinned: bool, rc: RankReceipt) -> DisplayRow {
+    DisplayRow {
+        kind: DisplayRowKind.Snippet,
+        title: s.name.clone(),
+        subtitle: if s.keyword.len() > 0 { s.keyword.clone() } else { snippet_preview_line(s.content) },
+        kind_label: "Snippet",
+        copy_text: s.content.clone(),
+        uri_key: snippet_key(s),
+        hl_mask64: rc.hl_mask64,
+        rank_key: rc.rank_key,
+        receipt: rc.clone(),
+        is_pinned: pinned,
+        snippet_id: s.id,
+        sf_symbol: s.symbol.clone(),
+    }
+}
+
+/// Rank snippets for a Root query into `ranked`: the exact keyword (`;sig`) outranks everything but
+/// inline answers, a keyword prefix of two or more bytes comes next, then name matches. Returns how
+/// many matched.
+priv fn rank_root_snippets(mut ranked: Vec<DisplayRow>, snippets: Vec<Snippet>, usage: UsageStore, overrides: OverrideStore, q_trim: str, q_low: str, terms: Vec<str>, min_lex: i64, ctx: RootQueryContext) -> u64 {
+    let q_raw_low = std.text.lower(q_trim)
+    // Prefer an exact lowercase keyword over a merely case-folded sibling (for example U+00B5 vs U+03BC).
+    let has_exact_raw = for s in snippets {
+        if s.keyword_lower.len() > 0 && s.keyword_lower == q_raw_low && !OverrideStore.is_hidden(overrides, snippet_key(s)) {
+            break true
+        }
+    } else { false }
+    let hits: u64 = 0
+    for s in snippets {
+        let uk = snippet_key(s)
+        if OverrideStore.is_hidden(overrides, uk) { continue }
+        let alias_tier = OverrideStore.alias_match_tier(overrides, uk, q_low)
+        let has_kw = s.keyword_lower.len() > 0
+        let kw_low = snippet_kw_folded(s)
+        let exact_raw = has_kw && s.keyword_lower == q_raw_low
+        let exact_fold = has_kw && q_low == kw_low
+        let exact = exact_raw || (!has_exact_raw && exact_fold)
+        let prefix = !exact && has_kw && (exact_fold || (q_low.len() >= 2 && kw_low.starts_with(q_low)))
+        let nm = if exact || prefix { MatchReceipt {} } else { snippet_name_match(s, terms) }
+        if alias_tier > 0 || exact || prefix || nm.lexical_cb >= min_lex {
+            let mr = if exact {
+                MatchReceipt { class: MatchClass.Exact, lexical_cb: 2600 }
+            } else if prefix {
+                MatchReceipt { class: MatchClass.Prefix, lexical_cb: 2200 }
+            } else {
+                nm
+            }
+            let cand = RankCandidate {
+                mr,
+                prior_cb: 1100,
+                tie: 30000 - std.num.min(s.id.raw.to_u64(), 30000),
+                alias_tier,
+                kw_tier: if exact { 2 } else if prefix { 1 } else { 0 },
+            }
+            if res_rank_candidate(ranked, usage, uk, q_low, cand, ctx) is .Some(rc) {
+                res_insert_ranked(mut ranked, row_from_snippet(s, OverrideStore.is_pinned(overrides, uk), rc), ctx.limit)
+            }
+            hits = hits + 1
+        }
+    }
+    hits
+}
+
+/// Pinned and recently used snippets for the blank Root list.
+priv fn suggest_root_snippets(mut out: Vec<DisplayRow>, snippets: Vec<Snippet>, usage: UsageStore, overrides: OverrideStore, ctx: RootQueryContext) {
+    for s in snippets {
+        if res_suggestion_receipt(out, usage, overrides, snippet_key(s), ctx) is .Some(rc) {
+            res_insert_ranked(mut out, row_from_snippet(s, rc.stratum == 6, rc), ctx.limit)
+        }
+    }
+}

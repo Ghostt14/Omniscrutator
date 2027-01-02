@@ -1,0 +1,1617 @@
+namespace bwasm
+
+/// Effect-typed host capability service for explicit, sandboxed host imports.
+pub service Host {
+    fn call(host_id: u32, args: [Val], mut results: Vec<Val>, mut store: Store) fails { WasmError }
+}
+
+/// Null host layer forbidding any host call.
+pub layer NullHost: Host {
+    fn call(host_id: u32, args: [Val], mut results: Vec<Val>, mut store: Store) fails { WasmError } {
+        fail .HostError("unhandled host function $host_id")
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ExternVal {
+    Func(u32),
+    Table(u32),
+    Memory(u32),
+    Global(u32),
+}
+
+pub struct FuncInst {
+    pub ty: FuncType,
+    pub is_host: bool,
+    pub host_id: u32,
+    pub inst_id: u32,
+    pub local_func_idx: u32,
+}
+
+pub struct NamedExport {
+    pub name: str,
+    pub val: ExternVal,
+}
+
+pub struct ElemInst {
+    pub elem_type: u8,
+    pub items: Vec<u64>,
+}
+
+pub struct DataInst {
+    pub bytes: Vec<u8>,
+}
+
+/// Live instantiated module inside a `Store`.
+pub struct Instance {
+    pub module_id: u32,
+    pub func_addrs: Vec<u32>,
+    pub table_addrs: Vec<u32>,
+    pub mem_addrs: Vec<u32>,
+    pub global_addrs: Vec<u32>,
+    pub elem_addrs: Vec<u32>,
+    pub data_addrs: Vec<u32>,
+    pub exports: Vec<NamedExport>,
+}
+
+@derive(Copy, Eq)
+struct CrossFrame {
+    pub prev_inst: u32,
+    pub ret_pc: u32,
+    pub prev_fp: u32,
+}
+
+/// Named link binding for imports.
+struct ImportBinding {
+    pub module: str,
+    pub name: str,
+    pub val: ExternVal,
+}
+
+/// Lightweight host import linker mapping `(module, name)` -> `ExternVal`.
+pub struct Linker {
+    bindings: Vec<ImportBinding>,
+}
+
+pub fn Linker.new() -> Linker {
+    Linker { bindings: [] }
+}
+
+pub fn Linker.define(mut l: Linker, module: str, name: str, val: ExternVal) {
+    let i: u64 = 0u64
+    while i < l.bindings.len() {
+        if l.bindings[i].module == module && l.bindings[i].name == name {
+            l.bindings[i].val = val
+            return
+        }
+        i = i + 1u64
+    }
+    l.bindings.push(ImportBinding { module: module.clone(), name: name.clone(), val: val })
+}
+
+pub fn Linker.resolve(l: Linker, module: str, name: str) -> Option<ExternVal> {
+    let i: u64 = 0u64
+    while i < l.bindings.len() {
+        if l.bindings[i].module == module && l.bindings[i].name == name {
+            return .Some(l.bindings[i].val)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn Linker.register_instance(mut l: Linker, store: Store, alias: str, inst_id: u32) fails { WasmError } {
+    if inst_id.to_u64() >= store.instances.len() {
+        fail .HostError("invalid instance id")
+    }
+    let inst = store.instances[inst_id.to_u64()]
+    for ex in inst.exports {
+        l.define(alias, ex.name, ex.val)
+    }
+}
+
+/// Resumable invocation state (no closures or callbacks needed inside the hot loop,
+/// so callers may use any Blood `service` or mutate any host context on `HostCall`).
+pub struct ExecSession {
+    pub cur_inst: u32,
+    st: CpuState,
+    res_types: Vec<u8>,
+    pub pending_host_id: u32,
+    pub pending_host_fa: u32,
+    pending_base: u64,
+    pending_is_tail: bool,
+    pub done: bool,
+    is_root_host: bool,
+}
+
+@derive(Copy, Eq)
+pub enum StepResult {
+    Done,
+    HostCall(u32),
+}
+
+/// Runtime store owning all compiled modules, instances, memories, tables, globals,
+/// and reusable flat execution stacks (zero allocations per call after init).
+pub struct Store {
+    pub config: Config,
+    pub modules: Vec<Module>,
+    pub instances: Vec<Instance>,
+    pub funcs: Vec<FuncInst>,
+    pub tables: Vec<Table>,
+    pub memories: Vec<Memory>,
+    pub global_lo: Vec<u64>,
+    pub global_hi: Vec<u64>,
+    pub global_types: Vec<GlobalType>,
+    pub elems: Vec<ElemInst>,
+    pub datas: Vec<DataInst>,
+    regs: Vec<u64>,
+    frames: Vec<u64>,
+    cross_frames: Vec<CrossFrame>,
+    pub host_args: Vec<Val>,
+    pub host_results: Vec<Val>,
+    empty_mem: std.bytes.Bytes,
+    pub fuel: u64,
+    pub current_inst: u32,
+    in_call: bool,
+    tc_cache: Vec<TcCodeBuf>,
+    htc_cache: Vec<HtcRegsBuf>,
+}
+
+pub fn Store.new(cfg: Config) -> Store {
+    let init_regs: u64 = if cfg.max_stack_regs < 8448u32 { cfg.max_stack_regs.to_u64() } else { 8448u64 }
+    let regs = std.Vec.filled(init_regs, 0u64)
+    let frames = std.Vec.filled(cfg.max_call_depth.to_u64(), 0u64)
+    Store {
+        config: cfg,
+        modules: [],
+        instances: [],
+        funcs: [],
+        tables: [],
+        memories: [],
+        global_lo: [],
+        global_hi: [],
+        global_types: [],
+        elems: [],
+        datas: [],
+        regs: move regs,
+        frames: move frames,
+        cross_frames: [],
+        host_args: [],
+        host_results: [],
+        empty_mem: std.bytes.Bytes.new(),
+        fuel: std.u64.MAX,
+        current_inst: 0u32,
+        in_call: false,
+        tc_cache: if cfg.enable_threaded_dispatch && !cfg.fuel_metering && cfg.max_stack_regs >= 8448u32 { tc_cache_alloc() } else { [] },
+        htc_cache: [],
+    }
+}
+
+pub fn Store.set_fuel(mut s: Store, amount: u64) { s.fuel = amount }
+pub fn Store.get_fuel(s: Store) -> u64 { s.fuel }
+
+pub fn Store.add_host_func(mut s: Store, move ty: FuncType, host_id: u32) -> u32 {
+    let addr = s.funcs.len().to_u32()
+    s.funcs.push(FuncInst { ty: move ty, is_host: true, host_id: host_id, inst_id: 0u32, local_func_idx: 0u32 })
+    addr
+}
+
+pub fn Store.add_memory(mut s: Store, ty: MemType) -> u32 fails { WasmError } {
+    let m = Memory.new(ty, s.config.max_memory_pages)?
+    let addr = s.memories.len().to_u32()
+    s.memories.push(move m)
+    addr
+}
+
+pub fn Store.add_table(mut s: Store, ty: TableType) -> u32 fails { WasmError } {
+    let t = Table.new(ty, s.config.max_table_elements)?
+    let addr = s.tables.len().to_u32()
+    s.tables.push(move t)
+    addr
+}
+
+pub fn Store.add_global(mut s: Store, ty: GlobalType, val: Val) -> u32 {
+    let addr = s.global_lo.len().to_u32()
+    s.global_lo.push(val.lo)
+    s.global_hi.push(val.hi)
+    s.global_types.push(ty)
+    addr
+}
+
+@inline
+fn is_tc_cold_op(mop: u64) -> bool {
+    mop == 1u64 || mop == 21u64 || mop == 22u64 || (mop >= 76u64 && mop <= 80u64) || mop == 183u64 || (mop >= 200u64 && mop <= 202u64)
+}
+
+@cold
+fn step_tc_miss(mut s: Store, cur_mid: u64, ci: u64, has_mem: bool, f0: u64, mut st: CpuState) -> u8 {
+    if has_mem {
+        let ma = s.instances[ci].mem_addrs[0u64].to_u64()
+        let mlen = s.memories[ma].data.len()
+        exec_frame_step(s.modules[cur_mid].code, mut s.regs[f0..f0 + 256u64], mut s.memories[ma].data.slice_mut(0u64, mlen), mut st)
+    } else {
+        exec_frame_step(s.modules[cur_mid].code, mut s.regs[f0..f0 + 256u64], mut s.empty_mem.slice_mut(0u64, 0u64), mut st)
+    }
+}
+
+fn module_needs_htc(m: Module) -> bool {
+    let n = m.code.len()
+    if n == 0u64 || n > 262144u64 { return false }
+    if n > 65536u64 { return true }
+    let i: u64 = 0u64
+    while i < n {
+        let w = m.code[i]
+        let op = w & 0xFFu64
+        if op == 19u64 || op == 21u64 || op == 242u64 { return true }
+        i = i + 1u64 + tc_ir_extra_words(m.code, i, n, w)
+    }
+    false
+}
+
+pub fn Store.add_module(mut s: Store, move m: Module) -> u32 {
+    if s.htc_cache.len() == 0u64 && s.tc_cache.len() > 0u64 && module_needs_htc(m) {
+        s.htc_cache = htc_cache_alloc()
+    }
+    let id = s.modules.len().to_u32()
+    s.modules.push(move m)
+    id
+}
+
+pub fn Store.get_global(s: Store, addr: u32) -> Val fails { WasmError } {
+    let i = addr.to_u64()
+    if i >= s.global_lo.len() { fail .HostError("invalid global") }
+    Val { ty: s.global_types[i].val_type, lo: s.global_lo[i], hi: s.global_hi[i] }
+}
+
+pub fn Store.set_global(mut s: Store, addr: u32, val: Val) fails { WasmError } {
+    let i = addr.to_u64()
+    if i >= s.global_lo.len() { fail .HostError("invalid global") }
+    let gt = s.global_types[i]
+    if !gt.mutable { fail .Invalid("global is immutable") }
+    if gt.val_type != val.ty { fail .Invalid("global type mismatch") }
+    s.global_lo[i] = val.lo
+    s.global_hi[i] = val.hi
+}
+
+pub fn Store.find_export(s: Store, inst_id: u32, name: str) -> Option<ExternVal> {
+    if inst_id.to_u64() >= s.instances.len() { return .None }
+    let inst = s.instances[inst_id.to_u64()]
+    for ex in inst.exports {
+        if ex.name == name { return .Some(ex.val) }
+    }
+    .None
+}
+
+pub fn Store.instance_memory(s: Store, inst_id: u32) -> Option<u32> {
+    if inst_id.to_u64() >= s.instances.len() { return .None }
+    let inst = s.instances[inst_id.to_u64()]
+    if inst.mem_addrs.len() > 0u64 { .Some(inst.mem_addrs[0u64]) } else { .None }
+}
+
+pub fn Store.export_func(s: Store, inst_id: u32, name: str) -> Option<u32> {
+    if s.find_export(inst_id, name) is .Some(ext) {
+        if ext is .Func(fa) { return .Some(fa) }
+    }
+    .None
+}
+
+pub fn Store.export_memory(s: Store, inst_id: u32, name: str) -> Option<u32> {
+    if s.find_export(inst_id, name) is .Some(ext) {
+        if ext is .Memory(ma) { return .Some(ma) }
+    }
+    .None
+}
+
+/// Return byte length of an instance's primary linear memory (0 if none).
+pub fn Store.memory_len(s: Store, inst_id: u32) -> u64 {
+    if s.instance_memory(inst_id) is .Some(ma) {
+        s.memories[ma.to_u64()].data.len()
+    } else {
+        0u64
+    }
+}
+
+/// Bounds-checked copy from an instance's primary linear memory into `dst`.
+pub fn Store.memory_read(s: Store, inst_id: u32, offset: u64, mut dst: [u8]) fails { WasmError } {
+    let .Some(ma) = s.instance_memory(inst_id) else { fail .Trap(.MemoryOutOfBounds) }
+    let mlen = s.memories[ma.to_u64()].data.len()
+    if offset > mlen || dst.len() > mlen - offset { fail .Trap(.MemoryOutOfBounds) }
+    if dst.len() > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst, s.memories[ma.to_u64()].data.view_range(offset, offset + dst.len()))
+    }
+}
+
+/// Bounds-checked read of `len` bytes from an instance's primary linear memory.
+pub fn Store.memory_read_bytes(s: Store, inst_id: u32, offset: u64, len: u64) -> Vec<u8> fails { WasmError } {
+    let .Some(ma) = s.instance_memory(inst_id) else { fail .Trap(.MemoryOutOfBounds) }
+    let mlen = s.memories[ma.to_u64()].data.len()
+    if offset > mlen || len > mlen - offset { fail .Trap(.MemoryOutOfBounds) }
+    let out: Vec<u8> = std.Vec.filled(len, 0u8)
+    if len > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[..], s.memories[ma.to_u64()].data.view_range(offset, offset + len))
+    }
+    out
+}
+
+/// Bounds-checked copy from `src` into an instance's primary linear memory.
+pub fn Store.memory_write(mut s: Store, inst_id: u32, offset: u64, src: [u8]) fails { WasmError } {
+    let .Some(ma) = s.instance_memory(inst_id) else { fail .Trap(.MemoryOutOfBounds) }
+    let mlen = s.memories[ma.to_u64()].data.len()
+    if offset > mlen || src.len() > mlen - offset { fail .Trap(.MemoryOutOfBounds) }
+    if src.len() > 0u64 {
+        s.memories[ma.to_u64()].data.copy_from_slice(offset, src, 0u64, src.len())
+    }
+}
+
+pub fn Store.memory_read_u32(s: Store, inst_id: u32, offset: u64) -> u32 fails { WasmError } {
+    let .Some(ma) = s.instance_memory(inst_id) else { fail .Trap(.MemoryOutOfBounds) }
+    let mlen = s.memories[ma.to_u64()].data.len()
+    if offset > mlen || 4u64 > mlen - offset { fail .Trap(.MemoryOutOfBounds) }
+    std.bytes.load_u32_le(s.memories[ma.to_u64()].data, offset)
+}
+
+pub fn Store.memory_write_u32(mut s: Store, inst_id: u32, offset: u64, val: u32) fails { WasmError } {
+    let .Some(ma) = s.instance_memory(inst_id) else { fail .Trap(.MemoryOutOfBounds) }
+    let mlen = s.memories[ma.to_u64()].data.len()
+    if offset > mlen || 4u64 > mlen - offset { fail .Trap(.MemoryOutOfBounds) }
+    s.memories[ma.to_u64()].data.put_u32_le(offset, val)
+}
+
+/// Register a host function in both `store` and `linker` in one call.
+pub fn Store.define_host_func(
+    mut s: Store,
+    mut linker: Linker,
+    module: str,
+    name: str,
+    params: [u8],
+    results: [u8],
+    host_id: u32,
+) -> u32 {
+    let pv: Vec<u8> = std.Vec.with_capacity(params.len())
+    for p in params { pv.push(p) }
+    let rv: Vec<u8> = std.Vec.with_capacity(results.len())
+    for r in results { rv.push(r) }
+    let fa = s.add_host_func(func_type_new(move pv, move rv), host_id)
+    linker.define(module, name, ExternVal.Func(fa))
+    fa
+}
+
+/// Compile, add, and instantiate a WebAssembly binary in one call (no host `start` calls).
+pub fn Store.load(mut s: Store, bytes: [u8], linker: Linker) -> u32 fails { WasmError } {
+    let m = compile_with(bytes, s.config)?
+    let mid = s.add_module(move m)
+    s.instantiate(mid, linker)?
+}
+
+/// Compile, add, and instantiate a WebAssembly binary with `Host` available during `start`.
+pub fn Store.load_host(mut s: Store, bytes: [u8], linker: Linker) -> u32 needs { Host } fails { WasmError } {
+    let m = compile_with(bytes, s.config)?
+    let mid = s.add_module(move m)
+    s.instantiate_host(mid, linker)?
+}
+
+pub fn Store.call_void(mut s: Store, inst_id: u32, name: str, args: [Val]) fails { WasmError } {
+    let out = s.call(inst_id, name, args)?
+    if out.len() != 0u64 { fail .Invalid("expected 0 results from $name") }
+}
+
+pub fn Store.call_i32_0(mut s: Store, inst_id: u32, name: str) -> i32 fails { WasmError } {
+    let empty: [Val; 0] = []
+    let out = s.call(inst_id, name, empty)?
+    if out.len() != 1u64 || out[0u64].ty != VAL_I32 { fail .Invalid("expected i32 result from $name") }
+    out[0u64].as_i32()
+}
+
+pub fn Store.call_i32_2(mut s: Store, inst_id: u32, name: str, a0: i32, a1: i32) -> i32 fails { WasmError } {
+    let args: [Val; 2] = [val_i32(a0), val_i32(a1)]
+    let out = s.call(inst_id, name, args)?
+    if out.len() != 1u64 || out[0u64].ty != VAL_I32 { fail .Invalid("expected i32 result from $name") }
+    out[0u64].as_i32()
+}
+
+pub fn Store.call_i64_1(mut s: Store, inst_id: u32, name: str, a0: i64) -> i64 fails { WasmError } {
+    let args: [Val; 1] = [val_i64(a0)]
+    let out = s.call(inst_id, name, args)?
+    if out.len() != 1u64 || out[0u64].ty != VAL_I64 { fail .Invalid("expected i64 result from $name") }
+    out[0u64].as_i64()
+}
+
+pub fn Linker.define_func(mut l: Linker, module: str, name: str, func_addr: u32) {
+    l.define(module, name, ExternVal.Func(func_addr))
+}
+
+fn eval_const_expr(expr: ConstExpr, s: Store, func_addrs: [u32], global_addrs: [u32]) -> (u64, u64) {
+    match expr {
+        .I32(v) => (v.to_u32().to_u64(), 0u64),
+        .I64(v) => (v.to_u64(), 0u64),
+        .F32(bits) => (bits.to_u64(), 0u64),
+        .F64(bits) => (bits, 0u64),
+        .V128(lo, hi) => (lo, hi),
+        .RefNull(_) => (REF_NULL, 0u64),
+        .RefFunc(idx) => (func_addrs[idx.to_u64()].to_u64(), 0u64),
+        .GlobalGet(idx) => {
+            let addr = global_addrs[idx.to_u64()].to_u64()
+            (s.global_lo[addr], s.global_hi[addr])
+        },
+    }
+}
+
+fn ensure_regs_cap(mut s: Store, need: u64) fails { WasmError } {
+    if need <= s.regs.len() { return }
+    if need > s.config.max_stack_regs.to_u64() {
+        fail .Trap(.CallStackExhausted)
+    }
+    let next = s.regs.len() * 2u64
+    let target = if next > need { next } else { need }
+    let capped = if target > s.config.max_stack_regs.to_u64() { s.config.max_stack_regs.to_u64() } else { target }
+    let add = capped - s.regs.len()
+    s.regs.reserve(add)
+    let i: u64 = 0u64
+    while i < add {
+        s.regs.push(0u64)
+        i = i + 1u64
+    }
+}
+
+/// Compile a WebAssembly binary using the default configuration.
+pub fn compile(bytes: [u8]) -> Module fails { WasmError } {
+    compile_with(bytes, Config.default())?
+}
+
+/// Compile and validate a WebAssembly binary with explicit configuration.
+pub fn compile_with(bytes: [u8], cfg: Config) -> Module fails { WasmError } {
+    let dec = decode_module(bytes, cfg)?
+    let m = dec.module
+    compile_all_bodies(bytes, mut m, dec.bodies)?
+    m
+}
+
+/// Instantiate a compiled module WITHOUT executing its `start` function yet.
+/// Returns `(inst_id, start_func_addr)`. Call `call_func_addr_begin` to run `start`.
+pub fn Store.instantiate_no_start(mut s: Store, module_id: u32, linker: Linker) -> (u32, Option<u32>) fails { WasmError } {
+    let mid = module_id.to_u64()
+    if mid >= s.modules.len() { fail .HostError("invalid module id") }
+    if s.config.fuel_metering && !s.modules[mid].config.fuel_metering {
+        fail .Invalid("module compiled without fuel metering")
+    }
+
+    // 1. Resolve and type-check all imports BEFORE mutating store state.
+    let func_addrs: Vec<u32> = []
+    let table_addrs: Vec<u32> = []
+    let mem_addrs: Vec<u32> = []
+    let global_addrs: Vec<u32> = []
+
+    let n_imports = s.modules[mid].imports.len()
+    let ii: u64 = 0u64
+    while ii < n_imports {
+        let mod_name = s.modules[mid].imports[ii].module.clone()
+        let field_name = s.modules[mid].imports[ii].name.clone()
+        let desc = s.modules[mid].imports[ii].desc
+        let .Some(ext) = linker.resolve(mod_name, field_name) else {
+            fail .Unlinkable("unknown import $mod_name.$field_name")
+        }
+        match desc {
+            .Func(tidx) => {
+                let .Func(fa) = ext else { fail .Unlinkable("incompatible import type") }
+                if !func_type_eq(s.funcs[fa.to_u64()].ty, s.modules[mid].types[tidx.to_u64()]) {
+                    fail .Unlinkable("incompatible import type")
+                }
+                func_addrs.push(fa)
+            },
+            .Table(req_tt) => {
+                let .Table(ta) = ext else { fail .Unlinkable("incompatible import type") }
+                let act = s.tables[ta.to_u64()]
+                let act_lim = Limits { min: act.elems.len().to_u32(), max: act.limits.max }
+                if act.elem_type != req_tt.elem_type || !limits_match(act_lim, req_tt.limits) {
+                    fail .Unlinkable("incompatible import type")
+                }
+                table_addrs.push(ta)
+            },
+            .Memory(req_mt) => {
+                let .Memory(ma) = ext else { fail .Unlinkable("incompatible import type") }
+                let act = s.memories[ma.to_u64()]
+                let act_lim = Limits { min: (act.data.len() >> 16u64).to_u32(), max: act.limits.max }
+                if !limits_match(act_lim, req_mt.limits) {
+                    fail .Unlinkable("incompatible import type")
+                }
+                mem_addrs.push(ma)
+            },
+            .Global(req_gt) => {
+                let .Global(ga) = ext else { fail .Unlinkable("incompatible import type") }
+                let act_gt = s.global_types[ga.to_u64()]
+                if act_gt.val_type != req_gt.val_type || act_gt.mutable != req_gt.mutable {
+                    fail .Unlinkable("incompatible import type")
+                }
+                global_addrs.push(ga)
+            },
+        }
+        ii = ii + 1u64
+    }
+
+    // 2. Allocate defined functions, tables, memories, globals.
+    let inst_id = s.instances.len().to_u32()
+    let n_def_funcs = s.modules[mid].func_type_idxs.len()
+    let fi: u64 = 0u64
+    while fi < n_def_funcs {
+        let tidx = s.modules[mid].func_type_idxs[fi]
+        let ft = func_type_clone(s.modules[mid].types[tidx.to_u64()])
+        let addr = s.funcs.len().to_u32()
+        s.funcs.push(FuncInst { ty: move ft, is_host: false, host_id: 0u32, inst_id: inst_id, local_func_idx: fi.to_u32() })
+        func_addrs.push(addr)
+        fi = fi + 1u64
+    }
+
+    let n_tables = s.modules[mid].tables.len()
+    let ti: u64 = 0u64
+    while ti < n_tables {
+        let tt = s.modules[mid].tables[ti]
+        let t = Table.new(tt, s.config.max_table_elements)?
+        let addr = s.tables.len().to_u32()
+        s.tables.push(move t)
+        table_addrs.push(addr)
+        ti = ti + 1u64
+    }
+
+    let n_mems = s.modules[mid].mems.len()
+    let mi: u64 = 0u64
+    while mi < n_mems {
+        let mt = s.modules[mid].mems[mi]
+        let mem = Memory.new(mt, s.config.max_memory_pages)?
+        let addr = s.memories.len().to_u32()
+        s.memories.push(move mem)
+        mem_addrs.push(addr)
+        mi = mi + 1u64
+    }
+
+    let n_globals = s.modules[mid].globals.len()
+    let gi: u64 = 0u64
+    while gi < n_globals {
+        let gd = s.modules[mid].globals[gi]
+        let (lo, hi) = eval_const_expr(gd.init, s, func_addrs, global_addrs)
+        let addr = s.global_lo.len().to_u32()
+        s.global_lo.push(lo)
+        s.global_hi.push(hi)
+        s.global_types.push(gd.ty)
+        global_addrs.push(addr)
+        gi = gi + 1u64
+    }
+
+    // 3. Evaluate element segments & allocate elem/data instances.
+    let elem_addrs: Vec<u32> = []
+    let n_elems = s.modules[mid].elems.len()
+    let ei: u64 = 0u64
+    while ei < n_elems {
+        let et = s.modules[mid].elems[ei].elem_type
+        let n_items = s.modules[mid].elems[ei].items.len()
+        let vals: Vec<u64> = std.Vec.with_capacity(n_items)
+        let ji: u64 = 0u64
+        while ji < n_items {
+            let ce = s.modules[mid].elems[ei].items[ji]
+            let (lo, _) = eval_const_expr(ce, s, func_addrs, global_addrs)
+            vals.push(lo)
+            ji = ji + 1u64
+        }
+        let addr = s.elems.len().to_u32()
+        s.elems.push(ElemInst { elem_type: et, items: move vals })
+        elem_addrs.push(addr)
+        ei = ei + 1u64
+    }
+
+    let data_addrs: Vec<u32> = []
+    let n_datas = s.modules[mid].datas.len()
+    let di: u64 = 0u64
+    while di < n_datas {
+        let blen = s.modules[mid].datas[di].bytes.len()
+        let copy: Vec<u8> = std.Vec.with_capacity(blen)
+        copy.push_bytes(s.modules[mid].datas[di].bytes)
+        let addr = s.datas.len().to_u32()
+        s.datas.push(DataInst { bytes: move copy })
+        data_addrs.push(addr)
+        di = di + 1u64
+    }
+
+    // 4. Build exports.
+    let exports: Vec<NamedExport> = []
+    let n_exp = s.modules[mid].exports.len()
+    let xi: u64 = 0u64
+    while xi < n_exp {
+        let ename = s.modules[mid].exports[xi].name.clone()
+        let ekind = s.modules[mid].exports[xi].kind
+        let eidx = s.modules[mid].exports[xi].idx.to_u64()
+        let ev: ExternVal = match ekind {
+            0u8 => ExternVal.Func(func_addrs[eidx]),
+            1u8 => ExternVal.Table(table_addrs[eidx]),
+            2u8 => ExternVal.Memory(mem_addrs[eidx]),
+            _ => ExternVal.Global(global_addrs[eidx]),
+        }
+        exports.push(NamedExport { name: move ename, val: ev })
+        xi = xi + 1u64
+    }
+
+    let start_fn = s.modules[mid].start
+    s.instances.push(Instance {
+        module_id: module_id,
+        func_addrs: move func_addrs,
+        table_addrs: move table_addrs,
+        mem_addrs: move mem_addrs,
+        global_addrs: move global_addrs,
+        elem_addrs: move elem_addrs,
+        data_addrs: move data_addrs,
+        exports: move exports,
+    })
+
+    // 5. Execute active element & data segment init per Wasm 2.0 semantics.
+    let ei2: u64 = 0u64
+    while ei2 < n_elems {
+        let mode = s.modules[mid].elems[ei2].mode
+        if mode is .Active(tidx, off_expr) {
+            let (off_lo, _) = eval_const_expr(off_expr, s, s.instances[inst_id.to_u64()].func_addrs, s.instances[inst_id.to_u64()].global_addrs)
+            let off = off_lo & 0xFFFF_FFFFu64
+            let ta = s.instances[inst_id.to_u64()].table_addrs[tidx.to_u64()].to_u64()
+            let ea = s.instances[inst_id.to_u64()].elem_addrs[ei2].to_u64()
+            let n_items = s.elems[ea].items.len()
+            if off + n_items > s.tables[ta].elems.len() {
+                fail .Trap(.TableOutOfBounds)
+            }
+            let ji: u64 = 0u64
+            while ji < n_items {
+                s.tables[ta].elems[off + ji] = s.elems[ea].items[ji]
+                ji = ji + 1u64
+            }
+            s.elems[ea].items.clear()
+        } else if mode is .Declarative {
+            let ea = s.instances[inst_id.to_u64()].elem_addrs[ei2].to_u64()
+            s.elems[ea].items.clear()
+        }
+        ei2 = ei2 + 1u64
+    }
+
+    let di2: u64 = 0u64
+    while di2 < n_datas {
+        let mode = s.modules[mid].datas[di2].mode
+        if mode is .Active(mem_idx, off_expr) {
+            let (off_lo, _) = eval_const_expr(off_expr, s, s.instances[inst_id.to_u64()].func_addrs, s.instances[inst_id.to_u64()].global_addrs)
+            let off = off_lo & 0xFFFF_FFFFu64
+            let ma = s.instances[inst_id.to_u64()].mem_addrs[mem_idx.to_u64()].to_u64()
+            let da = s.instances[inst_id.to_u64()].data_addrs[di2].to_u64()
+            let blen = s.datas[da].bytes.len()
+            if off + blen > s.memories[ma].data.len() {
+                fail .Trap(.MemoryOutOfBounds)
+            }
+            if blen > 0u64 {
+                s.memories[ma].data.copy_from_slice(off, s.datas[da].bytes, 0u64, blen)
+            }
+            s.datas[da].bytes.clear()
+        }
+        di2 = di2 + 1u64
+    }
+
+    let start_addr: Option<u32> = if start_fn is .Some(fidx) {
+        .Some(s.instances[inst_id.to_u64()].func_addrs[fidx.to_u64()])
+    } else {
+        .None
+    }
+    (inst_id, start_addr)
+}
+
+/// Instantiate and execute any `start` function (no host calls permitted).
+pub fn Store.instantiate(mut s: Store, module_id: u32, linker: Linker) -> u32 fails { WasmError } {
+    let (inst_id, start_addr) = s.instantiate_no_start(module_id, linker)?
+    if start_addr is .Some(fa) {
+        let empty: [Val; 0] = []
+        let _ = s.call_func_addr(fa, empty)?
+    }
+    inst_id
+}
+
+/// Instantiate and execute any `start` function using the effect-typed `Host` service.
+pub fn Store.instantiate_host(mut s: Store, module_id: u32, linker: Linker) -> u32 needs { Host } fails { WasmError } {
+    let (inst_id, start_addr) = s.instantiate_no_start(module_id, linker)?
+    if start_addr is .Some(fa) {
+        let empty: [Val; 0] = []
+        let _ = s.call_func_addr_host(fa, empty)?
+    }
+    inst_id
+}
+
+/// Begin invoking `func_addr` with `args`. Drive via `Store.call_step` until `.Done`.
+pub fn Store.call_func_addr_begin(mut s: Store, func_addr: u32, args: [Val]) -> ExecSession fails { WasmError } {
+    if s.in_call { fail .HostError("reentrant call into active Store") }
+    let fa = func_addr.to_u64()
+    if fa >= s.funcs.len() { fail .HostError("invalid function") }
+
+    let n_params = s.funcs[fa].ty.params.len()
+    if args.len() != n_params {
+        fail .HostError("wrong number of arguments")
+    }
+    let pi: u64 = 0u64
+    while pi < n_params {
+        if args[pi].ty != s.funcs[fa].ty.params[pi] {
+            fail .HostError("argument type mismatch")
+        }
+        pi = pi + 1u64
+    }
+
+    let res_types: Vec<u8> = std.Vec.with_capacity(s.funcs[fa].ty.results.len())
+    for rt in s.funcs[fa].ty.results { res_types.push(rt) }
+
+    if s.funcs[fa].is_host {
+        s.host_args.clear()
+        for a in args {
+            let lo = if a.ty == VAL_I32 { a.lo & 0xFFFF_FFFFu64 } else { a.lo }
+            s.host_args.push(Val { ty: a.ty, lo: lo, hi: a.hi })
+        }
+        s.host_results.clear()
+        s.in_call = true
+        return ExecSession {
+            cur_inst: 0u32,
+            st: CpuState { pc: 0u64, fp: 0u64, depth: 0u64, fuel: s.fuel },
+            res_types: move res_types,
+            pending_host_id: s.funcs[fa].host_id,
+            pending_host_fa: func_addr,
+            pending_base: 0u64,
+            pending_is_tail: true,
+            done: false,
+            is_root_host: true,
+        }
+    }
+
+    let cur_inst = s.funcs[fa].inst_id
+    let lfi = s.funcs[fa].local_func_idx.to_u64()
+    let mid = s.instances[cur_inst.to_u64()].module_id.to_u64()
+    let cf = s.modules[mid].funcs[lfi]
+    ensure_regs_cap(mut s, cf.frame_words.to_u64() + 16u64)?
+
+    let off: u64 = 0u64
+    for v in args {
+        s.regs[off] = if v.ty == VAL_I32 { v.lo & 0xFFFF_FFFFu64 } else { v.lo }
+        off = off + 1u64
+        if v.ty == VAL_V128 {
+            s.regs[off] = v.hi
+            off = off + 1u64
+        }
+    }
+
+    s.cross_frames.clear()
+    s.current_inst = cur_inst
+    s.in_call = true
+    ExecSession {
+        cur_inst: cur_inst,
+        st: CpuState { pc: cf.entry_pc.to_u64(), fp: 0u64, depth: 0u64, fuel: s.fuel },
+        res_types: move res_types,
+        pending_host_id: 0u32,
+        pending_host_fa: 0u32,
+        pending_base: 0u64,
+        pending_is_tail: false,
+        done: false,
+        is_root_host: false,
+    }
+}
+
+/// Begin invoking an exported function by name.
+pub fn Store.call_begin(mut s: Store, inst_id: u32, name: str, args: [Val]) -> ExecSession fails { WasmError } {
+    let .Some(ext) = s.find_export(inst_id, name) else {
+        fail .HostError("export not found: $name")
+    }
+    let .Func(fa) = ext else {
+        fail .HostError("export is not a function: $name")
+    }
+    s.call_func_addr_begin(fa, args)?
+}
+
+/// After handling `StepResult.HostCall(hid)` and pushing return values into `s.host_results`,
+/// call this before calling `call_step` again.
+pub fn Store.call_resume_host(mut s: Store, mut ses: ExecSession) fails { WasmError } {
+    let hfa = ses.pending_host_fa.to_u64()
+    if hfa >= s.funcs.len() || !s.funcs[hfa].is_host {
+        s.in_call = false
+        fail .HostError("invalid pending host function")
+    }
+    let exp_n = s.funcs[hfa].ty.results.len()
+    if s.host_results.len() != exp_n {
+        s.in_call = false
+        fail .HostError("host function returned wrong number of results")
+    }
+    let need_words: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < exp_n {
+        let rt = s.funcs[hfa].ty.results[ri]
+        if s.host_results[ri].ty != rt {
+            s.in_call = false
+            fail .HostError("host function result type mismatch")
+        }
+        need_words = need_words + if rt == VAL_V128 { 2u64 } else { 1u64 }
+        ri = ri + 1u64
+    }
+    if ses.is_root_host {
+        if need_words > s.regs.len() {
+            ensure_regs_cap(mut s, need_words)?
+        }
+        let roff: u64 = 0u64
+        for rv in s.host_results {
+            s.regs[roff] = if rv.ty == VAL_I32 { rv.lo & 0xFFFF_FFFFu64 } else { rv.lo }
+            roff = roff + 1u64
+            if rv.ty == VAL_V128 {
+                s.regs[roff] = rv.hi
+                roff = roff + 1u64
+            }
+        }
+        ses.is_root_host = false
+        ses.done = true
+        s.in_call = false
+        return
+    }
+    let roff = ses.pending_base
+    if roff + need_words > s.regs.len() {
+        ensure_regs_cap(mut s, roff + need_words)?
+    }
+    for rv in s.host_results {
+        s.regs[roff] = if rv.ty == VAL_I32 { rv.lo & 0xFFFF_FFFFu64 } else { rv.lo }
+        roff = roff + 1u64
+        if rv.ty == VAL_V128 {
+            s.regs[roff] = rv.hi
+            roff = roff + 1u64
+        }
+    }
+    if ses.pending_is_tail {
+        if ses.st.depth == 0u64 {
+            ses.done = true
+            s.in_call = false
+            return
+        }
+        ses.st.depth = ses.st.depth - 1u64
+        let fr = s.frames[ses.st.depth]
+        if (fr & FRAME_CROSS_BIT) != 0u64 {
+            let cf_ret = s.cross_frames.pop() catch { NotFound { .. } => fail .Trap(.Unreachable) }
+            ses.cur_inst = cf_ret.prev_inst
+            s.current_inst = ses.cur_inst
+            ses.st.pc = cf_ret.ret_pc.to_u64()
+            ses.st.fp = cf_ret.prev_fp.to_u64()
+        } else {
+            ses.st.fp = fr & 0xFFFF_FFFFu64
+            ses.st.pc = fr >> 32u64
+        }
+    }
+}
+
+/// Extract the final return values once `call_step` returned `StepResult.Done`.
+pub fn Store.call_finish(s: Store, ses: ExecSession) -> Vec<Val> {
+    let results: Vec<Val> = std.Vec.with_capacity(ses.res_types.len())
+    let roff: u64 = 0u64
+    for rt in ses.res_types {
+        if rt == VAL_V128 {
+            results.push(Val { ty: rt, lo: s.regs[roff], hi: s.regs[roff + 1u64] })
+            roff = roff + 2u64
+        } else {
+            results.push(Val { ty: rt, lo: s.regs[roff], hi: 0u64 })
+            roff = roff + 1u64
+        }
+    }
+    results
+}
+
+fn enter_call_target(mut s: Store, mut ses: ExecSession, target_fa: u32, call_base: u16, is_tail: bool) -> Option<u32> fails { WasmError } {
+    let tfa = target_fa.to_u64()
+    if s.funcs[tfa].is_host {
+        let base = if is_tail { ses.st.fp } else { ses.st.fp + call_base.to_u64() }
+        s.host_args.clear()
+        s.host_results.clear()
+        let n_params = s.funcs[tfa].ty.params.len()
+        let off = base
+        let pi: u64 = 0u64
+        while pi < n_params {
+            let pt = s.funcs[tfa].ty.params[pi]
+            if pt == VAL_V128 {
+                s.host_args.push(Val { ty: pt, lo: s.regs[off], hi: s.regs[off + 1u64] })
+                off = off + 2u64
+            } else {
+                s.host_args.push(Val { ty: pt, lo: s.regs[off], hi: 0u64 })
+                off = off + 1u64
+            }
+            pi = pi + 1u64
+        }
+        ses.pending_host_id = s.funcs[tfa].host_id
+        ses.pending_host_fa = target_fa
+        ses.pending_base = base
+        ses.pending_is_tail = is_tail
+        s.current_inst = ses.cur_inst
+        return .Some(s.funcs[tfa].host_id)
+    }
+
+    let next_inst = s.funcs[tfa].inst_id
+    let lfi = s.funcs[tfa].local_func_idx.to_u64()
+    let next_mid = s.instances[next_inst.to_u64()].module_id.to_u64()
+    let cf = s.modules[next_mid].funcs[lfi]
+    if is_tail {
+        // If crossing instance boundary on a tail call, ensure the caller frame will
+        // restore the caller's instance rather than jumping into our new code slice.
+        if next_inst != ses.cur_inst && ses.st.depth > 0u64 {
+            let top_i = ses.st.depth - 1u64
+            let fr = s.frames[top_i]
+            if (fr & FRAME_CROSS_BIT) == 0u64 {
+                s.frames[top_i] = FRAME_CROSS_BIT
+                s.cross_frames.push(CrossFrame {
+                    prev_inst: ses.cur_inst,
+                    ret_pc: (fr >> 32u64).to_u32(),
+                    prev_fp: (fr & 0xFFFF_FFFFu64).to_u32(),
+                })
+            }
+        }
+        ensure_regs_cap(mut s, ses.st.fp + cf.frame_words.to_u64())?
+        ses.st.pc = cf.entry_pc.to_u64()
+        ses.cur_inst = next_inst
+        s.current_inst = next_inst
+        return .None
+    }
+    let new_fp = ses.st.fp + call_base.to_u64()
+    if ses.st.depth >= s.frames.len() {
+        fail .Trap(.CallStackExhausted)
+    }
+    ensure_regs_cap(mut s, new_fp + cf.frame_words.to_u64())?
+    if next_inst == ses.cur_inst {
+        s.frames[ses.st.depth] = (ses.st.pc << 32u64) | ses.st.fp
+    } else {
+        s.frames[ses.st.depth] = FRAME_CROSS_BIT
+        s.cross_frames.push(CrossFrame { prev_inst: ses.cur_inst, ret_pc: ses.st.pc.to_u32(), prev_fp: ses.st.fp.to_u32() })
+    }
+    ses.st.depth = ses.st.depth + 1u64
+    ses.st.fp = new_fp
+    ses.st.pc = cf.entry_pc.to_u64()
+    ses.cur_inst = next_inst
+    s.current_inst = next_inst
+    .None
+}
+
+fn copy_misc_table_init(mut s: Store, cur_inst: u64, d: u64, a: u64, b: u64, fp: u64, elem_idx: u64, table_idx: u64) fails { WasmError } {
+    let dst = s.regs[fp + d] & 0xFFFF_FFFFu64
+    let src = s.regs[fp + a] & 0xFFFF_FFFFu64
+    let len = s.regs[fp + b] & 0xFFFF_FFFFu64
+    let ta = s.instances[cur_inst].table_addrs[table_idx].to_u64()
+    let ea = s.instances[cur_inst].elem_addrs[elem_idx].to_u64()
+    if dst + len > s.tables[ta].elems.len() || src + len > s.elems[ea].items.len() {
+        fail .Trap(.TableOutOfBounds)
+    }
+    let i: u64 = 0u64
+    while i < len {
+        s.tables[ta].elems[dst + i] = s.elems[ea].items[src + i]
+        i = i + 1u64
+    }
+}
+
+fn copy_misc_table_copy(mut s: Store, cur_inst: u64, d: u64, a: u64, b: u64, fp: u64, dst_ti: u64, src_ti: u64) fails { WasmError } {
+    let dst = s.regs[fp + d] & 0xFFFF_FFFFu64
+    let src = s.regs[fp + a] & 0xFFFF_FFFFu64
+    let len = s.regs[fp + b] & 0xFFFF_FFFFu64
+    let dta = s.instances[cur_inst].table_addrs[dst_ti].to_u64()
+    let sta = s.instances[cur_inst].table_addrs[src_ti].to_u64()
+    if dta == sta {
+        table_copy_within(mut s.tables[dta], dst.to_u32(), src.to_u32(), len.to_u32())?
+    } else {
+        let dlen = s.tables[dta].elems.len()
+        let slen = s.tables[sta].elems.len()
+        if dst + len > dlen || src + len > slen {
+            fail .Trap(.TableOutOfBounds)
+        }
+        let i: u64 = 0u64
+        while i < len {
+            let v = s.tables[sta].elems[src + i]
+            s.tables[dta].elems[dst + i] = v
+            i = i + 1u64
+        }
+    }
+}
+
+fn handle_misc_store(mut s: Store, cur_inst: u64, mid: u64, sub: u8, d: u64, a: u64, b: u64, mut st: CpuState) fails { WasmError } {
+    let fp = st.fp
+    match sub {
+        0u8 => {
+            let delta = s.regs[fp + a].to_u32()
+            let ma = s.instances[cur_inst].mem_addrs[0u64].to_u64()
+            let old = s.memories[ma].grow(delta)
+            s.regs[fp + d] = old.to_u32().to_u64()
+        },
+        1u8 => {
+            let data_idx = s.modules[mid].code[st.pc]
+            st.pc = st.pc + 1u64
+            let dst = s.regs[fp + d].to_u32()
+            let src = s.regs[fp + a].to_u32()
+            let len = s.regs[fp + b].to_u32()
+            let ma = s.instances[cur_inst].mem_addrs[0u64].to_u64()
+            let da = s.instances[cur_inst].data_addrs[data_idx].to_u64()
+            s.memories[ma].mem_init(dst, src, len, s.datas[da].bytes)?
+        },
+        2u8 => {
+            let data_idx = s.modules[mid].code[st.pc]
+            st.pc = st.pc + 1u64
+            let da = s.instances[cur_inst].data_addrs[data_idx].to_u64()
+            s.datas[da].bytes.clear()
+        },
+        3u8 => {
+            let dst = s.regs[fp + d].to_u32()
+            let src = s.regs[fp + a].to_u32()
+            let len = s.regs[fp + b].to_u32()
+            let ma = s.instances[cur_inst].mem_addrs[0u64].to_u64()
+            s.memories[ma].mem_copy(dst, src, len)?
+        },
+        4u8 => {
+            let dst = s.regs[fp + d].to_u32()
+            let val = s.regs[fp + a].to_u8()
+            let len = s.regs[fp + b].to_u32()
+            let ma = s.instances[cur_inst].mem_addrs[0u64].to_u64()
+            s.memories[ma].mem_fill(dst, val, len)?
+        },
+        5u8 => {
+            let table_idx = s.modules[mid].code[st.pc]
+            st.pc = st.pc + 1u64
+            let idx = s.regs[fp + a] & 0xFFFF_FFFFu64
+            let ta = s.instances[cur_inst].table_addrs[table_idx].to_u64()
+            if idx >= s.tables[ta].elems.len() { fail .Trap(.TableOutOfBounds) }
+            s.regs[fp + d] = s.tables[ta].elems[idx]
+        },
+        6u8 => {
+            let table_idx = s.modules[mid].code[st.pc]
+            st.pc = st.pc + 1u64
+            let idx = s.regs[fp + a] & 0xFFFF_FFFFu64
+            let val = s.regs[fp + d]
+            let ta = s.instances[cur_inst].table_addrs[table_idx].to_u64()
+            if idx >= s.tables[ta].elems.len() { fail .Trap(.TableOutOfBounds) }
+            s.tables[ta].elems[idx] = val
+        },
+        7u8 => {
+            let extra = s.modules[mid].code[st.pc]
+            st.pc = st.pc + 1u64
+            copy_misc_table_init(mut s, cur_inst, d, a, b, fp, extra & 0xFFFF_FFFFu64, extra >> 32u64)?
+        },
+        8u8 => {
+            let elem_idx = s.modules[mid].code[st.pc]
+            st.pc = st.pc + 1u64
+            let ea = s.instances[cur_inst].elem_addrs[elem_idx].to_u64()
+            s.elems[ea].items.clear()
+        },
+        9u8 => {
+            let extra = s.modules[mid].code[st.pc]
+            st.pc = st.pc + 1u64
+            copy_misc_table_copy(mut s, cur_inst, d, a, b, fp, extra & 0xFFFF_FFFFu64, extra >> 32u64)?
+        },
+        10u8 => {
+            let table_idx = s.modules[mid].code[st.pc]
+            st.pc = st.pc + 1u64
+            let init = s.regs[fp + a]
+            let delta = s.regs[fp + b].to_u32()
+            let ta = s.instances[cur_inst].table_addrs[table_idx].to_u64()
+            let old = s.tables[ta].grow(delta, init)
+            s.regs[fp + d] = old.to_u32().to_u64()
+        },
+        11u8 => {
+            let table_idx = s.modules[mid].code[st.pc]
+            st.pc = st.pc + 1u64
+            let ta = s.instances[cur_inst].table_addrs[table_idx].to_u64()
+            s.regs[fp + d] = s.tables[ta].elems.len()
+        },
+        12u8 => {
+            let table_idx = s.modules[mid].code[st.pc]
+            st.pc = st.pc + 1u64
+            let dst = s.regs[fp + d].to_u32()
+            let val = s.regs[fp + a]
+            let len = s.regs[fp + b].to_u32()
+            let ta = s.instances[cur_inst].table_addrs[table_idx].to_u64()
+            s.tables[ta].fill(dst, val, len)?
+        },
+        _ => fail .Trap(.Unreachable),
+    }
+}
+
+/// Advance execution until completion (`.Done`), a host call (`.HostCall(id)`), or a trap/error.
+/// Clear an abandoned `ExecSession`'s active-call flag so the `Store` can be reused.
+pub fn Store.call_cancel(mut s: Store) { s.in_call = false }
+
+pub fn Store.call_step(mut s: Store, mut ses: ExecSession) -> StepResult fails { WasmError } {
+    let r = try { s.call_step_inner(mut ses)? } catch { e => { s.in_call = false; fail e } }
+    if r is .Done { s.in_call = false }
+    r
+}
+
+fn Store.call_step_inner(mut s: Store, mut ses: ExecSession) -> StepResult fails { WasmError } {
+    if ses.done { return .Done }
+    if ses.is_root_host { return .HostCall(ses.pending_host_id) }
+
+    let force_slow: bool = false
+    let use_frame_hot: bool = true
+    let frame_bounces: u32 = 0u32
+    let tc_misses: u32 = 0u32
+    let htc_misses: u32 = 0u32
+    while true {
+        let ci = ses.cur_inst.to_u64()
+        let cur_mid = s.instances[ci].module_id.to_u64()
+        let has_mem = s.instances[ci].mem_addrs.len() > 0u64
+        let can_hot = !force_slow
+            && !s.config.fuel_metering
+            && s.modules[cur_mid].max_frame_words <= 255u32
+            && s.regs.len() >= 8448u64
+            && s.frames.len() >= 1024u64
+            && ses.st.fp <= 8191u64
+            && ses.st.depth <= 1024u64
+        ses.st.fuel = s.fuel
+        let stop: RunStop = if can_hot {
+            let clen_cur = s.modules[cur_mid].code.len()
+            let is_pow2_ok = clen_cur > 0u64 && (clen_cur & (clen_cur - 1u64)) == 0u64 && ses.st.pc < clen_cur
+            let can_tc = is_pow2_ok && clen_cur <= 65536u64
+            let can_htc = is_pow2_ok && clen_cur <= 262144u64
+            if clen_cur > 65536u64 { use_frame_hot = false }
+            let tag: u8 = if use_frame_hot {
+                let f0 = ses.st.fp
+                let ma = if has_mem { s.instances[ci].mem_addrs[0u64].to_u64() } else { 0u64 }
+                let mlen = if has_mem { s.memories[ma].data.len() } else { 0u64 }
+                if can_tc && tc_misses < 4096u32 && s.tc_cache.len() > 0u64 {
+                    if !s.tc_cache[0u64].valid || s.tc_cache[0u64].mid != cur_mid.to_u32() {
+                        tc_buf_load(mut s.tc_cache[0u64], s.modules[cur_mid].code, cur_mid.to_u32())
+                    }
+                    let ttag = if has_mem {
+                        exec_frame_tc(
+                            mut s.tc_cache[0u64],
+                            mut s.regs[f0..f0 + 256u64],
+                            mut s.memories[ma].data.slice_mut(0u64, mlen),
+                            mut ses.st,
+                            s.modules[cur_mid].max_frame_words.to_u64(),
+                        )
+                    } else {
+                        exec_frame_tc(
+                            mut s.tc_cache[0u64],
+                            mut s.regs[f0..f0 + 256u64],
+                            mut s.empty_mem.slice_mut(0u64, 0u64),
+                            mut ses.st,
+                            s.modules[cur_mid].max_frame_words.to_u64(),
+                        )
+                    }
+                    if ttag == HOT_TC_MISS {
+                        let mop = s.modules[cur_mid].code[ses.st.pc & (clen_cur - 1u64)] & 0xFFu64
+                        if mop == 12u64 || mop == 13u64 || mop == 19u64 || mop == 20u64 || mop == 23u64 || mop == 192u64 || mop == 242u64 {
+                            HOT_CALL_RET
+                        } else if is_tc_cold_op(mop) {
+                            HOT_COLD_OP
+                        } else {
+                            tc_misses = tc_misses + 1u32
+                            let stag = step_tc_miss(mut s, cur_mid, ci, has_mem, f0, mut ses.st)
+                            if stag == HOT_STEP_OK { continue } else { stag }
+                        }
+                    } else { ttag }
+                } else if has_mem {
+                    exec_frame_hot(
+                        s.modules[cur_mid].code,
+                        mut s.regs[f0..f0 + 256u64],
+                        mut s.memories[ma].data.slice_mut(0u64, mlen),
+                        mut ses.st,
+                    )
+                } else {
+                    exec_frame_hot(
+                        s.modules[cur_mid].code,
+                        mut s.regs[f0..f0 + 256u64],
+                        mut s.empty_mem.slice_mut(0u64, 0u64),
+                        mut ses.st,
+                    )
+                }
+            } else if can_htc && htc_misses < 65536u32 && s.htc_cache.len() > 0u64 {
+                if !s.htc_cache[0u64].valid || s.htc_cache[0u64].mid != cur_mid.to_u32() {
+                    htc_buf_load(mut s.htc_cache[0u64], s.modules[cur_mid].code, cur_mid.to_u32())
+                }
+                let htag = if has_mem {
+                    let ma = s.instances[ci].mem_addrs[0u64].to_u64()
+                    let mlen = s.memories[ma].data.len()
+                    exec_hot_tc(
+                        mut s.htc_cache[0u64],
+                        mut s.regs[..],
+                        mut s.frames[..],
+                        mut s.memories[ma].data.slice_mut(0u64, mlen),
+                        mut ses.st,
+                    )
+                } else {
+                    exec_hot_tc(
+                        mut s.htc_cache[0u64],
+                        mut s.regs[..],
+                        mut s.frames[..],
+                        mut s.empty_mem.slice_mut(0u64, 0u64),
+                        mut ses.st,
+                    )
+                }
+                if htag == HOT_TC_MISS {
+                    let mop = s.modules[cur_mid].code[ses.st.pc & (clen_cur - 1u64)] & 0xFFu64
+                    if is_tc_cold_op(mop) {
+                        HOT_COLD_OP
+                    } else if mop == 23u64 {
+                        HOT_CALL_RET
+                    } else {
+                        htc_misses = htc_misses + 1u32
+                        let stag = step_tc_miss(mut s, cur_mid, ci, has_mem, ses.st.fp, mut ses.st)
+                        if stag == HOT_STEP_OK { continue } else { stag }
+                    }
+                } else { htag }
+            } else if has_mem {
+                let ma = s.instances[ci].mem_addrs[0u64].to_u64()
+                let mlen = s.memories[ma].data.len()
+                exec_fast_hot(
+                    s.modules[cur_mid].code,
+                    mut s.regs[..],
+                    mut s.frames[..],
+                    mut s.memories[ma].data.slice_mut(0u64, mlen),
+                    mut ses.st,
+                )
+            } else {
+                exec_fast_hot(
+                    s.modules[cur_mid].code,
+                    mut s.regs[..],
+                    mut s.frames[..],
+                    mut s.empty_mem.slice_mut(0u64, 0u64),
+                    mut ses.st,
+                )
+            }
+            if tag == HOT_DONE { RunStop.Done }
+            else if tag == HOT_CROSS_RET { RunStop.CrossReturn }
+            else if tag == HOT_CALL_RET {
+                let w_chk = s.modules[cur_mid].code[ses.st.pc]
+                if (w_chk & 0xFFu64) == 23u64 {
+                    let zs = (w_chk >> 8u64) & 0xFFu64
+                    let zc = (w_chk >> 24u64) & 0xFFu64
+                    let zi: u64 = 0u64
+                    while zi < zc {
+                        s.regs[ses.st.fp + ((zs + zi) & 0xFFu64)] = 0u64
+                        zi = zi + 1u64
+                    }
+                    ses.st.pc = ses.st.pc + 1u64
+                    continue
+                }
+                frame_bounces = frame_bounces + 1u32
+                if frame_bounces >= 1024u32 {
+                    use_frame_hot = false
+                }
+                let w = s.modules[cur_mid].code[ses.st.pc]
+                let op = w & 0xFFu64
+                if op == 19u64 || op == 242u64 {
+                    let call_base = (w >> 8u64) & 0xFFu64
+                    let new_fp = ses.st.fp + call_base
+                    if ses.st.depth >= 1024u64 || new_fp > 8191u64 {
+                        use_frame_hot = false
+                        force_slow = true
+                    } else {
+                        if op == 242u64 {
+                            let a = (w >> 16u64) & 0xFFu64
+                            let imm = ((w << 32u64).to_i64() >> 56i64).to_u32()
+                            s.regs[ses.st.fp + call_base] = s.regs[ses.st.fp + a].to_u32().wrapping_add(imm).to_u64()
+                        }
+                        s.frames[ses.st.depth] = ((ses.st.pc + 1u64) << 32u64) | ses.st.fp
+                        ses.st.depth = ses.st.depth + 1u64
+                        ses.st.fp = new_fp
+                        ses.st.pc = w >> 32u64
+                    }
+                    continue
+                } else if op == 20u64 {
+                    ses.st.pc = w >> 32u64
+                    continue
+                } else if op == 12u64 || op == 13u64 || op == 192u64 {
+                    if op == 13u64 {
+                        let d = (w >> 8u64) & 0xFFu64
+                        s.regs[ses.st.fp] = s.regs[ses.st.fp + d]
+                    } else if op == 192u64 {
+                        let a = (w >> 8u64) & 0xFFu64
+                        let b = (w >> 24u64) & 0xFFu64
+                        s.regs[ses.st.fp] = s.regs[ses.st.fp + a].to_u32().wrapping_add(s.regs[ses.st.fp + b].to_u32()).to_u64()
+                    }
+                    if ses.st.depth == 0u64 {
+                        RunStop.Done
+                    } else {
+                        let fr = s.frames[ses.st.depth - 1u64]
+                        if (fr & FRAME_CROSS_BIT) != 0u64 {
+                            RunStop.CrossReturn
+                        } else {
+                            ses.st.depth = ses.st.depth - 1u64
+                            ses.st.fp = fr & 0xFFFF_FFFFu64
+                            ses.st.pc = fr >> 32u64
+                            continue
+                        }
+                    }
+                } else {
+                    RunStop.SlowStep
+                }
+            }
+            else if tag == HOT_SLOW { RunStop.SlowStep }
+            else if tag == HOT_TRAP_BASE + 1u8 { RunStop.Trap(TrapCode.MemoryOutOfBounds) }
+            else if tag == HOT_TRAP_BASE + 2u8 { RunStop.Trap(TrapCode.IntegerDivByZero) }
+            else if tag == HOT_TRAP_BASE + 3u8 { RunStop.Trap(TrapCode.IntegerOverflow) }
+            else {
+                // HOT_COLD_OP: decode instruction at ses.st.pc
+                let w = s.modules[cur_mid].code[ses.st.pc]
+                ses.st.pc = ses.st.pc + 1u64
+                let op = w & 0xFFu64
+                match op {
+                    1u64 => RunStop.Trap(trap_code_from_u16(((w >> 8u64) & 0xFFFFu64).to_u16())),
+                    21u64 => {
+                        let extra = s.modules[cur_mid].code[ses.st.pc]
+                        ses.st.pc = ses.st.pc + 1u64
+                        let call_base = ((w >> 8u64) & 0xFFFFu64).to_u16()
+                        let is_tail = ((w >> 24u64) & 0xFFu64) != 0u64
+                        let type_idx = (w >> 32u64).to_u32()
+                        let elem_reg = extra & 0xFFFFu64
+                        let table_idx = (extra >> 32u64).to_u32()
+                        let elem_idx = s.regs[ses.st.fp + elem_reg].to_u32()
+                        RunStop.CallIndirect(call_base, table_idx, type_idx, elem_idx, is_tail)
+                    },
+                    22u64 => RunStop.CallImport((w >> 32u64).to_u32(), ((w >> 8u64) & 0xFFFFu64).to_u16(), ((w >> 24u64) & 0xFFu64) != 0u64),
+                    76u64 => RunStop.MemWide(((w >> 8u64) & 0xFFFFu64).to_u16(), ((w >> 24u64) & 0xFFFFu64).to_u16(), ((w >> 40u64) & 0xFFFFu64).to_u16()),
+                    77u64 => RunStop.GlobalGet(((w >> 8u64) & 0xFFFFu64).to_u16(), (w >> 32u64).to_u32()),
+                    78u64 => RunStop.GlobalSet(((w >> 8u64) & 0xFFFFu64).to_u16(), (w >> 32u64).to_u32()),
+                    79u64 => RunStop.GlobalGet128(((w >> 8u64) & 0xFFFFu64).to_u16(), (w >> 32u64).to_u32()),
+                    80u64 => RunStop.GlobalSet128(((w >> 8u64) & 0xFFFFu64).to_u16(), (w >> 32u64).to_u32()),
+                    183u64 => RunStop.RefFunc(((w >> 8u64) & 0xFFFFu64).to_u16(), (w >> 32u64).to_u32()),
+                    200u64 => RunStop.FloatCold((w >> 56u64).to_u8(), ((w >> 8u64) & 0xFFFFu64).to_u16(), ((w >> 24u64) & 0xFFFFu64).to_u16(), ((w >> 40u64) & 0xFFFFu64).to_u16()),
+                    201u64 => RunStop.MiscStore((w >> 56u64).to_u8(), ((w >> 8u64) & 0xFFFFu64).to_u16(), ((w >> 24u64) & 0xFFFFu64).to_u16(), ((w >> 40u64) & 0xFFFFu64).to_u16()),
+                    202u64 => RunStop.Simd(((w >> 8u64) & 0xFFFFu64).to_u16(), ((w >> 24u64) & 0xFFFFu64).to_u16(), ((w >> 40u64) & 0xFFFFu64).to_u16()),
+                    _ => RunStop.Trap(TrapCode.Unreachable),
+                }
+            }
+        } else if has_mem {
+            let ma = s.instances[ci].mem_addrs[0u64].to_u64()
+            let mlen = s.memories[ma].data.len()
+            exec_fast(
+                s.modules[cur_mid].code,
+                mut s.regs[..],
+                mut s.frames[..],
+                mut s.memories[ma].data.slice_mut(0u64, mlen),
+                s.instances[ci].global_addrs,
+                mut s.global_lo[..],
+                mut ses.st,
+            )
+        } else {
+            exec_fast(
+                s.modules[cur_mid].code,
+                mut s.regs[..],
+                mut s.frames[..],
+                mut s.empty_mem.slice_mut(0u64, 0u64),
+                s.instances[ci].global_addrs,
+                mut s.global_lo[..],
+                mut ses.st,
+            )
+        }
+        s.fuel = ses.st.fuel
+        match stop {
+            .Done => {
+                ses.done = true
+                return .Done
+            },
+            .Trap(tc) => {
+                s.cross_frames.clear()
+                fail .Trap(tc)
+            },
+            .OutOfFuel => {
+                s.cross_frames.clear()
+                fail .Trap(.OutOfFuel)
+            },
+            .GrowStack(need) => ensure_regs_cap(mut s, need)?,
+            .GlobalGet128(d, gidx) => {
+                let ga = s.instances[ci].global_addrs[gidx.to_u64()].to_u64()
+                s.regs[ses.st.fp + d.to_u64()] = s.global_lo[ga]
+                s.regs[ses.st.fp + d.to_u64() + 1u64] = s.global_hi[ga]
+            },
+            .GlobalSet128(d, gidx) => {
+                let ga = s.instances[ci].global_addrs[gidx.to_u64()].to_u64()
+                s.global_lo[ga] = s.regs[ses.st.fp + d.to_u64()]
+                s.global_hi[ga] = s.regs[ses.st.fp + d.to_u64() + 1u64]
+            },
+            .RefFunc(d, fidx) => {
+                s.regs[ses.st.fp + d.to_u64()] = s.instances[ci].func_addrs[fidx.to_u64()].to_u64()
+            },
+            .MiscStore(sub, d, a, b) => {
+                handle_misc_store(mut s, ci, cur_mid, sub, d.to_u64(), a.to_u64(), b.to_u64(), mut ses.st)?
+            },
+            .GlobalGet(d, gidx) => {
+                let ga = s.instances[ci].global_addrs[gidx.to_u64()].to_u64()
+                s.regs[ses.st.fp + d.to_u64()] = s.global_lo[ga]
+            },
+            .GlobalSet(d, gidx) => {
+                let ga = s.instances[ci].global_addrs[gidx.to_u64()].to_u64()
+                s.global_lo[ga] = s.regs[ses.st.fp + d.to_u64()]
+            },
+            .MemWide(d, a, sub) => {
+                let off = s.modules[cur_mid].code[ses.st.pc]
+                ses.st.pc = ses.st.pc + 1u64
+                let ma = s.instances[ci].mem_addrs[0u64].to_u64()
+                let mlen = s.memories[ma].data.len()
+                if exec_mem_wide(sub, d.to_u64(), a.to_u64(), off, ses.st.fp, mut s.regs[..], mut s.memories[ma].data.slice_mut(0u64, mlen)) is .Some(tc) {
+                    s.cross_frames.clear()
+                    fail .Trap(tc)
+                }
+            },
+            .FloatCold(sub, d, a, b) => {
+                let res = exec_float_cold_trap(sub, s.regs[ses.st.fp + a.to_u64()], s.regs[ses.st.fp + b.to_u64()]) catch {
+                    tc => { s.cross_frames.clear(); fail .Trap(tc) },
+                }
+                s.regs[ses.st.fp + d.to_u64()] = res
+            },
+            .Simd(d, a, b) => {
+                let extra = s.modules[cur_mid].code[ses.st.pc]
+                ses.st.pc = ses.st.pc + 1u64
+                let sub = (extra & 0xFFFF_FFFFu64).to_u32()
+                let imm = (extra >> 32u64).to_u32()
+                let npc = if has_mem {
+                    let ma = s.instances[ci].mem_addrs[0u64].to_u64()
+                    let mlen = s.memories[ma].data.len()
+                    exec_simd_op(sub, imm, d.to_u64(), a.to_u64(), b.to_u64(), s.modules[cur_mid].code, mut ses.st.pc, ses.st.fp, mut s.regs[..], mut s.memories[ma].data.slice_mut(0u64, mlen)) catch {
+                        tc => { s.cross_frames.clear(); fail .Trap(tc) },
+                    }
+                } else {
+                    exec_simd_op(sub, imm, d.to_u64(), a.to_u64(), b.to_u64(), s.modules[cur_mid].code, mut ses.st.pc, ses.st.fp, mut s.regs[..], mut s.empty_mem.slice_mut(0u64, 0u64)) catch {
+                        tc => { s.cross_frames.clear(); fail .Trap(tc) },
+                    }
+                }
+                ses.st.pc = npc
+            },
+            .SlowStep => {
+                force_slow = true
+            },
+            .CrossReturn => {
+                ses.st.depth = ses.st.depth - 1u64
+                let cf_ret = s.cross_frames.pop() catch { NotFound { .. } => fail .Trap(.Unreachable) }
+                ses.cur_inst = cf_ret.prev_inst
+                ses.st.pc = cf_ret.ret_pc.to_u64()
+                ses.st.fp = cf_ret.prev_fp.to_u64()
+                s.current_inst = ses.cur_inst
+            },
+            .CallImport(fidx, call_base, is_tail) => {
+                let target_fa = s.instances[ci].func_addrs[fidx.to_u64()]
+                if enter_call_target(mut s, mut ses, target_fa, call_base, is_tail)? is .Some(hid) {
+                    return .HostCall(hid)
+                }
+            },
+            .CallIndirect(call_base, table_idx, type_idx, elem_idx, is_tail) => {
+                let ta = s.instances[ci].table_addrs[table_idx.to_u64()].to_u64()
+                let eidx = elem_idx.to_u64()
+                if eidx >= s.tables[ta].elems.len() {
+                    fail .Trap(.UninitializedElement)
+                }
+                let ref_val = s.tables[ta].elems[eidx]
+                if ref_val == REF_NULL {
+                    fail .Trap(.IndirectCallNull)
+                }
+                let target_fa = ref_val.to_u32()
+                if !func_type_eq(s.funcs[target_fa.to_u64()].ty, s.modules[cur_mid].types[type_idx.to_u64()]) {
+                    fail .Trap(.IndirectCallTypeMismatch)
+                }
+                if enter_call_target(mut s, mut ses, target_fa, call_base, is_tail)? is .Some(hid) {
+                    return .HostCall(hid)
+                }
+            },
+        }
+    }
+    .Done
+}
+
+pub fn Store.call_func_addr(mut s: Store, func_addr: u32, args: [Val]) -> Vec<Val> fails { WasmError } {
+    let ses = s.call_func_addr_begin(func_addr, args)?
+    while s.call_step(mut ses)? is .HostCall(hid) {
+        s.in_call = false
+        fail .HostError("unhandled host function $hid")
+    }
+    s.call_finish(ses)
+}
+
+pub fn Store.call(mut s: Store, inst_id: u32, name: str, args: [Val]) -> Vec<Val> fails { WasmError } {
+    let ses = s.call_begin(inst_id, name, args)?
+    while s.call_step(mut ses)? is .HostCall(hid) {
+        s.in_call = false
+        fail .HostError("unhandled host function $hid")
+    }
+    s.call_finish(ses)
+}
+
+pub fn Store.call_func_addr_host(mut s: Store, func_addr: u32, args: [Val]) -> Vec<Val> needs { Host } fails { WasmError } {
+    let ses = s.call_func_addr_begin(func_addr, args)?
+    try {
+        while s.call_step(mut ses)? is .HostCall(hid) {
+            let a_copy: Vec<Val> = std.Vec.with_capacity(s.host_args.len())
+            for a in s.host_args { a_copy.push(a) }
+            let out: Vec<Val> = []
+            Host.call(hid, a_copy, mut out, mut s)?
+            s.host_results = move out
+            s.call_resume_host(mut ses)?
+        }
+    } catch {
+        e => { s.in_call = false; fail e }
+    }
+    s.call_finish(ses)
+}
+
+pub fn Store.call_host(mut s: Store, inst_id: u32, name: str, args: [Val]) -> Vec<Val> needs { Host } fails { WasmError } {
+    let ses = s.call_begin(inst_id, name, args)?
+    try {
+        while s.call_step(mut ses)? is .HostCall(hid) {
+            let a_copy: Vec<Val> = std.Vec.with_capacity(s.host_args.len())
+            for a in s.host_args { a_copy.push(a) }
+            let out: Vec<Val> = []
+            Host.call(hid, a_copy, mut out, mut s)?
+            s.host_results = move out
+            s.call_resume_host(mut ses)?
+        }
+    } catch {
+        e => { s.in_call = false; fail e }
+    }
+    s.call_finish(ses)
+}
+
+/// Zero-allocation fast-path invoke for a single `i32` call with 1 `i32` arg and 1 `i32` result.
+pub fn Store.call_i32_1(mut s: Store, inst_id: u32, name: str, a0: i32) -> i32 fails { WasmError } {
+    let .Some(ext) = s.find_export(inst_id, name) else { fail .HostError("export not found: $name") }
+    let .Func(fa) = ext else { fail .HostError("export is not a function: $name") }
+    s.call_i32_1_fast(fa, a0)?
+}
+
+/// Register the standard WebAssembly `spectest` host module into `store` and `linker`.
+pub const SPECTEST_PRINT: u32 = 0x7FFF_0000u32
+
+pub fn register_spectest(mut s: Store, mut l: Linker) fails { WasmError } {
+    let f0 = s.add_host_func(func_type_new([], []), SPECTEST_PRINT)
+    let f1 = s.add_host_func(func_type_new([VAL_I32], []), SPECTEST_PRINT + 1u32)
+    let f2 = s.add_host_func(func_type_new([VAL_I64], []), SPECTEST_PRINT + 2u32)
+    let f3 = s.add_host_func(func_type_new([VAL_F32], []), SPECTEST_PRINT + 3u32)
+    let f4 = s.add_host_func(func_type_new([VAL_F64], []), SPECTEST_PRINT + 4u32)
+    let f5 = s.add_host_func(func_type_new([VAL_I32, VAL_F32], []), SPECTEST_PRINT + 5u32)
+    let f6 = s.add_host_func(func_type_new([VAL_F64, VAL_F64], []), SPECTEST_PRINT + 6u32)
+    l.define("spectest", "print", ExternVal.Func(f0))
+    l.define("spectest", "print_i32", ExternVal.Func(f1))
+    l.define("spectest", "print_i64", ExternVal.Func(f2))
+    l.define("spectest", "print_f32", ExternVal.Func(f3))
+    l.define("spectest", "print_f64", ExternVal.Func(f4))
+    l.define("spectest", "print_i32_f32", ExternVal.Func(f5))
+    l.define("spectest", "print_f64_f64", ExternVal.Func(f6))
+
+    let gi32 = s.add_global(GlobalType { val_type: VAL_I32, mutable: false }, val_i32(666i32))
+    let gi64 = s.add_global(GlobalType { val_type: VAL_I64, mutable: false }, val_i64(666i64))
+    let gf32 = s.add_global(GlobalType { val_type: VAL_F32, mutable: false }, val_f32_bits(666.6f32.to_bits()))
+    let gf64 = s.add_global(GlobalType { val_type: VAL_F64, mutable: false }, val_f64_bits(666.6f64.to_bits()))
+    l.define("spectest", "global_i32", ExternVal.Global(gi32))
+    l.define("spectest", "global_i64", ExternVal.Global(gi64))
+    l.define("spectest", "global_f32", ExternVal.Global(gf32))
+    l.define("spectest", "global_f64", ExternVal.Global(gf64))
+
+    let tbl = s.add_table(TableType { elem_type: VAL_FUNCREF, limits: Limits { min: 10u32, max: .Some(20u32) } })?
+    l.define("spectest", "table", ExternVal.Table(tbl))
+
+    let mem = s.add_memory(MemType { limits: Limits { min: 1u32, max: .Some(2u32) } })?
+    l.define("spectest", "memory", ExternVal.Memory(mem))
+}
+
+/// Zero-allocation fast-path invoke for a pre-resolved pure `(i32) -> i32` function.
+/// Fails on host call, trap, or type mismatch.
+pub fn Store.call_i32_1_fast(mut s: Store, func_addr: u32, a0: i32) -> i32 fails { WasmError } {
+    if s.in_call { fail .HostError("reentrant call into active Store") }
+    let fa = func_addr.to_u64()
+    if fa >= s.funcs.len() || s.funcs[fa].is_host { fail .HostError("invalid fast target") }
+    if s.funcs[fa].ty.params.len() != 1u64 || s.funcs[fa].ty.params[0u64] != VAL_I32
+        || s.funcs[fa].ty.results.len() != 1u64 || s.funcs[fa].ty.results[0u64] != VAL_I32 {
+        fail .Invalid("expected (i32) -> i32 signature")
+    }
+    let cur_inst = s.funcs[fa].inst_id
+    let lfi = s.funcs[fa].local_func_idx.to_u64()
+    let mid = s.instances[cur_inst.to_u64()].module_id.to_u64()
+    let cf = s.modules[mid].funcs[lfi]
+    if cf.frame_words.to_u64() + 16u64 > s.regs.len() {
+        ensure_regs_cap(mut s, cf.frame_words.to_u64() + 16u64)?
+    }
+    s.regs[0u64] = a0.to_u32().to_u64()
+    let ses = ExecSession {
+        cur_inst: cur_inst,
+        st: CpuState { pc: cf.entry_pc.to_u64(), fp: 0u64, depth: 0u64, fuel: s.fuel },
+        res_types: [],
+        pending_host_id: 0u32,
+        pending_host_fa: 0u32,
+        pending_base: 0u64,
+        pending_is_tail: false,
+        done: false,
+        is_root_host: false,
+    }
+    s.cross_frames.clear()
+    s.current_inst = cur_inst
+    s.in_call = true
+    while s.call_step(mut ses)? is .HostCall(hid) {
+        s.in_call = false
+        fail .HostError("unhandled host function $hid")
+    }
+    s.regs[0u64].to_u32().to_i32()
+}

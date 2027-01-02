@@ -1,0 +1,258 @@
+/// Shared persistence and live-instance synchronization for plugin KV and secret stores.
+/// Fails closed when an existing store file cannot be read or decoded, and propagates each
+/// committed store snapshot to every other running instance of the same plugin slug.
+namespace switchblade
+
+/// Load a plugin KV or secrets file. Missing or empty files start empty; unreadable, oversized,
+/// or malformed files return a corrupt `PluginKv` so writes fail closed instead of wiping data.
+priv fn plugin_load_kv(path: str) -> plugin.host.PluginKv needs { Store } {
+    if path.len() == 0 { return plugin.host.PluginKv.new() }
+    match Store.read_private_checked(path) {
+        ConfigRead.Missing => plugin.host.PluginKv.new()
+        ConfigRead.Failed => plugin.host.PluginKv.corrupt(plugin.MAX_STORE_BYTES, "plugin store file could not be read")
+        ConfigRead.Text { text } => {
+            if text.len() == 0 {
+                plugin.host.PluginKv.new()
+            } else {
+                match plugin.host.PluginKv.decode_text(text, plugin.MAX_STORE_BYTES) {
+                    .Ok(kv) => kv
+                    .Err(msg) => plugin.host.PluginKv.corrupt(plugin.MAX_STORE_BYTES, "plugin store is unreadable: $msg")
+                }
+            }
+        }
+    }
+}
+
+priv fn plugin_has_sibling_instance(st: LauncherState, slug: str, source_instance_id: u64) -> bool {
+    if st.live.plugin.slug == slug && st.live.plugin.instance_id != source_instance_id && st.live.plugin.inst is .Some {
+        return true
+    }
+    for i: u64 in 0..st.live.plugin_root.inline_providers.len() {
+        let p = st.live.plugin_root.inline_providers[i]
+        if p.slug == slug && p.instance_id != source_instance_id && p.inst is .Some {
+            return true
+        }
+    }
+    for i: u64 in 0..st.live.plugin_root.plugin_widgets.len() {
+        let w = st.live.plugin_root.plugin_widgets[i]
+        if w.slug == slug && w.instance_id != source_instance_id && w.inst is .Some {
+            return true
+        }
+    }
+    for i: u64 in 0..st.live.plugin_root.hook_plugins.len() {
+        let h = st.live.plugin_root.hook_plugins[i]
+        if h.slug == slug && h.instance_id != source_instance_id && h.inst is .Some {
+            return true
+        }
+    }
+    for i: u64 in 0..st.live.plugin_root.bg_plugins.len() {
+        let b = st.live.plugin_root.bg_plugins[i]
+        if b.slug == slug && b.instance_id != source_instance_id && b.inst is .Some {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plugin_apply_kv_to_slot(mut slot: Option<plugin.host.PluginInstance>, kv: plugin.host.PluginKv, is_secrets: bool) {
+    let taken = std.mem.replace(mut slot, Option<plugin.host.PluginInstance>.None)
+    if taken is .Some(inst) {
+        if is_secrets {
+            inst.replace_secrets(kv.clone())
+        } else {
+            inst.replace_kv(kv.clone())
+        }
+        slot = .Some(move inst)
+    }
+}
+
+/// Propagate `kv` to every live view, inline provider, and widget instance of `slug` other than `source_instance_id`.
+priv fn plugin_sync_live_kv(
+    mut st: LauncherState,
+    slug: str,
+    source_instance_id: u64,
+    kv: plugin.host.PluginKv,
+    is_secrets: bool,
+) {
+    if slug.len() == 0 { return () }
+    if st.live.plugin.slug == slug && st.live.plugin.instance_id != source_instance_id {
+        plugin_apply_kv_to_slot(mut st.live.plugin.inst, kv, is_secrets)
+    }
+    for i: u64 in 0..st.live.plugin_root.inline_providers.len() {
+        if st.live.plugin_root.inline_providers[i].slug == slug
+            && st.live.plugin_root.inline_providers[i].instance_id != source_instance_id {
+            plugin_apply_kv_to_slot(mut st.live.plugin_root.inline_providers[i].inst, kv, is_secrets)
+        }
+    }
+    for i: u64 in 0..st.live.plugin_root.plugin_widgets.len() {
+        if st.live.plugin_root.plugin_widgets[i].slug == slug
+            && st.live.plugin_root.plugin_widgets[i].instance_id != source_instance_id {
+            plugin_apply_kv_to_slot(mut st.live.plugin_root.plugin_widgets[i].inst, kv, is_secrets)
+        }
+    }
+    for i: u64 in 0..st.live.plugin_root.bg_plugins.len() {
+        if st.live.plugin_root.bg_plugins[i].slug == slug
+            && st.live.plugin_root.bg_plugins[i].instance_id != source_instance_id {
+            plugin_apply_kv_to_slot(mut st.live.plugin_root.bg_plugins[i].inst, kv, is_secrets)
+        }
+    }
+    // Lifecycle hook instances never receive the secrets grant; keep secrets out of their memory.
+    if !is_secrets {
+        for i: u64 in 0..st.live.plugin_root.hook_plugins.len() {
+            if st.live.plugin_root.hook_plugins[i].slug == slug
+                && st.live.plugin_root.hook_plugins[i].instance_id != source_instance_id {
+                plugin_apply_kv_to_slot(mut st.live.plugin_root.hook_plugins[i].inst, kv, false)
+            }
+        }
+    }
+}
+
+/// Persist `inst`'s KV or secrets store (refusing to overwrite a corrupt load) and sync sibling instances.
+/// Returns `false` when the store is corrupt or a live disk write fails; siblings are not synced on failure.
+priv fn plugin_persist_kv(
+    mut st: LauncherState,
+    slug: str,
+    source_instance_id: u64,
+    inst: plugin.host.PluginInstance,
+    is_secrets: bool,
+) -> bool needs { Store } {
+    if slug.len() == 0 { return true }
+    let corrupt = if is_secrets { inst.secrets_is_corrupt() } else { inst.kv_is_corrupt() }
+    if corrupt { return false }
+    if st.home.len() > 0 {
+        let path = if is_secrets { plugin_secrets_path(st.home, slug) } else { plugin_kv_path(st.home, slug) }
+        if path.len() > 0 {
+            let text = if is_secrets { inst.secrets_text() } else { inst.kv_text() }
+            if !Store.write_private(path, text) {
+                return false
+            }
+        }
+    }
+    if plugin_has_sibling_instance(st, slug, source_instance_id) {
+        let snap = if is_secrets { inst.secrets_snapshot() } else { inst.kv_snapshot() }
+        plugin_sync_live_kv(mut st, slug, source_instance_id, snap, is_secrets)
+    }
+    true
+}
+
+/// Persist and sync the active `ViewMode.Plugin` instance's KV or secrets store.
+priv fn app_plugin_persist_store(mut st: LauncherState, is_secrets: bool) -> bool needs { Store } {
+    let slug = st.live.plugin.slug.clone()
+    if slug.len() == 0 { return true }
+    let instance_id = st.live.plugin.instance_id
+    let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
+    let .Some(inst) = taken else { return true }
+    let ok = plugin_persist_kv(mut st, slug, instance_id, inst, is_secrets)
+    st.live.plugin.inst = .Some(move inst)
+    ok
+}
+
+priv fn plugin_store_fail_toast(mut st: LauncherState, host: HostHandle, title: str, slug: str, is_root: bool, is_secrets: bool, now_ns: u64) needs { Notify } {
+    let msg = if is_secrets { "Couldn't save plugin secret" } else { "Couldn't save plugin data" }
+    plugin_clip_fail_toast(mut st, host, title, slug, is_root, msg, now_ns)
+}
+
+/// Persist dirty KV/secret stores for the active plugin slot, surfacing a failure toast on disk error.
+priv fn app_plugin_persist_dirty(mut st: LauncherState, host: HostHandle, store_dirty: bool, secrets_dirty: bool, now_ns: u64) -> bool needs { Store, Notify } {
+    let ok = true
+    let title = st.live.plugin.title.clone()
+    let slug = st.live.plugin.slug.clone()
+    if store_dirty && !app_plugin_persist_store(mut st, false) {
+        ok = false
+        plugin_store_fail_toast(mut st, host, title, slug, false, false, now_ns)
+    }
+    if secrets_dirty && !app_plugin_persist_store(mut st, true) {
+        ok = false
+        plugin_store_fail_toast(mut st, host, title, slug, false, true, now_ns)
+    }
+    ok
+}
+
+/// Persist dirty KV/secret stores for a detached plugin instance, surfacing a failure toast on disk error.
+priv fn plugin_root_persist_dirty(
+    mut st: LauncherState,
+    host: HostHandle,
+    ctx: PluginRootEffectContext,
+    inst: plugin.host.PluginInstance,
+    store_dirty: bool,
+    secrets_dirty: bool,
+    now_ns: u64,
+) -> bool needs { Store, Notify } {
+    let ok = true
+    if store_dirty && !plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, inst, false) {
+        ok = false
+        plugin_store_fail_toast(mut st, host, ctx.title, ctx.slug, true, false, now_ns)
+    }
+    if secrets_dirty && !plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, inst, true) {
+        ok = false
+        plugin_store_fail_toast(mut st, host, ctx.title, ctx.slug, true, true, now_ns)
+    }
+    ok
+}
+
+/// Maximum lines and bytes kept in a plugin's persistent `ext logs` file across runs.
+priv const PLUGIN_LOG_MAX_LINES: u64 = 256
+priv const PLUGIN_LOG_MAX_BYTES: u64 = 262_144
+
+priv fn plugin_log_level_tag(level: plugin.LogLevel) -> str {
+    match level {
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+    }
+}
+
+/// Append `entries[from..]` onto `existing` log text, keeping only the newest bounded tail.
+priv fn plugin_merge_log_text(existing: str, entries: Vec<plugin.host.LogEntry>, from: u64) -> str {
+    let lines: Vec<str> = []
+    if existing.len() > 0 {
+        for line in existing.split("\n") {
+            if line.len() > 0 { lines.push(line.clone()) }
+        }
+    }
+    for i: u64 in from..entries.len() {
+        let e = entries[i]
+        let tag = plugin_log_level_tag(e.level)
+        lines.push("${e.at_ms} [$tag] ${e.message}")
+    }
+    let start: u64 = if lines.len() > PLUGIN_LOG_MAX_LINES { lines.len() - PLUGIN_LOG_MAX_LINES } else { 0 }
+    let total_bytes: u64 = 0
+    for i: u64 in start..lines.len() { total_bytes += lines[i].len() + 1 }
+    while start < lines.len() && total_bytes > PLUGIN_LOG_MAX_BYTES {
+        total_bytes -= lines[start].len() + 1
+        start += 1
+    }
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    for i: u64 in start..lines.len() {
+        buf.push_str(lines[i])
+        buf.push_byte('\n')
+    }
+    bytes_into_str(buf)
+}
+
+/// Append log entries pushed after `flushed_seq` to the plugin's shared log file.
+/// Returns the updated flushed sequence number (unchanged when nothing was written).
+priv fn plugin_flush_logs_since(home: str, slug: str, inst: plugin.host.PluginInstance, flushed_seq: u64) -> u64 needs { Store } {
+    if home.len() == 0 || slug.len() == 0 { return flushed_seq }
+    let total = inst.log_seq()
+    if total <= flushed_seq { return flushed_seq }
+    let entries = inst.logs()
+    if entries.len() == 0 { return flushed_seq }
+    let path = plugin_log_path(home, slug)
+    if path.len() == 0 { return flushed_seq }
+    let existing = match Store.read_private_checked(path) {
+        ConfigRead.Missing => ""
+        ConfigRead.Text { text } => text
+        ConfigRead.Failed => return flushed_seq
+    }
+    let new_count = std.num.min(total - flushed_seq, entries.len())
+    let from = entries.len() - new_count
+    let merged = plugin_merge_log_text(existing, entries, from)
+    if Store.write_private(path, merged) { total } else { flushed_seq }
+}
+
+/// Append all retained log entries from a closing plugin instance to its shared log file.
+priv fn plugin_flush_logs(home: str, slug: str, inst: plugin.host.PluginInstance) needs { Store } {
+    let _ = plugin_flush_logs_since(home, slug, inst, 0)
+}

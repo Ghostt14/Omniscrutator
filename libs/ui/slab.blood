@@ -1,0 +1,808 @@
+/// One window's frame as column groups that the phases own in turn: phase 1 (build) writes
+/// `Decl` through a `View`, phase 2 (layout) writes `Laid`, phase 3 (paint) writes `Shown` and
+/// `Projected`, and phase 4 (present) only reads. `Window.step` is the one place they run. Every
+/// group is cleared, never dropped, so once reserved a warm frame allocates nothing.
+namespace ui.slab
+
+/// How a node sizes itself along one axis: a fixed length, a share of what its parent has left,
+/// or its content.
+@derive(Eq, Show, Copy)
+pub enum Len {
+    Fixed { pt: f32 }
+    Fill
+    Hug
+}
+
+/// Where a row puts its children across: at its top, centred, at its bottom, or with their
+/// first baselines on one line.
+@derive(Eq, Show, Copy)
+pub enum Align {
+    Start
+    Center
+    End
+    Baseline
+}
+
+/// One column of a grid: a fixed width, a share of what the fixed and auto columns leave, or
+/// the widest of its cells.
+@derive(Eq, Show, Copy)
+pub enum Track {
+    Fixed { pt: f32 }
+    Fr { n: f32 }
+    Auto
+}
+
+/// What a declared node is. `Scroll` is a column whose content moves by its scroll offset;
+/// `Stack` lays its children over each other; a `Grid`'s columns are `cols` tracks of
+/// `Decl.tracks` from `at`, filled row by row; a `List` realizes a window of a `VList` whose
+/// placement is `Decl.lists[at]`.
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    Row { align: ui.slab.Align }
+    Col
+    Stack
+    Grid { at: u32, cols: u32 }
+    Scroll
+    List { at: u32 }
+    Text
+    Button
+    Spacer
+    Icon
+    Surface { slot: u32 }
+}
+
+/// What a `Kind.Icon` leaf renders into `FrameBuffers.icons`.
+@derive(Eq, Show, Copy)
+pub enum IconKind {
+    /// SF Symbol name (monochrome tinted or multicolor via `IconTint.Native`).
+    Symbol
+    /// File, folder, app bundle path, or extension icon (`ui.ICON_FILE`).
+    File
+    /// Full-color Retina emoji glyph (`ui.ICON_EMOJI`).
+    Emoji
+    /// Background atlas prewarm entry (`ui.ICON_PREWARM`).
+    Prewarm
+}
+
+/// How an `IconSpec` tints its icon: inherit the node's `Style` text color, apply an explicit
+/// `ui.Color` tint, or render full-color natively (multicolor SF Symbol, app/file icon, emoji).
+@derive(Eq, Copy)
+pub enum IconTint {
+    StyleInk
+    Color { color: ui.Color }
+    Native { alpha: f32 = 1.0 }
+}
+
+/// Per-node icon configuration stored in `Decl.icons`; UTF-8 symbol/path bytes live in `Decl.bytes`.
+@derive(Eq, Copy)
+pub struct IconSpec {
+    kind: ui.slab.IconKind = ui.slab.IconKind.Symbol
+    /// Symbol weight (0 Regular .. 3 Bold); `IconTint.Native` on `Symbol` adds `ui.ICON_MULTICOLOR`.
+    weight: u8 = 0u8
+    /// Explicit point size (`0.0` sizes from the laid-out rect).
+    pt_size: f32 = 0.0
+    tint: ui.slab.IconTint = ui.slab.IconTint.StyleInk
+    /// Draw on the modal overlay layer (`ui.ICON_OVERLAY`); also set when `Style.overlay` is true.
+    overlay: bool = false
+}
+
+/// Node `node` renders an icon described by `spec` from its bytes in `Decl.bytes`.
+@derive(Eq, Copy)
+pub struct IconAt { node: u32, spec: ui.slab.IconSpec }
+
+/// The four phases of a frame, in the order `Window.step` runs them.
+@derive(Eq, Show, std.Name, Copy)
+pub enum Phase {
+    Build
+    Layout
+    Paint
+    Present
+}
+
+/// Why a frame runs `draw` again.
+@derive(Eq, Show, Copy)
+pub enum Cause {
+    Open
+    Msg
+    Viewport
+}
+
+/// How much of a frame runs. `Paint` re-commits the last layout (hover, press, focus, caret,
+/// scroll); `Relayout` places the last declaration at a new size; `Rebuild` runs `draw`.
+@derive(Eq, Show, Copy)
+pub enum FrameKind {
+    Idle
+    Paint
+    Relayout
+    Rebuild { cause: ui.slab.Cause }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_rank(k: ui.slab.FrameKind) -> u64 {
+    match k {
+        ui.slab.FrameKind.Idle => 0
+        ui.slab.FrameKind.Paint => 1
+        ui.slab.FrameKind.Relayout => 2
+        ui.slab.FrameKind.Rebuild { cause: _ } => 3
+    }
+}
+
+/// Of two rebuild causes, the one that decides more: `Open` (nothing to animate from) over `Msg`
+/// (animates) over `Viewport` (never animates).
+@budget(max_heap_allocs: 0)
+priv fn cause_rank(c: ui.slab.Cause) -> u64 {
+    match c { ui.slab.Cause.Viewport => 0, ui.slab.Cause.Msg => 1, ui.slab.Cause.Open => 2 }
+}
+
+/// The frame that does what both `a` and `b` need; of two rebuilds the higher cause stays, so a
+/// resize before a message in the same turn still animates the message.
+@budget(max_heap_allocs: 0)
+pub fn FrameKind.join(a: ui.slab.FrameKind, b: ui.slab.FrameKind) -> ui.slab.FrameKind {
+    match (a, b) {
+        (ui.slab.FrameKind.Rebuild { cause: x }, ui.slab.FrameKind.Rebuild { cause: y }) => if cause_rank(y) > cause_rank(x) { b } else { a }
+        _ => if kind_rank(b) > kind_rank(a) { b } else { a }
+    }
+}
+
+/// `idle`, `paint`, `relayout`, or `rebuild:open` / `rebuild:msg` / `rebuild:viewport`.
+pub fn FrameKind.push_text(k: ui.slab.FrameKind, mut out: str) {
+    out.push(match k {
+        ui.slab.FrameKind.Idle => "idle"
+        ui.slab.FrameKind.Paint => "paint"
+        ui.slab.FrameKind.Relayout => "relayout"
+        ui.slab.FrameKind.Rebuild { cause } => match cause {
+            ui.slab.Cause.Open => "rebuild:open"
+            ui.slab.Cause.Msg => "rebuild:msg"
+            ui.slab.Cause.Viewport => "rebuild:viewport"
+        }
+    })
+}
+
+/// Padding inside a container's four edges, in points.
+@derive(Eq, Show, Hash, Copy)
+pub struct Insets { left: f32, top: f32, right: f32, bottom: f32 }
+
+@budget(max_heap_allocs: 0)
+pub fn Insets.zero() -> ui.slab.Insets { ui.slab.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } }
+
+@budget(max_heap_allocs: 0)
+pub fn Insets.all(pt: f32) -> ui.slab.Insets { ui.slab.Insets { left: pt, top: pt, right: pt, bottom: pt } }
+
+@budget(max_heap_allocs: 0)
+pub fn Insets.xy(x: f32, y: f32) -> ui.slab.Insets { ui.slab.Insets { left: x, top: y, right: x, bottom: y } }
+
+/// Visual and layout style of a declared node; `Decl.styles[0]` is `Style.plain()`.
+@derive(Eq, Hash, Copy)
+pub struct Style {
+    tone: ui.Tone = ui.Tone.Inherit
+    ink: ui.Ink = ui.Ink.Text
+    pad: ui.slab.Insets = ui.slab.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    radius: f32 = 0.0
+    /// Optional per-corner radii `[tl, tr, br, bl]` in points. When present, overrides `radius`.
+    radii: Option<ui.CornerRadii> = Option.None
+    squircle: bool = false
+    /// Corner geometry: `Rounded` (respects `radius` + `squircle`), `Squircle`, `Capsule`, `Circle`, or `Sharp`.
+    corners: ui.CornerShape = ui.CornerShape.Rounded
+    border_w: f32 = 0.0
+    border_tone: ui.Tone = ui.Tone.Inherit
+    /// Optional direct fill color override (e.g. translucent Liquid Glass tint); falls back to `tone`.
+    fill_color: Option<ui.Color> = Option.None
+    /// Optional direct border / glass rim color override; falls back to `border_tone` or glass default.
+    border_color: Option<ui.Color> = Option.None
+    /// Optional direct text / icon ink color override; falls back to `theme.ink(ink)`.
+    ink_color: Option<ui.Color> = Option.None
+    /// Optional horizontal text alignment override; falls back to `Font.align`.
+    text_align: Option<ui.TextAlign> = Option.None
+    shadow_blur: f32 = 0.0
+    shadow_dy: f32 = 0.0
+    shadow_alpha: f32 = 0.0
+    /// Opacity of the subtree, multiplied through its ancestors.
+    opacity: f32 = 1.0
+    /// A local position and opacity spring. Reduced and Instant snap it; setting it also opts into FLIP/style motion.
+    transition: Option<ui.motion.Spring> = Option.None
+    /// Opt this node into automatic FLIP X/Y layout springs and style-property transitions.
+    animate: bool = false
+    /// Opt this node into an automatic 0 -> opacity fade when mounted under an existing parent.
+    fade_enter: bool = false
+    /// Opt this node into leaving a fading exit ghost when unmounted (suppressed inside `snap_children`).
+    fade_exit: bool = false
+    /// Place direct children at their new positions on the same frame and skip child exit ghosts.
+    snap_children: bool = false
+    /// Draw keyboard focus around this shape instead of the larger action box.
+    focus_for: ui.Id = ui.NO_KEY
+    enter_dy: f32 = 0.0
+    vibrancy: bool = false
+    clip_children: bool = false
+    overlay: bool = false
+    /// On an `overlay` container, whether it acts as a hit- and focus-blocking modal backdrop.
+    blocks_input: bool = true
+    /// On an `overlay` box on the Mac, the opacity (0..1) of a blur of what lies under it, laid
+    /// inside its rounded rect before it draws (`ui.QUAD_FROST`); 0 none, and none off the overlay.
+    frost: f32 = 0.0
+    /// Its surface on the Mac: flat, or lit glass (`ui.QUAD_GLASS`, `ui.QUAD_GLASS_PILL`) whose rim
+    /// is its border, or a faint white one.
+    glass: ui.Glass = ui.Glass.Flat
+    /// Optional per-quad Liquid Glass optics (rim width, glow spread/strength, prism, sheen, corner, wash).
+    glass_rim: Option<ui.GlassRim> = Option.None
+    /// Optional 2-stop linear gradient surface (`ui.QUAD_GRADIENT`).
+    gradient: Option<ui.Gradient> = Option.None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Style.plain() -> ui.slab.Style { ui.slab.Style {} }
+
+/// Only the newest insertion can be edited in place: a chained call
+/// (style, pad, clip) may discard it until another node shares the slot.
+@derive(Copy)
+struct StyleBucket { gen: u32 = 0, slot: u32 = 0 }
+
+struct StyleIndex {
+    buckets: Vec<StyleBucket>
+    gen: u32 = 0
+    tail_node: u32 = NO_SLOT
+    tail_bucket: u64 = 0
+}
+
+fn StyleIndex.new(cap: u64) -> StyleIndex {
+    let ix = StyleIndex { buckets: Vec.filled(table_size(cap), StyleBucket {}) }
+    ix.reset()
+    ix
+}
+
+/// Generation zero is vacant. The only bucket touched on a normal begin
+/// is the permanent plain style at slot zero.
+@budget(max_heap_allocs: 0)
+fn StyleIndex.reset(mut ix: StyleIndex) {
+    if ix.gen == std.u32.MAX {
+        for b in mut ix.buckets { b.gen = 0 }
+        ix.gen = 0
+    }
+    ix.gen += 1
+    ix.tail_node = NO_SLOT
+    let home = std.hash.mix64(Style.plain().hash()) & (ix.buckets.len() - 1)
+    ix.buckets[home] = StyleBucket { gen: ix.gen }
+}
+
+/// Hash all fields, including the exact color components, then verify
+/// equality. mix64 spreads the high bits of float hashes across the mask.
+@budget(max_heap_allocs: 0)
+fn StyleIndex.probe(ix: StyleIndex, styles: Vec<Style>, s: Style) -> u64 {
+    let mask = ix.buckets.len() - 1
+    let b = std.hash.mix64(s.hash()) & mask
+    loop {
+        let found = ix.buckets[b]
+        if found.gen != ix.gen || styles[found.slot.to_u64()] == s { return b }
+        b = (b + 1) & mask
+    }
+}
+
+fn StyleIndex.grow(mut ix: StyleIndex, styles: Vec<Style>) {
+    ix.buckets = Vec.filled(ix.buckets.len() * 2, StyleBucket {})
+    ix.reset()
+    for i in 1..styles.len() {
+        let b = ix.probe(styles, styles[i])
+        ix.buckets[b] = StyleBucket { gen: ix.gen, slot: i.to_u32() }
+    }
+}
+
+/// Unpublish a private tail before replacing it. No later insertion can
+/// have probed past it, so this deletion never splits a collision chain.
+pub fn Decl.intern_style(mut d: Decl, node: u32, s: Style) -> u32 {
+    if node != NO_SLOT && d.palette.tail_node == node && node.to_u64() + 1 == d.len() {
+        d.palette.buckets[d.palette.tail_bucket].gen = 0
+        d.palette.tail_node = NO_SLOT
+        d.styles.truncate(d.styles.len() - 1)
+    }
+    let b = d.palette.probe(d.styles, s)
+    let found = d.palette.buckets[b]
+    if found.gen == d.palette.gen {
+        // A hit can publish the newest slot to another node, including
+        // via a memo palette interned before its nodes are appended.
+        if b == d.palette.tail_bucket { d.palette.tail_node = NO_SLOT }
+        return found.slot
+    }
+    if d.styles.len() >= d.palette.buckets.len() / 2 {
+        d.palette.grow(d.styles)
+        b = d.palette.probe(d.styles, s)
+    }
+    let slot = d.styles.len().to_u32()
+    d.styles.push(s)
+    d.palette.buckets[b] = StyleBucket { gen: d.palette.gen, slot }
+    d.palette.tail_node = node
+    d.palette.tail_bucket = b
+    slot
+}
+
+/// A width and height in the medium's unit (points in `libs/ui`, cells in `pkg/terminal`).
+@derive(Eq, Show, Copy)
+pub struct Size { w: f32, h: f32 }
+
+/// Set text: its size, and how far its first baseline lies below its top.
+@derive(Eq, Show, Copy)
+pub struct Ink { w: f32, h: f32, base: f32 }
+
+/// Typography for a text node: either relative `scale` against 13 pt body or an explicit
+/// `size_pt` (e.g. 44 pt display numerals), a `ui.FACE_*` weight/family slot (`FACE_REGULAR`,
+/// `FACE_MEDIUM`, `FACE_SEMIBOLD`, `FACE_BOLD`, `FACE_MONO`, `FACE_LIGHT`, `FACE_TABULAR_MONO`,
+/// or a registered `FACE_USER`+ slot), and horizontal `align`.
+@derive(Eq, Show, Copy)
+pub struct Font {
+    scale: f32 = 1.0
+    face: u8 = 0u8
+    size_pt: f32 = 0.0
+    align: ui.TextAlign = ui.TextAlign.Left
+    explicit_face: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Font.body() -> ui.slab.Font { ui.slab.Font { scale: 1.0 } }
+
+/// Explicit point size (up to 48 pt+) and `ui.FACE_*` slot; sets `scale` proportionally so
+/// layout measurement and GPU emission stay in lockstep.
+@budget(max_heap_allocs: 0)
+pub fn Font.sized(size_pt: f32, face: u8) -> ui.slab.Font {
+    ui.slab.Font.aligned(size_pt, face, ui.TextAlign.Left)
+}
+
+/// Explicit point size, `ui.FACE_*` slot, and horizontal alignment inside the laid-out box.
+@budget(max_heap_allocs: 0)
+pub fn Font.aligned(size_pt: f32, face: u8, align: ui.TextAlign) -> ui.slab.Font {
+    ui.slab.Font { scale: ui.nonneg_f32(size_pt) / 13.0, face, size_pt, align, explicit_face: true }
+}
+
+/// Effective font size in points: explicit finite `size_pt` when positive, else `13.0 * scale`.
+@budget(max_heap_allocs: 0)
+pub fn Font.effective_pt(f: ui.slab.Font) -> f32 {
+    let pt = ui.nonneg_f32(f.size_pt)
+    if pt > 0.0 { pt } else { 13.0 * ui.nonneg_f32(f.scale) }
+}
+
+/// Effective scale factor relative to 13 pt body text for layout metrics.
+@budget(max_heap_allocs: 0)
+pub fn Font.effective_scale(f: ui.slab.Font) -> f32 {
+    let pt = ui.nonneg_f32(f.size_pt)
+    if pt > 0.0 { pt / 13.0 } else { ui.nonneg_f32(f.scale) }
+}
+
+/// Measures text for layout. `OutlineText` is the deterministic arm tests use.
+pub trait TextSystem {
+    /// `len` bytes of `bytes` from `at` in `font`, set on one line.
+    fn line(t: Self, font: ui.slab.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.slab.Ink
+    /// The same text broken into lines no wider than `width`.
+    fn wrap(t: Self, font: ui.slab.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.slab.Ink
+    fn empty(t: Self, font: ui.slab.Font) -> ui.slab.Ink
+}
+
+/// Phase 1: what `draw` declared, in pre-order. `end[i]` is one past node `i`'s last descendant,
+/// so its children are `i + 1`, then the `end` of each child in turn. `msg[i]` indexes the
+/// `View`'s messages; a node's text is `text_len[i]` bytes of `bytes` from `text_at[i]` in
+/// `font[i]`. `tracks` and `lists` hold what grids and lists declared, indexed from their `Kind`;
+/// `shares` the nodes `View.shared` tagged, `marks` what `View.describe` told a screen reader.
+/// `drift` says how each of `strokes` moves with time, `images` are the boxes showing an
+/// uploaded image, and `keys` the key bindings `draw` declared, first match wins.
+pub struct Decl {
+    id: Vec<ui.Id>
+    kind: Vec<ui.slab.Kind>
+    w: Vec<ui.slab.Len>
+    h: Vec<ui.slab.Len>
+    gap: Vec<f32>
+    parent: Vec<u32>
+    end: Vec<u32>
+    style: Vec<u32>
+    msg: Vec<Option<u32>>
+    text_at: Vec<u32>
+    text_len: Vec<u32>
+    font: Vec<ui.slab.Font>
+    bytes: Vec<u8>
+    tracks: Vec<ui.slab.Track>
+    lists: Vec<ui.slab.ListAt>
+    shares: Vec<ui.slab.Share>
+    marks: Vec<ui.slab.Mark>
+    slides: Vec<ui.slab.TextSlide>
+    live_boxes: Vec<ui.slab.LiveAt> = []
+    paints: Vec<ui.slab.PaintAt> = []
+    styles: Vec<ui.slab.Style>
+    palette: StyleIndex = StyleIndex.new(0)
+    /// Each canvas box this frame declared, and the strokes its painter emitted.
+    canvases: Vec<ui.canvas.Rec>
+    strokes: Vec<ui.StrokeInst>
+    /// Each stroke's local canvas clip rect, parallel to `strokes` (`Rect.zero()` for none).
+    canvas_clip: Vec<ui.Rect>
+    drift: Vec<ui.canvas.Drift>
+    images: Vec<ui.slab.ImageAt>
+    icons: Vec<ui.slab.IconAt>
+    surfaces: Vec<ui.slab.SurfaceAt> = []
+    tris: Vec<ui.slab.TriAt> = []
+    keys: Vec<ui.slab.KeyBind>
+    has_routes: bool = false
+    /// Nodes whose fixed axes participate in placement springs, in declaration order.
+    sprung: Vec<u32>
+    /// Owner generation paired with this declaration; zero for unowned decoration.
+    /// Empty in trees with no controls.
+    owner_gen: Vec<u64>
+}
+
+/// Node `node` shows uploaded image `image`, stretched over its rect.
+@derive(Eq, Copy)
+pub struct ImageAt { node: u32, image: ui.ImageId }
+
+/// Node `node` carries shared tag `tag`: the node that takes the tag next grows out of its rect.
+@derive(Eq, Copy)
+pub struct Share { node: u32, tag: ui.Id }
+
+/// An empty vector pre-allocated for `cap` items (`zero` kept for cross-module callers).
+pub fn reserved<T>(cap: u64, move zero: T) -> Vec<T> {
+    let _ = zero
+    Vec.with_capacity<T>(cap)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sub_cap(cap: u64, floor: u64, scaled: u64) -> u64 {
+    if cap == 0u64 { 0u64 } else { std.num.max<u64>(floor, scaled) }
+}
+
+pub fn Decl.new(cap: u64) -> ui.slab.Decl {
+    let styles_cap: u64 = if cap == 0u64 { 1u64 } else { std.num.max<u64>(64u64, cap + 1u64) }
+    let styles = Vec.with_capacity<ui.slab.Style>(styles_cap)
+    styles.push(ui.slab.Style.plain())
+    let stroke_cap = sub_cap(cap, 512u64, cap * 4u64)
+    ui.slab.Decl {
+        id: Vec.with_capacity<ui.Id>(cap)
+        kind: Vec.with_capacity<ui.slab.Kind>(cap)
+        w: Vec.with_capacity<ui.slab.Len>(cap)
+        h: Vec.with_capacity<ui.slab.Len>(cap)
+        gap: Vec.with_capacity<f32>(cap)
+        parent: Vec.with_capacity<u32>(cap)
+        end: Vec.with_capacity<u32>(cap)
+        style: Vec.with_capacity<u32>(cap)
+        msg: Vec.with_capacity<Option<u32>>(cap)
+        text_at: Vec.with_capacity<u32>(cap)
+        text_len: Vec.with_capacity<u32>(cap)
+        font: Vec.with_capacity<ui.slab.Font>(cap)
+        bytes: Vec.with_capacity<u8>(sub_cap(cap, 256u64, cap * 32u64))
+        tracks: Vec.with_capacity<ui.slab.Track>(sub_cap(cap, 16u64, cap))
+        lists: Vec.with_capacity<ui.slab.ListAt>(sub_cap(cap, 16u64, cap / 4u64))
+        shares: Vec.with_capacity<ui.slab.Share>(sub_cap(cap, 16u64, cap))
+        marks: Vec.with_capacity<ui.slab.Mark>(cap)
+        slides: Vec.new<ui.slab.TextSlide>()
+        live_boxes: Vec.with_capacity<ui.slab.LiveAt>(cap)
+        paints: Vec.with_capacity<ui.slab.PaintAt>(sub_cap(cap, 256u64, cap / 4u64))
+        canvases: Vec.with_capacity<ui.canvas.Rec>(sub_cap(cap, 16u64, cap / 4u64))
+        strokes: Vec.with_capacity<ui.StrokeInst>(stroke_cap)
+        canvas_clip: Vec.with_capacity<ui.Rect>(stroke_cap)
+        drift: Vec.with_capacity<ui.canvas.Drift>(stroke_cap)
+        images: Vec.with_capacity<ui.slab.ImageAt>(sub_cap(cap, 16u64, cap / 4u64))
+        icons: Vec.with_capacity<ui.slab.IconAt>(sub_cap(cap, 64u64, cap))
+        surfaces: Vec.with_capacity<ui.slab.SurfaceAt>(sub_cap(cap, 8u64, cap / 8u64))
+        tris: Vec.with_capacity<ui.slab.TriAt>(sub_cap(cap, 256u64, cap * 2u64))
+        keys: Vec.with_capacity<ui.slab.KeyBind>(sub_cap(cap, 32u64, cap))
+        sprung: Vec.with_capacity(cap)
+        owner_gen: Vec.with_capacity(cap)
+        palette: StyleIndex.new(styles_cap)
+        styles
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Decl.style_of(d: ui.slab.Decl, i: u64) -> ui.slab.Style { d.styles[d.style[i].to_u64()] }
+
+@budget(max_heap_allocs: 0)
+pub fn Decl.len(d: ui.slab.Decl) -> u64 { d.id.len() }
+
+/// Whether a canvas declared a stroke that moves with time, so every frame must paint.
+@budget(max_heap_allocs: 0)
+pub fn Decl.drifting(d: ui.slab.Decl) -> bool {
+    let any = false
+    for rec in d.canvases { if rec.drifts { any = true; break } }
+    any
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Decl.clear(mut d: ui.slab.Decl) {
+    d.id.clear()
+    d.kind.clear()
+    d.w.clear()
+    d.h.clear()
+    d.gap.clear()
+    d.parent.clear()
+    d.end.clear()
+    d.style.clear()
+    d.msg.clear()
+    d.text_at.clear()
+    d.text_len.clear()
+    d.font.clear()
+    d.bytes.clear()
+    d.tracks.clear()
+    d.lists.clear()
+    d.shares.clear()
+    d.marks.clear()
+    d.slides.clear()
+    d.live_boxes.clear()
+    d.paints.clear()
+    d.styles.clear()
+    d.palette.reset()
+    d.canvases.clear()
+    d.strokes.clear()
+    d.canvas_clip.clear()
+    d.drift.clear()
+    d.images.clear()
+    d.icons.clear()
+    d.surfaces.clear()
+    d.tris.clear()
+    d.keys.clear()
+    d.has_routes = false
+    d.sprung.clear()
+    d.owner_gen.clear()
+    d.styles.push(ui.slab.Style.plain())
+}
+
+/// Phase 2: each node's natural size, the rect layout gave it, and its first baseline below its
+/// top. `line` is a text's one-line width, `probes` how often layout called the text system for each node
+/// (never more than 2), and `track_w` each grid column's width, beside `Decl.tracks`.
+pub struct Laid {
+    nat: Vec<ui.slab.Size>
+    target: Vec<ui.Rect>
+    base: Vec<f32>
+    line: Vec<f32>
+    probes: Vec<u8>
+    track_w: Vec<f32>
+    priv memo: HostMemo
+}
+
+pub fn Laid.new(cap: u64) -> ui.slab.Laid {
+    ui.slab.Laid {
+        memo: HostMemo.new(cap)
+        nat: Vec.with_capacity<ui.slab.Size>(cap)
+        target: Vec.with_capacity<ui.Rect>(cap)
+        base: Vec.with_capacity<f32>(cap)
+        line: Vec.with_capacity<f32>(cap)
+        probes: Vec.with_capacity<u8>(cap)
+        track_w: Vec.with_capacity<f32>(sub_cap(cap, 16u64, cap))
+    }
+}
+
+/// The most times layout measured any one node.
+@budget(max_heap_allocs: 0)
+pub fn Laid.most_probes(l: ui.slab.Laid) -> u8 {
+    let most: u8 = 0u8
+    for p in l.probes { if p > most { most = p } }
+    most
+}
+
+/// Every measurement layout made.
+@budget(max_heap_allocs: 0)
+pub fn Laid.all_probes(l: ui.slab.Laid) -> u64 {
+    let total: u64 = 0
+    for p in l.probes { total = total + p.to_u64() }
+    total
+}
+
+/// Bits of `Shown.state`.
+pub const HOVER: u8 = 1u8
+pub const PRESS: u8 = 2u8
+pub const FOCUS: u8 = 4u8
+
+/// Phase 3: each node's id, kind and layout target, where it is shown (its target moved by its
+/// motion offsets and the scroll offsets above it), its opacity and hover/press/focus bits, and
+/// its sampled `Style`. Rows from `exiting_from` on are ghosts, nodes that left and
+/// are fading where they were last shown, drawing the surface that row's style kept; `tags` are
+/// this frame's shared tags; `clips` deduplicates non-trivial clip rects indexed by canvas stroke
+/// `meta[0]`.
+/// `live` holds resolved canvas strokes (drifted to this frame's time, scaled by `shown.alpha`,
+/// clipped/culled against `shown.clip`, and tagged with `STROKE_OVERLAY`), in each box's own
+/// coordinates, ordered base-before-overlay with one `lives` record per canvas.
+pub struct Shown {
+    id: Vec<ui.Id>
+    kind: Vec<ui.slab.Kind>
+    laid: Vec<ui.Rect>
+    presented: Vec<ui.Rect>
+    clip: Vec<ui.Rect>
+    /// Accumulated per-corner clip radii `[tl, tr, br, bl]` in points, parallel to `clip`.
+    clip_radii: Vec<[f32; 4]> = []
+    alpha: Vec<f32>
+    state: Vec<u8>
+    /// Each row's sampled `Style`, the ghost's copy of the surface it fades.
+    style: Vec<ui.slab.Style>
+    tags: Vec<ui.slab.Share>
+    /// Deduplicated active clip rectangles indexed by `StrokeInst.meta[0]`.
+    clips: Vec<ui.Rect>
+    /// Per-corner radii `[tl, tr, br, bl]` parallel to `clips`.
+    clip_slot_radii: Vec<[f32; 4]> = []
+    live: Vec<ui.StrokeInst>
+    lives: Vec<ui.canvas.Rec>
+    surfaces: Vec<ui.slab.SurfacePlacement> = []
+    tris: Vec<ui.TriInst> = []
+    field_slides: Vec<ui.slab.TextSlide> = []
+    field_paints: Vec<ui.slab.PaintAt> = []
+    field_text: Vec<u8> = []
+    field_preedit_node: u32 = ui.NO_NODE
+    ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
+    exiting_from: u32
+    focus_anchor: u32 = ui.NO_NODE
+    cancel_ime: bool = false
+    moving: bool = false
+    /// A sprung scroll is still settling, whatever any other track is doing.
+    scrolling: bool = false
+    bounds_settled: bool = false
+    /// Reserved simultaneous ghost capacity (`cap` live + `cap` ghosts = `2 * cap` rows).
+    ghost_cap: u64
+}
+
+pub fn Shown.new(cap: u64) -> ui.slab.Shown {
+    let rows_cap: u64 = cap * 2u64
+    ui.slab.Shown {
+        id: Vec.with_capacity<ui.Id>(rows_cap)
+        kind: Vec.with_capacity<ui.slab.Kind>(rows_cap)
+        laid: Vec.with_capacity<ui.Rect>(rows_cap)
+        presented: Vec.with_capacity<ui.Rect>(rows_cap)
+        clip: Vec.with_capacity<ui.Rect>(rows_cap)
+        clip_radii: Vec.with_capacity<[f32; 4]>(rows_cap)
+        alpha: Vec.with_capacity<f32>(rows_cap)
+        state: Vec.with_capacity<u8>(rows_cap)
+        style: Vec.with_capacity<ui.slab.Style>(rows_cap)
+        tags: Vec.with_capacity<ui.slab.Share>(sub_cap(cap, 16u64, cap))
+        clips: Vec.with_capacity<ui.Rect>(sub_cap(cap, 64u64, cap))
+        clip_slot_radii: Vec.with_capacity<[f32; 4]>(sub_cap(cap, 64u64, cap))
+        live: Vec.with_capacity<ui.StrokeInst>(sub_cap(cap, 1024u64, cap * 4u64))
+        lives: Vec.with_capacity<ui.canvas.Rec>(sub_cap(cap, 16u64, cap / 4u64))
+        surfaces: Vec.with_capacity<ui.slab.SurfacePlacement>(sub_cap(cap, 8u64, cap / 8u64))
+        tris: Vec.with_capacity<ui.TriInst>(sub_cap(cap, 256u64, cap * 2u64))
+        field_slides: Vec.with_capacity<ui.slab.TextSlide>(sub_cap(cap, 8u64, cap))
+        field_paints: Vec.with_capacity<ui.slab.PaintAt>(sub_cap(cap, 16u64, cap * 2u64))
+        field_text: Vec.with_capacity<u8>(sub_cap(cap, 512u64, cap * 16u64))
+        exiting_from: 0u32
+        ghost_cap: cap
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Shown.clear(mut s: ui.slab.Shown) {
+    s.id.clear()
+    s.kind.clear()
+    s.laid.clear()
+    s.presented.clear()
+    s.clip.clear()
+    s.clip_radii.clear()
+    s.alpha.clear()
+    s.state.clear()
+    s.style.clear()
+    s.tags.clear()
+    s.clips.clear()
+    s.clip_slot_radii.clear()
+    s.live.clear()
+    s.lives.clear()
+    s.surfaces.clear()
+    s.tris.clear()
+    s.field_slides.clear()
+    s.field_paints.clear()
+    s.field_text.clear()
+    s.field_preedit_node = ui.NO_NODE
+    s.ime_cursor = ui.ImeCursor.inactive()
+    s.focus_anchor = ui.NO_NODE
+    s.cancel_ime = false
+    s.moving = false
+    s.scrolling = false
+    s.bounds_settled = false
+    s.exiting_from = 0u32
+}
+
+/// Returns row `i`'s accumulated per-corner clip radii, or zeros when omitted by a test fixture.
+@budget(max_heap_allocs: 0)
+pub fn Shown.clip_radii_at(s: ui.slab.Shown, i: u64) -> [f32; 4] {
+    if i < s.clip_radii.len() { s.clip_radii[i] } else { [0.0, 0.0, 0.0, 0.0] }
+}
+
+/// Returns `s.clips[i]`'s per-corner radii, or zeros when omitted.
+@budget(max_heap_allocs: 0)
+pub fn Shown.clip_slot_radii_at(s: ui.slab.Shown, i: u64) -> [f32; 4] {
+    if i < s.clip_slot_radii.len() { s.clip_slot_radii[i] } else { [0.0, 0.0, 0.0, 0.0] }
+}
+
+/// Interns `(clip, radii)` into `s.clips` and returns its index (`ui.NO_CLIP` when unclipped).
+@budget(max_heap_allocs: 0)
+pub fn Shown.push_rounded_clip(mut s: ui.slab.Shown, clip: ui.Rect, radii: [f32; 4]) -> u32 {
+    if ui.slab.is_no_clip(clip) { return ui.NO_CLIP }
+    if s.clip_slot_radii.len() > s.clips.len() {
+        s.clip_slot_radii.truncate(s.clips.len())
+    }
+    while s.clip_slot_radii.len() < s.clips.len() {
+        s.clip_slot_radii.push([0.0, 0.0, 0.0, 0.0])
+    }
+    for i: u64 in 0..s.clips.len() {
+        let r = s.clip_slot_radii[i]
+        if s.clips[i] == clip
+            && r[0u64].to_bits() == radii[0u64].to_bits()
+            && r[1u64].to_bits() == radii[1u64].to_bits()
+            && r[2u64].to_bits() == radii[2u64].to_bits()
+            && r[3u64].to_bits() == radii[3u64].to_bits() {
+            return i.to_u32()
+        }
+    }
+    let ix = s.clips.len().to_u32()
+    s.clips.push(clip)
+    s.clip_slot_radii.push(radii)
+    ix
+}
+
+/// Interns `clip` into `s.clips` and returns its index (`ui.NO_CLIP` when unclipped).
+@budget(max_heap_allocs: 0)
+pub fn Shown.push_clip(mut s: ui.slab.Shown, clip: ui.Rect) -> u32 {
+    s.push_rounded_clip(clip, [0.0, 0.0, 0.0, 0.0])
+}
+
+/// The row showing `id`, live or a ghost.
+@budget(max_heap_allocs: 0)
+pub fn Shown.find(s: ui.slab.Shown, id: ui.Id) -> Option<u64> {
+    let found = Option<u64>.None
+    for i: u64 in 0..s.id.len() {
+        if s.id[i] == id { found = Option<u64>.Some { value: i }; break }
+    }
+    found
+}
+
+/// A pointer target: a button, a scroll view the wheel moves, or an overlay backdrop blocker.
+@derive(Eq, Copy)
+pub struct Hit {
+    id: ui.Id
+    node: u32
+    at: ui.Rect
+    kind: ui.slab.Kind
+    overlay: bool = false
+    blocks: bool = false
+    clip: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    clip_radii: ui.CornerRadii = ui.CornerRadii {}
+}
+
+/// A filled rect: a container's background or a button, with its clip, state bits and opacity.
+@derive(Eq, Copy)
+pub struct Quad { at: ui.Rect, clip: ui.Rect, state: u8, alpha: f32 }
+
+/// A run of text to set at `at`.
+@derive(Eq, Copy)
+pub struct Run { at: ui.Rect, clip: ui.Rect, text_at: u32, text_len: u32, alpha: f32 }
+
+/// Phase 3's projection of `Shown`: what the shell draws and what input hits, back to front. A shell
+/// that encodes `shown` itself (`ui.slab.Shell.projects_paint`) fills `hits` alone.
+pub struct Projected { hits: Vec<ui.slab.Hit>, quads: Vec<ui.slab.Quad>, runs: Vec<ui.slab.Run> }
+
+pub fn Projected.new(cap: u64) -> ui.slab.Projected {
+    ui.slab.Projected {
+        hits: Vec.with_capacity<ui.slab.Hit>(cap)
+        quads: Vec.with_capacity<ui.slab.Quad>(cap * 2u64)
+        runs: Vec.with_capacity<ui.slab.Run>(cap)
+    }
+}
+
+/// One window's four groups. `prev` is the last presented `Shown`, which paint compares against.
+pub struct FrameSlab<Msg> {
+    v: ui.slab.View<Msg>
+    laid: ui.slab.Laid
+    sizes: SizeInputs
+    shown: ui.slab.Shown
+    prev: ui.slab.Shown
+    out: ui.slab.Projected
+    /// The phases the last frame ran.
+    ran: Vec<ui.slab.Phase>
+}
+
+/// Swaps `prev` and `shown` in O(1) without copying any vectors, called at the start of phase 3 so
+/// `shown` always holds the just-presented frame when `Window.step` returns.
+@budget(max_heap_allocs: 0)
+pub fn FrameSlab.swap_shown<Msg>(mut s: ui.slab.FrameSlab<Msg>) {
+    let old = move s.prev
+    s.prev = move s.shown
+    s.shown = move old
+}
+
+/// A slab with room for `cap` live nodes (and `cap` simultaneous exiting ghosts), reserved at open.
+pub fn FrameSlab.new<Msg>(cap: u64, vw: f32, vh: f32) -> ui.slab.FrameSlab<Msg> {
+    ui.slab.FrameSlab<Msg> {
+        v: ui.slab.View.new<Msg>(cap, vw, vh)
+        laid: ui.slab.Laid.new(cap)
+        sizes: SizeInputs.new(cap)
+        shown: ui.slab.Shown.new(cap)
+        prev: ui.slab.Shown.new(cap)
+        out: ui.slab.Projected.new(cap)
+        ran: Vec.with_capacity<ui.slab.Phase>(if cap == 0u64 { 0u64 } else { 4u64 })
+    }
+}

@@ -1,0 +1,235 @@
+/// Regression tests for plugin store fail-closed loading (#117) and cross-instance KV sync (#118).
+namespace switchblade
+
+priv fn pst_spawn_noop(slug: str, kv: plugin.host.PluginKv, secrets: plugin.host.PluginKv) -> Option<plugin.host.PluginInstance> needs { plugin.host.Entropy } {
+    let wasm = pt_build_wasm([0x42, 0x01], [0x41, 0x00], [])
+    let grants = plugin.Grants { store: true, secrets: true }
+    let ctx = plugin.InitContext {
+        trigger: .Command { name: "open", arg: "" },
+        plugin: plugin.Info { slug: slug.clone(), version: "0.1.0" },
+        selection: .None,
+        env: plugin.Env { platform: .Linux, theme: .Dark, reduced_motion: false },
+        now_ms: 1_000,
+        mono_ms: 1,
+        last_trap: .None,
+    }
+    let turn = plugin.host.TurnInput { now_ms: 1_000, mono_ms: 1, clipboard_text: "", clipboard_html: "" }
+    match plugin.host.PluginInstance.spawn(wasm.view_of(), grants, plugin.host.Config {}, kv, secrets, ctx, turn) {
+        .Ok((inst, _)) => .Some(inst)
+        .Err(_) => .None
+    }
+}
+
+priv fn pst_put(mut inst: plugin.host.PluginInstance, key: str, val: str, expect_rev: Option<u64>) -> Result<u64, plugin.Error> {
+    let kv = inst.kv_snapshot()
+    let res = kv.commit([plugin.StoreOp { key: key.clone(), value: .Some(std.bytes.of_str(val)) }], expect_rev)
+    if res is .Ok(_) {
+        inst.replace_kv(move kv)
+    }
+    res
+}
+
+test "plugin_load_kv fails closed on corrupt or unreadable files and never overwrites them" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-pst-corrupt-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let path = plugin_kv_path(home, "notes")
+
+            // Missing file loads as a clean empty store.
+            let missing = plugin_load_kv(path)
+            assert !missing.is_corrupt() && missing.len() == 0
+
+            // Corrupt CBOR hex loads as corrupt and plugin_persist_kv refuses to overwrite it.
+            let garbage = "not-valid-cbor-hex"
+            std.sys.Fs.write(path, std.bytes.of_str(garbage))?
+            let bad = plugin_load_kv(path)
+            assert bad.is_corrupt()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            let .Some(inst) = pst_spawn_noop("notes", bad, plugin.host.PluginKv.new()) else { assert false; return }
+            assert !plugin_persist_kv(mut st, "notes", 1, inst, false)
+            assert std.sys.Fs.read_text(path)? == garbage
+            inst.close()
+
+            // Invalid UTF-8 bytes also load as corrupt and stay intact.
+            let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8, 0x01u8]
+            std.sys.Fs.write(path, bad_utf8)?
+            let bad2 = plugin_load_kv(path)
+            assert bad2.is_corrupt()
+            let .Some(inst2) = pst_spawn_noop("notes", bad2, plugin.host.PluginKv.new()) else { assert false; return }
+            assert !plugin_persist_kv(mut st, "notes", 2, inst2, false)
+            assert std.sys.Fs.read(path)? == bad_utf8
+            inst2.close()
+
+            // 5,500 entries persist via Store.Live and reload intact.
+            let big = plugin.host.PluginKv.new()
+            let ops: Vec<plugin.StoreOp> = Vec.with_capacity<plugin.StoreOp>(5_500)
+            for i in 0..5_500u64 {
+                ops.push(plugin.StoreOp { key: "r/${100_000 + i}", value: .Some([0x31u8]) })
+            }
+            assert big.commit(ops, .None) == .Ok(1)
+            let .Some(inst3) = pst_spawn_noop("notes", big, plugin.host.PluginKv.new()) else { assert false; return }
+            assert plugin_persist_kv(mut st, "notes", 3, inst3, false)
+            inst3.close()
+            let reloaded = plugin_load_kv(path)
+            assert !reloaded.is_corrupt() && reloaded.len() == 5_500 && reloaded.rev() == 1
+        }
+    }
+}
+
+test "plugin_persist_kv keeps concurrent widget, inline, and view instances of the same slug in sync" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-pst-sync-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            let alpha_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+            let beta_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+            let view_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+            let inline_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+            let other_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+
+            st.live.plugin_root.plugin_widgets = [
+                PluginWidgetEntry { key: "feeds/alpha", slug: "feeds", instance_id: alpha_id, inst: pst_spawn_noop("feeds", plugin.host.PluginKv.new(), plugin.host.PluginKv.new()) },
+                PluginWidgetEntry { key: "feeds/beta", slug: "feeds", instance_id: beta_id, inst: pst_spawn_noop("feeds", plugin.host.PluginKv.new(), plugin.host.PluginKv.new()) },
+                PluginWidgetEntry { key: "other/w", slug: "other", instance_id: other_id, inst: pst_spawn_noop("other", plugin.host.PluginKv.new(), plugin.host.PluginKv.new()) },
+            ]
+            st.live.plugin_root.inline_providers = [
+                InlineProvider { uri_key: "ext:feeds/search", slug: "feeds", instance_id: inline_id, inst: pst_spawn_noop("feeds", plugin.host.PluginKv.new(), plugin.host.PluginKv.new()) },
+            ]
+            st.live.plugin.slug = "feeds"
+            st.live.plugin.instance_id = view_id
+            st.live.plugin.inst = pst_spawn_noop("feeds", plugin.host.PluginKv.new(), plugin.host.PluginKv.new())
+
+            // 1. Detached widget alpha writes cache/alpha and persists (rev 0 -> 1).
+            let .Some(alpha) = std.mem.replace(mut st.live.plugin_root.plugin_widgets[0].inst, .None) else { assert false; return }
+            assert pst_put(mut alpha, "cache/alpha", "alpha-result", .None) == .Ok(1)
+            assert plugin_persist_kv(mut st, "feeds", alpha_id, alpha, false)
+            st.live.plugin_root.plugin_widgets[0].inst = .Some(move alpha)
+
+            // 2. View writes starred=yes; stale CAS against rev 0 now conflicts, and unguarded write advances to rev 2.
+            let .Some(view_inst) = std.mem.replace(mut st.live.plugin.inst, .None) else { assert false; return }
+            assert pst_put(mut view_inst, "starred", "yes", .Some(0)) is .Err(e) && e.kind is .Conflict
+            assert pst_put(mut view_inst, "starred", "yes", .Some(1)) == .Ok(2)
+            st.live.plugin.inst = .Some(move view_inst)
+            assert app_plugin_persist_store(mut st, false)
+
+            // 3. Detached widget beta (started before both writes) writes cache/beta; both prior keys survive.
+            let .Some(beta) = std.mem.replace(mut st.live.plugin_root.plugin_widgets[1].inst, .None) else { assert false; return }
+            assert pst_put(mut beta, "cache/beta", "beta-result", .None) == .Ok(3)
+            assert plugin_persist_kv(mut st, "feeds", beta_id, beta, false)
+            st.live.plugin_root.plugin_widgets[1].inst = .Some(move beta)
+
+            let disk = plugin_load_kv(plugin_kv_path(home, "feeds"))
+            assert disk.rev() == 3 && disk.len() == 3
+            assert disk.get("cache/alpha") == .Some(std.bytes.of_str("alpha-result"))
+            assert disk.get("cache/beta") == .Some(std.bytes.of_str("beta-result"))
+            assert disk.get("starred") == .Some(std.bytes.of_str("yes"))
+
+            // Inline provider for the same slug sees all 3 keys; unrelated slug stays empty.
+            if st.live.plugin_root.inline_providers[0].inst is .Some(inl) {
+                assert inl.kv_snapshot().len() == 3 && inl.kv_snapshot().rev() == 3
+            } else { assert false }
+            if st.live.plugin_root.plugin_widgets[2].inst is .Some(oth) {
+                assert oth.kv_snapshot().len() == 0 && oth.kv_snapshot().rev() == 0
+            } else { assert false }
+
+            // 4. Resetting plugin data clears live sibling instances so an in-flight widget cannot resurrect old keys.
+            let vs = LauncherViewState.new()
+            app_plugin_dispatch_action(mut st, mut vs, host, RowActionKind.PluginResetData, 5_000)
+            if st.live.plugin_root.plugin_widgets[0].inst is .Some(a2) {
+                assert a2.kv_snapshot().len() == 0 && a2.kv_snapshot().rev() == 0
+            } else { assert false }
+            assert plugin_load_kv(plugin_kv_path(home, "feeds")).len() == 0
+
+            // Clean up remaining live instances.
+            app_plugin_root_on_hide(mut st, host)
+            let ws = std.mem.replace(mut st.live.plugin_root.plugin_widgets, [])
+            for i: u64 in 0..ws.len() {
+                let w = std.mem.replace(mut ws[i], PluginWidgetEntry {})
+                plugin_root_close_widget_entry(mut st, host, mut w)
+            }
+        }
+    }
+}
+
+priv fn pst_init_calls_wasm(calls: Vec<plugin.HostCall>) -> Vec<u8> {
+    let data: Vec<u8> = []
+    let init_body: Vec<u8> = []
+    for call in calls {
+        ptt_push_call(mut init_body, mut data, call)
+    }
+    init_body.push(0x42)
+    init_body.push(0x01)
+    ptt_build_wasm(init_body, [0x41, 0x00], [0x41, 0x00], data)
+}
+
+priv fn pst_store_set_call(key: str, val: str) -> plugin.HostCall {
+    .StoreCommit {
+        ops: [plugin.StoreOp { key: key.clone(), value: .Some(std.bytes.of_str(val)) }],
+        expect_rev: .None,
+    }
+}
+
+test "no-view plugin persists Store and Secrets writes after ClosePanel or ClipPaste" {
+    provide { std.sys.Host, ClipboardSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Clipboard.Sim } {
+            let tmp = "${std.sys.temp_dir()}/sb-pst-order-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            let grants = plugin.Grants { clipboard: .Write, store: true, secrets: true }
+
+            let cases: Vec<(str, Vec<plugin.HostCall>)> = [
+                ("save-close", [pst_store_set_call("save-close", "saved"), .ShellClosePanel]),
+                ("close-save", [.ShellClosePanel, pst_store_set_call("close-save", "saved")]),
+                ("paste-save", [.ClipPaste { clip: plugin.Clip { text: "hello" }, hide: true }, pst_store_set_call("paste-save", "saved")]),
+                ("close-secret", [.ShellClosePanel, .SecretSet { key: "close-secret", value: "saved" }]),
+                ("paste-secret", [.ClipPaste { clip: plugin.Clip { text: "hello", concealed: true }, hide: true }, .SecretSet { key: "paste-secret", value: "saved" }]),
+            ]
+            for i in 0..cases.len() {
+                let name = cases[i].0.clone()
+                let wasm = pst_init_calls_wasm(cases[i].1)
+                let meta = PluginLaunchMeta {
+                    slug: "order-demo",
+                    title: "Order Demo",
+                    version: "0.1.0",
+                    command: name,
+                    grants: grants.clone(),
+                    no_view: true,
+                }
+                st.visible = true
+                app_plugin_spawn_bytes(mut st, mut vs, host, meta, wasm.view_of(), (i + 1) * 1_000_000)
+                assert !st.visible
+                assert st.live.plugin.inst is .None
+            }
+
+            let kv = plugin_load_kv(plugin_kv_path(home, "order-demo"))
+            let expected: Option<Vec<u8>> = .Some(std.bytes.of_str("saved"))
+            assert !kv.is_corrupt() && kv.len() == 3
+            assert kv.get("save-close") == expected
+            assert kv.get("close-save") == expected
+            assert kv.get("paste-save") == expected
+
+            let secrets = plugin_load_kv(plugin_secrets_path(home, "order-demo"))
+            assert !secrets.is_corrupt() && secrets.len() == 2
+            assert secrets.get("close-secret") == expected
+            assert secrets.get("paste-secret") == expected
+        }
+    }
+}

@@ -1,0 +1,256 @@
+/// Millisecond-precision stopwatch state, hundredths formatting, lap tracking, and TSV helpers.
+/// Whole-second fields (`started_s`, `left_s`) stay populated alongside `[0, 999]` sub-second
+/// offsets so existing callers and legacy `timers.tsv` rows continue to work seamlessly.
+namespace switchblade
+
+/// Refresh cadence (~30 Hz) while a running stopwatch is visibly on screen.
+priv const STOPWATCH_TICK_MS: u64 = 33
+
+/// Upper bound on a decoded whole-second lap before scaling to milliseconds (prevents i64 overflow).
+priv const STOPWATCH_MAX_LEGACY_LAP_S: i64 = 9_000_000_000_000_000
+
+/// "00:04.27" under an hour, "1:02:03.45" at or over one; negative values read as "00:00.00".
+priv fn stopwatch_format_clock(elapsed_ms: i64) -> str {
+    let ms = std.num.max(elapsed_ms, 0)
+    let cs: u64 = ((ms % 1000) / 10).to_u64()
+    "${timer_format_clock(ms / 1000)}.${fmt_pad2(cs)}"
+}
+
+/// Active segment start timestamp in epoch milliseconds.
+@budget(max_heap_allocs: 0)
+priv fn stopwatch_started_ms(it: TimerItem) -> i64 {
+    it.started_s * 1000 + std.num.clamp(it.started_sub_ms, 0, 999)
+}
+
+/// Accumulated (banked) elapsed milliseconds from prior segments.
+@budget(max_heap_allocs: 0)
+priv fn stopwatch_banked_ms(it: TimerItem) -> i64 {
+    std.num.max(it.left_s, 0) * 1000 + std.num.clamp(it.left_sub_ms, 0, 999)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stopwatch_set_started_ms(mut it: TimerItem, now_ms: i64) {
+    let sec = dt_floor_div(now_ms, 1000)
+    it.started_s = sec
+    it.started_sub_ms = now_ms - sec * 1000
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stopwatch_set_banked_ms(mut it: TimerItem, elapsed_ms: i64) {
+    let ms = std.num.max(elapsed_ms, 0)
+    it.left_s = ms / 1000
+    it.left_sub_ms = ms % 1000
+}
+
+/// Elapsed milliseconds for a stopwatch: banked time plus the active segment while running.
+@budget(max_heap_allocs: 0)
+priv fn stopwatch_elapsed_ms(it: TimerItem, now_ms: i64) -> i64 {
+    let base = stopwatch_banked_ms(it)
+    if it.run == TimerRun.Running {
+        base + std.num.max(now_ms - stopwatch_started_ms(it), 0)
+    } else {
+        base
+    }
+}
+
+/// Whole elapsed seconds for a stopwatch (used by the 1 Hz menu bar and whole-second callers).
+@budget(max_heap_allocs: 0)
+priv fn timer_item_elapsed(it: TimerItem, now_s: i64) -> i64 {
+    stopwatch_elapsed_ms(it, now_s * 1000) / 1000
+}
+
+/// Pause a running stopwatch (banking exact milliseconds) or resume a paused one at `now_ms`.
+@budget(max_heap_allocs: 0)
+priv fn stopwatch_pause_toggle(mut it: TimerItem, now_ms: i64) {
+    if it.run == TimerRun.Running {
+        let elapsed = stopwatch_elapsed_ms(it, now_ms)
+        stopwatch_set_banked_ms(mut it, elapsed)
+        it.run = TimerRun.Paused
+    } else if it.run == TimerRun.Paused {
+        stopwatch_set_started_ms(mut it, now_ms)
+        it.run = TimerRun.Running
+        it.notified = false
+    }
+}
+
+/// Zero and pause a stopwatch, clearing sub-second offsets and recorded laps.
+priv fn stopwatch_reset(mut it: TimerItem, now_s: i64) {
+    it.started_s = now_s
+    it.started_sub_ms = 0
+    it.left_s = 0
+    it.left_sub_ms = 0
+    it.laps = []
+    it.run = TimerRun.Paused
+}
+
+/// True when at least one stopwatch is actively running.
+@budget(max_heap_allocs: 0)
+pub fn TimersState.has_running_stopwatch(st: TimersState) -> bool {
+    for it in st.items {
+        if it.kind == TimerKind.Stopwatch && it.run == TimerRun.Running { return true }
+    }
+    false
+}
+
+/// Start a running stopwatch at `00:00.00` using an epoch-millisecond timestamp and return its id.
+pub fn TimersState.start_stopwatch_ms(mut st: TimersState, label: str, now_ms: i64) -> u32 {
+    let name = std.text.trim(label)
+    let id: u32 = st.next_id
+    st.next_id = st.next_id + 1
+    let sec = dt_floor_div(now_ms, 1000)
+    st.items.push(TimerItem {
+        id,
+        label: if name.len() > 0 { name } else { "Stopwatch" },
+        total_s: 0,
+        started_s: sec,
+        started_sub_ms: now_ms - sec * 1000,
+        ends_s: 0,
+        left_s: 0,
+        left_sub_ms: 0,
+        run: TimerRun.Running,
+        notified: false,
+        kind: TimerKind.Stopwatch,
+    })
+    st.selected = st.items.len() - 1
+    st.last_timer = st.selected
+    id
+}
+
+/// Start any parsed `TimerEntrySpec` using `now_ms` for stopwatches and whole seconds otherwise.
+pub fn TimersState.start_entry_ms(mut st: TimersState, entry: TimerEntrySpec, now_ms: i64) -> u32 {
+    if entry.kind == TimerKind.Stopwatch {
+        return TimersState.start_stopwatch_ms(mut st, entry.label, now_ms)
+    }
+    TimersState.start_entry(mut st, entry, dt_floor_div(now_ms, 1000))
+}
+
+/// Pause or resume `id`, keeping millisecond precision for stopwatches.
+pub fn TimersState.pause_toggle_ms(mut st: TimersState, id: u32, now_ms: i64, rolled: Option<(i64, i64)>) {
+    for i: u64 in 0..st.items.len() {
+        if st.items[i].id == id {
+            if st.items[i].kind == TimerKind.Stopwatch {
+                stopwatch_pause_toggle(mut st.items[i], now_ms)
+                return ()
+            }
+            break ()
+        }
+    }
+    let now_s = dt_floor_div(now_ms, 1000)
+    if rolled is .Some {
+        TimersState.pause_toggle_in(mut st, id, now_s, rolled)
+    } else {
+        TimersState.pause_toggle(mut st, id, now_s)
+    }
+}
+
+/// Record a lap on a running stopwatch; returns `(lap_number, split_ms)` or None when not running / full.
+pub fn TimersState.lap_ms(mut st: TimersState, id: u32, now_ms: i64) -> Option<(u64, i64)> {
+    for i: u64 in 0..st.items.len() {
+        if st.items[i].id == id {
+            if st.items[i].kind != TimerKind.Stopwatch || st.items[i].run != TimerRun.Running {
+                return .None
+            }
+            let n = st.items[i].laps.len()
+            if n >= STOPWATCH_MAX_LAPS { return .None }
+            let elapsed = stopwatch_elapsed_ms(st.items[i], now_ms)
+            let prev = if n > 0 { st.items[i].laps[n - 1] } else { 0 }
+            let split = std.num.max(elapsed - prev, 0)
+            st.items[i].laps.push(elapsed)
+            return .Some((n + 1, split))
+        }
+    }
+    .None
+}
+
+/// Comma-separated cumulative lap milliseconds for TSV storage.
+priv fn stopwatch_encode_laps(laps: Vec<i64>) -> str {
+    if laps.len() == 0 { return "" }
+    let buf = std.bytes.Bytes.with_capacity(laps.len() * 10)
+    for i: u64 in 0..laps.len() {
+        if i > 0 { buf.push_str(",") }
+        buf.push_str("${laps[i]}")
+    }
+    bytes_into_str(buf)
+}
+
+priv fn stopwatch_decode_laps(raw: str, scale: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let t = std.text.trim(raw)
+    if t.len() == 0 { return out }
+    for part in std.text.split(t, ",") {
+        if out.len() >= STOPWATCH_MAX_LAPS { break () }
+        let v = std.num.parse_i64(std.text.trim(part)) ?? -1
+        if v >= 0 && (scale == 1 || v <= STOPWATCH_MAX_LEGACY_LAP_S) {
+            out.push(v * scale)
+        }
+    }
+    out
+}
+
+/// Trailing TSV columns for non-countdown items (kind, laps, and stopwatch sub-second offsets).
+priv fn timer_encode_extra_tsv(it: TimerItem) -> str {
+    if it.kind == TimerKind.Stopwatch {
+        let s_ms = std.num.clamp(it.started_sub_ms, 0, 999)
+        let l_ms = std.num.clamp(it.left_sub_ms, 0, 999)
+        return "\t${it.kind.code()}\t${stopwatch_encode_laps(it.laps)}\t$s_ms\t$l_ms"
+    }
+    "\t${it.kind.code()}\t"
+}
+
+/// Decode a stopwatch TSV row. Rows with 12+ columns store millisecond laps in column 9 and
+/// sub-second `[0, 999]` offsets in columns 10 and 11; older rows store whole seconds.
+priv fn stopwatch_decode_item(id: u32, move name: str, started_s: i64, saved_left_s: i64, run: TimerRun, fields: Vec<str>) -> TimerItem {
+    let has_ms = fields.len() >= 12
+    let scale: i64 = if has_ms { 1 } else { 1000 }
+    let laps: Vec<i64> = if fields.len() >= 10 { stopwatch_decode_laps(fields[9], scale) } else { [] }
+    let started_sub_ms = if has_ms { std.num.clamp(timer_field_i64(fields[10]), 0, 999) } else { 0 }
+    let left_sub_ms = if has_ms && saved_left_s >= 0 { std.num.clamp(timer_field_i64(fields[11]), 0, 999) } else { 0 }
+    let sw_run = if run == TimerRun.Running { TimerRun.Running } else { TimerRun.Paused }
+    TimerItem {
+        id,
+        label: name,
+        total_s: 0,
+        started_s,
+        started_sub_ms,
+        ends_s: 0,
+        left_s: std.num.max(saved_left_s, 0),
+        left_sub_ms,
+        run: sw_run,
+        notified: false,
+        kind: TimerKind.Stopwatch,
+        laps,
+    }
+}
+
+/// `(lap_number, split_ms)` for the most recently recorded lap, if any.
+priv fn stopwatch_last_split(it: TimerItem) -> Option<(u64, i64)> {
+    let n = it.laps.len()
+    if n == 0 { return .None }
+    let cur = it.laps[n - 1]
+    let prev = if n > 1 { it.laps[n - 2] } else { 0 }
+    .Some((n, std.num.max(cur - prev, 0)))
+}
+
+/// Elapsed clock on the first line, followed by each lap's split and cumulative total (hundredths).
+priv fn stopwatch_format_laps_ms(it: TimerItem, now_ms: i64) -> str {
+    let total = stopwatch_format_clock(stopwatch_elapsed_ms(it, now_ms))
+    if it.laps.len() == 0 { return total }
+    let buf = std.bytes.Bytes.with_capacity(total.len() + it.laps.len() * 34)
+    buf.push_str(total)
+    let prev: i64 = 0
+    for i: u64 in 0..it.laps.len() {
+        let cum = it.laps[i]
+        let split = std.num.max(cum - prev, 0)
+        buf.push_str("\nLap ${i + 1}: ${stopwatch_format_clock(split)} (${stopwatch_format_clock(cum)})")
+        prev = cum
+    }
+    bytes_into_str(buf)
+}
+
+/// Right-aligned clock column text for a non-done row using millisecond precision for stopwatches.
+priv fn timer_item_row_clock_ms(it: TimerItem, now_ms: i64) -> str {
+    if it.kind == TimerKind.Stopwatch {
+        return stopwatch_format_clock(stopwatch_elapsed_ms(it, now_ms))
+    }
+    timer_item_row_clock(it, dt_floor_div(now_ms, 1000))
+}

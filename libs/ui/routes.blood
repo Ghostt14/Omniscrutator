@@ -1,0 +1,347 @@
+/// The resident route projection. Input reads the confirmed stamp, never the
+/// slab currently being encoded. Supplemental data moves on the same receipt.
+namespace ui.slab
+
+@derive(Copy)
+struct ActionSlot { key: u64, msg: u32 }
+
+@derive(Copy)
+struct Shortcut { binding: KeyBind, target: Option<ui_authority.Target> }
+
+/// One declaration's message data. Paint-only frames share this block.
+/// A new declaration cannot reuse a displayed or submitted block.
+pub struct Bindings<Msg> {
+    msgs: Vec<Msg>
+    actions: Vec<ActionSlot>
+    keys: Vec<Shortcut>
+}
+
+pub fn Bindings.reserve<Msg>(cap: u64) -> Vec<Bindings<Msg>> {
+    let blocks = Vec.with_capacity<Bindings<Msg>>(3)
+    for i in 0..3u64 {
+        blocks.push(Bindings<Msg> {
+            msgs: Vec.with_capacity(cap)
+            actions: Vec.with_capacity(cap)
+            keys: Vec.with_capacity(std.num.max<u64>(32, cap))
+        })
+    }
+    blocks
+}
+
+fn capture_messages<Msg>(mut b: Bindings<Msg>, mut v: View<Msg>, a: ui_authority.Authority) {
+    let old = move b.msgs
+    b.msgs = move v.msgs
+    v.msgs = move old
+    v.msgs.clear()
+    b.actions.clear()
+    b.keys.clear()
+    for i in 0..v.decl.msg.len() {
+        if v.decl.msg[i] is .Some(msg) {
+            b.actions.push(ActionSlot { key: v.decl.id[i].bits, msg })
+        }
+    }
+    for binding in v.decl.keys {
+        let target = Option<ui_authority.Target>.None
+        if a.right(binding.id.bits) is .Some(r) && r.enabled && r.target.action == SHORTCUT_ACTION {
+            target = .Some(r.target)
+        }
+        b.keys.push(Shortcut { binding, target })
+    }
+}
+
+pub fn Window.bind_messages<Msg>(mut w: Window<Msg>) {
+    if w.slab.v.msgs.len() == 0 {
+        w.routing.current = .None
+        return
+    }
+    for i in 0..w.bindings.len() {
+        if w.routing.displayed.block == .Some(i) || w.routing.submitted.block == .Some(i) { continue }
+        capture_messages(mut w.bindings[i], mut w.slab.v, w.authority)
+        w.routing.current = .Some(i)
+        return
+    }
+}
+
+@derive(Copy)
+pub struct ScrollRange { key: u64, height: f32, most: f32 }
+
+/// The editor's lifetime belongs to its document, separate from the control
+/// that currently presents it in this window.
+@derive(Copy, Eq)
+pub struct EditorTarget { field: ui.Id, document: ui_authority.Owner, target: ui_authority.Target }
+
+/// Presented single-line field geometry captured alongside its `FieldRoute` stops,
+/// so deferred-presentation hit-testing never mixes confirmed stops with an
+/// unconfirmed or dropped frame's rect, alignment, or horizontal scroll.
+@derive(Copy)
+pub struct DisplayedField {
+    target: ui_authority.Target
+    text_rect: ui.Rect
+    align: ui.TextAlign
+    slide_dx: f32
+    wide_field: bool
+    line_w: f32
+    value_len: u32
+}
+
+pub struct FrameData {
+    block: Option<u64> = .None
+    tabs: Vec<ui_authority.Target>
+    scrolls: Vec<ScrollRange>
+    editors: Vec<EditorTarget>
+    fields: Vec<DisplayedField>
+}
+
+fn FrameData.new(cap: u64) -> FrameData {
+    FrameData {
+        tabs: Vec.with_capacity(cap)
+        scrolls: Vec.with_capacity(cap)
+        editors: Vec.with_capacity(cap)
+        fields: Vec.with_capacity(cap)
+    }
+}
+
+pub struct Routing {
+    window: u64
+    revision: u64 = 0
+    prepared: Option<ui_authority.Stamp> = .None
+    current: Option<u64> = .None
+    overlays: Vec<ui_authority.Region>
+    scratch: ui_authority.RouteTable
+    staged: FrameData
+    submitted: FrameData
+    displayed: FrameData
+}
+
+pub fn Routing.new(window: u64, cap: u64) -> Routing {
+    Routing {
+        window
+        overlays: Vec.with_capacity(cap * 2)
+        scratch: ui_authority.RouteTable {
+            stamp: ui_authority.Stamp { window, rev: 0 }
+            rows: Vec.with_capacity(cap * 2)
+            fields: Vec.with_capacity(cap)
+            stops: Vec.with_capacity(cap * 8)
+        }
+        staged: FrameData.new(cap)
+        submitted: FrameData.new(cap)
+        displayed: FrameData.new(cap)
+    }
+}
+
+fn push_field(mut r: Routing, target: ui_authority.Target, decl: Decl, laid: Laid, shown: Shown,
+    fields: [FieldBinding], stops: [ui_authority.GlyphStop]) {
+    for f in fields {
+        if f.id.bits != target.owner.key { continue }
+        let first_stop = r.scratch.stops.len().to_u32()
+        let first = f.first_stop.to_u64()
+        for k in first..first + f.stop_count.to_u64() { r.scratch.stops.push(stops[k]) }
+        r.scratch.fields.push(ui_authority.FieldRoute {
+            target, kind: f.kind, text_rev: f.text_rev, first_stop, stop_count: f.stop_count
+        })
+        if f.kind is .SingleLine {
+            let i = f.node.to_u64()
+            let at = if i < shown.presented.len() { shown.presented[i] } else { ui.Rect.zero() }
+            let st = if i < shown.style.len() { shown.style[i] } else { decl.style_of(i) }
+            let text_rect = button_text_rect(at, st.pad)
+            let font = if i < decl.font.len() { decl.font[i] } else { Font.body() }
+            let (slide_dx, slide_min_w) = field_slide_info(shown, i)
+            r.staged.fields.push(DisplayedField {
+                target
+                text_rect
+                align: field_text_align(st, font)
+                slide_dx
+                wide_field: slide_min_w > text_rect.w
+                line_w: field_line_width(decl, laid, f, stops)
+                value_len: f.value_len
+            })
+        }
+        if f.editor is .Some(link) { r.staged.editors.push(link) }
+        return
+    }
+}
+
+/// Preserve declaration order for keyboard traversal. Only the point-pick
+/// projection is layered: collect overlay geometry in scratch and append it
+/// above the entire base, keeping each layer stable.
+@budget(max_heap_allocs: 0)
+fn add_region(mut r: Routing, overlay: bool, area: ui_authority.Region) {
+    if overlay { r.overlays.push(area) } else { r.scratch.rows.push(area) }
+}
+
+fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, shown: Shown,
+    fields: [FieldBinding], stops: [ui_authority.GlyphStop]) {
+    let rect = h.at
+    let area = if ui.has_clip_radii(h.clip_radii.to_array()) {
+        ui_authority.Region {
+            x: rect.x
+            y: rect.y
+            w: rect.w
+            h: rect.h
+            target: .None
+            clip_x: h.clip.x
+            clip_y: h.clip.y
+            clip_w: h.clip.w
+            clip_h: h.clip.h
+            r_tl: h.clip_radii.tl
+            r_tr: h.clip_radii.tr
+            r_br: h.clip_radii.br
+            r_bl: h.clip_radii.bl
+        }
+    } else {
+        ui_authority.Region { x: rect.x, y: rect.y, w: rect.w, h: rect.h, target: .None }
+    }
+    if h.blocks { add_region(mut r, h.overlay, area) }
+    if !(h.kind is .Button | .Scroll) { return }
+    let .Some(target) = m.projected(h) else { return }
+    if target.window != r.window { return }
+    let lane: ui_authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
+    add_region(mut r, h.overlay, ui_authority.Region { lane, target: .Some(target), ..area })
+    if h.kind is .Button { r.staged.tabs.push(target) }
+    if h.kind is .Scroll {
+        let i = h.node.to_u64()
+        let height = laid.target[i].h
+        let extent = content_h_laid(decl, i, laid.target)
+        r.staged.scrolls.push(ScrollRange { key: h.id.bits, height, most: ui.nonneg_f32(extent - height) })
+    } else if target.action == FIELD_ACTION {
+        push_field(mut r, target, decl, laid, shown, fields, stops)
+    }
+}
+
+/// Seal input and command data under one stamp. No reader can see the
+/// declaration that produced it until that exact submission is confirmed.
+pub fn Routing.prepare(mut r: Routing, mut latch: ui_authority.DisplayedLatch, m: Membership,
+    d: Decl, laid: Laid, shown: Shown, hits: [Hit], fields: [FieldBinding], stops: [ui_authority.GlyphStop]) -> bool {
+    let _ = r.prepare_at(mut latch, m, d, laid, shown, hits, fields, stops, false, 0.0, 0.0)
+    r.prepared is .Some(_)
+}
+
+fn Routing.prepare_at(mut r: Routing, mut latch: ui_authority.DisplayedLatch, m: Membership,
+    d: Decl, laid: Laid, shown: Shown, hits: [Hit], fields: [FieldBinding], stops: [ui_authority.GlyphStop],
+    pick_hover: bool, px: f32, py: f32) -> Option<ui_authority.Pick> {
+    r.revision += 1
+    let stamp = ui_authority.Stamp { window: r.window, rev: r.revision }
+    r.scratch.stamp = stamp
+    r.staged.block = r.current
+    r.staged.scrolls.clear()
+    r.staged.editors.clear()
+    r.staged.fields.clear()
+    r.staged.tabs.clear()
+    r.overlays.clear()
+    for h in hits { push_region(mut r, h, m, d, laid, shown, fields, stops) }
+    for overlay in r.overlays { r.scratch.rows.push(overlay) }
+    let hover = if pick_hover { ui_authority.pick(r.scratch, .Control, px, py) } else { .None }
+    if !latch.prepare(mut r.scratch) {
+        r.scratch.rows.clear()
+        r.scratch.fields.clear()
+        r.scratch.stops.clear()
+        r.prepared = .None
+        return .None
+    }
+    r.prepared = .Some(stamp)
+    hover
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Routing.submit(mut r: Routing, mut latch: ui_authority.DisplayedLatch, receipt: ui_authority.Submission) -> bool {
+    if r.prepared != .Some(receipt.stamp) || !latch.submit(receipt) { return false }
+    let old = move r.submitted
+    r.submitted = move r.staged
+    r.staged = move old
+    r.prepared = .None
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Routing.confirm(mut r: Routing, mut latch: ui_authority.DisplayedLatch,
+    receipt: ui_authority.Submission, result: ui_authority.Presentation) -> bool {
+    if !latch.confirm(receipt, result) { return false }
+    if result is .Displayed {
+        let old = move r.displayed
+        r.displayed = move r.submitted
+        r.submitted = move old
+    }
+    r.submitted.block = .None
+    true
+}
+
+/// Auto mode publishes on return from Shell.present (encoding for WindowShell).
+/// Deferred hosts submit and confirm independently using actual display receipts.
+@budget(max_heap_allocs: 0)
+pub fn Routing.publish(mut r: Routing, mut latch: ui_authority.DisplayedLatch) {
+    let .Some(stamp) = r.prepared else { return }
+    let receipt = ui_authority.Submission { stamp, device_gen: 0, fence: stamp.rev }
+    if r.submit(mut latch, receipt) { let _ = r.confirm(mut latch, receipt, .Displayed) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Window.prepared_stamp<Msg>(w: Window<Msg>) -> Option<ui_authority.Stamp> { w.routing.prepared }
+
+@budget(max_heap_allocs: 0)
+pub fn Window.submit_present<Msg>(mut w: Window<Msg>, receipt: ui_authority.Submission) -> bool {
+    w.routing.submit(mut w.latch, receipt)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Window.confirm_present<Msg>(mut w: Window<Msg>, receipt: ui_authority.Submission, result: ui_authority.Presentation) -> bool {
+    let ok = w.routing.confirm(mut w.latch, receipt, result)
+    if ok && result is .Displayed {
+        let dropped_unmounted = w.release_unmounted()
+        let dropped_occluded = w.release_occluded()
+        if dropped_unmounted || dropped_occluded { w.pending = w.pending.join(.Paint) }
+    }
+    ok
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Window.control<Msg>(w: Window<Msg>, id: ui.Id) -> Option<ui_authority.Pick> {
+    let p = ui_authority.lookup(w.latch.routes(), id.bits)?
+    if ui_authority.admit(w.authority, p) is .Some(_) { .Some(p) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Window.pick<Msg>(w: Window<Msg>, lane: ui_authority.Lane, x: f32, y: f32) -> Option<ui_authority.Pick> {
+    let p = ui_authority.pick(w.latch.routes(), lane, x, y)?
+    if ui_authority.admit(w.authority, p) is .Some(_) { .Some(p) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Window.field_route<Msg>(w: Window<Msg>, id: ui.Id) -> Option<ui_authority.FieldRoute> {
+    if id != w.eph.focus { return .None }
+    let p = w.control(id)?
+    ui_authority.field_route(w.latch.routes(), p)
+}
+
+@budget(max_heap_allocs: 0)
+fn Window.displayed_field<Msg>(w: Window<Msg>, target: ui_authority.Target) -> Option<DisplayedField> {
+    for df in w.routing.displayed.fields {
+        if df.target == target { return .Some(df) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+fn Window.scroll_range_for<Msg>(w: Window<Msg>, key: u64) -> Option<ScrollRange> {
+    for s in w.routing.displayed.scrolls {
+        if s.key == key { return .Some(s) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Window.scroll_range<Msg>(w: Window<Msg>, x: f32, y: f32) -> Option<ScrollRange> {
+    let picked = w.pick(.Scroll, x, y)?
+    w.scroll_range_for(picked.target.owner.key)
+}
+
+/// Next enclosing admitted scroll range at `(x, y)` strictly below row `before` (stops on blockers).
+@budget(max_heap_allocs: 0)
+pub fn Window.scroll_range_below<Msg>(w: Window<Msg>, x: f32, y: f32, before: u64) -> Option<(ScrollRange, u64)> {
+    let cursor = before
+    loop {
+        let .Some((picked, idx)) = ui_authority.pick_below(w.latch.routes(), .Scroll, x, y, cursor) else { return .None }
+        if ui_authority.admit(w.authority, picked) is .None { return .None }
+        if w.scroll_range_for(picked.target.owner.key) is .Some(s) { return .Some((s, idx)) }
+        cursor = idx
+    }
+}

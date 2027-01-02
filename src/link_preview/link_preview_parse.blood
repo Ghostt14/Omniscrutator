@@ -1,0 +1,660 @@
+/// Pure link-preview URL safety, redirect resolution, provider classifiers + JSON parsers,
+/// and 18-field wire record formatting. HTML decoding and OG extraction live in `link_preview_html.blood`.
+namespace switchblade
+
+priv const LP_CARD_ARTICLE: u64 = 0
+priv const LP_CARD_TWEET: u64 = 1
+priv const LP_CARD_GH_PR: u64 = 2
+priv const LP_CARD_GH_ISSUE: u64 = 3
+priv const LP_CARD_GH_REPO: u64 = 4
+priv const LP_CARD_GH_COMMIT: u64 = 5
+priv const LP_CARD_VIDEO: u64 = 6
+
+priv const LP_TONE_NEUTRAL: u64 = 1
+priv const LP_TONE_OK: u64 = 2
+priv const LP_TONE_ACCENT: u64 = 3
+priv const LP_TONE_DANGER: u64 = 4
+
+priv const LP_WIRE_CAP: u64 = 8192
+priv const LP_MONTHS: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+/// Parsed rich link-preview metadata prior to 18-field TSV wire formatting.
+@derive(Eq)
+pub struct LpMeta {
+    pub card: u64 = 0
+    pub site_name: str = ""
+    pub title: str = ""
+    pub body: str = ""
+    pub author: str = ""
+    pub handle: str = ""
+    pub item_ref: str = ""
+    pub badge_label: str = ""
+    pub badge_tone: u64 = 0
+    pub stat_a: str = ""
+    pub stat_b: str = ""
+    pub stat_c: str = ""
+    pub date_label: str = ""
+    pub verified: bool = false
+    pub thumb_url: str = ""
+    pub avatar_url: str = ""
+    pub thumb_path: str = ""
+    pub avatar_path: str = ""
+}
+
+/// Matched preview provider endpoint for a safe HTTPS URL.
+@derive(Eq)
+pub enum LpProvider {
+    X { tid: str },
+    GitHub { owner: str, repo: str, kind: u64, ref_str: str },
+    YouTube { vid: str },
+    HackerNews { id: str },
+    Npm { pkg: str },
+    Crates { name: str },
+    GenericOg,
+}
+
+priv fn lp_clip(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { s.clone() } else { s[0..utf8_floor(s, max_bytes)].clone() }
+}
+
+/// Replace ASCII control/whitespace bytes with single spaces and trim both ends.
+priv fn lp_trim_clean(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_sp = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b == 0x7f {
+            if !prev_sp {
+                out.push_byte(' ')
+                prev_sp = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_sp = false
+        }
+    }
+    let res = bytes_into_str(out)
+    if res.len() > 0 && res.byte(res.len() - 1) == ' ' { res[0..(res.len() - 1)].clone() } else { res }
+}
+
+/// Format a non-negative count compactly (`950`, `4.2k`, `1.5M`).
+priv fn lp_format_k(v: i64) -> str {
+    let n = if v < 0 { 0 } else { v }
+    let out: str = ""
+    if n >= 999_950 {
+        std.text.push_f64(mut out, n.to_f64() / 1_000_000.0, 1)
+        out.push("M")
+    } else if n >= 1_000 {
+        std.text.push_f64(mut out, n.to_f64() / 1_000.0, 1)
+        out.push("k")
+    } else {
+        std.text.push_i64(mut out, n)
+    }
+    out
+}
+
+priv fn lp_count_label(n: i64, singular: str, plural: str) -> str {
+    if n == 1 { "1 $singular" } else { "$n $plural" }
+}
+
+priv fn lp_strip_www(host: str) -> str {
+    if std.text.starts_with(host, "www.") && host.len() > 4 { host[4..host.len()].clone() } else { host.clone() }
+}
+
+priv fn lp_leading_digits(s: str) -> str {
+    let n: u64 = 0
+    while n < s.len() && std.text.is_ascii_digit(s.byte(n)) { n = n + 1 }
+    s[0..n].clone()
+}
+
+/// Parse ISO-8601 (`2026-11-28...`) or Twitter (`Sat Nov 28 12:00:00 +0000 2026`) into `Nov 28, 2026`.
+priv fn lp_short_iso_date(iso: str) -> str {
+    if iso.len() < 10 { return "" }
+    let parts = std.text.split(iso, "-")
+    if parts.len() >= 3 {
+        let ys = lp_leading_digits(parts[0])
+        let ms = lp_leading_digits(parts[1])
+        let ds = lp_leading_digits(parts[2])
+        if ys.len() == 4 && ms.len() >= 1 && ms.len() <= 2 && ds.len() >= 1 && ds.len() <= 2 {
+            let y = parse_u64(ys) ?? 0
+            let m = parse_u64(ms) ?? 0
+            let d = parse_u64(ds) ?? 0
+            if m >= 1 && m <= 12 && d >= 1 && d <= 31 { return "${LP_MONTHS[m - 1]} $d, $y" }
+        }
+    }
+    let toks = std.text.split_whitespace(iso)
+    if toks.len() >= 6 && toks[1].len() >= 1 && toks[1].len() <= 7 {
+        let d = parse_u64(toks[2]) ?? 0
+        let y = parse_u64(toks[5]) ?? 0
+        if d >= 1 && d <= 31 && y > 0 { return "${toks[1]} $d, $y" }
+    }
+    ""
+}
+
+/// Extract lowercased hostname from an `https://` URL (rejecting userinfo, brackets, and ports != 443).
+priv fn lp_url_extract_host(url: str) -> Option<str> {
+    if !std.text.starts_with(url, "https://") { return .None }
+    let (_, end) = lp_authority_bounds(url)
+    if end <= 8 { return .None }
+    let colon = end
+    for i in 8..end {
+        let b = url.byte(i)
+        if b == '@' || b == '[' || b == ']' { return .None }
+        if b == ':' && colon == end { colon = i }
+    }
+    let host_end = if colon < end {
+        if url[(colon + 1)..end] != "443" { return .None }
+        colon
+    } else {
+        end
+    }
+    if host_end <= 8 || host_end - 8 > 255 { return .None }
+    .Some(std.text.lower(url[8..host_end]))
+}
+
+/// Strict SSRF-safe HTTPS URL gate matching the former C `lp_url_is_safe`.
+priv fn lp_url_is_safe(url: str) -> bool {
+    if url.len() < 12 || url.len() > LINK_MAX_URL_BYTES { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b == 0x7f || b == '\\' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '`' {
+            return false
+        }
+    }
+    let host = lp_url_extract_host(url) ?? return false
+    preview_host_is_public(host)
+}
+
+priv fn lp_has_url_scheme(s: str) -> bool {
+    if s.len() < 2 || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b == ':' { return true }
+        if b == '/' || b == '?' || b == '#' { return false }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    false
+}
+
+priv fn lp_normalize_path(path: str) -> str {
+    let trailing = path.len() > 0 && (path.byte(path.len() - 1) == '/' || std.text.ends_with(path, "/.") || std.text.ends_with(path, "/.."))
+    let stack: Vec<str> = []
+    for seg in std.text.split(path, "/") {
+        if seg.len() == 0 || seg == "." { continue }
+        else if seg == ".." { let _ = (try stack.pop()).ok() }
+        else { stack.push(seg.clone()) }
+    }
+    if stack.len() == 0 { return "/" }
+    let joined = std.text.join(stack, "/")
+    if trailing { "/$joined/" } else { "/$joined" }
+}
+
+priv fn lp_split_pqf(rest: str) -> (str, str) {
+    let cut = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '?' || b == '#' {
+            cut = i
+            break ()
+        }
+    }
+    (rest[0..cut].clone(), rest[cut..rest.len()].clone())
+}
+
+/// Resolve an absolute, scheme-relative, root-relative, or relative `Location` header against
+/// `base_url` and return it only when the resolved URL passes `lp_url_is_safe`.
+priv fn lp_resolve_redirect(base_url: str, location: str) -> Option<str> {
+    let loc = std.text.trim(location)
+    if loc.len() == 0 || loc.len() > LINK_MAX_URL_BYTES { return .None }
+    if std.text.starts_with(loc, "https://") {
+        return if lp_url_is_safe(loc) { .Some(loc.clone()) } else { .None }
+    }
+    if std.text.starts_with(loc, "//") {
+        let cand = "https:$loc"
+        return if lp_url_is_safe(cand) { .Some(cand) } else { .None }
+    }
+    if lp_has_url_scheme(loc) { return .None }
+    let host = lp_url_extract_host(base_url) ?? return .None
+    let (_, auth_end) = lp_authority_bounds(base_url)
+    if auth_end <= 8 { return .None }
+    let rest = if auth_end < base_url.len() { base_url[auth_end..base_url.len()].clone() } else { "/" }
+    let first = loc.byte(0)
+    let cand = if first == '/' {
+        let (p, suffix) = lp_split_pqf(loc)
+        let norm = lp_normalize_path(p)
+        "https://$host$norm$suffix"
+    } else if first == '?' {
+        let (bp, _) = lp_split_pqf(rest)
+        let p = if bp.len() > 0 { bp } else { "/" }
+        "https://$host$p$loc"
+    } else if first == '#' {
+        let hi = lp_find_byte_from(rest, '#', 0) ?? rest.len()
+        let bpq = if hi > 0 { rest[0..hi].clone() } else { "/" }
+        "https://$host$bpq$loc"
+    } else {
+        let (bp, _) = lp_split_pqf(rest)
+        let dir = match (try std.text.rfind(bp, "/")).ok() {
+            .Some(sl) => bp[0..(sl + 1)].clone()
+            .None => "/"
+        }
+        let (rp, suffix) = lp_split_pqf(loc)
+        let merged = "$dir$rp"
+        let norm = lp_normalize_path(merged)
+        "https://$host$norm$suffix"
+    }
+    if lp_url_is_safe(cand) { .Some(cand) } else { .None }
+}
+
+/// True when `s` is a safe GitHub/crates identifier segment (`1..=100` of `[A-Za-z0-9._-]`, not `.`/`..`).
+priv fn lp_is_ident_seg(s: str) -> bool {
+    if s.len() == 0 || s.len() > 100 || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn lp_is_digits_len(s: str, min_len: u64, max_len: u64) -> bool {
+    if s.len() < min_len || s.len() > max_len { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn lp_is_yt_vid(s: str) -> bool {
+    if s.len() != 11 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+/// Classify a safe `https://` URL into its provider and normalized domain (with `www.` stripped).
+priv fn lp_classify_url(url: str) -> (str, LpProvider) {
+    let host = lp_url_extract_host(url) ?? return ("", LpProvider.GenericOg)
+    let dom = lp_strip_www(host)
+    let (_, auth_end) = lp_authority_bounds(url)
+    let rest = if auth_end < url.len() { url[auth_end..url.len()].clone() } else { "/" }
+    let (path, suffix) = lp_split_pqf(rest)
+    let query = if suffix.len() > 0 && suffix.byte(0) == '?' {
+        suffix[1..(lp_find_byte_from(suffix, '#', 1) ?? suffix.len())].clone()
+    } else { "" }
+
+    if dom == "x.com" || dom == "twitter.com" || dom == "mobile.twitter.com" {
+        if (try std.text.find(path, "/status/")).ok() is .Some(st) {
+            let tid = lp_leading_digits(path[(st + 8)..path.len()])
+            if tid.len() >= 10 && tid.len() <= 24 { return (dom, LpProvider.X { tid }) }
+        }
+    }
+    if dom == "github.com" {
+        let segs: Vec<str> = []
+        for s in std.text.split(path, "/") {
+            if s.len() > 0 && segs.len() < 6 { segs.push(s.clone()) }
+        }
+        if segs.len() >= 2 && !lp_is_github_reserved_seg(segs[0]) && lp_is_ident_seg(segs[0]) && lp_is_ident_seg(segs[1]) {
+            if segs.len() >= 4 && segs[2] == "pull" && lp_is_digits_len(segs[3], 1, 20) {
+                return (dom, LpProvider.GitHub { owner: segs[0].clone(), repo: segs[1].clone(), kind: LP_CARD_GH_PR, ref_str: segs[3].clone() })
+            }
+            if segs.len() >= 4 && segs[2] == "issues" && lp_is_digits_len(segs[3], 1, 20) {
+                return (dom, LpProvider.GitHub { owner: segs[0].clone(), repo: segs[1].clone(), kind: LP_CARD_GH_ISSUE, ref_str: segs[3].clone() })
+            }
+            if segs.len() >= 4 && segs[2] == "commit" && segs[3].len() >= 7 && lp_is_ident_seg(segs[3]) {
+                return (dom, LpProvider.GitHub { owner: segs[0].clone(), repo: segs[1].clone(), kind: LP_CARD_GH_COMMIT, ref_str: segs[3].clone() })
+            }
+            if segs.len() == 2 {
+                return (dom, LpProvider.GitHub { owner: segs[0].clone(), repo: segs[1].clone(), kind: LP_CARD_GH_REPO, ref_str: "" })
+            }
+        }
+    }
+    if dom == "youtube.com" || dom == "m.youtube.com" || dom == "youtu.be" {
+        let vid = if dom == "youtu.be" && path.len() > 1 && path.byte(0) == '/' {
+            path[1..(lp_find_byte_from(path, '/', 1) ?? path.len())].clone()
+        } else if std.text.starts_with(path, "/shorts/") {
+            path[8..(lp_find_byte_from(path, '/', 8) ?? path.len())].clone()
+        } else { lp_query_param(query, "v") }
+        if lp_is_yt_vid(vid) { return (dom, LpProvider.YouTube { vid }) }
+    }
+    if dom == "news.ycombinator.com" {
+        let id = lp_leading_digits(lp_query_param(query, "id"))
+        if id.len() >= 1 && id.len() <= 16 { return (dom, LpProvider.HackerNews { id }) }
+    }
+    if dom == "npmjs.com" && std.text.starts_with(path, "/package/") && path.len() > 9 {
+        let first_end = lp_find_byte_from(path, '/', 9) ?? path.len()
+        let first = path[9..first_end]
+        let pkg = if first.len() > 1 && first.byte(0) == '@' {
+            if first_end + 1 < path.len() {
+                let second_end = lp_find_byte_from(path, '/', first_end + 1) ?? path.len()
+                let second = path[(first_end + 1)..second_end]
+                if second.len() > 0 && second != "." { "$first/$second" } else { "" }
+            } else { "" }
+        } else if first.len() > 0 && first.byte(0) != '@' && first != "." {
+            first.clone()
+        } else { "" }
+        if pkg.len() >= 1 && pkg.len() <= 127 && !std.text.contains(pkg, "..") { return (dom, LpProvider.Npm { pkg }) }
+    }
+    if dom == "crates.io" && std.text.starts_with(path, "/crates/") && path.len() > 8 {
+        let name = path[8..(lp_find_byte_from(path, '/', 8) ?? path.len())].clone()
+        if name.len() >= 1 && name.len() <= 95 && lp_is_ident_seg(name) { return (dom, LpProvider.Crates { name }) }
+    }
+    (dom, LpProvider.GenericOg)
+}
+
+priv fn lp_json_clean(v: std.json.Value, key: str, max_bytes: u64) -> str {
+    lp_clip(lp_trim_clean(json_str(v, key)), max_bytes)
+}
+
+priv fn lp_json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    let txt = json_num_text(v, key) ?? return .None
+    (try std.num.parse_i64(txt)).ok()
+}
+
+priv fn lp_json_login_at(v: std.json.Value, key: str) -> str {
+    if json_get(v, key) is .Some(u) {
+        let login = lp_json_clean(u, "login", 63)
+        if login.len() > 0 { return "@$login" }
+    }
+    ""
+}
+
+priv fn lp_first_photo_url(v: std.json.Value) -> str {
+    let list_val = match json_get(v, "photos") {
+        .Some(p) => p
+        .None => match json_get(v, "media") {
+            .Some(m) => json_get(m, "photos") ?? std.json.Value.Null
+            .None => std.json.Value.Null
+        }
+    }
+    if list_val is std.json.Value.List { items } && items.len() > 0 { lp_json_clean(items[0], "url", 511) } else { "" }
+}
+
+/// Parse an `api.fxtwitter.com` status response.
+priv fn lp_parse_x_fxtwitter_json(raw: str) -> Option<LpMeta> {
+    let root = json_parse(raw) ?? return .None
+    let scope = match json_get(root, "tweet") { .Some(tw) => tw, .None => root }
+    let txt = lp_json_clean(scope, "text", 511)
+    if txt.len() == 0 { return .None }
+    let m = LpMeta { card: LP_CARD_TWEET, site_name: "X", title: lp_clip(txt, 255), body: txt }
+    if json_get(scope, "author") is .Some(au) {
+        m.author = lp_json_clean(au, "name", 95)
+        let sname = lp_json_clean(au, "screen_name", 94)
+        if sname.len() > 0 { m.handle = "@$sname" }
+        let av = lp_json_clean(au, "avatar_url", 511)
+        if av.len() > 0 {
+            m.avatar_url = if std.text.contains(av, "_normal") { lp_clip(std.text.replace(av, "_normal", "_400x400"), 511) } else { av }
+        }
+        if json_get(au, "verification") is .Some(ver) {
+            m.verified = match ver {
+                std.json.Value.Bool { value: b } => b,
+                std.json.Value.Object { .. } => json_bool(ver, "verified", false),
+                _ => false,
+            }
+        }
+    }
+    if lp_json_i64(scope, "likes") is .Some(n) { m.stat_a = lp_format_k(n) }
+    if lp_json_i64(scope, "retweets") is .Some(n) { m.stat_b = lp_format_k(n) }
+    if lp_json_i64(scope, "replies") is .Some(n) { m.stat_c = lp_format_k(n) }
+    let dt = lp_json_clean(scope, "created_at", 63)
+    if dt.len() > 0 { m.date_label = lp_short_iso_date(dt) }
+    m.thumb_url = lp_first_photo_url(scope)
+    .Some(m)
+}
+
+/// Parse a `cdn.syndication.twimg.com/tweet-result` fallback response.
+priv fn lp_parse_x_syndication_json(raw: str) -> Option<LpMeta> {
+    let root = json_parse(raw) ?? return .None
+    let txt = lp_json_clean(root, "text", 511)
+    if txt.len() == 0 { return .None }
+    let m = LpMeta { card: LP_CARD_TWEET, site_name: "X", title: lp_clip(txt, 255), body: txt }
+    if json_get(root, "user") is .Some(usr) {
+        m.author = lp_json_clean(usr, "name", 95)
+        let sname = lp_json_clean(usr, "screen_name", 94)
+        if sname.len() > 0 { m.handle = "@$sname" }
+        m.verified = json_bool(usr, "is_blue_verified", false)
+        m.avatar_url = lp_json_clean(usr, "profile_image_url_https", 511)
+    }
+    if lp_json_i64(root, "favorite_count") is .Some(n) { m.stat_a = lp_format_k(n) }
+    if lp_json_i64(root, "conversation_count") is .Some(n) { m.stat_c = lp_format_k(n) }
+    let dt = lp_json_clean(root, "created_at", 63)
+    if dt.len() > 0 { m.date_label = lp_short_iso_date(dt) }
+    m.thumb_url = lp_first_photo_url(root)
+    .Some(m)
+}
+
+/// Split a commit message into its first (subject) line and any remaining body text.
+priv fn lp_split_commit_message(msg: str) -> (str, str) {
+    let trimmed = std.text.trim(msg)
+    for i: u64 in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '\n' || b == '\r' {
+            return (trimmed[0..i].clone(), trimmed[(i + 1)..trimmed.len()].clone())
+        }
+    }
+    (trimmed.clone(), "")
+}
+
+priv fn lp_gh_verified(v: std.json.Value) -> bool {
+    match json_get(v, "verification") {
+        .Some(vobj) => json_bool(vobj, "verified", false)
+        .None => false
+    }
+}
+
+/// Parse a GitHub REST API JSON response for PR (2), issue (3), repo (4), or commit (5).
+priv fn lp_parse_github_json(raw: str, owner: str, repo: str, kind: u64, ref_str: str) -> Option<LpMeta> {
+    let root = json_parse(raw) ?? return .None
+    if !(root is std.json.Value.Object { .. }) { return .None }
+    let m = LpMeta { card: kind, site_name: "GitHub", handle: lp_clip("$owner/$repo", 95) }
+    if kind == LP_CARD_GH_PR {
+        m.item_ref = lp_clip("#$ref_str", 47)
+        m.title = lp_json_clean(root, "title", 255)
+        m.body = lp_json_clean(root, "body", 511)
+        if json_bool(root, "merged", false) {
+            m.badge_label = "Merged"
+            m.badge_tone = LP_TONE_ACCENT
+        } else if json_bool(root, "draft", false) {
+            m.badge_label = "Draft"
+            m.badge_tone = LP_TONE_NEUTRAL
+        } else if lp_json_clean(root, "state", 31) == "open" {
+            m.badge_label = "Open"
+            m.badge_tone = LP_TONE_OK
+        } else {
+            m.badge_label = "Closed"
+            m.badge_tone = LP_TONE_DANGER
+        }
+        if lp_json_i64(root, "additions") is .Some(n) { m.stat_a = "+$n" }
+        if lp_json_i64(root, "deletions") is .Some(n) { m.stat_b = "\u{2212}$n" }
+        if lp_json_i64(root, "changed_files") is .Some(n) { m.stat_c = lp_count_label(n, "file", "files") }
+        m.author = lp_json_login_at(root, "user")
+    } else if kind == LP_CARD_GH_ISSUE {
+        m.item_ref = lp_clip("#$ref_str", 47)
+        m.title = lp_json_clean(root, "title", 255)
+        m.body = lp_json_clean(root, "body", 511)
+        if lp_json_clean(root, "state", 31) == "open" {
+            m.badge_label = "Open"
+            m.badge_tone = LP_TONE_OK
+        } else {
+            m.badge_label = "Closed"
+            m.badge_tone = LP_TONE_DANGER
+        }
+        if lp_json_i64(root, "comments") is .Some(n) { m.stat_a = lp_count_label(n, "comment", "comments") }
+        m.author = lp_json_login_at(root, "user")
+    } else if kind == LP_CARD_GH_COMMIT {
+        m.item_ref = ref_str[0..std.num.min(ref_str.len(), 7)].clone()
+        let is_ver = lp_gh_verified(root)
+        if json_get(root, "commit") is .Some(cobj) {
+            let (subj, rest) = lp_split_commit_message(json_str(cobj, "message"))
+            m.title = lp_clip(lp_trim_clean(subj), 255)
+            m.body = lp_clip(lp_trim_clean(rest), 511)
+            if lp_gh_verified(cobj) { is_ver = true }
+        }
+        if is_ver {
+            m.badge_label = "Verified"
+            m.badge_tone = LP_TONE_OK
+        }
+        if json_get(root, "stats") is .Some(sobj) {
+            if lp_json_i64(sobj, "additions") is .Some(n) { m.stat_a = "+$n" }
+            if lp_json_i64(sobj, "deletions") is .Some(n) { m.stat_b = "\u{2212}$n" }
+        }
+        m.author = lp_json_login_at(root, "author")
+    } else {
+        m.title = lp_json_clean(root, "full_name", 255)
+        m.body = lp_json_clean(root, "description", 511)
+        m.badge_label = if json_bool(root, "private", false) { "Private" } else { "Public" }
+        m.badge_tone = LP_TONE_NEUTRAL
+        if lp_json_i64(root, "stargazers_count") is .Some(n) { m.stat_a = lp_format_k(n) }
+        m.stat_b = lp_json_clean(root, "language", 39)
+        if json_get(root, "license") is .Some(lic) { m.stat_c = lp_json_clean(lic, "spdx_id", 39) }
+        let dshort = lp_short_iso_date(lp_json_clean(root, "pushed_at", 47))
+        if dshort.len() > 0 { m.date_label = lp_clip("Updated $dshort", 47) }
+    }
+    .Some(m)
+}
+
+/// Parse a YouTube oEmbed JSON response.
+priv fn lp_parse_youtube_json(raw: str, vid: str) -> Option<LpMeta> {
+    let root = json_parse(raw) ?? return .None
+    let title = lp_json_clean(root, "title", 255)
+    if title.len() == 0 { return .None }
+    .Some(LpMeta {
+            card: LP_CARD_VIDEO, site_name: "YouTube", title,
+            author: lp_json_clean(root, "author_name", 95),
+            thumb_url: "https://i.ytimg.com/vi/$vid/hqdefault.jpg",
+        })
+}
+
+/// Parse a Hacker News Firebase item JSON response.
+priv fn lp_parse_hn_json(raw: str) -> Option<LpMeta> {
+    let root = json_parse(raw) ?? return .None
+    let ttl = lp_json_clean(root, "title", 255)
+    let by = lp_json_clean(root, "by", 63)
+    if ttl.len() == 0 && by.len() == 0 { return .None }
+    let m = LpMeta {
+        card: LP_CARD_ARTICLE, site_name: "Hacker News",
+        title: if ttl.len() > 0 { ttl } else { lp_clip("Comment by $by", 255) },
+        author: if by.len() > 0 { lp_clip("by $by", 95) } else { "" },
+        body: lp_json_clean(root, "url", 511),
+        badge_label: "HN", badge_tone: LP_TONE_NEUTRAL,
+    }
+    if lp_json_i64(root, "score") is .Some(n) { m.stat_a = lp_clip("$n pts", 39) }
+    if lp_json_i64(root, "descendants") is .Some(n) { m.stat_b = lp_clip(lp_count_label(n, "comment", "comments"), 39) }
+    .Some(m)
+}
+
+/// Parse an npm registry `/latest` JSON response.
+priv fn lp_parse_npm_json(raw: str) -> Option<LpMeta> {
+    let root = json_parse(raw) ?? return .None
+    let name = lp_json_clean(root, "name", 255)
+    if name.len() == 0 { return .None }
+    let ver = lp_json_clean(root, "version", 31)
+    .Some(LpMeta {
+            card: LP_CARD_ARTICLE, site_name: "npm", title: name,
+            item_ref: if ver.len() > 0 { lp_clip("v$ver", 47) } else { "" },
+            body: lp_json_clean(root, "description", 511),
+            stat_b: lp_json_clean(root, "license", 39),
+            badge_label: "npm", badge_tone: LP_TONE_NEUTRAL,
+        })
+}
+
+/// Parse a crates.io `/api/v1/crates/<name>` JSON response.
+priv fn lp_parse_crates_json(raw: str) -> Option<LpMeta> {
+    let root = json_parse(raw) ?? return .None
+    let sc = match json_get(root, "crate") { .Some(cobj) => cobj, .None => root }
+    let name = lp_json_clean(sc, "name", 255)
+    if name.len() == 0 { return .None }
+    let ver = lp_json_clean(sc, "max_version", 31)
+    let stat_a = match lp_json_i64(sc, "downloads") {
+        .Some(n) => lp_clip("${lp_format_k(n)} dl", 39)
+        .None => ""
+    }
+    .Some(LpMeta {
+            card: LP_CARD_ARTICLE, site_name: "crates.io", title: name,
+            item_ref: if ver.len() > 0 { lp_clip("v$ver", 47) } else { "" },
+            body: lp_json_clean(sc, "description", 511), stat_a,
+            badge_label: "crate", badge_tone: LP_TONE_NEUTRAL,
+        })
+}
+
+priv fn lp_push_wire_field(mut buf: std.bytes.Bytes, s: str, field_cap: u64, limit: u64) {
+    if buf.len() >= limit || s.len() == 0 { return () }
+    let room = std.num.min(field_cap, limit - buf.len())
+    let n = if s.len() > room { utf8_floor(s, room) } else { s.len() }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '\t' || b == '\r' || b == '\n' || b < ' ' || b == 0x7f { buf.push_byte(' ') }
+        else { buf.push_byte(b) }
+    }
+}
+
+/// Write the wire `body` field, doubling backslashes because `link_parse_wire_record` calls `tsv_unescape` on it.
+priv fn lp_push_wire_body(mut buf: std.bytes.Bytes, s: str, field_cap: u64, rem_tabs: u64) {
+    buf.push_byte('\t')
+    let limit = LP_WIRE_CAP - rem_tabs
+    if buf.len() >= limit || s.len() == 0 { return () }
+    let room = std.num.min(field_cap, limit - buf.len())
+    let written: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && written < room {
+        let b = s.byte(i)
+        if b == '\\' {
+            if written + 2 > room { break () }
+            buf.push_byte('\\')
+            buf.push_byte('\\')
+            written = written + 2
+            i = i + 1
+        } else if b < 0x80 {
+            if b == '\t' || b == '\r' || b == '\n' || b < ' ' || b == 0x7f { buf.push_byte(' ') }
+            else { buf.push_byte(b) }
+            written = written + 1
+            i = i + 1
+        } else {
+            let next = i + 1
+            while next < s.len() && (s.byte(next) & 0xc0) == 0x80 { next = next + 1 }
+            let w = next - i
+            if written + w > room { break () }
+            buf.push_str(s[i..next])
+            written = written + w
+            i = next
+        }
+    }
+}
+
+priv fn lp_push_wire_tab(mut buf: std.bytes.Bytes, s: str, field_cap: u64, rem_tabs: u64) {
+    buf.push_byte('\t')
+    lp_push_wire_field(mut buf, s, field_cap, LP_WIRE_CAP - rem_tabs)
+}
+
+/// Format a resolved `LpMeta` into the 18-tab-field `OK\t...` wire record (sanitized, UTF-8-clipped).
+priv fn lp_format_wire_ok(url: str, m: LpMeta) -> str {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    buf.push_str("OK\t")
+    lp_push_wire_field(mut buf, url, LINK_MAX_URL_BYTES, LP_WIRE_CAP - 32)
+    buf.push_byte('\t')
+    buf.push_u64(m.card)
+    lp_push_wire_tab(mut buf, m.site_name, 95, 14)
+    lp_push_wire_tab(mut buf, m.title, 255, 13)
+    lp_push_wire_body(mut buf, m.body, 511, 12)
+    lp_push_wire_tab(mut buf, m.author, 95, 11)
+    lp_push_wire_tab(mut buf, m.handle, 95, 10)
+    lp_push_wire_tab(mut buf, m.item_ref, 47, 9)
+    lp_push_wire_tab(mut buf, m.badge_label, 31, 8)
+    lp_push_wire_tab(mut buf, "${m.badge_tone}", 8, 7)
+    lp_push_wire_tab(mut buf, m.stat_a, 39, 6)
+    lp_push_wire_tab(mut buf, m.stat_b, 39, 5)
+    lp_push_wire_tab(mut buf, m.stat_c, 39, 4)
+    lp_push_wire_tab(mut buf, m.date_label, 47, 3)
+    lp_push_wire_tab(mut buf, if m.verified { "1" } else { "0" }, 1, 2)
+    lp_push_wire_tab(mut buf, m.thumb_path, 511, 1)
+    lp_push_wire_tab(mut buf, m.avatar_path, 511, 0)
+    bytes_into_str(buf)
+}
+
+/// Format a failed link preview into `ERR\t<url>` (sanitized, UTF-8-clipped).
+priv fn lp_format_wire_err(url: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(url.len() + 4)
+    buf.push_str("ERR\t")
+    lp_push_wire_field(mut buf, url, LINK_MAX_URL_BYTES, LP_WIRE_CAP)
+    bytes_into_str(buf)
+}

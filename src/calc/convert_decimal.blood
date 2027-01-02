@@ -1,0 +1,528 @@
+/// Exact decimal-point shifting and arithmetic for conversions between power-of-10 units, avoiding
+/// `f64` representation drift (e.g. `1.001 TB to B`, `8192.2 TB to B`, or `1 TB + 1 GB to B`).
+namespace switchblade
+
+/// Largest exact decimal mantissa kept by `ConvDec` (strictly below `u64::MAX / 2` so adding two
+/// aligned mantissas never overflows `u64`).
+priv const CONV_DEC_MAX: u64 = 9_000_000_000_000_000_000
+
+/// Normalized exact decimal value `(-1)^neg * mant * 10^exp` with no trailing zeros on `mant`.
+@derive(Copy)
+priv struct ConvDec {
+    neg: bool,
+    mant: u64,
+    exp: i64,
+}
+
+/// Base-10 exponent of `u`'s scale when `u` is an exact power-of-10 unit with zero shift.
+priv fn conv_pow10_exp(u: ConvUnit) -> Option<i64> {
+    if u.shift != 0.0 { return .None }
+    match u.kind {
+        ConvKind.Data => match u.label {
+            "B" => .Some(0), "KB" => .Some(3), "MB" => .Some(6), "GB" => .Some(9), "TB" => .Some(12),
+            _ => .None,
+        }
+        ConvKind.Length => match u.label {
+            "mm" => .Some(-3), "cm" => .Some(-2), "m" => .Some(0), "km" => .Some(3),
+            _ => .None,
+        }
+        ConvKind.Mass => match u.label {
+            "mg" => .Some(-3), "g" => .Some(0), "kg" => .Some(3), "t" => .Some(6),
+            _ => .None,
+        }
+        ConvKind.Time => match u.label {
+            "ms" => .Some(-3), "s" => .Some(0),
+            _ => .None,
+        }
+        ConvKind.Volume => match u.label {
+            "mL" => .Some(-3), "L" => .Some(0),
+            _ => .None,
+        }
+        ConvKind.Energy => match u.label {
+            "J" => .Some(0), "kJ" => .Some(3),
+            _ => .None,
+        }
+        ConvKind.Area => match u.label {
+            "m²" => .Some(0), "ha" => .Some(4), "km²" => .Some(6),
+            _ => .None,
+        }
+        _ => .None,
+    }
+}
+
+/// Base-10 exponent for decimal bit units (kept separate from bytes because 1 byte = 8 bits).
+priv fn conv_bit_pow10_exp(u: ConvUnit) -> Option<i64> {
+    if !(u.kind is ConvKind.Data) || u.shift != 0.0 { return .None }
+    match u.label {
+        "bit" => .Some(0), "kbit" => .Some(3), "Mbit" => .Some(6), "Gbit" => .Some(9), "Tbit" => .Some(12),
+        _ => .None,
+    }
+}
+
+/// Exact base-10 exponent delta `from - to` when both units share the same power-of-10 ladder.
+priv fn conv_pow10_delta(from: ConvUnit, to: ConvUnit) -> Option<i64> {
+    if from.kind != to.kind { return .None }
+    if conv_pow10_exp(from) is .Some(fe) {
+        let te = conv_pow10_exp(to) ?? return .None
+        return .Some(fe - te)
+    }
+    let fb = conv_bit_pow10_exp(from) ?? return .None
+    let tb = conv_bit_pow10_exp(to) ?? return .None
+    .Some(fb - tb)
+}
+
+/// Format significant ASCII digits `ds` (no leading zeros) scaled by `10^exp_in`, matching
+/// `conv_format` precision (half away from zero): up to 4 fractional digits at or above 0.01,
+/// 4 significant digits in `[0.0001, 0.01)`, and `.None` below 0.0001 so the caller falls back
+/// to scientific notation via `conv_format`.
+priv fn conv_format_pow10_digits(negative: bool, mut ds: Vec<u8>, exp_in: i64) -> Option<str> {
+    let exp = exp_in
+    let len = ds.len()
+    while len > 0 && ds[len - 1] == '0' {
+        len = len - 1
+        exp = exp + 1
+    }
+    if len == 0 { return .Some("0") }
+    if exp >= 0 {
+        if exp > 64 { return .None }
+        let zeros = exp.to_u64()
+        let out = std.bytes.Bytes.with_capacity(len + zeros + 1)
+        if negative { out.push_byte('-') }
+        for k: u64 in 0..len { out.push_byte(ds[k]) }
+        for _ in 0..zeros { out.push_byte('0') }
+        return .Some(bytes_into_str(out))
+    }
+    let frac: u64 = (0 - exp).to_u64()
+    if frac >= len + 4 { return .None }
+    let max_frac: u64 = if frac <= len + 1 { 4 } else if frac == len + 2 { 6 } else { 7 }
+    let carry = false
+    if frac > max_frac {
+        let drop = frac - max_frac
+        if drop >= len { return .None }
+        let round_up = ds[len - drop] >= '5'
+        len = len - drop
+        frac = max_frac
+        if round_up {
+            carry = true
+            let p = len
+            while p > 0 && carry {
+                p = p - 1
+                if ds[p] == '9' {
+                    ds[p] = '0'
+                } else {
+                    ds[p] = ds[p] + 1
+                    carry = false
+                }
+            }
+        }
+        while frac > 0 && len > 0 && ds[len - 1] == '0' {
+            len = len - 1
+            frac = frac - 1
+        }
+    }
+    let total = len + (if carry { 1 } else { 0 })
+    let out = std.bytes.Bytes.with_capacity(total + frac + 3)
+    if negative { out.push_byte('-') }
+    if total <= frac {
+        out.push_str("0.")
+        for _ in 0..(frac - total) { out.push_byte('0') }
+        if carry { out.push_byte('1') }
+        for k: u64 in 0..len { out.push_byte(ds[k]) }
+    } else {
+        let split = total - frac
+        let written: u64 = 0
+        if carry {
+            out.push_byte('1')
+            written = 1
+            if written == split && frac > 0 { out.push_byte('.') }
+        }
+        for k: u64 in 0..len {
+            out.push_byte(ds[k])
+            written = written + 1
+            if written == split && frac > 0 { out.push_byte('.') }
+        }
+    }
+    .Some(bytes_into_str(out))
+}
+
+/// Parse an optional scientific-notation exponent at `at` for exact decimal arithmetic.
+/// Returns `.Some((0, at))` when absent, `.Some((exp, end))` when `|exp| <= 1000`, or `.None`
+/// when the exponent is out of range so callers fall back to `f64` formatting without overflow.
+@budget(max_heap_allocs: 0)
+priv fn conv_dec_scan_exp(s: str, at: u64) -> Option<(i64, u64)> {
+    let end = calc_scan_exp(s, at)
+    if end == at { return .Some((0, at)) }
+    let i = at + 1
+    let neg = false
+    if s.byte(i) == '-' { neg = true; i = i + 1 }
+    else if s.byte(i) == '+' { i = i + 1 }
+    let acc: i64 = 0
+    while i < end {
+        acc = acc * 10 + (s.byte(i) - '0').to_i64()
+        if acc > 1000 { return .None }
+        i = i + 1
+    }
+    .Some((if neg { 0 - acc } else { acc }, end))
+}
+
+/// Format the leading decimal literal of `lower` scaled by `10^(from_exp - to_exp)` using
+/// `conv_format` precision. Returns `.None` when the units do not share a power-of-10 ladder,
+/// the literal is oversized, or the magnitude is below 0.0001 (scientific notation fallback).
+priv fn conv_exact_pow10(lower: str, from: ConvUnit, to: ConvUnit, style: NumberStyle) -> Option<str> {
+    let delta = conv_pow10_delta(from, to) ?? return .None
+    let i: u64 = 0
+    let negative = false
+    if i < lower.len() && lower.byte(i) == '-' {
+        negative = true
+        i = i + 1
+    } else if i < lower.len() && lower.byte(i) == '+' {
+        i = i + 1
+    }
+    let span = calc_scan_decimal_in(lower, i, false, true, style) ?? return .None
+    let (sci_exp, _) = conv_dec_scan_exp(lower, span.end) ?? return .None
+    let ds: Vec<u8> = []
+    let frac_len: i64 = 0
+    let in_frac = false
+    for k in i..span.end {
+        if k == span.dec_at {
+            in_frac = true
+        } else {
+            let b = lower.byte(k)
+            if std.text.is_ascii_digit(b) {
+                if ds.len() > 0 || b != '0' { ds.push(b) }
+                if in_frac { frac_len = frac_len + 1 }
+            }
+        }
+    }
+    if ds.len() == 0 { return .Some("0") }
+    if ds.len() > 64 { return .None }
+    conv_format_pow10_digits(negative, mut ds, delta - frac_len + sci_exp)
+}
+
+priv fn conv_dec_norm(neg: bool, mant_in: u64, exp_in: i64) -> ConvDec {
+    if mant_in == 0 { return ConvDec { neg: false, mant: 0, exp: 0 } }
+    let mant = mant_in
+    let exp = exp_in
+    while mant % 10 == 0 {
+        mant = mant / 10
+        exp = exp + 1
+    }
+    ConvDec { neg, mant, exp }
+}
+
+priv fn conv_dec_mul_pow10(mant_in: u64, shift: u64) -> Option<u64> {
+    let m = mant_in
+    for _ in 0..shift {
+        if m > CONV_DEC_MAX / 10 { return .None }
+        m = m * 10
+    }
+    .Some(m)
+}
+
+priv fn conv_dec_add(a: ConvDec, b: ConvDec) -> Option<ConvDec> {
+    if a.mant == 0 { return .Some(b) }
+    if b.mant == 0 { return .Some(a) }
+    let min_exp = std.num.min(a.exp, b.exp)
+    let da = a.exp - min_exp
+    let db = b.exp - min_exp
+    if da > 18 || db > 18 { return .None }
+    let am = conv_dec_mul_pow10(a.mant, da.to_u64()) ?? return .None
+    let bm = conv_dec_mul_pow10(b.mant, db.to_u64()) ?? return .None
+    if a.neg == b.neg {
+        let sum = am + bm
+        if sum > CONV_DEC_MAX { return .None }
+        return .Some(conv_dec_norm(a.neg, sum, min_exp))
+    }
+    if am >= bm {
+        .Some(conv_dec_norm(a.neg, am - bm, min_exp))
+    } else {
+        .Some(conv_dec_norm(b.neg, bm - am, min_exp))
+    }
+}
+
+priv fn conv_dec_neg(a: ConvDec) -> ConvDec {
+    if a.mant == 0 { a } else { ConvDec { neg: !a.neg, mant: a.mant, exp: a.exp } }
+}
+
+priv fn conv_dec_mul(a: ConvDec, b: ConvDec) -> Option<ConvDec> {
+    if a.mant == 0 || b.mant == 0 { return .Some(ConvDec { neg: false, mant: 0, exp: 0 }) }
+    if a.mant > CONV_DEC_MAX / b.mant { return .None }
+    let exp = a.exp + b.exp
+    if exp > 100 || exp < -100 { return .None }
+    .Some(conv_dec_norm(a.neg != b.neg, a.mant * b.mant, exp))
+}
+
+/// Exact terminating decimal division; returns `.None` on zero divisor, overflow, or repeating results.
+priv fn conv_dec_div(a: ConvDec, b: ConvDec) -> Option<ConvDec> {
+    if b.mant == 0 { return .None }
+    if a.mant == 0 { return .Some(ConvDec { neg: false, mant: 0, exp: 0 }) }
+    let am = a.mant
+    let bm = b.mant
+    let exp = a.exp - b.exp
+    while bm % 2 == 0 {
+        bm = bm / 2
+        if am % 2 == 0 {
+            am = am / 2
+        } else {
+            if am > CONV_DEC_MAX / 5 { return .None }
+            am = am * 5
+            exp = exp - 1
+        }
+    }
+    while bm % 5 == 0 {
+        bm = bm / 5
+        if am % 5 == 0 {
+            am = am / 5
+        } else {
+            if am > CONV_DEC_MAX / 2 { return .None }
+            am = am * 2
+            exp = exp - 1
+        }
+    }
+    if am % bm != 0 { return .None }
+    if exp > 100 || exp < -100 { return .None }
+    .Some(conv_dec_norm(a.neg != b.neg, am / bm, exp))
+}
+
+priv fn conv_dec_format(d: ConvDec) -> Option<str> {
+    if d.mant == 0 { return .Some("0") }
+    let rev: Vec<u8> = []
+    let m = d.mant
+    while m > 0 {
+        rev.push('0' + (m % 10).to_u8())
+        m = m / 10
+    }
+    let ds: Vec<u8> = []
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        ds.push(rev[i])
+    }
+    conv_format_pow10_digits(d.neg, mut ds, d.exp)
+}
+
+priv fn conv_dec_parse_lit(s: str, at: u64, allow_sign: bool, style: NumberStyle) -> Option<(ConvDec, u64)> {
+    let i = at
+    let neg = false
+    if allow_sign && i < s.len() {
+        if s.byte(i) == '-' { neg = true; i = i + 1 }
+        else if s.byte(i) == '+' { i = i + 1 }
+    }
+    let span = calc_scan_decimal_in(s, i, false, true, style) ?? return .None
+    let (sci_exp, end) = conv_dec_scan_exp(s, span.end) ?? return .None
+    let mant: u64 = 0
+    let frac_len: i64 = 0
+    let in_frac = false
+    for k in i..span.end {
+        if k == span.dec_at {
+            in_frac = true
+        } else {
+            let b = s.byte(k)
+            if std.text.is_ascii_digit(b) {
+                let d: u64 = (b - '0').to_u64()
+                if mant > (CONV_DEC_MAX - d) / 10 { return .None }
+                mant = mant * 10 + d
+                if in_frac { frac_len = frac_len + 1 }
+            }
+        }
+    }
+    .Some((conv_dec_norm(neg, mant, sci_exp - frac_len), end))
+}
+
+priv fn conv_dec_parse_unary(s: str, at: u64, depth: u64, style: NumberStyle) -> Option<(ConvDec, u64)> {
+    if depth > 32 { return .None }
+    let i = skip_spaces(s, at)
+    if i >= s.len() { return .None }
+    let b = s.byte(i)
+    if b == '+' { return conv_dec_parse_unary(s, i + 1, depth + 1, style) }
+    if b == '-' {
+        let (v, end) = conv_dec_parse_unary(s, i + 1, depth + 1, style) ?? return .None
+        return .Some((conv_dec_neg(v), end))
+    }
+    if b == '(' {
+        let (v, after) = conv_dec_parse_sum(s, i + 1, depth + 1, style) ?? return .None
+        let close = skip_spaces(s, after)
+        if close >= s.len() || s.byte(close) != ')' { return .None }
+        return .Some((v, close + 1))
+    }
+    conv_dec_parse_lit(s, i, false, style)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn conv_dec_mul_op(s: str, at: u64) -> Option<(bool, u64)> {
+    if at >= s.len() { return .None }
+    let b = s.byte(at)
+    if b == '*' { return .Some((true, at + 1)) }
+    if b == '/' { return .Some((false, at + 1)) }
+    if b == 0xC3 && at + 1 < s.len() {
+        if s.byte(at + 1) == 0x97 { return .Some((true, at + 2)) }
+        if s.byte(at + 1) == 0xB7 { return .Some((false, at + 2)) }
+    }
+    .None
+}
+
+priv fn conv_dec_parse_term(s: str, at: u64, depth: u64, style: NumberStyle) -> Option<(ConvDec, u64)> {
+    let (acc, pos) = conv_dec_parse_unary(s, at, depth, style) ?? return .None
+    let cur = acc
+    let i = skip_spaces(s, pos)
+    while i < s.len() {
+        let .Some((is_mul, after_op)) = conv_dec_mul_op(s, i) else { break () }
+        let (rhs, next) = conv_dec_parse_unary(s, after_op, depth, style) ?? return .None
+        cur = if is_mul { conv_dec_mul(cur, rhs) ?? return .None } else { conv_dec_div(cur, rhs) ?? return .None }
+        i = skip_spaces(s, next)
+    }
+    .Some((cur, i))
+}
+
+priv fn conv_dec_parse_sum(s: str, at: u64, depth: u64, style: NumberStyle) -> Option<(ConvDec, u64)> {
+    let (acc, pos) = conv_dec_parse_term(s, at, depth, style) ?? return .None
+    let cur = acc
+    let i = skip_spaces(s, pos)
+    while i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+        let sub = s.byte(i) == '-'
+        let (rhs, next) = conv_dec_parse_term(s, i + 1, depth, style) ?? return .None
+        let signed = if sub { conv_dec_neg(rhs) } else { rhs }
+        cur = conv_dec_add(cur, signed) ?? return .None
+        i = skip_spaces(s, next)
+    }
+    .Some((cur, i))
+}
+
+/// Parse `<dec> <unit>` at `at` where `<unit>` sits on the same power-of-10 ladder as `to`,
+/// returning `(value_in_to_units, delta, end, had_minus)`.
+priv fn conv_dec_parse_qty(raw_lhs: str, lhs: str, at: u64, to: ConvUnit, rates: RateTable, style: NumberStyle) -> Option<(ConvDec, i64, u64, bool)> {
+    let had_minus = at < lhs.len() && lhs.byte(at) == '-'
+    let (val, num_end) = conv_dec_parse_lit(lhs, at, true, style) ?? return .None
+    let src_at = skip_spaces(lhs, num_end)
+    let src = conv_parse_unit_token(lhs, src_at) ?? return .None
+    let raw_src = conv_raw_token_text(raw_lhs, lhs, src_at)
+    let src_name = conv_case_bit_unit(raw_src) ?? src.text
+    let unit = conv_lookup_with(src_name, rates) ?? return .None
+    let delta = conv_pow10_delta(unit, to) ?? return .None
+    let scaled = if val.mant == 0 { val } else { ConvDec { neg: val.neg, mant: val.mant, exp: val.exp + delta } }
+    .Some((scaled, delta, src.end, had_minus))
+}
+
+priv fn conv_dec_eval_combined(raw_lhs: str, lhs: str, to: ConvUnit, rates: RateTable, style: NumberStyle) -> Option<ConvDec> {
+    let (first, first_delta, first_end, first_minus) = conv_dec_parse_qty(raw_lhs, lhs, 0, to, rates, style) ?? return .None
+    let acc = first
+    let prev_delta = first_delta
+    let prev_neg = first.neg || first_minus
+    let count: u64 = 1
+    let pos = skip_spaces(lhs, first_end)
+    while pos < lhs.len() {
+        let b = lhs.byte(pos)
+        let has_op = b == '+' || b == '-'
+        let sub = b == '-'
+        let q_at = if has_op { skip_spaces(lhs, pos + 1) } else { pos }
+        let (q, q_delta, q_end, _) = conv_dec_parse_qty(raw_lhs, lhs, q_at, to, rates, style) ?? return .None
+        if !has_op && q_delta >= prev_delta { return .None }
+        let neg_term = if has_op { sub } else { prev_neg }
+        let signed = if neg_term { conv_dec_neg(q) } else { q }
+        acc = conv_dec_add(acc, signed) ?? return .None
+        if has_op { prev_neg = if q.neg { !sub } else { sub } }
+        prev_delta = q_delta
+        count = count + 1
+        pos = skip_spaces(lhs, q_end)
+    }
+    if count < 2 { return .None }
+    .Some(acc)
+}
+
+/// Apply trailing `*`/`/`/`×`/`÷` and `+`/`-` (percentage, or bare scalar term when
+/// `allow_bare_add` is true) operations to `base` in exact decimal arithmetic.
+priv fn conv_dec_apply_tail(base: ConvDec, tail: str, style: NumberStyle, allow_bare_add: bool) -> Option<ConvDec> {
+    let acc = base
+    let pos = skip_spaces(tail, 0)
+    if pos >= tail.len() { return .None }
+    while pos < tail.len() {
+        if conv_dec_mul_op(tail, pos) is .Some((is_mul, after_op)) {
+            let (rhs, next) = conv_dec_parse_unary(tail, after_op, 0, style) ?? return .None
+            acc = if is_mul { conv_dec_mul(acc, rhs) ?? return .None } else { conv_dec_div(acc, rhs) ?? return .None }
+            pos = skip_spaces(tail, next)
+        } else if tail.byte(pos) == '+' || tail.byte(pos) == '-' {
+            let sub = tail.byte(pos) == '-'
+            let (rhs, next) = conv_dec_parse_unary(tail, pos + 1, 0, style) ?? return .None
+            let pct_at = skip_spaces(tail, next)
+            if pct_at < tail.len() && tail.byte(pct_at) == '%' {
+                let after = skip_spaces(tail, pct_at + 1)
+                // Leave spaced `%` before more tokens (possible modulo) and `acc + 10% * 2` to the
+                // calculator parser so precedence and `%` disambiguation stay identical.
+                if pct_at > next && after < tail.len() { return .None }
+                if conv_dec_mul_op(tail, after) is .Some { return .None }
+                let rate = if rhs.mant == 0 { rhs } else { ConvDec { neg: rhs.neg, mant: rhs.mant, exp: rhs.exp - 2 } }
+                let delta = conv_dec_mul(acc, rate) ?? return .None
+                let signed = if sub { conv_dec_neg(delta) } else { delta }
+                acc = conv_dec_add(acc, signed) ?? return .None
+                pos = after
+            } else if allow_bare_add {
+                let (term, term_end) = conv_dec_parse_term(tail, pos + 1, 0, style) ?? return .None
+                let signed = if sub { conv_dec_neg(term) } else { term }
+                acc = conv_dec_add(acc, signed) ?? return .None
+                pos = skip_spaces(tail, term_end)
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn conv_dec_eval_qty_tail(raw_lhs: str, lhs: str, to: ConvUnit, rates: RateTable, style: NumberStyle) -> Option<ConvDec> {
+    let (first, _, first_end, _) = conv_dec_parse_qty(raw_lhs, lhs, 0, to, rates, style) ?? return .None
+    conv_dec_apply_tail(first, lhs[first_end..lhs.len()], style, false)
+}
+
+priv fn conv_dec_eval_trailing(raw_lhs: str, lhs: str, to: ConvUnit, rates: RateTable, style: NumberStyle) -> Option<ConvDec> {
+    let unit_at = conv_expr_trailing_unit_start(lhs) ?? return .None
+    if unit_at == 0 { return .None }
+    let src = conv_parse_unit_token(lhs, unit_at) ?? return .None
+    if src.end != lhs.len() { return .None }
+    let raw_src = conv_raw_token_text(raw_lhs, lhs, unit_at)
+    let src_name = conv_case_bit_unit(raw_src) ?? src.text
+    let unit = conv_lookup_with(src_name, rates) ?? return .None
+    let delta = conv_pow10_delta(unit, to) ?? return .None
+    let expr_end = std.text.rskip_bytes(lhs, unit_at, std.text.is_ascii_space)
+    if expr_end == 0 { return .None }
+    let expr = lhs[0..expr_end]
+    let (val, end) = conv_dec_parse_sum(expr, 0, 0, style) ?? return .None
+    if skip_spaces(expr, end) != expr.len() { return .None }
+    if val.mant == 0 { return .Some(val) }
+    .Some(ConvDec { neg: val.neg, mant: val.mant, exp: val.exp + delta })
+}
+
+priv fn conv_dec_eval_expr_lhs(raw_lhs: str, lhs: str, to: ConvUnit, rates: RateTable, style: NumberStyle) -> Option<ConvDec> {
+    if conv_dec_eval_combined(raw_lhs, lhs, to, rates, style) is .Some(d) { return .Some(d) }
+    if conv_dec_eval_qty_tail(raw_lhs, lhs, to, rates, style) is .Some(d) { return .Some(d) }
+    conv_dec_eval_trailing(raw_lhs, lhs, to, rates, style)
+}
+
+/// Exact decimal result for expression and combined-unit conversions whose source and target units
+/// share a power-of-10 ladder (e.g. `1 TB + 1 GB to B`, `(1 + 0.001) TB to B`, `1.1 TB * 3 to B`).
+/// Returns `.None` for non-decimal units, unsupported operators, repeating division, overflow, or
+/// magnitudes below 0.0001 so the caller falls back to `conv_format`.
+priv fn conv_exact_pow10_expr(raw: str, lower: str, to: ConvUnit, rates: RateTable, style: NumberStyle) -> Option<str> {
+    if conv_pow10_exp(to) is .None && conv_bit_pow10_exp(to) is .None { return .None }
+    let (lhs_end, _, _) = conv_expr_split_target(lower) ?? return .None
+    let lhs = lower[0..lhs_end]
+    let raw_lhs = if raw.len() == lower.len() { raw[0..lhs_end] } else { "" }
+    let d = conv_dec_eval_expr_lhs(raw_lhs, lhs, to, rates, style) ?? return .None
+    conv_dec_format(d)
+}
+
+/// Exact decimal result for a power-of-10 conversion followed by arithmetic on the converted
+/// target amount (e.g. `8192.2 TB to B / 1`, `1.001 TB to B / 2`, `1 TB + 1 GB to B / 2`).
+priv fn conv_exact_pow10_post_tail(raw: str, lower: str, to: ConvUnit, rates: RateTable, style: NumberStyle) -> Option<str> {
+    if conv_pow10_exp(to) is .None && conv_bit_pow10_exp(to) is .None { return .None }
+    let (lhs_end, _, _, tail_at) = conv_expr_find_target(lower, true) ?? return .None
+    let lhs = lower[0..lhs_end]
+    let raw_lhs = if raw.len() == lower.len() { raw[0..lhs_end] } else { "" }
+    let base = match conv_dec_parse_qty(raw_lhs, lhs, 0, to, rates, style) {
+        .Some((d, _, end, _)) if skip_spaces(lhs, end) == lhs.len() => d
+        _ => conv_dec_eval_expr_lhs(raw_lhs, lhs, to, rates, style) ?? return .None
+    }
+    let out = conv_dec_apply_tail(base, lower[tail_at..lower.len()], style, true) ?? return .None
+    conv_dec_format(out)
+}

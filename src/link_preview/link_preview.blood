@@ -1,0 +1,654 @@
+/// Rich Clipboard Link Previews: unified model, 5-gate SSRF/secret fetch policy,
+/// deterministic offline Tier-0 URL parser, wire/LP1 codecs, cache keys, and demo fixtures.
+namespace switchblade
+
+priv const LINK_MAX_URL_BYTES: u64 = 2048
+priv const LINK_SETTLE_NS: u64 = 250000000
+priv const LINK_TTL_S: i64 = 604800
+priv const LINK_NEG_TTL_S: i64 = 3600
+/// Unit separator that delimits the fields of an LP1 payload in SWITCHBLADE_CLIP_V2 column 5.
+priv const LP_UNIT_SEP: u8 = 0x1f
+
+@derive(Eq, Copy)
+pub enum PreviewPolicy {
+    NoFetch,
+    Fetchable,
+}
+
+@derive(Eq, Copy)
+pub enum LinkPreviewStatus {
+    LocalOnly,
+    Pending,
+    Ready,
+    Failed,
+}
+
+@derive(Eq, Copy)
+pub enum LinkCardKind {
+    Article,
+    Tweet,
+    GitHubPr,
+    GitHubIssue,
+    GitHubRepo,
+    GitHubCommit,
+    Video,
+}
+
+@derive(Eq, Copy)
+pub enum LinkBadgeTone {
+    None,
+    Neutral,
+    Ok,
+    Accent,
+    Danger,
+}
+
+pub struct LinkPreview {
+    pub status: LinkPreviewStatus = LinkPreviewStatus.LocalOnly
+    pub card: LinkCardKind = LinkCardKind.Article
+    pub domain: str = ""
+    pub site_name: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub body: str = ""
+    pub author: str = ""
+    pub handle: str = ""
+    pub item_ref: str = ""
+    pub badge_label: str = ""
+    pub badge_tone: LinkBadgeTone = LinkBadgeTone.None
+    pub stat_a: str = ""
+    pub stat_b: str = ""
+    pub stat_c: str = ""
+    pub date_label: str = ""
+    pub verified: bool = false
+    pub thumb_path: str = ""
+    pub avatar_path: str = ""
+    pub fetched_at_s: i64 = 0
+    /// Epoch seconds of the last failed background refresh of a Ready preview (in-memory backoff).
+    pub refresh_failed_at_s: i64 = 0
+}
+
+
+priv fn lp_slug_to_words(slug: str) -> str {
+    // Replace URL slug separators before percent-decoding so literal encoded `%2B`/`%2D`/`%5F` survive.
+    let spaced = std.bytes.Bytes.with_capacity(slug.len())
+    for i: u64 in 0..slug.len() {
+        let b: u8 = slug.byte(i)
+        spaced.push_byte(if b == '-' || b == '_' || b == '+' { ' ' } else { b })
+    }
+    let decoded = percent_decode_forgiving(bytes_into_str(spaced), false)
+    let out = std.bytes.Bytes.with_capacity(decoded.len())
+    let prev_space: bool = true
+    for i: u64 in 0..decoded.len() {
+        let b: u8 = decoded.byte(i)
+        if b <= ' ' || b == 0x7f {
+            if !prev_space { out.push_byte(' '); prev_space = true }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    std.text.trim(bytes_into_str(out))
+}
+
+/// Percent-decode a URL path segment (such as a GitHub file or folder name) while keeping `-`,
+/// `_`, and `+` intact. Falls back to `seg` on invalid UTF-8, blank output, or control characters.
+priv fn lp_decode_path_name(seg: str) -> str {
+    let decoded = percent_decode_forgiving(seg, false)
+    for i: u64 in 0..decoded.len() {
+        let b = decoded.byte(i)
+        if b < ' ' || b == 0x7f { return seg.clone() }
+        if b == 0xc2 && i + 1 < decoded.len() {
+            let b2 = decoded.byte(i + 1)
+            if b2 >= 0x80 && b2 <= 0x9f { return seg.clone() }
+        }
+    }
+    if std.text.trim(decoded).len() == 0 { seg.clone() } else { decoded }
+}
+
+/// True for GitHub top-level routes that are site sections rather than user or org owners.
+priv fn lp_is_github_reserved_seg(seg: str) -> bool {
+    match std.text.lower(seg) {
+        "about" | "account" | "advisories" | "apps" | "blog" | "codespaces"
+        | "collections" | "contact" | "copilot" | "customer-stories" | "dashboard"
+        | "discussions" | "education" | "enterprise" | "enterprises" | "events"
+        | "explore" | "features" | "git-guides" | "home" | "issues" | "join"
+        | "login" | "logout" | "marketplace" | "mcp" | "mobile" | "models"
+        | "new" | "notifications" | "organizations" | "orgs" | "password_reset"
+        | "pricing" | "pulls" | "readme" | "resources" | "search" | "security"
+        | "sessions" | "settings" | "signup" | "site" | "solutions" | "sponsors"
+        | "stars" | "team" | "topics" | "trending" | "users" | "watching" => true
+        _ => false
+    }
+}
+
+/// True for X/Twitter top-level routes that are site sections rather than `@handle` profiles.
+priv fn lp_is_x_reserved_seg(seg: str) -> bool {
+    match std.text.lower(seg) {
+        "i" | "search" | "search-advanced" | "home" | "explore" | "notifications"
+        | "messages" | "settings" | "compose" | "intent" | "share" | "hashtag"
+        | "login" | "logout" | "signup" | "account" | "tos" | "privacy" | "rules"
+        | "about" | "help" | "jobs" | "download" | "bookmarks" | "lists"
+        | "communities" | "premium" | "verified-choose" | "who_to_follow"
+        | "topics" | "live" | "sessions" | "oauth" | "articles" | "spaces" => true
+        _ => false
+    }
+}
+
+priv fn lp_x_section_title(segs: Vec<str>) -> str {
+    let first = std.text.lower(segs[0])
+    if first == "i" && segs.len() >= 2 {
+        match std.text.lower(segs[1]) {
+            "spaces" => return "X Space"
+            "lists" => return "X List"
+            "communities" => return "X Community"
+            "bookmarks" => return "X Bookmarks"
+            _ => ()
+        }
+    }
+    if first == "search" || first == "search-advanced" { return "X Search" }
+    if first == "home" { return "X" }
+    let tail = lp_slug_to_words(segs[segs.len() - 1])
+    if tail.len() > 0 { tail } else { "X" }
+}
+
+priv fn lp_path_segs(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in std.text.split(path, "/") {
+        if seg.len() > 0 { out.push(seg.clone()) }
+    }
+    out
+}
+
+priv fn lp_has_hex_prefix(s: str, n: u64) -> bool {
+    if s.len() < n { return false }
+    for i: u64 in 0..n {
+        let b = s.byte(i)
+        let ok = std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn lp_all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i: u64 in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+/// Synchronously derive clean, structured offline metadata from a URL string.
+priv fn link_parse_tier0(url: str) -> LinkPreview {
+    let u = std.text.trim(url)
+    let dom = link_clean_domain(u)
+    let (_, e) = lp_authority_bounds(u)
+    let rest = if e > 0 && e < u.len() { u[e..u.len()] } else { "/" }
+    let hi = lp_find_byte_from(rest, '#', 0) ?? rest.len()
+    let qi = lp_find_byte_from(rest[0..hi], '?', 0) ?? hi
+    let query = if qi < hi { rest[(qi + 1)..hi].clone() } else { "" }
+    let segs = lp_path_segs(rest[0..qi].clone())
+
+    if dom == "x.com" || dom == "twitter.com" || dom == "mobile.twitter.com" {
+        if segs.len() >= 3 && segs[1] == "status" && lp_all_digits(segs[2]) {
+            let handle = if segs[0] == "i" { "@x" } else { "@${segs[0]}" }
+            return LinkPreview {
+                card: LinkCardKind.Tweet, domain: "x.com", site_name: "X",
+                title: "$handle · Post", subtitle: "x.com · $handle",
+                author: handle.clone(), handle, item_ref: segs[2].clone(),
+            }
+        }
+        if segs.len() >= 1 {
+            if gif_x_handle(segs[0]) && !lp_is_x_reserved_seg(segs[0]) {
+                let handle = "@${segs[0]}"
+                return LinkPreview {
+                    card: LinkCardKind.Article, domain: "x.com", site_name: "X",
+                    title: handle.clone(), subtitle: "x.com", handle,
+                }
+            }
+            return LinkPreview {
+                card: LinkCardKind.Article, domain: "x.com", site_name: "X",
+                title: lp_x_section_title(segs), subtitle: "x.com",
+            }
+        }
+    }
+
+    if dom == "github.com" && segs.len() >= 2 && !lp_is_github_reserved_seg(segs[0]) {
+        let full = "${segs[0]}/${segs[1]}"
+        if segs.len() >= 4 && segs[2] == "pull" && lp_all_digits(segs[3]) {
+            let num = "#${segs[3]}"
+            return LinkPreview {
+                card: LinkCardKind.GitHubPr, domain: "github.com", site_name: "GitHub",
+                title: "$full $num", subtitle: "$full · PR $num",
+                handle: full, item_ref: num,
+            }
+        }
+        if segs.len() >= 4 && segs[2] == "issues" && lp_all_digits(segs[3]) {
+            let num = "#${segs[3]}"
+            return LinkPreview {
+                card: LinkCardKind.GitHubIssue, domain: "github.com", site_name: "GitHub",
+                title: "$full $num", subtitle: "$full · Issue $num",
+                handle: full, item_ref: num,
+            }
+        }
+        if segs.len() >= 4 && segs[2] == "commit" && lp_has_hex_prefix(segs[3], 7) {
+            let sha = segs[3][0..7].clone()
+            return LinkPreview {
+                card: LinkCardKind.GitHubCommit, domain: "github.com", site_name: "GitHub",
+                title: "$full @ $sha", subtitle: "$full · Commit $sha",
+                handle: full, item_ref: sha,
+            }
+        }
+        if segs.len() >= 4 && (segs[2] == "blob" || segs[2] == "tree") {
+            let name = lp_decode_path_name(segs[segs.len() - 1])
+            return LinkPreview {
+                card: LinkCardKind.GitHubRepo, domain: "github.com", site_name: "GitHub",
+                title: "$name · $full", subtitle: "github.com/$full",
+                handle: full,
+            }
+        }
+        return LinkPreview {
+            card: LinkCardKind.GitHubRepo, domain: "github.com", site_name: "GitHub",
+            title: full.clone(), subtitle: "github.com · Repository",
+            handle: full,
+        }
+    }
+
+    if dom == "youtube.com" || dom == "m.youtube.com" || dom == "youtu.be" {
+        let vid = if dom == "youtu.be" && segs.len() >= 1 { segs[0].clone() }
+            else if segs.len() >= 2 && segs[0] == "shorts" { segs[1].clone() }
+            else { lp_query_param(query, "v") }
+        if vid.len() > 0 {
+            return LinkPreview {
+                card: LinkCardKind.Video, domain: "youtube.com", site_name: "YouTube",
+                title: "YouTube Video ($vid)", subtitle: "youtube.com",
+            }
+        }
+    }
+
+    if dom == "news.ycombinator.com" {
+        let id = lp_query_param(query, "id")
+        if id.len() > 0 {
+            return LinkPreview {
+                card: LinkCardKind.Article, domain: dom, site_name: "Hacker News",
+                title: "Hacker News #$id", subtitle: "news.ycombinator.com",
+                badge_label: "HN", badge_tone: LinkBadgeTone.Neutral,
+            }
+        }
+    }
+
+    if dom == "npmjs.com" && segs.len() >= 2 && segs[0] == "package" {
+        let pkg = if segs.len() >= 3 && std.text.starts_with(segs[1], "@") { "${segs[1]}/${segs[2]}" } else { segs[1].clone() }
+        return LinkPreview {
+            card: LinkCardKind.Article, domain: dom, site_name: "npm",
+            title: pkg, subtitle: "npmjs.com · package",
+            badge_label: "npm", badge_tone: LinkBadgeTone.Neutral,
+        }
+    }
+    if dom == "crates.io" && segs.len() >= 2 && segs[0] == "crates" {
+        return LinkPreview {
+            card: LinkCardKind.Article, domain: dom, site_name: "crates.io",
+            title: segs[1].clone(), subtitle: "crates.io · crate",
+            badge_label: "crate", badge_tone: LinkBadgeTone.Neutral,
+        }
+    }
+
+    if dom == "reddit.com" && segs.len() >= 5 && segs[0] == "r" {
+        let sub = "r/${segs[1]}"
+        let ttl = lp_slug_to_words(segs[4])
+        return LinkPreview {
+            card: LinkCardKind.Article, domain: dom, site_name: "Reddit",
+            subtitle: "reddit.com · $sub", title: if ttl.len() > 0 { ttl } else { sub },
+        }
+    }
+    if dom == "linear.app" && segs.len() >= 4 && segs[1] == "issue" {
+        let ttl = lp_slug_to_words(segs[3])
+        return LinkPreview {
+            card: LinkCardKind.Article, domain: dom, site_name: "Linear",
+            title: "${segs[2]} · $ttl", subtitle: "linear.app · Issue",
+        }
+    }
+    if segs.len() > 0 {
+        let tail = lp_slug_to_words(segs[segs.len() - 1])
+        if tail.len() > 0 {
+            return LinkPreview {
+                card: LinkCardKind.Article, domain: dom.clone(), site_name: dom.clone(),
+                title: tail, subtitle: dom,
+            }
+        }
+    }
+    LinkPreview { card: LinkCardKind.Article, domain: dom.clone(), site_name: dom.clone(), title: if dom.len() > 0 { dom.clone() } else { u }, subtitle: dom }
+}
+
+/// Synonym-expanded lowercase search blob for Clipboard & Root search.
+priv fn clip_link_lower(url: str, m: LinkPreview) -> str {
+    let extra = match m.card {
+        LinkCardKind.Tweet => "tweet post x twitter",
+        LinkCardKind.GitHubPr => "pr pull request github",
+        LinkCardKind.GitHubIssue => "issue bug github",
+        LinkCardKind.GitHubRepo => "repo repository github",
+        LinkCardKind.GitHubCommit => "commit sha github",
+        LinkCardKind.Video => "video youtube watch",
+        LinkCardKind.Article => "link url web",
+    }
+    idx_lower("$url\n${m.domain} ${m.site_name} ${m.title} ${m.subtitle} ${m.body} ${m.author} ${m.handle} ${m.item_ref} ${m.badge_label} $extra")
+}
+
+/// Short right-hand kind chip for Clipboard list rows.
+priv fn link_row_tag(m: LinkPreview) -> str {
+    match m.card {
+        LinkCardKind.Tweet => "Post",
+        LinkCardKind.GitHubPr => "PR",
+        LinkCardKind.GitHubIssue => "Issue",
+        LinkCardKind.GitHubRepo => "Repo",
+        LinkCardKind.GitHubCommit => "Commit",
+        LinkCardKind.Video => "Video",
+        LinkCardKind.Article => if m.badge_label.len() > 0 && m.badge_label.len() <= 8 { m.badge_label.clone() } else { "" },
+    }
+}
+
+/// True when `url` cannot sit bare inside `(...)` as a CommonMark/GFM link destination.
+@budget(max_heap_allocs: 0)
+priv fn link_md_dest_needs_angles(url: str) -> bool {
+    let depth: u64 = 0
+    for i: u64 in 0..url.len() {
+        let b: u8 = url.byte(i)
+        if b <= ' ' || b == 0x7f || b == '<' || b == '>' || b == '\\' { return true }
+        if b == '(' {
+            depth = depth + 1
+            if depth > 3 { return true }
+        } else if b == ')' {
+            if depth == 0 { return true }
+            depth = depth - 1
+        }
+    }
+    depth != 0
+}
+
+/// Format a Markdown link escaping square brackets in the title and wrapping destinations that
+/// would break a bare CommonMark/GFM `(...)` link (such as unmatched parentheses) in `<...>`.
+priv fn link_format_markdown(url: str, m: LinkPreview) -> str {
+    let raw_t = if m.title.len() > 0 { m.title.clone() } else if m.domain.len() > 0 { m.domain.clone() } else { url.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw_t.len() + url.len() + 8)
+    out.push_byte('[')
+    for i: u64 in 0..raw_t.len() {
+        let b: u8 = raw_t.byte(i)
+        if b == '[' || b == ']' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_str("](")
+    if link_md_dest_needs_angles(url) {
+        out.push_byte('<')
+        for i: u64 in 0..url.len() {
+            let b: u8 = url.byte(i)
+            if b == '\n' {
+                out.push_str("%0A")
+            } else if b == '\r' {
+                out.push_str("%0D")
+            } else {
+                if b == '<' || b == '>' || b == '\\' { out.push_byte('\\') }
+                out.push_byte(b)
+            }
+        }
+        out.push_byte('>')
+    } else {
+        out.push_str(url)
+    }
+    out.push_byte(')')
+    bytes_into_str(out)
+}
+
+
+priv fn lp_card_code(c: LinkCardKind) -> u64 {
+    match c {
+        LinkCardKind.Article => 0,
+        LinkCardKind.Tweet => 1,
+        LinkCardKind.GitHubPr => 2,
+        LinkCardKind.GitHubIssue => 3,
+        LinkCardKind.GitHubRepo => 4,
+        LinkCardKind.GitHubCommit => 5,
+        LinkCardKind.Video => 6,
+    }
+}
+
+priv fn lp_card_from_code(c: u64) -> LinkCardKind {
+    match c {
+        1 => LinkCardKind.Tweet,
+        2 => LinkCardKind.GitHubPr,
+        3 => LinkCardKind.GitHubIssue,
+        4 => LinkCardKind.GitHubRepo,
+        5 => LinkCardKind.GitHubCommit,
+        6 => LinkCardKind.Video,
+        _ => LinkCardKind.Article,
+    }
+}
+
+priv fn lp_tone_code(t: LinkBadgeTone) -> u64 {
+    match t {
+        LinkBadgeTone.None => 0,
+        LinkBadgeTone.Neutral => 1,
+        LinkBadgeTone.Ok => 2,
+        LinkBadgeTone.Accent => 3,
+        LinkBadgeTone.Danger => 4,
+    }
+}
+
+priv fn lp_tone_from_code(c: u64) -> LinkBadgeTone {
+    match c {
+        1 => LinkBadgeTone.Neutral,
+        2 => LinkBadgeTone.Ok,
+        3 => LinkBadgeTone.Accent,
+        4 => LinkBadgeTone.Danger,
+        _ => LinkBadgeTone.None,
+    }
+}
+
+priv fn lp_derive_subtitle(m: LinkPreview) -> str {
+    match m.card {
+        LinkCardKind.Tweet => if m.handle.len() > 0 { "x.com · ${m.handle}" } else { "x.com" },
+        LinkCardKind.GitHubPr => if m.handle.len() > 0 && m.item_ref.len() > 0 { "${m.handle} · PR ${m.item_ref}" } else { "github.com" },
+        LinkCardKind.GitHubIssue => if m.handle.len() > 0 && m.item_ref.len() > 0 { "${m.handle} · Issue ${m.item_ref}" } else { "github.com" },
+        LinkCardKind.GitHubCommit => if m.handle.len() > 0 && m.item_ref.len() > 0 { "${m.handle} · ${m.item_ref}" } else { "github.com" },
+        LinkCardKind.GitHubRepo => if m.stat_b.len() > 0 { "github.com · ${m.stat_b}" } else { "github.com · Repository" },
+        LinkCardKind.Video => if m.author.len() > 0 { "${m.author} · youtube.com" } else { "youtube.com" },
+        LinkCardKind.Article => if m.site_name.len() > 0 && m.site_name != m.domain { "${m.site_name} · ${m.domain}" } else { m.domain.clone() },
+    }
+}
+
+priv fn lp_push_sanitized_us(mut buf: std.bytes.Bytes, s: str, max_len: u64) {
+    let lim = if s.len() > max_len { utf8_floor(s, max_len) } else { s.len() }
+    buf.reserve(lim)
+    for i: u64 in 0..lim {
+        let b: u8 = s.byte(i)
+        if b == LP_UNIT_SEP || b == 0 || b == '\t' || b == '\r' { buf.push_byte(' ') }
+        else { buf.push_byte(b) }
+    }
+}
+
+priv fn lp_push_lp1_field(mut buf: std.bytes.Bytes, s: str, max_len: u64) {
+    buf.push_byte(LP_UNIT_SEP)
+    lp_push_sanitized_us(mut buf, s, max_len)
+}
+
+priv fn lp_push_lp1_ascii(mut buf: std.bytes.Bytes, b: u8) {
+    buf.push_byte(LP_UNIT_SEP)
+    buf.push_byte(b)
+}
+
+/// Encode a Ready LinkPreview into LP1:<0x1f-delimited fields> for SWITCHBLADE_CLIP_V2 column 5.
+priv fn link_encode_lp1(m: LinkPreview) -> str {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    buf.push_str("LP1:")
+    buf.push_byte('0' + lp_card_code(m.card).to_u8())
+    buf.push_byte(LP_UNIT_SEP)
+    let ts: str = ""
+    ts.push_i64(m.fetched_at_s)
+    buf.push_str(ts)
+    lp_push_lp1_field(mut buf, m.site_name, 80)
+    lp_push_lp1_field(mut buf, m.title, 240)
+    lp_push_lp1_field(mut buf, m.subtitle, 160)
+    lp_push_lp1_field(mut buf, m.body, 480)
+    lp_push_lp1_field(mut buf, m.author, 80)
+    lp_push_lp1_field(mut buf, m.handle, 80)
+    lp_push_lp1_field(mut buf, m.item_ref, 40)
+    lp_push_lp1_field(mut buf, m.badge_label, 24)
+    lp_push_lp1_ascii(mut buf, '0' + lp_tone_code(m.badge_tone).to_u8())
+    lp_push_lp1_field(mut buf, m.stat_a, 32)
+    lp_push_lp1_field(mut buf, m.stat_b, 32)
+    lp_push_lp1_field(mut buf, m.stat_c, 32)
+    lp_push_lp1_field(mut buf, m.date_label, 40)
+    lp_push_lp1_ascii(mut buf, if m.verified { '1' } else { '0' })
+    lp_push_lp1_field(mut buf, m.thumb_path, 512)
+    lp_push_lp1_field(mut buf, m.avatar_path, 512)
+    bytes_into_str(buf)
+}
+
+/// Decode an LP1 payload back into a Ready LinkPreview, preserving clean domain from url.
+priv fn link_decode_lp1(raw: str, url: str) -> Option<LinkPreview> {
+    if raw.len() < 5 || !raw.starts_with("LP1:") { return Option<LinkPreview>.None }
+    let payload = raw[4..raw.len()].clone()
+    let sep_b = std.bytes.Bytes.with_capacity(1)
+    sep_b.push_byte(LP_UNIT_SEP)
+    let f = std.text.split(payload, bytes_into_str(sep_b))
+    if f.len() != 18 { return Option<LinkPreview>.None }
+    let m = LinkPreview {
+        status: LinkPreviewStatus.Ready,
+        card: lp_card_from_code(std.num.parse_u64(f[0]) ?? 0),
+        fetched_at_s: std.num.parse_i64(f[1]) ?? 0,
+        domain: link_clean_domain(url),
+        site_name: f[2].clone(),
+        title: f[3].clone(),
+        subtitle: f[4].clone(),
+        body: f[5].clone(),
+        author: f[6].clone(),
+        handle: f[7].clone(),
+        item_ref: f[8].clone(),
+        badge_label: f[9].clone(),
+        badge_tone: lp_tone_from_code(std.num.parse_u64(f[10]) ?? 0),
+        stat_a: f[11].clone(),
+        stat_b: f[12].clone(),
+        stat_c: f[13].clone(),
+        date_label: f[14].clone(),
+        verified: f[15] == "1",
+        thumb_path: f[16].clone(),
+        avatar_path: f[17].clone(),
+    }
+    Option<LinkPreview>.Some(m)
+}
+
+/// Parse one native drain wire record (18 tab-separated fields) into (url, LinkPreview).
+priv fn link_parse_wire_record(rec: str, now_s: i64) -> Option<(str, LinkPreview)> {
+    let f = std.text.split(rec, "\t")
+    if f.len() < 2 { return Option<(str, LinkPreview)>.None }
+    let url = f[1].clone()
+    if url.len() == 0 { return Option<(str, LinkPreview)>.None }
+    if f[0] != "OK" || f.len() < 18 {
+        let base = link_parse_tier0(url)
+        base.status = LinkPreviewStatus.Failed
+        base.fetched_at_s = now_s
+        return Option<(str, LinkPreview)>.Some((url, base))
+    }
+    let m = LinkPreview {
+        status: LinkPreviewStatus.Ready,
+        card: lp_card_from_code(std.num.parse_u64(f[2]) ?? 0),
+        domain: link_clean_domain(url),
+        site_name: f[3].clone(),
+        title: f[4].clone(),
+        body: tsv_unescape(f[5]),
+        author: f[6].clone(),
+        handle: f[7].clone(),
+        item_ref: f[8].clone(),
+        badge_label: f[9].clone(),
+        badge_tone: lp_tone_from_code(std.num.parse_u64(f[10]) ?? 0),
+        stat_a: f[11].clone(),
+        stat_b: f[12].clone(),
+        stat_c: f[13].clone(),
+        date_label: f[14].clone(),
+        verified: f[15] == "1",
+        thumb_path: f[16].clone(),
+        avatar_path: f[17].clone(),
+        fetched_at_s: now_s,
+    }
+    if m.title.len() == 0 {
+        let t0 = link_parse_tier0(url)
+        m.title = t0.title
+    }
+    m.subtitle = lp_derive_subtitle(m)
+    Option<(str, LinkPreview)>.Some((url, m))
+}
+
+
+priv fn link_demo_github_pr(now_s: i64) -> LinkPreview {
+    LinkPreview {
+        status: LinkPreviewStatus.Ready,
+        card: LinkCardKind.GitHubPr,
+        domain: "github.com",
+        site_name: "GitHub",
+        title: "feat(clipboard): Liquid Glass rich link previews on macOS & Linux",
+        subtitle: "anomalyco/switchblade · PR #42",
+        body: "Adds lazy SSRF-safe unfurling for Tweets, GitHub PRs, YouTube, and Open Graph links with backward-compatible SWITCHBLADE_CLIP_V2 persistence.",
+        author: "@kit",
+        handle: "anomalyco/switchblade",
+        item_ref: "#42",
+        badge_label: "Merged",
+        badge_tone: LinkBadgeTone.Accent,
+        stat_a: "+412",
+        stat_b: "−38",
+        stat_c: "9 files",
+        date_label: "2h ago",
+        fetched_at_s: now_s,
+    }
+}
+
+priv fn link_demo_tweet(now_s: i64) -> LinkPreview {
+    LinkPreview {
+        status: LinkPreviewStatus.Ready,
+        card: LinkCardKind.Tweet,
+        domain: "x.com",
+        site_name: "X",
+        title: "First light from the spectrometer pass over high-latitude aurora bands",
+        subtitle: "x.com · @orbital_lab",
+        body: "First light from the spectrometer pass over high-latitude aurora bands — 120 Hz telemetry locked with zero dropped frames.",
+        author: "Orbital Systems Lab",
+        handle: "@orbital_lab",
+        stat_a: "2.4k",
+        stat_b: "318",
+        stat_c: "64",
+        date_label: "Nov 28, 2026",
+        verified: true,
+        thumb_path: "assets/demo-links/tweet-aurora.png",
+        fetched_at_s: now_s,
+    }
+}
+
+priv fn link_demo_video(now_s: i64) -> LinkPreview {
+    LinkPreview {
+        status: LinkPreviewStatus.Ready,
+        card: LinkCardKind.Video,
+        domain: "youtube.com",
+        site_name: "YouTube",
+        title: "Designing 120 Hz Liquid Glass Shaders in Metal & WebGPU",
+        subtitle: "Systems Craft · youtube.com",
+        body: "Deep dive into signed-distance rounded rects, multi-pass frosted backdrop blur, and zero-allocation glyph atlases.",
+        author: "Systems Craft",
+        item_ref: "18:42",
+        stat_a: "84K views · 4d ago",
+        thumb_path: "assets/demo-links/yt-shader.png",
+        fetched_at_s: now_s,
+    }
+}
+
+priv fn link_demo_article(now_s: i64) -> LinkPreview {
+    LinkPreview {
+        status: LinkPreviewStatus.Ready,
+        card: LinkCardKind.Article,
+        domain: "developer.apple.com",
+        site_name: "Apple Developer",
+        title: "MTLRenderCommandEncoder",
+        subtitle: "Apple Developer · developer.apple.com",
+        body: "An interface that encodes a graphics rendering pass into a command buffer, including vertex, fragment, and scissor state.",
+        thumb_path: "assets/demo-links/og-metal.png",
+        fetched_at_s: now_s,
+    }
+}

@@ -1,0 +1,765 @@
+/// Pure JSON decoding, coordinate validation, TSV sanitization, and TSV formatting for live
+/// Weather fetches (Open-Meteo geocoding/forecast, Nominatim, ipwho.is, GeoJS, and MET Norway).
+namespace switchblade
+
+priv const WX_LABEL_MAX_BYTES: u64 = 80
+priv const WX_TS_MAX_BYTES: u64 = 20
+priv const WX_DAY_MAX_BYTES: u64 = 16
+priv const WX_MAX_HOURS: u64 = 12
+priv const WX_MAX_DAYS: u64 = 7
+priv const WX_METNO_NOW_SKEW_S: i64 = 1800
+priv const WX_METNO_LATE_FOLD_SAMPLES: u64 = 4
+priv const WX_METNO_LATE_FOLD_WINDOW: u64 = 18
+priv const WX_METNO_TARGET_HOUR: u64 = 13
+
+priv const WX_SUGGEST_COUNT: u64 = 6
+
+/// Resolved geographic coordinates and display label for a forecast lookup.
+pub struct WxLocation {
+    pub lat: f64 = 0.0
+    pub lon: f64 = 0.0
+    pub label: str = ""
+    pub tz_name: str = ""
+    pub tz_offset_s: Option<i64> = .None
+}
+
+/// One Open-Meteo geocoding suggestion candidate.
+pub struct WxPlace {
+    pub name: str = ""
+    pub admin1: str = ""
+    pub country: str = ""
+    pub country_code: str = ""
+    pub lat: f64 = 0.0
+    pub lon: f64 = 0.0
+    pub tz_name: str = ""
+}
+
+/// Deduplicated region/country subtitle for a suggestion row (e.g. "Oregon, United States",
+/// "Japan" when `admin1 == name`, or "" when both match `name`).
+pub fn WxPlace.detail(p: WxPlace) -> str {
+    let has_adm = p.admin1.len() > 0 && p.admin1 != p.name
+    let ctry = if p.country.len() > 0 { p.country.clone() } else { p.country_code.clone() }
+    let has_ctry = ctry.len() > 0 && ctry != p.name && (!has_adm || ctry != p.admin1)
+    if has_adm && has_ctry {
+        "${p.admin1}, $ctry"
+    } else if has_adm {
+        p.admin1.clone()
+    } else if has_ctry {
+        ctry
+    } else {
+        ""
+    }
+}
+
+/// Compact forecast label matching `wx_parse_geo_openmeteo` ("Austin, Texas", "Tokyo, Japan", "Singapore").
+pub fn WxPlace.label(p: WxPlace) -> str {
+    let ctry = if p.country.len() > 0 { p.country.clone() } else { p.country_code.clone() }
+    if p.admin1.len() > 0 && p.admin1 != p.name {
+        "${p.name}, ${p.admin1}"
+    } else if ctry.len() > 0 && ctry != p.name {
+        "${p.name}, $ctry"
+    } else {
+        p.name.clone()
+    }
+}
+
+/// Outcome of decoding a geocoder response (`NotFound` preserves `network_ok = true` so
+/// Open-Meteo's empty result does not fall through to Nominatim).
+pub enum WxGeoResult {
+    Found { loc: WxLocation },
+    NotFound,
+    NetError,
+}
+
+priv struct WxMetDayAgg {
+    iso: str
+    hi_c: f64
+    lo_c: f64
+    samples: u64
+    best_hour_dist: u64
+    wcode: i64
+    max_precip: i64
+}
+
+priv fn wx_is_finite(v: f64) -> bool {
+    (v.to_bits() & std.f64.INF) != std.f64.INF
+}
+
+/// Round a finite `f64` away from zero on halves (matching C `llround`), clamped to stay in `i64`.
+priv fn wx_round_i64(v: f64) -> i64 {
+    if !wx_is_finite(v) { return 0 }
+    std.f64.round(std.num.clamp(v, -1_000_000_000_000.0, 1_000_000_000_000.0)).to_i64()
+}
+
+/// Truncate a finite `f64` toward zero (matching Objective-C `NSNumber.intValue`), clamped safely.
+priv fn wx_trunc_i64(v: f64) -> i64 {
+    if !wx_is_finite(v) { return 0 }
+    std.num.clamp(v, -2_147_483_648.0, 2_147_483_647.0).to_i64()
+}
+
+/// True when `(lat, lon)` are finite coordinates on Earth and not the `(0, 0)` unset sentinel.
+priv fn wx_valid_location(lat: f64, lon: f64) -> bool {
+    wx_is_finite(lat) && wx_is_finite(lon)
+        && lat >= -90.0 && lat <= 90.0
+        && lon >= -180.0 && lon <= 180.0
+        && (lat != 0.0 || lon != 0.0)
+}
+
+/// Sanitize `s` into one TSV field: control bytes (`< ' '` or `0x7f`, including `\t`, `\r`, `\n`)
+/// become `' '`, truncated to at most `max_bytes` UTF-8 bytes without splitting a code point.
+priv fn wx_tsv_field(s: str, max_bytes: u64) -> str {
+    if s.len() == 0 || max_bytes == 0 { return "" }
+    let n = utf8_floor(s, max_bytes)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < ' ' || b == 0x7f { out.push_byte(' ') } else { out.push_byte(b) }
+    }
+    bytes_into_str(out)
+}
+
+priv fn wx_json_obj_at(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    let v = json_get(obj, key) ?? return .None
+    if v is std.json.Value.Object { .. } { .Some(v) } else { .None }
+}
+
+priv fn wx_json_list(obj: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let v = json_get(obj, key) ?? return .None
+    match v {
+        std.json.Value.List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn wx_json_list_at(obj: std.json.Value, key: str) -> Vec<std.json.Value> {
+    wx_json_list(obj, key) ?? []
+}
+
+priv fn wx_val_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        std.json.Value.Number { value: n } => {
+            let parsed = (try std.num.parse_f64(n.text)).ok() ?? return .None
+            if wx_is_finite(parsed) { .Some(parsed) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn wx_json_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    let v = json_get(obj, key) ?? return .None
+    wx_val_f64(v)
+}
+
+priv fn wx_json_str_or(obj: std.json.Value, key: str, fallback: str) -> str {
+    match json_get(obj, key) {
+        .Some(sub) => json_as_str(sub) ?? fallback.clone()
+        .None => fallback.clone()
+    }
+}
+
+/// Accept a JSON number or trimmed decimal string coordinate; reject partial or non-finite values.
+priv fn wx_json_coord(obj: std.json.Value, key: str) -> Option<f64> {
+    let v = json_get(obj, key) ?? return .None
+    let raw: str = match v {
+        std.json.Value.Number { value: n } => n.text.clone()
+        std.json.Value.Str { value: s } => std.text.trim(s)
+        _ => return .None
+    }
+    if raw.len() == 0 { return .None }
+    let parsed = (try std.num.parse_f64(raw)).ok() ?? return .None
+    if wx_is_finite(parsed) { .Some(parsed) } else { .None }
+}
+
+priv fn wx_place_from(r0: std.json.Value, fallback: str) -> Option<WxPlace> {
+    if !(r0 is std.json.Value.Object { .. }) { return .None }
+    let lat = wx_json_coord(r0, "latitude") ?? return .None
+    let lon = wx_json_coord(r0, "longitude") ?? return .None
+    if !wx_valid_location(lat, lon) { return .None }
+    let name = std.text.trim(wx_tsv_field(wx_json_str_or(r0, "name", fallback), WX_LABEL_MAX_BYTES))
+    if name.len() == 0 { return .None }
+    let admin1 = std.text.trim(wx_tsv_field(json_str(r0, "admin1"), WX_LABEL_MAX_BYTES))
+    let country = std.text.trim(wx_tsv_field(json_str(r0, "country"), WX_LABEL_MAX_BYTES))
+    let country_code = std.text.trim(wx_tsv_field(json_str(r0, "country_code"), 8))
+    let tz_name = std.text.trim(wx_tsv_field(json_str(r0, "timezone"), 64))
+    .Some(WxPlace { name, admin1, country, country_code, lat, lon, tz_name })
+}
+
+priv fn wx_geo_first_openmeteo(r0: std.json.Value, city_arg: str) -> WxGeoResult {
+    let p = wx_place_from(r0, city_arg) ?? return WxGeoResult.NotFound
+    WxGeoResult.Found { loc: WxLocation { lat: p.lat, lon: p.lon, label: p.label(), tz_name: p.tz_name.clone() } }
+}
+
+/// Parse an Open-Meteo `/v1/search` JSON object response.
+priv fn wx_parse_geo_openmeteo(raw: str, city_arg: str) -> WxGeoResult {
+    let root = json_parse(raw) ?? return WxGeoResult.NetError
+    if !(root is std.json.Value.Object { .. }) { return WxGeoResult.NetError }
+    let results_val = json_get(root, "results") ?? return WxGeoResult.NotFound
+    match results_val {
+        std.json.Value.List { items } => {
+            if items.len() == 0 { return WxGeoResult.NotFound }
+            wx_geo_first_openmeteo(items[0], city_arg)
+        }
+        _ => WxGeoResult.NotFound
+    }
+}
+
+/// Parse up to `WX_SUGGEST_COUNT` valid Open-Meteo `/v1/search` suggestion candidates.
+priv fn wx_parse_geo_suggestions(raw: str) -> Vec<WxPlace> {
+    let root = json_parse(raw) ?? return []
+    if !(root is std.json.Value.Object { .. }) { return [] }
+    let results_val = json_get(root, "results") ?? return []
+    let out: Vec<WxPlace> = []
+    match results_val {
+        std.json.Value.List { items } => {
+            for i: u64 in 0..items.len() {
+                if out.len() >= WX_SUGGEST_COUNT { break () }
+                if wx_place_from(items[i], "") is .Some(p) {
+                    out.push(p)
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+priv fn wx_geo_first_nominatim(r0: std.json.Value, city_arg: str) -> WxGeoResult {
+    if !(r0 is std.json.Value.Object { .. }) { return WxGeoResult.NotFound }
+    let lat = wx_json_coord(r0, "lat") ?? return WxGeoResult.NotFound
+    let lon = wx_json_coord(r0, "lon") ?? return WxGeoResult.NotFound
+    if !wx_valid_location(lat, lon) { return WxGeoResult.NotFound }
+    let dn = wx_json_str_or(r0, "display_name", city_arg)
+    let parts = std.text.split(dn, ", ")
+    let label = if parts.len() >= 2 { "${parts[0]}, ${parts[1]}" } else { dn }
+    WxGeoResult.Found { loc: WxLocation { lat, lon, label } }
+}
+
+/// Parse a Nominatim `/search?format=json` JSON array response.
+priv fn wx_parse_geo_nominatim(raw: str, city_arg: str) -> WxGeoResult {
+    let root = json_parse(raw) ?? return WxGeoResult.NetError
+    match root {
+        std.json.Value.List { items } => {
+            if items.len() == 0 { return WxGeoResult.NotFound }
+            wx_geo_first_nominatim(items[0], city_arg)
+        }
+        _ => WxGeoResult.NetError
+    }
+}
+
+/// Parse an `ipwho.is` (`require_success = true`) or `get.geojs.io` JSON response.
+priv fn wx_parse_ip_geo(raw: str, require_success: bool) -> Option<WxLocation> {
+    let root = json_parse(raw) ?? return .None
+    if !(root is std.json.Value.Object { .. }) { return .None }
+    if require_success && !json_bool(root, "success", false) { return .None }
+    let lat = wx_json_coord(root, "latitude") ?? return .None
+    let lon = wx_json_coord(root, "longitude") ?? return .None
+    if !wx_valid_location(lat, lon) { return .None }
+    let city = json_str(root, "city")
+    let reg = json_str(root, "region")
+    let label = if city.len() > 0 && reg.len() > 0 && city != reg {
+        "$city, $reg"
+    } else if city.len() > 0 {
+        city
+    } else {
+        "Local"
+    }
+    let tz_name = ""
+    let tz_offset_s: Option<i64> = .None
+    if wx_json_obj_at(root, "timezone") is .Some(tz_obj) {
+        tz_name = std.text.trim(wx_tsv_field(json_str(tz_obj, "id"), 64))
+        if wx_json_f64(tz_obj, "offset") is .Some(v) {
+            tz_offset_s = wx_valid_tz_offset(wx_trunc_i64(v))
+        }
+    } else {
+        tz_name = std.text.trim(wx_tsv_field(json_str(root, "timezone"), 64))
+    }
+    .Some(WxLocation { lat, lon, label, tz_name, tz_offset_s })
+}
+
+/// Accept UTC offsets within the real-world `[-12:00, +14:00]` range.
+priv fn wx_valid_tz_offset(off: i64) -> Option<i64> {
+    if off >= -43200 && off <= 50400 { .Some(off) } else { .None }
+}
+
+/// Extract a valid `utc_offset_seconds` from an Open-Meteo `/v1/forecast` JSON response.
+priv fn wx_parse_om_utc_offset(raw: str) -> Option<i64> {
+    let root = json_parse(raw) ?? return .None
+    if !(root is std.json.Value.Object { .. }) { return .None }
+    let v = wx_json_f64(root, "utc_offset_seconds") ?? return .None
+    wx_valid_tz_offset(wx_trunc_i64(v))
+}
+
+priv fn wx_is_day_of(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Bool { value: b } => if b { "1" } else { "0" }
+        std.json.Value.Number { value: n } => {
+            let num = (try std.num.parse_f64(n.text)).ok() ?? return ""
+            if num != 0.0 { "1" } else { "0" }
+        }
+        _ => ""
+    }
+}
+
+priv fn wx_val_is_day(list: Vec<std.json.Value>, idx: u64) -> str {
+    if idx >= list.len() { return "" }
+    wx_is_day_of(list[idx])
+}
+
+priv fn wx_reading(list: Vec<std.json.Value>, idx: u64, scale: f64) -> str {
+    if idx >= list.len() { return "" }
+    let v = wx_val_f64(list[idx]) ?? return ""
+    "${wx_round_i64(v * scale)}"
+}
+
+priv fn wx_find_str_in_list(list: Vec<std.json.Value>, needle: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if json_as_str(list[i]) is .Some(s) && s == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn wx_list_str_at(list: Vec<std.json.Value>, idx: Option<u64>) -> str {
+    let i = idx ?? return ""
+    if i >= list.len() { return "" }
+    json_as_str(list[i]) ?? ""
+}
+
+priv fn wx_append_om_hourly(
+    mut out: std.bytes.Bytes,
+    root: std.json.Value,
+    cur_time: str,
+    ddates: Vec<std.json.Value>,
+    drises: Vec<std.json.Value>,
+    dsets: Vec<std.json.Value>,
+) {
+    let hr = wx_json_obj_at(root, "hourly") ?? return ()
+    let htimes = wx_json_list(hr, "time") ?? return ()
+    let htemps = wx_json_list(hr, "temperature_2m") ?? return ()
+    let hcodes = wx_json_list(hr, "weather_code") ?? return ()
+    let hprec = wx_json_list_at(hr, "precipitation_probability")
+    let hday = wx_json_list_at(hr, "is_day")
+    let happ = wx_json_list_at(hr, "apparent_temperature")
+    let hhum = wx_json_list_at(hr, "relative_humidity_2m")
+    let hwind = wx_json_list_at(hr, "wind_speed_10m")
+    let hwdir = wx_json_list_at(hr, "wind_direction_10m")
+    let start_idx: u64 = 0
+    if cur_time.len() >= 13 && std.text.is_char_boundary(cur_time, 13) {
+        let prefix = cur_time[0..13].clone()
+        for i in 0..htimes.len() {
+            if json_as_str(htimes[i]) is .Some(s) && std.text.starts_with(s, prefix) {
+                start_idx = i
+                break
+            }
+        }
+    }
+    let utc_off = wx_trunc_i64(wx_json_f64(root, "utc_offset_seconds") ?? 0.0)
+    let limit = std.num.min(htimes.len(), std.num.min(htemps.len(), hcodes.len()))
+    let i = start_idx
+    let emitted: u64 = 0
+    while i < limit && emitted < WX_MAX_HOURS {
+        let ts = json_as_str(htimes[i]) ?? ""
+        let t10 = wx_round_i64((wx_val_f64(htemps[i]) ?? 0.0) * 10.0)
+        let hc = wx_trunc_i64(wx_val_f64(hcodes[i]) ?? 0.0)
+        let hp = if i < hprec.len() { wx_trunc_i64(wx_val_f64(hprec[i]) ?? 0.0) } else { 0 }
+        let day = wx_val_is_day(hday, i)
+        let day_idx: Option<u64> = if ts.len() >= 10 && std.text.is_char_boundary(ts, 10) {
+            wx_find_str_in_list(ddates, ts[0..10])
+        } else {
+            .None
+        }
+        let rise = wx_tsv_field(wx_list_str_at(drises, day_idx), WX_TS_MAX_BYTES)
+        let set_s = wx_tsv_field(wx_list_str_at(dsets, day_idx), WX_TS_MAX_BYTES)
+        let ts_s = wx_tsv_field(ts, WX_TS_MAX_BYTES)
+        let app_s = wx_reading(happ, i, 10.0)
+        let hum_s = wx_reading(hhum, i, 1.0)
+        let wind_s = wx_reading(hwind, i, 10.0)
+        let wdir_s = wx_reading(hwdir, i, 1.0)
+        out.push_str("HR\t$ts_s\t$t10\t$hc\t$hp\t$day\t$app_s\t$hum_s\t$wind_s\t$wdir_s\t$rise\t$set_s\t$utc_off\n")
+        i = i + 1
+        emitted = emitted + 1
+    }
+}
+
+priv fn wx_append_om_daily(mut out: std.bytes.Bytes, dy: std.json.Value, ddates: Vec<std.json.Value>) {
+    let dhis = wx_json_list(dy, "temperature_2m_max") ?? return ()
+    let dlos = wx_json_list(dy, "temperature_2m_min") ?? return ()
+    let dcodes = wx_json_list(dy, "weather_code") ?? return ()
+    let dprec = wx_json_list_at(dy, "precipitation_probability_max")
+    let limit = std.num.min(
+        WX_MAX_DAYS,
+        std.num.min(ddates.len(), std.num.min(dhis.len(), std.num.min(dlos.len(), dcodes.len()))),
+    )
+    for i in 0..limit {
+        let ds = wx_tsv_field(json_as_str(ddates[i]) ?? "", WX_DAY_MAX_BYTES)
+        let hi10 = wx_round_i64((wx_val_f64(dhis[i]) ?? 0.0) * 10.0)
+        let lo10 = wx_round_i64((wx_val_f64(dlos[i]) ?? 0.0) * 10.0)
+        let dc = wx_trunc_i64(wx_val_f64(dcodes[i]) ?? 0.0)
+        let dp = if i < dprec.len() { wx_trunc_i64(wx_val_f64(dprec[i]) ?? 0.0) } else { 0 }
+        out.push_str("DAY\t$ds\t$hi10\t$lo10\t$dc\t$dp\n")
+    }
+}
+
+/// Format an Open-Meteo `/v1/forecast` JSON response into `NOW` / `HR` / `DAY` TSV records.
+priv fn wx_format_openmeteo(raw: str, label: str, imperial: bool, now_s: i64) -> Option<str> {
+    let root = json_parse(raw) ?? return .None
+    if !(root is std.json.Value.Object { .. }) { return .None }
+    let cur = wx_json_obj_at(root, "current") ?? return .None
+    let temp = wx_json_f64(cur, "temperature_2m") ?? return .None
+    let temp10 = wx_round_i64(temp * 10.0)
+    let feels10 = wx_round_i64((wx_json_f64(cur, "apparent_temperature") ?? 0.0) * 10.0)
+    let wcode = wx_trunc_i64(wx_json_f64(cur, "weather_code") ?? 0.0)
+    let is_day: i64 = match json_get(cur, "is_day") {
+        .Some(std.json.Value.Bool { value: b }) => if b { 1 } else { 0 }
+        _ => wx_trunc_i64(wx_json_f64(cur, "is_day") ?? 0.0)
+    }
+    let hum = wx_trunc_i64(wx_json_f64(cur, "relative_humidity_2m") ?? 0.0)
+    let wind10 = wx_round_i64((wx_json_f64(cur, "wind_speed_10m") ?? 0.0) * 10.0)
+    let wdir = wx_trunc_i64(wx_json_f64(cur, "wind_direction_10m") ?? 0.0)
+    let cur_time = json_str(cur, "time")
+    let imp_i: i64 = if imperial { 1 } else { 0 }
+    let clean_label = wx_tsv_field(label, WX_LABEL_MAX_BYTES)
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("NOW\t$clean_label\t$temp10\t$feels10\t$wcode\t$is_day\t$hum\t$wind10\t$wdir\t$imp_i\t$now_s\n")
+    let dy_opt = wx_json_obj_at(root, "daily")
+    match dy_opt {
+        .Some(dy) => {
+            let drises = wx_json_list_at(dy, "sunrise")
+            let dsets = wx_json_list_at(dy, "sunset")
+            if wx_json_list(dy, "time") is .Some(ddates) {
+                wx_append_om_hourly(mut out, root, cur_time, ddates, drises, dsets)
+                wx_append_om_daily(mut out, dy, ddates)
+            } else {
+                let empty_d: Vec<std.json.Value> = []
+                wx_append_om_hourly(mut out, root, cur_time, empty_d, drises, dsets)
+            }
+        }
+        .None => {
+            let empty_a: Vec<std.json.Value> = []
+            let empty_b: Vec<std.json.Value> = []
+            let empty_c: Vec<std.json.Value> = []
+            wx_append_om_hourly(mut out, root, cur_time, empty_a, empty_b, empty_c)
+        }
+    }
+    .Some(bytes_into_str(out))
+}
+
+/// Map a MET Norway `symbol_code` string to a WMO weather interpretation code.
+priv fn wx_metno_symbol_to_wmo(sym: str) -> i64 {
+    if sym.len() == 0 { return 0 }
+    if std.text.contains(sym, "thunder") { return 95 }
+    if std.text.contains(sym, "heavysnow") { return 75 }
+    if std.text.contains(sym, "snow") { return 73 }
+    if std.text.contains(sym, "sleet") { return 66 }
+    if std.text.contains(sym, "heavyrain") { return 65 }
+    if std.text.contains(sym, "rainshowers") { return 80 }
+    if std.text.contains(sym, "lightrain") { return 51 }
+    if std.text.contains(sym, "rain") { return 63 }
+    if std.text.contains(sym, "fog") { return 45 }
+    if std.text.starts_with(sym, "cloudy") { return 3 }
+    if std.text.starts_with(sym, "partlycloudy") { return 2 }
+    if std.text.starts_with(sym, "fair") { return 1 }
+    if std.text.starts_with(sym, "clearsky") { return 0 }
+    2
+}
+
+/// Convert a MET Norway precipitation amount (mm) to a capped `0..=95` percent probability.
+priv fn wx_metno_precip_pct(mm: f64) -> i64 {
+    if !wx_is_finite(mm) || mm <= 0.01 { return 0 }
+    std.num.min(wx_round_i64(20.0 + mm * 35.0), 95)
+}
+
+priv fn wx_parse_digits(s: str, start: u64, count: u64) -> Option<u64> {
+    if start + count > s.len() { return .None }
+    let acc: u64 = 0
+    for i in start..(start + count) {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        let d = std.num.digit_value(b)
+        if d >= 10 { return .None }
+        acc = acc * 10 + d.to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parse a UTC ISO-8601 timestamp prefix (`YYYY-MM-DDTHH:MM:SS...`) into Unix epoch seconds.
+priv fn wx_parse_iso8601_utc(iso: str) -> Option<i64> {
+    if iso.len() < 19 { return .None }
+    if iso.byte(4) != '-' || iso.byte(7) != '-' || iso.byte(10) != 'T'
+        || iso.byte(13) != ':' || iso.byte(16) != ':' {
+        return .None
+    }
+    let y = wx_parse_digits(iso, 0, 4) ?? return .None
+    let m = wx_parse_digits(iso, 5, 2) ?? return .None
+    let d = wx_parse_digits(iso, 8, 2) ?? return .None
+    let h = wx_parse_digits(iso, 11, 2) ?? return .None
+    let mi = wx_parse_digits(iso, 14, 2) ?? return .None
+    let sc = wx_parse_digits(iso, 17, 2) ?? return .None
+    if y < 1 || m < 1 || m > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sc > 60 {
+        return .None
+    }
+    let days = days_from_civil(y.to_i64(), m, d)
+    .Some(days * DT_DAY_S + h.to_i64() * 3600 + mi.to_i64() * 60 + sc.to_i64())
+}
+
+priv fn wx_local_ymd_h(ep: i64, tz_offset_s: i64) -> (i64, u64, u64, u64) {
+    let local = ep + tz_offset_s
+    let day = dt_floor_div(local, DT_DAY_S)
+    let rem = dt_floor_mod(local, DT_DAY_S)
+    let (y, m, d) = civil_from_days(day)
+    (y, m, d, (rem / 3600).to_u64())
+}
+
+priv fn wx_fmt_year4(y: i64) -> str {
+    let ay = std.num.clamp(y, 0, 9999)
+    if ay < 10 { "000$ay" } else if ay < 100 { "00$ay" } else if ay < 1000 { "0$ay" } else { "$ay" }
+}
+
+priv fn wx_apparent_temp_c(tc: f64, rh: f64, wind_ms: f64) -> f64 {
+    let denom = 237.7 + tc
+    if denom.abs() < 0.0001 { return tc }
+    let e = (rh / 100.0) * 6.105 * std.f64.exp((17.27 * tc) / denom)
+    tc + 0.33 * e - 0.70 * wind_ms - 4.00
+}
+
+priv fn wx_convert_temp_c(tc: f64, imperial: bool) -> f64 {
+    if imperial { tc * 9.0 / 5.0 + 32.0 } else { tc }
+}
+
+priv fn wx_convert_wind_ms(ms: f64, imperial: bool) -> f64 {
+    if imperial { ms * 2.23693629 } else { ms * 3.6 }
+}
+
+priv fn wx_metno_entry_symbol(data: std.json.Value) -> (str, f64) {
+    let blk_opt: Option<std.json.Value> = match wx_json_obj_at(data, "next_1_hours") {
+        .Some(b) => .Some(b)
+        .None => match wx_json_obj_at(data, "next_6_hours") {
+            .Some(b) => .Some(b)
+            .None => wx_json_obj_at(data, "next_12_hours")
+        }
+    }
+    let blk = blk_opt ?? return ("", 0.0)
+    let mm = match wx_json_obj_at(blk, "details") {
+        .Some(det) => wx_json_f64(det, "precipitation_amount") ?? 0.0
+        .None => 0.0
+    }
+    let sym = match wx_json_obj_at(blk, "summary") {
+        .Some(sum) => json_str(sum, "symbol_code")
+        .None => ""
+    }
+    (sym, mm)
+}
+
+priv fn wx_metno_instant_details(data: std.json.Value) -> Option<std.json.Value> {
+    let inst = wx_json_obj_at(data, "instant") ?? return .None
+    wx_json_obj_at(inst, "details")
+}
+
+priv fn wx_metno_item_temp_c(item: std.json.Value) -> Option<f64> {
+    if !(item is std.json.Value.Object { .. }) { return .None }
+    let d = wx_json_obj_at(item, "data") ?? return .None
+    let det = wx_metno_instant_details(d) ?? return .None
+    wx_json_f64(det, "air_temperature")
+}
+
+priv fn wx_metno_item_time(item: std.json.Value) -> Option<i64> {
+    if !(item is std.json.Value.Object { .. }) { return .None }
+    wx_parse_iso8601_utc(json_str(item, "time"))
+}
+
+priv fn wx_append_metno_hourly(
+    mut out: std.bytes.Bytes,
+    items: Vec<std.json.Value>,
+    cur_idx: u64,
+    imperial: bool,
+    tz_offset_s: i64,
+) {
+    let i = cur_idx
+    let emitted: u64 = 0
+    while i < items.len() && emitted < WX_MAX_HOURS {
+        let ep_opt = wx_metno_item_time(items[i])
+        if ep_opt is .Some(ep) {
+            if wx_json_obj_at(items[i], "data") is .Some(d) {
+                if wx_metno_instant_details(d) is .Some(det) {
+                    if wx_json_f64(det, "air_temperature") is .Some(htc) {
+                        let (ly, lm, ld, lh) = wx_local_ymd_h(ep, tz_offset_s)
+                        let hbuf = "${wx_fmt_year4(ly)}-${fmt_pad2(lm)}-${fmt_pad2(ld)}T${fmt_pad2(lh)}:00"
+                        let (sym, mm) = wx_metno_entry_symbol(d)
+                        let hc = wx_metno_symbol_to_wmo(sym)
+                        let day = if std.text.ends_with(sym, "_day") {
+                            "1"
+                        } else if std.text.ends_with(sym, "_night") {
+                            "0"
+                        } else {
+                            ""
+                        }
+                        let t10 = wx_round_i64(wx_convert_temp_c(htc, imperial) * 10.0)
+                        let speed = wx_json_f64(det, "wind_speed") ?? 0.0
+                        let moisture = wx_json_f64(det, "relative_humidity") ?? 0.0
+                        let app = wx_apparent_temp_c(htc, moisture, speed)
+                        let app10 = wx_round_i64(wx_convert_temp_c(app, imperial) * 10.0)
+                        let hum_i = wx_round_i64(moisture)
+                        let w10 = wx_round_i64(wx_convert_wind_ms(speed, imperial) * 10.0)
+                        let wd_i = wx_trunc_i64(wx_json_f64(det, "wind_from_direction") ?? 0.0)
+                        let pp = wx_metno_precip_pct(mm)
+                        out.push_str("HR\t$hbuf\t$t10\t$hc\t$pp\t$day\t$app10\t$hum_i\t$w10\t$wd_i\t\t\t$tz_offset_s\n")
+                        emitted = emitted + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+priv fn wx_append_metno_daily(
+    mut out: std.bytes.Bytes,
+    items: Vec<std.json.Value>,
+    cur_idx: u64,
+    imperial: bool,
+    tz_offset_s: i64,
+) {
+    let days: Vec<WxMetDayAgg> = []
+    let i = cur_idx
+    while i < items.len() {
+        let ep_opt = wx_metno_item_time(items[i])
+        let full = false
+        if ep_opt is .Some(ep) {
+            if wx_json_obj_at(items[i], "data") is .Some(d) {
+                if wx_metno_instant_details(d) is .Some(det) {
+                    if wx_json_f64(det, "air_temperature") is .Some(tcur) {
+                        let (sym, mm) = wx_metno_entry_symbol(d)
+                        let dc = wx_metno_symbol_to_wmo(sym)
+                        let dp = wx_metno_precip_pct(mm)
+                        let (ly, lm, ld, lh) = wx_local_ymd_h(ep, tz_offset_s)
+                        let dbuf = "${wx_fmt_year4(ly)}-${fmt_pad2(lm)}-${fmt_pad2(ld)}"
+                        let slot_opt: Option<u64> = .None
+                        for k in 0..days.len() {
+                            if days[k].iso == dbuf {
+                                slot_opt = .Some(k)
+                                break
+                            }
+                        }
+                        let slot: u64 = 0
+                        if slot_opt is .Some(k) {
+                            slot = k
+                        } else if days.len() >= WX_MAX_DAYS {
+                            full = true
+                        } else {
+                            days.push(WxMetDayAgg {
+                                iso: dbuf,
+                                hi_c: tcur,
+                                lo_c: tcur,
+                                samples: 0,
+                                best_hour_dist: 99,
+                                wcode: dc,
+                                max_precip: dp,
+                            })
+                            slot = days.len() - 1
+                        }
+                        if !full {
+                            days[slot].samples = days[slot].samples + 1
+                            if tcur > days[slot].hi_c { days[slot].hi_c = tcur }
+                            if tcur < days[slot].lo_c { days[slot].lo_c = tcur }
+                            if dp > days[slot].max_precip { days[slot].max_precip = dp }
+                            let dist = if lh >= WX_METNO_TARGET_HOUR {
+                                lh - WX_METNO_TARGET_HOUR
+                            } else {
+                                WX_METNO_TARGET_HOUR - lh
+                            }
+                            if dist < days[slot].best_hour_dist {
+                                days[slot].best_hour_dist = dist
+                                days[slot].wcode = dc
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if full { break () }
+        i = i + 1
+    }
+    if days.len() > 0 && days[0].samples < WX_METNO_LATE_FOLD_SAMPLES {
+        let fold_end = std.num.min(items.len(), cur_idx + WX_METNO_LATE_FOLD_WINDOW)
+        let fi = cur_idx
+        while fi < fold_end {
+            if wx_metno_item_temp_c(items[fi]) is .Some(tcur) {
+                if tcur > days[0].hi_c { days[0].hi_c = tcur }
+                if tcur < days[0].lo_c { days[0].lo_c = tcur }
+            }
+            fi = fi + 1
+        }
+    }
+    for k in 0..days.len() {
+        let hi10 = wx_round_i64(wx_convert_temp_c(days[k].hi_c, imperial) * 10.0)
+        let lo10 = wx_round_i64(wx_convert_temp_c(days[k].lo_c, imperial) * 10.0)
+        out.push_str("DAY\t${days[k].iso}\t$hi10\t$lo10\t${days[k].wcode}\t${days[k].max_precip}\n")
+    }
+}
+
+priv fn wx_format_metno_series(
+    items: Vec<std.json.Value>,
+    label: str,
+    imperial: bool,
+    now_s: i64,
+    tz_offset_s: i64,
+) -> Option<str> {
+    if items.len() == 0 || !(items[0] is std.json.Value.Object { .. }) { return .None }
+    let cur_idx: u64 = 0
+    let today_idx: Option<u64> = .None
+    let now_day = dt_floor_div(now_s + tz_offset_s, DT_DAY_S)
+    for i in 0..items.len() {
+        if wx_metno_item_time(items[i]) is .Some(ep) {
+            if ep <= now_s + WX_METNO_NOW_SKEW_S {
+                cur_idx = i
+                if dt_floor_div(ep + tz_offset_s, DT_DAY_S) == now_day {
+                    today_idx = .Some(i)
+                }
+            } else {
+                break
+            }
+        }
+    }
+    if !(items[cur_idx] is std.json.Value.Object { .. }) { return .None }
+    let c_data = wx_json_obj_at(items[cur_idx], "data") ?? return .None
+    let c_det = wx_metno_instant_details(c_data) ?? return .None
+    let tc = wx_json_f64(c_det, "air_temperature") ?? return .None
+    let rh = wx_json_f64(c_det, "relative_humidity") ?? 50.0
+    let wms = wx_json_f64(c_det, "wind_speed") ?? 0.0
+    let wdir = wx_round_i64(wx_json_f64(c_det, "wind_from_direction") ?? 0.0)
+    let fc = wx_apparent_temp_c(tc, rh, wms)
+    let (csym, _) = wx_metno_entry_symbol(c_data)
+    let (_, _, _, now_h) = wx_local_ymd_h(now_s, tz_offset_s)
+    let is_day: i64 = if now_h >= 6 && now_h < 20 { 1 } else { 0 }
+    if std.text.ends_with(csym, "_day") {
+        is_day = 1
+    } else if std.text.ends_with(csym, "_night") {
+        is_day = 0
+    }
+    let wcode = wx_metno_symbol_to_wmo(csym)
+    let temp10 = wx_round_i64(wx_convert_temp_c(tc, imperial) * 10.0)
+    let feels10 = wx_round_i64(wx_convert_temp_c(fc, imperial) * 10.0)
+    let wind10 = wx_round_i64(wx_convert_wind_ms(wms, imperial) * 10.0)
+    let rh_i = wx_round_i64(rh)
+    let imp_i: i64 = if imperial { 1 } else { 0 }
+    let clean_label = wx_tsv_field(label, WX_LABEL_MAX_BYTES)
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("NOW\t$clean_label\t$temp10\t$feels10\t$wcode\t$is_day\t$rh_i\t$wind10\t$wdir\t$imp_i\t$now_s\n")
+    wx_append_metno_hourly(mut out, items, cur_idx, imperial, tz_offset_s)
+    wx_append_metno_daily(mut out, items, today_idx ?? cur_idx, imperial, tz_offset_s)
+    .Some(bytes_into_str(out))
+}
+
+/// Format a MET Norway `locationforecast/2.0/compact` JSON response into `NOW` / `HR` / `DAY` TSV.
+priv fn wx_format_metno(raw: str, label: str, imperial: bool, now_s: i64, tz_offset_s: i64) -> Option<str> {
+    let root = json_parse(raw) ?? return .None
+    if !(root is std.json.Value.Object { .. }) { return .None }
+    let props = wx_json_obj_at(root, "properties") ?? return .None
+    let items = wx_json_list(props, "timeseries") ?? return .None
+    wx_format_metno_series(items, label, imperial, now_s, tz_offset_s)
+}

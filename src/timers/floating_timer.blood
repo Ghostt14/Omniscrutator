@@ -1,0 +1,142 @@
+/// Optional always-on-top floating timer pill (macOS): snapshot builder, deduplicated host sync,
+/// `⌘K` pin/unpin toggle, and handlers for the pill's Pause/Resume and Close/Dismiss host events.
+/// Only one countdown or stopwatch floats at a time; Blood stays the single source of truth.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum FloatingTimerPhase { Hidden, Running, Paused, Done }
+
+/// Wire-ready state of the floating timer pill, cached in `LiveState.floating_timer_sent` so
+/// unchanged 1 Hz ticks never cross the native host bridge.
+@derive(Eq)
+pub struct FloatingTimerSnapshot {
+    pub timer_id: u32 = 0
+    pub phase: FloatingTimerPhase = FloatingTimerPhase.Hidden
+    pub clock: str = ""
+}
+
+/// Whether a timer item can be newly pinned to the floating pill (running or paused countdowns
+/// and stopwatches; scheduled alarms/reminders stay out of the pill).
+@budget(max_heap_allocs: 0)
+priv fn timer_can_float(it: TimerItem) -> bool {
+    !it.kind.is_scheduled() && (it.run == TimerRun.Running || it.run == TimerRun.Paused)
+}
+
+/// Whether the Timers `⌘K` menu should offer Float / Hide for `it`.
+@budget(max_heap_allocs: 0)
+priv fn timer_shows_float_action(it: TimerItem, floating_id: u32) -> bool {
+    if it.kind.is_scheduled() { return false }
+    timer_can_float(it) || (floating_id != 0 && it.id == floating_id)
+}
+
+/// Build the desired time-only floating pill snapshot for `floating_id` at `now_s`, or `Hidden`
+/// when nothing is pinned or the timer was removed/cleared.
+priv fn floating_timer_snapshot(timers: TimersState, floating_id: u32, now_s: i64) -> FloatingTimerSnapshot {
+    if floating_id == 0 { return FloatingTimerSnapshot {} }
+    for it in timers.items {
+        if it.id != floating_id { continue }
+        if it.kind.is_scheduled() { return FloatingTimerSnapshot {} }
+        if it.kind == TimerKind.Stopwatch {
+            let phase = match it.run {
+                TimerRun.Running => FloatingTimerPhase.Running
+                TimerRun.Paused => FloatingTimerPhase.Paused
+                TimerRun.Done => return FloatingTimerSnapshot {}
+            }
+            return FloatingTimerSnapshot {
+                timer_id: it.id,
+                phase,
+                clock: timer_format_clock(timer_item_elapsed(it, now_s)),
+            }
+        }
+        if it.run == TimerRun.Done {
+            return FloatingTimerSnapshot {
+                timer_id: it.id,
+                phase: FloatingTimerPhase.Done,
+                clock: "Done",
+            }
+        }
+        let phase = if it.run == TimerRun.Paused { FloatingTimerPhase.Paused } else { FloatingTimerPhase.Running }
+        return FloatingTimerSnapshot {
+            timer_id: it.id,
+            phase,
+            clock: timer_format_clock(timer_item_left(it, now_s)),
+        }
+    }
+    FloatingTimerSnapshot {}
+}
+
+/// Push the floating timer pill state to the macOS host only when it changes.
+/// Stays a strict no-op (never showing a pill) on non-macOS and in demo/headless runs.
+priv fn app_sync_floating_timer(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Notify } {
+    if !st.platform.is_macos() || !st.is_live() {
+        if st.live.floating_timer_id != 0 {
+            let snap = floating_timer_snapshot(st.live.timers, st.live.floating_timer_id, now_s)
+            if snap.phase is FloatingTimerPhase.Hidden { st.live.floating_timer_id = 0 }
+        }
+        if !(st.live.floating_timer_sent.phase is FloatingTimerPhase.Hidden) {
+            let hidden = FloatingTimerSnapshot {}
+            st.live.floating_timer_sent = hidden.clone()
+            host_set_floating_timer(host, hidden)
+        }
+        return ()
+    }
+    let next = floating_timer_snapshot(st.live.timers, st.live.floating_timer_id, now_s)
+    if next.phase is FloatingTimerPhase.Hidden {
+        st.live.floating_timer_id = 0
+    }
+    if next != st.live.floating_timer_sent {
+        st.live.floating_timer_sent = next.clone()
+        host_set_floating_timer(host, next)
+    }
+}
+
+/// Pin `id` to the floating timer pill (replacing any prior one), or hide it if already pinned.
+priv fn app_toggle_floating_timer(mut st: LauncherState, host: HostHandle, id: u32, now_s: i64, now_ns: u64) needs { Notify } {
+    if !st.platform.is_macos() || id == 0 { return () }
+    if st.live.floating_timer_id == id {
+        st.live.floating_timer_id = 0
+        app_sync_floating_timer(mut st, host, now_s)
+        app_set_toast(mut st, "Hid floating timer", now_ns)
+        st.dirty = true
+        return ()
+    }
+    let allowed = st.live.timers.items.any(|it: TimerItem| -> bool { it.id == id && timer_can_float(it) })
+    if !allowed { return () }
+    st.live.floating_timer_id = id
+    app_sync_floating_timer(mut st, host, now_s)
+    app_set_toast(mut st, "Floating on screen", now_ns)
+    st.dirty = true
+}
+
+/// Handle the floating pill's Pause/Resume button (`HostMenuEvent.FloatingTimerToggle`).
+/// Ignores queued clicks whose `event_timer_id` no longer matches the currently pinned timer.
+priv fn app_floating_timer_toggle_run(mut st: LauncherState, host: HostHandle, event_timer_id: u32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let id = st.live.floating_timer_id
+    if !st.platform.is_macos() || id == 0 || event_timer_id != id { return () }
+    let active = st.live.timers.items.any(|it: TimerItem| -> bool { it.id == id && timer_can_float(it) })
+    if !active { return () }
+    app_exec_timer_action(mut st, host, RowActionKind.TimerPause, id.to_u64(), now_ns)
+}
+
+/// Handle the floating pill's Close/Dismiss button (`HostMenuEvent.FloatingTimerDismiss`).
+/// Hides the pill without deleting a running/paused timer; dismisses (removes) a finished timer.
+/// Ignores queued clicks whose `event_timer_id` no longer matches the currently pinned timer.
+priv fn app_floating_timer_dismiss(mut st: LauncherState, host: HostHandle, event_timer_id: u32, now_s: i64, now_ns: u64) needs { AppServices } {
+    let id = st.live.floating_timer_id
+    if !st.platform.is_macos() || id == 0 || event_timer_id != id { return () }
+    let was_done = st.live.timers.items.any(|it: TimerItem| -> bool { it.id == id && it.run == TimerRun.Done })
+    st.live.floating_timer_id = 0
+    if was_done {
+        TimersState.remove(mut st.live.timers, id)
+        if !app_timers_commit(mut st, host, now_s) {
+            app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+        }
+        if st.mode is ViewMode.Timers {
+            let max_s = timers_max_scroll(st.live.timers.items.len())
+            if st.scroll_y > max_s { st.scroll_y = max_s }
+        }
+    } else {
+        app_sync_floating_timer(mut st, host, now_s)
+        st.dirty = true
+    }
+}

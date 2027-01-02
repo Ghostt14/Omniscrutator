@@ -1,0 +1,384 @@
+/// Linux window-management snapshots: parses the WINFRAME_LINUX_V1 payload os_linux_wm.c streams
+/// (X11 EWMH facts as TSV, Hyprland and sway IPC replies as raw JSON), turns it into the same
+/// WinGeometry the macOS frame math plans against, and picks the window the commands act on.
+/// Pure Blood: no host dependencies.
+namespace switchblade
+
+/// Shown when the session has no supported way to move another app's window.
+priv const WIN_LINUX_UNSUPPORTED_TOAST: str = "Window commands need X11, Hyprland or sway"
+
+/// The window-management backend os_linux_wm.c found for this session.
+@derive(Eq, Copy)
+pub enum WinLinuxBackend {
+    Unsupported,
+    X11,
+    Hyprland,
+    Sway,
+}
+
+/// One window a backend reported, in most-recently-focused order.
+pub struct WinLinuxWindow {
+    pub wid: u64 = 0
+    pub pid: u64 = 0
+    pub frame: ui.Rect = ui.Rect.zero()
+    pub fullscreen: bool = false
+    pub hidden: bool = false
+    pub app: str = ""
+}
+
+/// Everything one WINFRAME_LINUX_V1 payload says: backend, Switchblade's own pid, displays (sorted
+/// left to right) and windows in most-recently-focused order.
+pub struct WinLinuxSnapshot {
+    pub backend: WinLinuxBackend = WinLinuxBackend.Unsupported
+    pub self_pid: u64 = 0
+    pub displays: Vec<WinDisplay> = []
+    pub windows: Vec<WinLinuxWindow> = []
+}
+
+priv fn win_lin_f32(s: str) -> f32 {
+    (std.num.parse_f64(std.text.trim(s)) ?? 0.0).to_f32()
+}
+
+priv fn win_lin_backend(name: str) -> WinLinuxBackend {
+    if name == "x11" { WinLinuxBackend.X11 }
+    else if name == "hyprland" { WinLinuxBackend.Hyprland }
+    else if name == "sway" { WinLinuxBackend.Sway }
+    else { WinLinuxBackend.Unsupported }
+}
+
+/// The overlap of a and b, or a when they don't overlap (a missing or stale work area never
+/// collapses a display to nothing).
+@budget(max_heap_allocs: 0)
+priv fn win_rect_intersect_or(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x0 = std.num.max(a.x, b.x)
+    let y0 = std.num.max(a.y, b.y)
+    let x1 = std.num.min(a.right(), b.right())
+    let y1 = std.num.min(a.bottom(), b.bottom())
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 { a } else { ui.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } }
+}
+
+/// Parse a Hyprland window address such as "0x55d1a2b3c4d0" into its numeric id (0 when malformed).
+priv fn win_hypr_address(s: str) -> u64 {
+    let t = std.text.trim(s)
+    let digits = if std.text.starts_with(t, "0x") || std.text.starts_with(t, "0X") { t[2..t.len()].clone() } else { t.clone() }
+    if digits.len() == 0 || digits.len() > 16 { return 0 }
+    let v: Option<u64> = try std.num.parse_u64_radix(digits, 16)
+    v ?? 0
+}
+
+priv fn win_json_num(v: std.json.Value, key: str) -> f32 {
+    match json_num_text(v, key) {
+        .Some(t) => win_lin_f32(t)
+        .None => 0.0
+    }
+}
+
+priv fn win_json_at(v: std.json.Value, i: u64) -> f32 {
+    match (try v.at(i)).ok() {
+        .Some(n) => win_lin_f32(json_as_num_text(n) ?? "0")
+        .None => 0.0
+    }
+}
+
+priv fn win_json_pair(v: std.json.Value, key: str) -> (f32, f32) {
+    match json_get(v, key) {
+        .Some(l) => (win_json_at(l, 0), win_json_at(l, 1))
+        .None => (0.0, 0.0)
+    }
+}
+
+/// A JSON flag that may be a bool or a number (Hyprland's `fullscreen` became an int in 0.42).
+priv fn win_json_flag(v: std.json.Value, key: str) -> bool {
+    match json_get(v, key) {
+        .Some(std.json.Value.Bool { value: b }) => b
+        .Some(std.json.Value.Number { value: n }) => win_lin_f32(n.text) != 0.0
+        _ => false
+    }
+}
+
+priv fn win_json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is std.json.Value.List { items } {
+        for i: u64 in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+/// Non-zero Hyprland workspace id from a `{ "id": ... }` object (negative for named/special
+/// workspaces; 0 means no active special workspace).
+priv fn win_hypr_ws_id(v: std.json.Value, key: str) -> Option<i64> {
+    let ws = json_get(v, key) ?? return .None
+    let txt = json_num_text(ws, "id") ?? return .None
+    let id = (try std.num.parse_i64(std.text.trim(txt))).ok() ?? return .None
+    if id == 0 { .None } else { .Some(id) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn win_i64_contains(xs: Vec<i64>, target: i64) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Displays and currently visible workspace ids from `hyprctl -j monitors`: logical size is the
+/// pixel size over scale (swapped for 90° and 270° transforms), and the visible rect drops the
+/// `reserved` [left, top, right, bottom] bars.
+priv fn win_hypr_displays(raw: str) -> (Vec<WinDisplay>, Vec<i64>) {
+    let out: Vec<WinDisplay> = []
+    let visible_ws: Vec<i64> = []
+    let root = json_parse(raw) ?? return (out, visible_ws)
+    for m in win_json_items(root) {
+        if json_bool(m, "disabled", false) { continue }
+        let scale_raw = win_json_num(m, "scale")
+        let scale = if scale_raw > 0.0 { scale_raw } else { 1.0 }
+        let pw = (win_json_num(m, "width") / scale).round()
+        let ph = (win_json_num(m, "height") / scale).round()
+        let rotated = json_u64(m, "transform", 0) % 2 == 1
+        let (w, h): (f32, f32) = if rotated { (ph, pw) } else { (pw, ph) }
+        if w <= 0.0 || h <= 0.0 { continue }
+        if win_hypr_ws_id(m, "activeWorkspace") is .Some(id) { visible_ws.push(id) }
+        if win_hypr_ws_id(m, "specialWorkspace") is .Some(id) { visible_ws.push(id) }
+        let frame = ui.Rect.new(win_json_num(m, "x"), win_json_num(m, "y"), w, h)
+        let (rl, rt) = win_json_pair(m, "reserved")
+        let (rr, rb): (f32, f32) = match json_get(m, "reserved") {
+            .Some(l) => (win_json_at(l, 2), win_json_at(l, 3))
+            .None => (0.0, 0.0)
+        }
+        let vis = ui.Rect.new(frame.x + rl, frame.y + rt, ui.nonneg_f32(w - rl - rr), ui.nonneg_f32(h - rt - rb))
+        out.push(WinDisplay { frame, visible: if vis.w >= 1.0 && vis.h >= 1.0 { vis } else { frame }, scale })
+    }
+    (out, visible_ws)
+}
+
+/// Windows from `hyprctl -j clients`, mapped ones only, in focus-history order. Hyprland reports
+/// `hidden: false` for windows on off-screen workspaces, so treat unpinned clients outside
+/// `visible_ws` as hidden when monitors report active workspaces.
+priv fn win_hypr_windows(raw: str, visible_ws: Vec<i64>) -> Vec<WinLinuxWindow> {
+    let ranked: Vec<(u64, WinLinuxWindow)> = []
+    let root = json_parse(raw) ?? return []
+    for c in win_json_items(root) {
+        if !json_bool(c, "mapped", true) { continue }
+        let (x, y) = win_json_pair(c, "at")
+        let (w, h) = win_json_pair(c, "size")
+        let rank = json_u64(c, "focusHistoryID", 1_000_000)
+        let off_ws = if visible_ws.len() > 0 && !json_bool(c, "pinned", false) {
+            match win_hypr_ws_id(c, "workspace") {
+                .Some(id) => !win_i64_contains(visible_ws, id)
+                .None => false
+            }
+        } else {
+            false
+        }
+        ranked.push((rank, WinLinuxWindow {
+            wid: win_hypr_address(json_str(c, "address")),
+            pid: json_u64(c, "pid", 0),
+            frame: ui.Rect.new(x, y, w, h),
+            fullscreen: win_json_flag(c, "fullscreen"),
+            hidden: json_bool(c, "hidden", false) || off_ws,
+            app: json_trimmed(c, "class"),
+        }))
+    }
+    ranked.sort_by(|a: (u64, WinLinuxWindow), b: (u64, WinLinuxWindow)| -> std.Ordering { std.Ord.cmp(a.0, b.0) })
+    [r.1.clone() for r: (u64, WinLinuxWindow) in ranked]
+}
+
+priv fn win_sway_rect(node: std.json.Value) -> ui.Rect {
+    match json_get(node, "rect") {
+        .Some(r) => ui.Rect.new(win_json_num(r, "x"), win_json_num(r, "y"), win_json_num(r, "width"), win_json_num(r, "height"))
+        .None => ui.Rect.zero()
+    }
+}
+
+/// A sway window's outer frame including its title bar. sway-ipc excludes `deco_rect` from `rect`,
+/// while `move` and `resize set` place the container with its title bar included.
+priv fn win_sway_window_rect(node: std.json.Value, fullscreen: bool) -> ui.Rect {
+    let r = win_sway_rect(node)
+    if fullscreen || r.w <= 0.0 || r.h <= 0.0 { return r }
+    let deco_h = match json_get(node, "deco_rect") {
+        .Some(d) => ui.nonneg_f32(win_json_num(d, "height"))
+        .None => 0.0
+    }
+    if deco_h <= 0.0 { r } else { ui.Rect.new(r.x, r.y - deco_h, r.w, r.h + deco_h) }
+}
+
+/// A sway node's children (tiled, then floating) ordered by its `focus` list, most recent first.
+priv fn win_sway_children_mru(node: std.json.Value) -> Vec<std.json.Value> {
+    let kids: Vec<std.json.Value> = []
+    for key in ["nodes", "floating_nodes"] {
+        if json_get(node, key) is .Some(l) {
+            for k in win_json_items(l) { kids.push(k.clone()) }
+        }
+    }
+    let focus: Vec<u64> = []
+    if json_get(node, "focus") is .Some(fl) {
+        for f in win_json_items(fl) { focus.push(parse_u64(json_as_num_text(f) ?? "") ?? 0) }
+    }
+    let out: Vec<std.json.Value> = []
+    let used: Vec<bool> = [false for _i: u64 in 0..kids.len()]
+    for id in focus {
+        for i: u64 in 0..kids.len() {
+            if !used[i] && json_u64(kids[i].clone(), "id", 0) == id { used[i] = true; out.push(kids[i].clone()); break () }
+        }
+    }
+    for i: u64 in 0..kids.len() {
+        if !used[i] { out.push(kids[i].clone()) }
+    }
+    out
+}
+
+priv fn win_sway_collect(node: std.json.Value, mut out: Vec<WinLinuxWindow>, depth: u64) {
+    if depth > 64 { return () }
+    if json_has(node, "pid") && json_u64(node, "pid", 0) > 0 {
+        let app0 = json_trimmed(node, "app_id")
+        let app = if app0.len() > 0 { app0 } else {
+            match json_get(node, "window_properties") {
+                .Some(wp) => json_trimmed(wp, "class")
+                .None => ""
+            }
+        }
+        let fullscreen = json_u64(node, "fullscreen_mode", 0) != 0
+        out.push(WinLinuxWindow {
+            wid: json_u64(node, "id", 0),
+            pid: json_u64(node, "pid", 0),
+            frame: win_sway_window_rect(node, fullscreen),
+            fullscreen,
+            hidden: !json_bool(node, "visible", true),
+            app,
+        })
+        return ()
+    }
+    for k in win_sway_children_mru(node) { win_sway_collect(k, mut out, depth + 1) }
+}
+
+/// Displays and windows from sway's GET_TREE reply. Each output's visible rect is its focused
+/// workspace's rect (which already leaves out bars); windows come in focus order.
+priv fn win_sway_parse_tree(raw: str) -> (Vec<WinDisplay>, Vec<WinLinuxWindow>) {
+    let displays: Vec<WinDisplay> = []
+    let windows: Vec<WinLinuxWindow> = []
+    let root = json_parse(raw) ?? return (displays, windows)
+    for out_node in win_sway_children_mru(root) {
+        if json_str(out_node, "type") != "output" || json_str(out_node, "name") == "__i3" { continue }
+        let frame = win_sway_rect(out_node)
+        if frame.w <= 0.0 || frame.h <= 0.0 { continue }
+        let workspaces = win_sway_children_mru(out_node)
+        let vis = if workspaces.len() > 0 { win_rect_intersect_or(frame, win_sway_rect(workspaces[0].clone())) } else { frame }
+        let sc = win_json_num(out_node, "scale")
+        displays.push(WinDisplay { frame, visible: vis, scale: if sc > 0.0 { sc } else { 1.0 } })
+        for ws in workspaces { win_sway_collect(ws, mut windows, 0) }
+    }
+    (displays, windows)
+}
+
+/// Index of the end of the line starting at `from` (the next '\n', or raw.len).
+@budget(max_heap_allocs: 0)
+priv fn win_lin_line_end(raw: str, from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= raw.len() || raw.byte(i) == '\n' { break i }
+        continue(i + 1)
+    }
+}
+
+/// Parse a WINFRAME_LINUX_V1 payload. Lines are TSV (BACKEND, SELF, WORKAREA, SCR, WIN, ACTIVE);
+/// `JSON <name> <len>` is followed by exactly len bytes of an IPC reply. Anything else, including
+/// an empty or unknown payload, reads as an Unsupported backend with nothing in it.
+priv fn win_linux_parse(raw: str) -> WinLinuxSnapshot {
+    let snap = WinLinuxSnapshot {}
+    let first_end = win_lin_line_end(raw, 0)
+    if strip_cr(raw[0..first_end].clone()) != "WINFRAME_LINUX_V1" { return snap }
+    let workarea = ui.Rect.zero()
+    let has_scr_vis = false
+    let active: u64 = 0
+    let x11_windows: Vec<WinLinuxWindow> = []
+    let hypr_visible_ws: Vec<i64> = []
+    let hypr_clients: Vec<str> = []
+    let pos = first_end + 1
+    while pos < raw.len() {
+        let end = win_lin_line_end(raw, pos)
+        let ln = strip_cr(raw[pos..end].clone())
+        pos = end + 1
+        if ln.len() == 0 { continue }
+        let f = std.text.split(ln, "\t")
+        let tag = f[0].clone()
+        if tag == "BACKEND" && f.len() >= 2 {
+            snap.backend = win_lin_backend(std.text.trim(f[1]))
+        } else if tag == "SELF" && f.len() >= 2 {
+            snap.self_pid = parse_u64(std.text.trim(f[1])) ?? 0
+        } else if tag == "WORKAREA" && f.len() >= 5 {
+            workarea = ui.Rect.new(win_lin_f32(f[1]), win_lin_f32(f[2]), win_lin_f32(f[3]), win_lin_f32(f[4]))
+        } else if tag == "SCR" && f.len() >= 5 {
+            let fr = ui.Rect.new(win_lin_f32(f[1]), win_lin_f32(f[2]), win_lin_f32(f[3]), win_lin_f32(f[4]))
+            if fr.w > 0.0 && fr.h > 0.0 {
+                let vis = if f.len() >= 9 {
+                    has_scr_vis = true
+                    let vr = ui.Rect.new(win_lin_f32(f[5]), win_lin_f32(f[6]), win_lin_f32(f[7]), win_lin_f32(f[8]))
+                    win_rect_intersect_or(fr, vr)
+                } else {
+                    fr
+                }
+                snap.displays.push(WinDisplay { frame: fr, visible: vis })
+            }
+        } else if tag == "ACTIVE" && f.len() >= 2 {
+            active = parse_u64(std.text.trim(f[1])) ?? 0
+        } else if tag == "WIN" && f.len() >= 9 {
+            x11_windows.push(WinLinuxWindow {
+                wid: parse_u64(f[1]) ?? 0,
+                pid: parse_u64(f[2]) ?? 0,
+                frame: ui.Rect.new(win_lin_f32(f[3]), win_lin_f32(f[4]), win_lin_f32(f[5]), win_lin_f32(f[6])),
+                fullscreen: f[7] == "1",
+                hidden: f[8] == "1",
+                app: if f.len() >= 10 { std.text.trim(f[9]) } else { "" },
+            })
+        } else if tag == "JSON" && f.len() >= 3 {
+            let n = parse_u64(f[2]) ?? 0
+            if pos > raw.len() || n > raw.len() - pos || !std.text.is_char_boundary(raw, pos + n) { break () }
+            let body = raw[pos..(pos + n)].clone()
+            pos = pos + n
+            let name = f[1].clone()
+            if name == "monitors" {
+                let (ds, ws_ids) = win_hypr_displays(body)
+                for d in ds { snap.displays.push(d) }
+                for id in ws_ids { hypr_visible_ws.push(id) }
+            } else if name == "clients" {
+                hypr_clients.push(body)
+            } else if name == "tree" {
+                let (ds, ws) = win_sway_parse_tree(body)
+                for d in ds { snap.displays.push(d) }
+                for w in ws { snap.windows.push(w.clone()) }
+            }
+        }
+    }
+    if !has_scr_vis && workarea.w > 0.0 && workarea.h > 0.0 {
+        for d in mut snap.displays {
+            d.visible = win_rect_intersect_or(d.frame, workarea)
+        }
+    }
+    for body in hypr_clients {
+        for w in win_hypr_windows(body, hypr_visible_ws) { snap.windows.push(w.clone()) }
+    }
+    for w in x11_windows { if w.wid == active && active != 0 { snap.windows.push(w.clone()) } }
+    for w in x11_windows { if w.wid != active || active == 0 { snap.windows.push(w.clone()) } }
+    snap.displays.sort_by(|a: WinDisplay, b: WinDisplay| -> std.Ordering {
+        if a.frame.x != b.frame.x { std.Ord.cmp(a.frame.x, b.frame.x) } else { std.Ord.cmp(a.frame.y, b.frame.y) }
+    })
+    for i: u64 in 0..snap.displays.len() { snap.displays[i].index = i }
+    snap
+}
+
+/// Whether w is Switchblade's own panel (by pid, or by its "switchblade" class/app id).
+@budget(max_heap_allocs: 0)
+priv fn win_linux_is_self(w: WinLinuxWindow, self_pid: u64) -> bool {
+    (self_pid > 0 && w.pid == self_pid) || std.text.eq_ignore_ascii_case(w.app, "switchblade")
+}
+
+/// The geometry the frame math plans against: every display, and as the target the most recently
+/// focused window that is not Switchblade itself, not hidden or minimized, and has a real size.
+priv fn win_linux_geometry(snap: WinLinuxSnapshot) -> Option<WinGeometry> {
+    if snap.backend is WinLinuxBackend.Unsupported || snap.displays.len() == 0 { return .None }
+    let target: Option<WinTarget> = for w in snap.windows.clone() {
+        if !w.hidden && !win_linux_is_self(w, snap.self_pid) && w.frame.w > 0.0 && w.frame.h > 0.0 {
+            break Option<WinTarget>.Some(WinTarget { pid: w.pid, wid: w.wid, frame: w.frame, fullscreen: w.fullscreen, app: w.app.clone() })
+        }
+    } else { Option<WinTarget>.None }
+    .Some(WinGeometry { primary_h: 0.0, displays: snap.displays.clone(), target })
+}

@@ -1,0 +1,509 @@
+/// Paste Deck: 120 Hz physical layered glass card stack over `ClipboardHistory.paste_stack`.
+/// Pure FIFO queue rotation/indexing, pointer drag thresholds (`dx > +68` Paste, `dx < -68` Drop),
+/// 160 ms committed fly-off, `POP` / `REFLOW` spring physics, Reduce Motion snapping, and input dispatch.
+namespace switchblade
+
+priv const DECK_MAX_VISIBLE: u64 = 7
+priv const DECK_DRAG_THRESHOLD_PT: f32 = 68.0
+priv const DECK_FLY_DURATION_NS: u64 = 160_000_000
+priv const DECK_FLY_TARGET_X: f32 = 440.0
+priv const DECK_CARD_W: f32 = 360.0
+priv const DECK_CARD_H: f32 = 190.0
+priv const DECK_CARD_Y: f32 = 114.0
+priv const DECK_STEP_Y: f32 = 10.0
+priv const DECK_STEP_SCALE: f32 = 0.04
+
+/// `ui.motion.POP.enter` (`0.25s`, `0.15` bounce) for card snap-back and peel release.
+priv const DECK_POP_SPRING: Spring = Spring { duration: 0.25, bounce: 0.15 }
+/// `ui.motion.REFLOW.exit` (`0.32s`, critically damped) for promoting buried cards forward.
+priv const DECK_REFLOW_SPRING: Spring = Spring { duration: 0.32, bounce: 0.0 }
+/// Smooth critically damped spring driving the top-left draining `STROKE_ARC` progress ring.
+priv const DECK_RING_SPRING: Spring = Spring { duration: 0.28, bounce: 0.0 }
+
+/// Direction of an in-flight 160 ms committed card exit.
+@derive(Eq, Copy)
+pub enum DeckExitKind {
+    None,
+    PasteRight,
+    DropLeft,
+}
+
+/// Result of releasing a pointer drag on the active top card.
+@derive(Eq, Copy)
+pub enum DeckDragOutcome {
+    None,
+    Cancelled,
+    PasteTop,
+    DropTop,
+}
+
+/// Active pointer-drag threshold zone relative to `±DECK_DRAG_THRESHOLD_PT`.
+@derive(Eq, Copy)
+pub enum DeckThresholdSide {
+    Neutral,
+    PasteRight,
+    DropLeft,
+}
+
+/// Evaluated 120 Hz per-frame pose of the Paste Deck stack, active top card, fly-off card, and ring.
+@derive(Copy)
+pub struct PasteDeckPose {
+    pub top_dx: f32 = 0.0
+    pub top_dy: f32 = 0.0
+    pub top_lift: f32 = 0.0
+    pub paste_badge_a: f32 = 0.0
+    pub drop_badge_a: f32 = 0.0
+    pub reflow_offset: f32 = 0.0
+    pub fly_active: bool = false
+    pub fly_clip_id: ClipId = ClipId { raw: 0 }
+    pub fly_dx: f32 = 0.0
+    pub fly_dy: f32 = 0.0
+    pub fly_alpha: f32 = 0.0
+    pub fly_kind: DeckExitKind = DeckExitKind.None
+    pub ring_level: f32 = 0.0
+    pub moving: bool = false
+}
+
+/// Overlay state for Paste Deck inside `ViewMode.Clipboard` (zero extra `ViewMode` variants).
+pub struct PasteDeckState {
+    pub open: bool = false
+    pub summoned_direct: bool = false
+    pub demo_seeded: bool = false
+    pub session_total: u64 = 0
+    pub dragging: bool = false
+    pub drag_clip_id: Option<ClipId> = .None
+    pub drag_start_x: f32 = 0.0
+    pub drag_start_y: f32 = 0.0
+    pub drag_dx: f32 = 0.0
+    pub drag_dy: f32 = 0.0
+    pub threshold_side: DeckThresholdSide = DeckThresholdSide.Neutral
+    pub snap_t0_ns: u64 = 0
+    pub snap_x_seg: ui.motion.Segment = segment_rest(0.0)
+    pub snap_y_seg: ui.motion.Segment = segment_rest(0.0)
+    pub reflow_t0_ns: u64 = 0
+    pub reflow_seg: ui.motion.Segment = segment_rest(0.0)
+    pub fly_kind: DeckExitKind = DeckExitKind.None
+    pub fly_clip_id: ClipId = ClipId { raw: 0 }
+    pub fly_t0_ns: u64 = 0
+    pub fly_x0: f32 = 0.0
+    pub fly_y0: f32 = 0.0
+    pub ring_init: bool = false
+    pub ring_t0_ns: u64 = 0
+    pub ring_seg: ui.motion.Segment = segment_rest(0.0)
+    pub scoped_ready: bool = false
+    pub scoped_filtered: bool = false
+    pub scoped_count: u64 = 0
+    pub together_open: bool = false
+    pub together_format: PasteTogetherFormat = PasteTogetherFormat.Newline
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PasteDeckState.reset_drag(mut deck: PasteDeckState) {
+    deck.dragging = false
+    deck.drag_clip_id = .None
+    deck.drag_start_x = 0.0
+    deck.drag_start_y = 0.0
+    deck.drag_dx = 0.0
+    deck.drag_dy = 0.0
+    deck.threshold_side = DeckThresholdSide.Neutral
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PasteDeckState.reset_gesture(mut deck: PasteDeckState) {
+    deck = PasteDeckState {
+        open: deck.open,
+        summoned_direct: deck.summoned_direct,
+        demo_seeded: deck.demo_seeded,
+        session_total: deck.session_total,
+        scoped_ready: deck.scoped_ready,
+        scoped_filtered: deck.scoped_filtered,
+        scoped_count: deck.scoped_count,
+    }
+}
+
+/// Reset transient drag and animation tracks while closing Paste Deck.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_close(mut deck: PasteDeckState) {
+    deck = PasteDeckState { session_total: deck.session_total }
+}
+
+/// Keep `session_total` monotonically covering the current stack run, resetting to `0`
+/// (and clearing any stale Paste Together preview flag) once drained.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_sync_total(mut deck: PasteDeckState, stack_len: u64) {
+    if stack_len == 0 {
+        deck.session_total = 0
+        deck.together_open = false
+    } else if deck.session_total < stack_len {
+        deck.session_total = stack_len
+    }
+}
+
+/// Cancel an active top-card drag when the dragged clip is no longer at the front of `stack`.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_reconcile_drag(mut deck: PasteDeckState, stack: Vec<ClipId>) {
+    if !deck.dragging { return () }
+    if deck.drag_clip_id is .Some(cid) {
+        if stack.len() == 0 || stack[0] != cid {
+            PasteDeckState.reset_drag(mut deck)
+        }
+    } else if stack.len() == 0 {
+        PasteDeckState.reset_drag(mut deck)
+    }
+}
+
+/// Sync `session_total` and cancel any active drag whose card left the front of `stack`.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_sync_stack(mut deck: PasteDeckState, stack: Vec<ClipId>) {
+    paste_deck_sync_total(mut deck, stack.len())
+    paste_deck_reconcile_drag(mut deck, stack)
+}
+
+/// Queue up to `max_n` newest clips from `h.items` into `h.paste_stack` in FIFO order; returns stack depth.
+priv fn paste_deck_queue_top(mut h: ClipboardHistory, max_n: u64) -> u64 {
+    let take_n = std.num.min(h.items.len(), max_n)
+    for i: u64 in 0..take_n {
+        let _ = clip_stack_push(mut h, h.items[i].id)
+    }
+    h.paste_stack.len()
+}
+
+priv fn deck_seed_demo_card(mut h: ClipboardHistory, idx: u64, bundle: str, name: str) {
+    if h.items[idx].src_bundle.len() == 0 { h.items[idx].src_bundle = bundle.clone() }
+    if h.items[idx].src_name.len() == 0 { h.items[idx].src_name = name.clone() }
+    let _ = clip_stack_push(mut h, h.items[idx].id)
+}
+
+/// Pre-populate 4 clean, diverse synthetic demo clips in `h.paste_stack` for `--demo` Paste Deck runs.
+priv fn paste_deck_seed_demo(mut h: ClipboardHistory) -> u64 {
+    if h.paste_stack.len() > 0 || h.items.len() == 0 {
+        return h.paste_stack.len()
+    }
+    if h.items.len() >= 8 {
+        deck_seed_demo_card(mut h, 0, "com.apple.Terminal", "Terminal")
+        deck_seed_demo_card(mut h, 1, "com.apple.Safari", "Safari")
+        deck_seed_demo_card(mut h, 5, "com.apple.Notes", "Notes")
+        deck_seed_demo_card(mut h, 7, "com.apple.systempreferences", "System Settings")
+        h.paste_stack.len()
+    } else {
+        paste_deck_queue_top(mut h, 4)
+    }
+}
+
+/// Rotate `h.paste_stack` left by `steps` slots in place (`[a, b, c]` by `1` -> `[b, c, a]`).
+priv fn paste_deck_rotate(mut h: ClipboardHistory, steps: u64) {
+    let n = h.paste_stack.len()
+    let k = if n > 1 { steps % n } else { 0 }
+    if k > 0 { h.stack_revision += 1 }
+    for _ in 0..k {
+        if (try h.paste_stack.remove_copy(0)).ok() is .Some(first) {
+            h.paste_stack.push(first)
+        }
+    }
+}
+
+/// Rotate the front card of `h.paste_stack` to the bottom (`[a, b, c] -> [b, c, a]`).
+priv fn paste_deck_sink_front(mut h: ClipboardHistory) -> Option<ClipId> {
+    if h.paste_stack.len() == 0 { return .None }
+    let first = h.paste_stack[0]
+    paste_deck_rotate(mut h, 1)
+    .Some(first)
+}
+
+/// Pop and return the `idx`-th card (`0`-based, backing `⌘1..⌘9`) from `h.paste_stack`.
+priv fn paste_deck_pop_at(mut h: ClipboardHistory, idx: u64) -> Option<ClipId> {
+    let id = h.paste_stack.remove_copy(idx) ?? return .None
+    h.stack_revision += 1
+    .Some(id)
+}
+
+/// Resolve up to `max_vis` queued `ClipId`s in `h.paste_stack` into live indices in `h.items`.
+priv fn paste_deck_visible_indices(h: ClipboardHistory, max_vis: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(std.num.min(h.paste_stack.len(), max_vis))
+    for sid in h.paste_stack {
+        if out.len() >= max_vis { break () }
+        if clip_find_id(h.items, sid) is .Some(idx) {
+            out.push(idx)
+        }
+    }
+    out
+}
+
+/// Resolve up to `max_vis` queued `ClipId`s in `h.paste_stack` into live `ClipEntry` records.
+priv fn paste_deck_visible_entries(h: ClipboardHistory, max_vis: u64) -> Vec<ClipEntry> {
+    let idxs = paste_deck_visible_indices(h, max_vis)
+    let out: Vec<ClipEntry> = Vec.with_capacity(idxs.len())
+    for idx in idxs { out.push(h.items[idx].clone()) }
+    out
+}
+
+/// Exact centered card rect at fractional stack `depth` (`0.0` = `360 × 190` top card, stepping `+10 pt` down & `-0.04` scale).
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_card_rect(depth: f32) -> ui.Rect {
+    let d = std.num.max(depth, 0.0)
+    let sc = std.num.max(1.0 - DECK_STEP_SCALE * d, 0.56)
+    let w = snap_half_pt(DECK_CARD_W * sc)
+    let h = snap_half_pt(DECK_CARD_H * sc)
+    let x = snap_half_pt((PANEL_W - w) * 0.5)
+    let bottom = DECK_CARD_Y + DECK_CARD_H + DECK_STEP_Y * d
+    ui.Rect { x, y: snap_half_pt(bottom - h), w, h }
+}
+
+/// Top-left progress ring + `"k of N"` pill bounds for hit/snapshot reporting.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_progress_rect() -> ui.Rect {
+    ui.Rect { x: SPINE_X, y: HEADER_H + 10.0, w: 112.0, h: 24.0 }
+}
+
+/// Empty-state container rect when Paste Deck holds zero queued cards.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_empty_box_rect() -> ui.Rect {
+    ui.Rect { x: (PANEL_W - 404.0) * 0.5, y: 132.0, w: 404.0, h: 124.0 }
+}
+
+/// 1-click `"Queue top 5 clips into Deck"` button rect shown when Paste Deck is empty.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_queue_btn_rect() -> ui.Rect {
+    ui.Rect { x: (PANEL_W - 276.0) * 0.5, y: 268.0, w: 276.0, h: 32.0 }
+}
+
+/// Hit-test the empty-deck `"Queue top 5 clips into Deck"` button.
+@budget(max_heap_allocs: 0)
+priv fn hit_test_paste_deck_queue_btn(px: f32, py: f32, stack_n: u64, clip_total: u64) -> bool {
+    stack_n == 0 && clip_total > 0 && hit_test_rect(paste_deck_queue_btn_rect(), 4.0, px, py)
+}
+
+/// Hit-test a buried card's exposed `10 pt` bottom peek strip (`1 .. vis_n - 1`), returning its 0-based deck index.
+@budget(max_heap_allocs: 0)
+priv fn hit_test_paste_deck_buried_card(px: f32, py: f32, vis_n: u64) -> Option<u64> {
+    if vis_n <= 1 { return .None }
+    for i: u64 in 1..vis_n {
+        let cur = paste_deck_card_rect(i.to_f32())
+        let prev = paste_deck_card_rect((i - 1).to_f32())
+        let lip = ui.Rect { x: cur.x, y: prev.bottom(), w: cur.w, h: std.num.max(cur.bottom() - prev.bottom(), 0.0) }
+        if py > prev.bottom() && hit_test_rect(lip, 0.0, px, py) { return .Some(i) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn deck_dt_s(t0_ns: u64, now_ns: u64) -> f32 {
+    if now_ns <= t0_ns { 0.0 } else { ((now_ns - t0_ns).to_f64() / 1_000_000_000.0).to_f32() }
+}
+
+/// Begin a 1:1 pointer drag on the active top card.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_begin_drag(mut deck: PasteDeckState, px: f32, py: f32) {
+    PasteDeckState.reset_drag(mut deck)
+    deck.dragging = true
+    deck.drag_start_x = px
+    deck.drag_start_y = py
+    deck.snap_x_seg = segment_rest(0.0)
+    deck.snap_y_seg = segment_rest(0.0)
+}
+
+/// Update live pointer drag deltas; returns `-1` or `1` on the frame the pointer crosses `±68 pt` (else `0`).
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_update_drag(mut deck: PasteDeckState, px: f32, py: f32) -> i8 {
+    if !deck.dragging { return 0 }
+    deck.drag_dx = px - deck.drag_start_x
+    deck.drag_dy = py - deck.drag_start_y
+    let next_side = if deck.drag_dx > DECK_DRAG_THRESHOLD_PT { DeckThresholdSide.PasteRight }
+        else if deck.drag_dx < -DECK_DRAG_THRESHOLD_PT { DeckThresholdSide.DropLeft }
+        else { DeckThresholdSide.Neutral }
+    let crossed: i8 = if next_side != deck.threshold_side {
+        match next_side {
+            DeckThresholdSide.PasteRight => 1
+            DeckThresholdSide.DropLeft => -1
+            DeckThresholdSide.Neutral => 0
+        }
+    } else {
+        0
+    }
+    deck.threshold_side = next_side
+    crossed
+}
+
+/// Release an active pointer drag: commits Paste (`dx > +68`), commits Drop (`dx < -68`), or springs back to rest.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_end_drag(mut deck: PasteDeckState, reduced_motion: bool, now_ns: u64) -> (DeckDragOutcome, f32, f32) {
+    if !deck.dragging { return (DeckDragOutcome.None, 0.0, 0.0) }
+    let dx = deck.drag_dx
+    let dy = std.num.clamp(deck.drag_dy * 0.28, -28.0, 28.0)
+    PasteDeckState.reset_drag(mut deck)
+    if dx > DECK_DRAG_THRESHOLD_PT {
+        (DeckDragOutcome.PasteTop, dx, dy)
+    } else if dx < -DECK_DRAG_THRESHOLD_PT {
+        (DeckDragOutcome.DropTop, dx, dy)
+    } else {
+        if !reduced_motion && (dx.abs() >= 0.5 || dy.abs() >= 0.5) {
+            deck.snap_t0_ns = now_ns
+            deck.snap_x_seg = spring_segment(DECK_POP_SPRING, dx, 0.0, 0.0)
+            deck.snap_y_seg = spring_segment(DECK_POP_SPRING, dy, 0.0, 0.0)
+        } else {
+            deck.snap_x_seg = segment_rest(0.0)
+            deck.snap_y_seg = segment_rest(0.0)
+        }
+        (DeckDragOutcome.Cancelled, dx, dy)
+    }
+}
+
+/// Retarget the draining progress ring toward `stack_len / session_total` from its live pose at `now_ns`.
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_retarget_ring(mut deck: PasteDeckState, stack_len: u64, reduced_motion: bool, now_ns: u64) {
+    paste_deck_sync_total(mut deck, stack_len)
+    let target: f32 = if deck.session_total > 0 && stack_len > 0 {
+        clamp_unit(stack_len.to_f32() / deck.session_total.to_f32())
+    } else {
+        0.0
+    }
+    if !deck.ring_init || reduced_motion {
+        deck.ring_init = true
+        deck.ring_t0_ns = now_ns
+        deck.ring_seg = segment_rest(target)
+    } else {
+        deck.ring_seg = spring_retarget(DECK_RING_SPRING, deck.ring_seg, deck_dt_s(deck.ring_t0_ns, now_ns), target)
+        deck.ring_t0_ns = now_ns
+    }
+}
+
+/// Start the 160 ms exit fly-off for `cid` and spring buried cards up by one slot (`POP` spring, or instant if `reduced_motion`).
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_trigger_peel(mut deck: PasteDeckState, cid: ClipId, kind: DeckExitKind, from_x: f32, from_y: f32, new_stack_len: u64, reduced_motion: bool, now_ns: u64) {
+    if !deck.ring_init && deck.session_total > 0 {
+        deck.ring_init = true
+        deck.ring_t0_ns = now_ns
+        let prev_n = std.num.min(new_stack_len + 1, deck.session_total)
+        deck.ring_seg = segment_rest(clamp_unit(prev_n.to_f32() / deck.session_total.to_f32()))
+    }
+    paste_deck_retarget_ring(mut deck, new_stack_len, reduced_motion, now_ns)
+    deck.snap_x_seg = segment_rest(0.0)
+    deck.snap_y_seg = segment_rest(0.0)
+    if reduced_motion {
+        deck.fly_kind = DeckExitKind.None
+        deck.reflow_seg = segment_rest(0.0)
+    } else {
+        deck.fly_kind = kind
+        deck.fly_clip_id = cid
+        deck.fly_t0_ns = now_ns
+        deck.fly_x0 = from_x
+        deck.fly_y0 = from_y
+        if new_stack_len > 0 {
+            deck.reflow_t0_ns = now_ns
+            deck.reflow_seg = spring_segment(DECK_POP_SPRING, 1.0, 0.0, 0.0)
+        } else {
+            deck.reflow_seg = segment_rest(0.0)
+        }
+    }
+}
+
+/// Start a smooth `REFLOW` spring after sinking/cycling or popping an interior card (instant if `reduced_motion`).
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_trigger_reflow(mut deck: PasteDeckState, reduced_motion: bool, now_ns: u64) {
+    if reduced_motion {
+        deck.reflow_seg = segment_rest(0.0)
+    } else {
+        deck.reflow_t0_ns = now_ns
+        deck.reflow_seg = spring_segment(DECK_REFLOW_SPRING, 1.0, 0.0, 0.0)
+    }
+}
+
+/// Pure closed-form 120 Hz evaluation of Paste Deck springs and fly-offs at `now_ns` (`0` heap allocations, `0` mutation).
+@budget(max_heap_allocs: 0)
+priv fn paste_deck_eval_pose(deck: PasteDeckState, stack_len: u64, reduced_motion: bool, now_ns: u64) -> PasteDeckPose {
+    let eff_total = std.num.max(deck.session_total, stack_len)
+    let target_ring: f32 = if eff_total > 0 && stack_len > 0 { clamp_unit(stack_len.to_f32() / eff_total.to_f32()) } else { 0.0 }
+    let moving = false
+    let top_dx: f32 = 0.0
+    let top_dy: f32 = 0.0
+    let top_lift: f32 = 0.0
+    if deck.dragging {
+        top_dx = deck.drag_dx
+        top_lift = clamp_unit(deck.drag_dx.abs() / DECK_DRAG_THRESHOLD_PT)
+        top_dy = std.num.clamp(deck.drag_dy * 0.28, -28.0, 28.0) - top_lift * 4.0
+    } else if !reduced_motion {
+        let sdt = deck_dt_s(deck.snap_t0_ns, now_ns)
+        if !(spring_settled(deck.snap_x_seg, sdt, 0.35) && spring_settled(deck.snap_y_seg, sdt, 0.35)) {
+            top_dx = snap_half_pt(spring_pose(deck.snap_x_seg, sdt).x)
+            top_dy = snap_half_pt(spring_pose(deck.snap_y_seg, sdt).x)
+            top_lift = clamp_unit(top_dx.abs() / DECK_DRAG_THRESHOLD_PT) * 0.6
+            moving = true
+        }
+    }
+
+    let paste_badge_a = if top_dx > 14.0 { clamp_unit((top_dx - 14.0) / (DECK_DRAG_THRESHOLD_PT - 14.0)) } else { 0.0 }
+    let drop_badge_a = if top_dx < -14.0 { clamp_unit((-top_dx - 14.0) / (DECK_DRAG_THRESHOLD_PT - 14.0)) } else { 0.0 }
+    let reflow_offset: f32 = if deck.dragging {
+        -clamp_unit(deck.drag_dx.abs() / 110.0) * 0.32
+    } else if !reduced_motion {
+        let rdt = deck_dt_s(deck.reflow_t0_ns, now_ns)
+        if spring_settled(deck.reflow_seg, rdt, 0.008) { 0.0 }
+        else { moving = true; std.num.clamp(spring_pose(deck.reflow_seg, rdt).x, -0.25, 1.25) }
+    } else {
+        0.0
+    }
+
+    let fly_active = false
+    let fly_dx: f32 = 0.0
+    let fly_dy: f32 = 0.0
+    let fly_alpha: f32 = 0.0
+    let fly_kind = deck.fly_kind
+    if !(fly_kind is DeckExitKind.None) && !reduced_motion {
+        let elapsed = if now_ns > deck.fly_t0_ns { now_ns - deck.fly_t0_ns } else { 0 }
+        if elapsed < DECK_FLY_DURATION_NS {
+            let t = elapsed.to_f32() / DECK_FLY_DURATION_NS.to_f32()
+            let inv = 1.0 - t
+            let ease = 1.0 - inv * inv * inv
+            let goal_x = if fly_kind is DeckExitKind.PasteRight { DECK_FLY_TARGET_X } else { -DECK_FLY_TARGET_X }
+            fly_dx = snap_half_pt(deck.fly_x0 + (goal_x - deck.fly_x0) * ease)
+            fly_dy = snap_half_pt(deck.fly_y0 - 10.0 * ease)
+            fly_alpha = clamp_unit(1.0 - t * t)
+            fly_active = fly_alpha > 0.02
+            moving = true
+        }
+    }
+
+    let ring_level: f32 = if !deck.ring_init || reduced_motion {
+        target_ring
+    } else {
+        let gdt = deck_dt_s(deck.ring_t0_ns, now_ns)
+        if (deck.ring_seg.target - target_ring).abs() > 0.01 || spring_settled(deck.ring_seg, gdt, 0.004) { target_ring }
+        else { moving = true; clamp_unit(spring_pose(deck.ring_seg, gdt).x) }
+    }
+
+    PasteDeckPose {
+        top_dx, top_dy, top_lift, paste_badge_a, drop_badge_a, reflow_offset,
+        fly_active, fly_clip_id: deck.fly_clip_id, fly_dx, fly_dy, fly_alpha,
+        fly_kind: if fly_active { fly_kind } else { DeckExitKind.None },
+        ring_level, moving,
+    }
+}
+
+/// Contextual `⌘K` actions while Paste Deck is open.
+priv fn build_paste_deck_actions(stack_len: u64, filtered: bool, avail: u64, deck: PasteDeckState) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if deck.together_open && stack_len > 0 {
+        out.push(act_make(RowActionKind.DeckPasteTogetherConfirm, "Paste Combined Text", "doc.on.clipboard", "↵"))
+        if deck.together_format is PasteTogetherFormat.Newline {
+            out.push(act_make(RowActionKind.DeckPasteTogetherMarkdown, "Switch to Markdown List", "list.bullet.rectangle", "⇥"))
+        } else {
+            out.push(act_make(RowActionKind.DeckPasteTogetherLines, "Switch to Newlines", "text.alignleft", "⇥"))
+        }
+        out.push(act_with_divider(act_make(RowActionKind.DeckPasteTogetherCancel, "Cancel Preview", "xmark", "⎋")))
+        out.push(act_make(RowActionKind.DeckClose, "Return to Clipboard List", "list.bullet", "⌘D"))
+        return out
+    }
+    if stack_len > 0 {
+        out.push(act_make(RowActionKind.StackPasteNext, "Paste Top Card", "doc.on.clipboard", "↵"))
+        if stack_len > 1 {
+            out.push(act_make(RowActionKind.DeckSinkTop, "Sink Card to Bottom", "arrow.down.to.line", "⌥↵"))
+            for a in paste_together_menu_actions(true) { out.push(a.clone()) }
+        }
+        out.push(act_make(RowActionKind.DeckDropTop, "Drop Top Card from Deck", "minus.circle", "⌫"))
+        out.push(act_make(RowActionKind.StackClear, "Clear Paste Deck", "xmark.square", "⌘⌫"))
+    } else if avail > 0 {
+        out.push(act_make(RowActionKind.DeckQueueTop5, paste_deck_queue_action_label(filtered, avail), "square.stack.3d.up", "↵"))
+    }
+    out.push(act_make(RowActionKind.DeckClose, "Return to Clipboard List", "list.bullet", "⌘D"))
+    out
+}

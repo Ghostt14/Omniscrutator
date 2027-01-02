@@ -1,0 +1,205 @@
+/// Now Playing: the `NOW` row the host emits, a position derived from the read's timestamp (so a
+/// ticking strip costs no OS polling), the copyable title, and the demo track.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum PlaybackState {
+    Stopped,
+    Playing,
+    Paused,
+}
+
+priv const NP_RATE_DEFAULT: i64 = 1000
+priv const NP_RATE_MAX: i64 = 100_000
+priv const NP_MAX_ADV_S: i64 = 86_400_000
+
+/// Scalar snapshot of a track's playback clock, carried on the widget card so draw-time labels
+/// advance on each second tick without rebuilding the strip or polling the player.
+@derive(Copy)
+pub struct NowPlayingClock {
+    pub pos_ms: i64 = 0
+    pub dur_ms: i64 = 0
+    pub synced_s: i64 = 0
+    pub rate_x1000: i64 = NP_RATE_DEFAULT
+}
+
+pub struct NowPlayingState {
+    pub playback: PlaybackState = PlaybackState.Stopped
+    pub app: str = ""
+    pub bundle: str = ""
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub pos_ms: i64 = 0
+    pub dur_ms: i64 = 0
+    /// Playback speed multiplier in thousandths (`1000` = 1×, `2000` = 2×).
+    pub rate_x1000: i64 = NP_RATE_DEFAULT
+    /// Wall-clock second the host read `pos_ms` at; the position advances from here, never by polling.
+    pub synced_s: i64 = 0
+    pub art_path: str = ""
+    /// Wall-clock second of the read, for freshness checks (`0` means never read).
+    pub fetched_s: i64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn np_effective_rate(rate_x1000: i64) -> i64 {
+    if rate_x1000 <= 0 { NP_RATE_DEFAULT } else { std.num.min(rate_x1000, NP_RATE_MAX) }
+}
+
+/// The playback state a row's status word names; anything else reads as stopped.
+priv fn playback_state_from_wire(word: str) -> PlaybackState {
+    if word == "playing" {
+        PlaybackState.Playing
+    } else if word == "paused" {
+        PlaybackState.Paused
+    } else {
+        PlaybackState.Stopped
+    }
+}
+
+/// Parse one `NOW\t<status>\t<app>\t<bundle>\t<title>\t<artist>\t<album>\t<pos_ms>\t<dur_ms>\t<art>\n`
+/// row, with an optional 11th `<rate_x1000>` column (`1000` = 1×; 10-column hosts default to 1×).
+/// A blank or short row leaves the stopped default; the last complete row wins, and every field
+/// is copied out of the host's scratch buffer.
+pub fn NowPlayingState.parse_tsv(raw: str, now_s: i64) -> NowPlayingState {
+    let np = NowPlayingState {}
+    if raw.len() == 0 { return np }
+    let chosen: str = ""
+    for raw_ln in std.text.split(raw, "\n") {
+        let ln = strip_cr(raw_ln)
+        if !std.text.starts_with(ln, "NOW\t") { continue }
+        if std.text.split(ln, "\t").len() < 10 { continue }
+        chosen = ln
+    }
+    if chosen.len() == 0 { return np }
+    let f = std.text.split(chosen, "\t")
+    np.playback = playback_state_from_wire(f[1])
+    np.app = f[2].clone()
+    np.bundle = f[3].clone()
+    np.title = f[4].clone()
+    np.artist = f[5].clone()
+    np.album = f[6].clone()
+    np.pos_ms = std.num.parse_i64(f[7]) ?? 0
+    np.dur_ms = std.num.parse_i64(f[8]) ?? 0
+    np.art_path = f[9].clone()
+    if f.len() >= 11 {
+        np.rate_x1000 = np_effective_rate(std.num.parse_i64(f[10]) ?? NP_RATE_DEFAULT)
+    }
+    np.synced_s = now_s
+    np.fetched_s = now_s
+    np
+}
+
+/// A track the panel can show: something is loaded and it is playing or paused.
+@budget(max_heap_allocs: 0)
+pub fn NowPlayingState.is_active(np: NowPlayingState) -> bool {
+    !(np.playback is PlaybackState.Stopped) && np.title.len() > 0
+}
+
+/// True only for a playing track of known length, the case a live progress strip can tick through.
+@budget(max_heap_allocs: 0)
+pub fn NowPlayingState.is_playing_live(np: NowPlayingState) -> bool {
+    np.playback is PlaybackState.Playing && np.dur_ms > 0
+}
+
+/// Copy the scalar clock fields so a widget card can format live elapsed time at draw time.
+@budget(max_heap_allocs: 0)
+pub fn NowPlayingState.clock(np: NowPlayingState) -> NowPlayingClock {
+    NowPlayingClock {
+        pos_ms: np.pos_ms,
+        dur_ms: np.dur_ms,
+        synced_s: np.synced_s,
+        rate_x1000: np.rate_x1000,
+    }
+}
+
+/// Whole-second playback position from a sampled clock, scaled by `rate_x1000` while playing and
+/// clamped to the track length.
+@budget(max_heap_allocs: 0)
+pub fn NowPlayingClock.elapsed_s(c: NowPlayingClock, playing: bool, now_s: i64) -> i64 {
+    let pos_ms = std.num.max(c.pos_ms, 0)
+    let dur_s = c.dur_ms / 1000
+    let dt = if playing && now_s > c.synced_s { std.num.min(now_s - c.synced_s, NP_MAX_ADV_S) } else { 0 }
+    let adv_ms = dt * np_effective_rate(c.rate_x1000)
+    let live_s = (pos_ms / 1000) + ((pos_ms % 1000) + adv_ms) / 1000
+    if dur_s > 0 && live_s > dur_s { dur_s } else { live_s }
+}
+
+/// `1:42 / 4:03` for a track of known length, else only the position.
+pub fn NowPlayingClock.time_label(c: NowPlayingClock, playing: bool, now_s: i64) -> str {
+    let at = np_mmss(NowPlayingClock.elapsed_s(c, playing, now_s))
+    if c.dur_ms <= 0 { at } else { "$at / ${np_mmss(c.dur_ms / 1000)}" }
+}
+
+/// The position in whole seconds: the host's `pos_ms` plus elapsed wall time scaled by the
+/// playback rate, clamped to the track length. A paused track holds its position.
+@budget(max_heap_allocs: 0)
+pub fn NowPlayingState.elapsed_s(np: NowPlayingState, now_s: i64) -> i64 {
+    NowPlayingClock.elapsed_s(NowPlayingState.clock(np), np.playback is PlaybackState.Playing, now_s)
+}
+
+/// Progress through the track from `0.0` to `1.0`, or `-1.0` when the length is unknown.
+@budget(max_heap_allocs: 0)
+pub fn NowPlayingState.progress(np: NowPlayingState, now_s: i64) -> f32 {
+    let dur = np.dur_ms / 1000
+    if dur <= 0 {
+        -1.0
+    } else {
+        let p = NowPlayingState.elapsed_s(np, now_s).to_f32() / dur.to_f32()
+        std.num.clamp(p, 0.0, 1.0)
+    }
+}
+
+/// The wall-clock second a live strip stops ticking, or 0 when the track is not playing or its
+/// length is unknown (the value the widget strip keeps as `live_until_s`).
+pub fn NowPlayingState.ends_at_s(np: NowPlayingState) -> i64 {
+    if np.playback is PlaybackState.Playing && np.dur_ms > 0 {
+        let left = np.dur_ms - std.num.max(np.pos_ms, 0)
+        let rate = np_effective_rate(np.rate_x1000)
+        let rem_s = if left > 0 { (left - 1) / rate + 1 } else { 0 }
+        np.synced_s + rem_s
+    } else {
+        0
+    }
+}
+
+/// `Title — Artist`, just the title when no artist is known, empty when nothing is loaded.
+pub fn NowPlayingState.copy_text(np: NowPlayingState) -> str {
+    if np.title.len() == 0 {
+        ""
+    } else if np.artist.len() == 0 {
+        np.title.clone()
+    } else {
+        "${np.title} — ${np.artist}"
+    }
+}
+
+/// `m:ss`, clamping a negative second count to zero.
+priv fn np_mmss(total_s: i64) -> str {
+    let s = if total_s < 0 { 0 } else { total_s }
+    let m = s / 60
+    let r = s % 60
+    if r < 10 { "$m:0$r" } else { "$m:$r" }
+}
+
+/// `1:42 / 4:03` for a track of known length, else only the position.
+pub fn NowPlayingState.time_label(np: NowPlayingState, now_s: i64) -> str {
+    NowPlayingClock.time_label(NowPlayingState.clock(np), np.playback is PlaybackState.Playing, now_s)
+}
+
+/// The synthetic proof track: Midnight City by M83, playing 1:42 of 4:03 in Music.
+pub fn NowPlayingState.demo(now_s: i64) -> NowPlayingState {
+    NowPlayingState {
+        playback: PlaybackState.Playing,
+        app: "Music",
+        bundle: "com.apple.Music",
+        title: "Midnight City",
+        artist: "M83",
+        album: "Hurry Up, We're Dreaming",
+        pos_ms: 102000,
+        dur_ms: 243000,
+        synced_s: now_s,
+        art_path: "",
+        fetched_s: now_s,
+    }
+}

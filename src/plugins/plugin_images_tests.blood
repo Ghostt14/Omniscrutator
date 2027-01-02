@@ -1,0 +1,408 @@
+/// Regression tests for plugin image caching, visible-row async fetch/decode, rendering,
+/// clipboard copy/paste (preserving GIF files), and `--demo` safety.
+namespace switchblade
+
+/// Test `Shell` layer whose `image_to_png` writes a minimal PNG payload to `dest_path` immediately.
+priv layer PluginImgShellOk: Shell needs { std.sys.Fs } {
+    fn open_url(url: str) -> bool { let _ = url; true }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; true }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; true }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args; true }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments; let _ = timeout_ms; true }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; true }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; open_dialog_decode_target(0) }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; true }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool {
+        let _ = host
+        let _ = req_id
+        let _ = max_w
+        let _ = max_h
+        if data.len() == 0 || dest_path.len() == 0 { return false }
+        let out: Vec<u8> = [0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]
+        (try std.sys.Fs.write(dest_path, out)).is_ok()
+    }
+}
+
+priv fn pit_http_bytes(req_id: u64, status: u16, ct: str, bytes: Vec<u8>, rflags: u8) -> HttpEvent {
+    let meta = if ct.len() > 0 { "content-type=$ct\n" } else { "" }
+    HttpEvent {
+        kind: HttpEventKind.Response,
+        status,
+        req_id,
+        rflags,
+        meta,
+        body: std.bytes.Bytes.from_vec(bytes.clone()),
+    }
+}
+
+priv fn pit_count_thumbs(st: LauncherState) -> u64 needs { TextMeasure } {
+    let vs = LauncherViewState.new()
+    render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Plugin, headless: true }, 1_000_000_000, 1_000_000_000)
+    let n: u64 = 0
+    for ic in vs.icons {
+        if (ic.kind & 0x7f) == ICON_THUMB { n += 1 }
+    }
+    n
+}
+
+test "plugin image cache scopes keys, validates magic/dims, sets 0700/0600, rejects symlinks, and evicts LRU" {
+    provide { std.sys.Host } {
+        let tmp = "${std.sys.temp_dir()}/sb-plug-img-cache-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let dir = "$tmp/plugin-images"
+
+        let ka = plugin_image_cache_key("alpha", "https://cdn.example.com/../../etc/passwd")
+        let kb = plugin_image_cache_key("beta", "https://cdn.example.com/../../etc/passwd")
+        assert ka.len() == 64 && !ka.contains("/") && !ka.contains(".")
+        assert ka != kb
+
+        // Raster magic-byte checks.
+        let png: [u8; 8] = [0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a]
+        let jpg: [u8; 4] = [0xff, 0xd8, 0xff, 0xe0]
+        let webp: [u8; 12] = ['R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P']
+        let svg = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+        assert plugin_image_has_raster_magic(png)
+        assert plugin_image_has_raster_magic(jpg)
+        assert plugin_image_has_raster_magic(webp)
+        assert !plugin_image_has_raster_magic(svg.view_of())
+
+        // Reject non-GIF, zero-dim, and oversized-dim GIF headers.
+        assert plugin_image_write_gif_in(dir, "alpha", "https://cdn.example.com/bad.gif", svg.view_of(), 1_000_000, 10) is .None
+        let zero_gif: [u8; 10] = ['G', 'I', 'F', '8', '9', 'a', 0, 0, 2, 0]
+        assert plugin_image_write_gif_in(dir, "alpha", "https://cdn.example.com/z.gif", zero_gif, 1_000_000, 10) is .None
+        let huge_gif: [u8; 10] = ['G', 'I', 'F', '8', '9', 'a', 0x01, 0x10, 2, 0] // 4097 x 2
+        assert plugin_image_write_gif_in(dir, "alpha", "https://cdn.example.com/h.gif", huge_gif, 1_000_000, 10) is .None
+
+        let sample = gif_make_single_frame(true)
+        let sz = sample.len()
+        let u1 = "https://cdn.example.com/1.gif"
+        let u2 = "https://cdn.example.com/2.gif"
+        let u3 = "https://cdn.example.com/3.gif"
+        let p1 = plugin_image_write_gif_in(dir, "alpha", u1, sample.view_of(), sz * 2, 10) ?? { assert false; return () }
+        let p2 = plugin_image_write_gif_in(dir, "alpha", u2, sample.view_of(), sz * 2, 10) ?? { assert false; return () }
+
+        if !std.os.windows() {
+            let dm = std.sys.Fs.lstat(dir)?
+            let fm = std.sys.Fs.lstat(p1)?
+            if dm.mode != 0 { assert (dm.mode & 511) == 448 }
+            if fm.mode != 0 { assert (fm.mode & 511) == 384 }
+
+            // Symlinks inside the cache directory are never returned by lookup.
+            let link_path = plugin_image_path_in(dir, "alpha", "https://cdn.example.com/link.gif", .Gif)
+            if (try std.sys.Fs.symlink(p1, link_path)).is_ok() {
+                assert plugin_image_stat_regular(link_path, PLUGIN_IMG_FULL_MAX_BYTES) is .None
+                let _ = (try std.sys.Fs.remove(link_path)).ok()
+            }
+        }
+
+        // Different plugin slug does not hit alpha's cached file.
+        assert plugin_image_lookup_preview_in(dir, "beta", u1) is .None
+
+        // LRU eviction: touch u1 so u2 is evicted when u3 arrives.
+        std.sys.Fs.set_times_nofollow(p1, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+        std.sys.Fs.set_times_nofollow(p2, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 2_000_000_000 } })?
+        assert plugin_image_lookup_preview_in(dir, "alpha", u1) is .Some
+        let p3 = plugin_image_write_gif_in(dir, "alpha", u3, sample.view_of(), sz * 2, 10) ?? { assert false; return () }
+        assert (try std.sys.Fs.lstat(p1)).is_ok()
+        assert !(try std.sys.Fs.lstat(p2)).is_ok()
+        assert (try std.sys.Fs.lstat(p3)).is_ok()
+    }
+}
+
+test "plugin image previews respect allowlist, concurrency cap, visible rows, and render ICON_THUMB" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, PluginImgShellOk } {
+        let tmp = "${std.sys.temp_dir()}/sb-plug-img-net-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Plugin, false)
+        st.home = home.clone()
+        st.visible = true
+        st.live.plugin.slug = "gallery"
+        st.live.plugin.title = "Gallery"
+        st.live.plugin.grants = plugin.Grants { http: ["cdn.example.com"] }
+
+        // 2 disallowed + 6 allowed visible + 30 trailing (offscreen) items.
+        let items: Vec<plugin.ListItem> = [
+            plugin.item("evil", "Evil", icon: "photo", image: "https://evil.example.net/x.png"),
+            plugin.item("http", "Http", icon: "photo", image: "http://cdn.example.com/x.png"),
+        ]
+        for i: u64 in 0..36 {
+            items.push(plugin.item("ok-$i", "Item $i", icon: "photo", image: "https://cdn.example.com/$i.png"))
+        }
+        st.live.plugin.view = plugin.list(items: items)
+        plugin_rebuild_flat(mut st.live.plugin, "")
+
+        // Before fetch completes, rows fall back to built-in icons (0 ICON_THUMB).
+        assert pit_count_thumbs(st) == 0
+
+        let t0: u64 = 1_000_000_000
+        app_plugin_images_tick(mut st, host, t0)
+        let reqs = HttpSimControl.requests()
+        assert reqs.len() == PLUGIN_IMG_MAX_IN_FLIGHT
+        for r in reqs {
+            assert r.url.starts_with("https://cdn.example.com/")
+            assert (r.flags & (HTTP_NO_REDIRECT | HTTP_PUBLIC_ONLY)) == (HTTP_NO_REDIRECT | HTTP_PUBLIC_ONLY)
+        }
+
+        // Complete first request with a PNG -> transitions to async image_to_png decode -> ICON_THUMB.
+        let r0 = reqs[0].req_id
+        let png_bytes: Vec<u8> = [0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]
+        HttpSimControl.push_event(pit_http_bytes(r0, 200, "image/png", png_bytes, 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 10_000_000)
+        let dec_id: u64 = 0
+        for f in st.live.plugin.images.in_flight {
+            if f.url == reqs[0].url && f.phase is PluginImagePhase.Decoding { dec_id = f.req_id }
+        }
+        assert dec_id != 0
+        HttpSimControl.push_event(pit_http_bytes(dec_id, 200, "", [], 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 20_000_000)
+        assert plugin_image_ready_path(st.live.plugin.images, reqs[0].url) is .Some
+        assert pit_count_thumbs(st) == 1
+
+        // Complete second request with SVG content-type (rejected) and third truncated (rejected).
+        HttpSimControl.push_event(pit_http_bytes(reqs[1].req_id, 200, "image/svg+xml", std.bytes.of_str("<svg/>"), 0), false)
+        HttpSimControl.push_event(pit_http_bytes(reqs[2].req_id, 200, "image/gif", gif_make_single_frame(true), HTTP_RFLAG_TRUNCATED), false)
+        // Complete fourth request with a valid GIF (cached directly without transcode).
+        HttpSimControl.push_event(pit_http_bytes(reqs[3].req_id, 200, "image/gif", gif_make_single_frame(true), 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 30_000_000)
+        assert plugin_image_ready_path(st.live.plugin.images, reqs[1].url) is .None
+        assert plugin_image_ready_path(st.live.plugin.images, reqs[2].url) is .None
+        assert plugin_image_ready_path(st.live.plugin.images, reqs[3].url) is .Some
+        assert pit_count_thumbs(st) == 2
+
+        // Grid view also renders ICON_THUMB for cached image tiles (both image-only and titled).
+        st.live.plugin.view = plugin.grid(items: [
+            plugin.grid_item("g0", image: reqs[0].url.clone()),
+            plugin.grid_item("g1", title: "GIF", image: reqs[3].url.clone()),
+            plugin.grid_item("g2", title: "Fallback", icon: "star", image: reqs[1].url.clone()),
+        ], columns: 3)
+        plugin_rebuild_flat(mut st.live.plugin, "")
+        assert pit_count_thumbs(st) == 2
+
+        // Offscreen item 35 was never requested.
+        for r in HttpSimControl.requests() {
+            assert r.url != "https://cdn.example.com/35.png"
+        }
+
+        // Hiding cancels in-flight preview fetches.
+        st.visible = false
+        app_plugin_images_tick(mut st, host, t0 + 40_000_000)
+        assert st.live.plugin.images.in_flight.is_empty()
+    } }
+}
+
+test "plugin copy image preserves GIF as file, transcodes PNG to image, and blocks in --demo" {
+    provide { std.sys.Host, HttpSimStore, ClipboardSimStore, AppTest } { provide { Http.Sim, Clipboard.Sim, PluginImgShellOk } {
+        let tmp = "${std.sys.temp_dir()}/sb-plug-img-clip-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Plugin, false)
+        st.home = home.clone()
+        st.visible = true
+        st.live.plugin.slug = "gifs"
+        st.live.plugin.title = "GIFs"
+        st.live.plugin.instance_id = 7
+        st.live.plugin.grants = plugin.Grants { http: ["cdn.example.com"], clipboard: .Write }
+        let ctx = PluginClipContext {
+            slug: "gifs",
+            title: "GIFs",
+            instance_id: 7,
+            grants: st.live.plugin.grants.clone(),
+            is_root: false,
+        }
+        let t0: u64 = 2_000_000_000
+
+        // Disallowed host: zero HTTP, zero clipboard writes.
+        assert !plugin_apply_clip_write(mut st, host, ctx, plugin.Clip { image_url: "https://evil.example.net/a.gif" }, t0)
+        app_plugin_images_tick(mut st, host, t0 + 1_000_000)
+        assert HttpSimControl.requests().is_empty()
+        assert ClipboardSimControl.writes().is_empty()
+
+        // GIF copy: fetched asynchronously and written via Clipboard.write_file (tag "file").
+        let gif_url = "https://cdn.example.com/party.gif"
+        assert plugin_apply_clip_write(mut st, host, ctx, plugin.Clip { image_url: gif_url.clone() }, t0 + 2_000_000)
+        app_plugin_images_tick(mut st, host, t0 + 3_000_000)
+        let reqs1 = HttpSimControl.requests()
+        assert reqs1.len() == 1 && reqs1[0].url == gif_url
+        HttpSimControl.push_event(pit_http_bytes(reqs1[0].req_id, 200, "image/gif", gif_make_single_frame(true), 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 4_000_000)
+        let w1 = ClipboardSimControl.writes()
+        assert w1.len() == 1 && w1[0].tag == "file" && w1[0].value.ends_with(".gif")
+
+        // PNG copy: fetched, transcoded via image_to_png, and written via Clipboard.write_image (tag "image").
+        let png_url = "https://cdn.example.com/cover.png"
+        assert plugin_apply_clip_write(mut st, host, ctx, plugin.Clip { image_url: png_url.clone() }, t0 + 5_000_000)
+        app_plugin_images_tick(mut st, host, t0 + 6_000_000)
+        let reqs2 = HttpSimControl.requests()
+        assert reqs2.len() == 2 && reqs2[1].url == png_url
+        let png_bytes: Vec<u8> = [0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 9, 9, 9, 9]
+        HttpSimControl.push_event(pit_http_bytes(reqs2[1].req_id, 200, "image/png", png_bytes, 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 7_000_000)
+        let .Some(pc) = st.live.plugin.images.pending_clip else { assert false; return () }
+        assert pc.phase is PluginImagePhase.Decoding
+        HttpSimControl.push_event(pit_http_bytes(pc.req_id, 200, "", [], 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 8_000_000)
+        let w2 = ClipboardSimControl.writes()
+        assert w2.len() == 2 && w2[1].tag == "image" && w2[1].value.ends_with("-full.png")
+
+        // --demo safety: zero HTTP, zero clipboard writes, zero disk cache creation.
+        let demo_home = resolve_store_home(tmp, "$tmp/demo-sb")
+        let demo = test_launcher(ViewMode.Plugin, true)
+        demo.home = demo_home.clone()
+        demo.visible = true
+        demo.live.plugin.slug = "gifs"
+        demo.live.plugin.grants = st.live.plugin.grants.clone()
+        demo.live.plugin.view = plugin.list(items: [plugin.item("1", "One", image: "https://cdn.example.com/demo.png")])
+        plugin_rebuild_flat(mut demo.live.plugin, "")
+        let req_before = HttpSimControl.requests().len()
+        let clip_before = ClipboardSimControl.writes().len()
+        assert !plugin_apply_clip_write(mut demo, host, ctx, plugin.Clip { image_url: "https://cdn.example.com/demo.gif" }, t0 + 9_000_000)
+        let (done, want_hide) = plugin_apply_clip_paste(mut demo, host, ctx, plugin.ReqId { raw: 99 }, plugin.Clip { image_url: "https://cdn.example.com/demo.gif" }, true, t0 + 10_000_000)
+        assert done is .Some && !want_hide
+        app_plugin_images_tick(mut demo, host, t0 + 11_000_000)
+        assert HttpSimControl.requests().len() == req_before
+        assert ClipboardSimControl.writes().len() == clip_before
+        assert !(try std.sys.Fs.lstat(plugin_image_cache_dir(demo_home))).is_ok()
+    } }
+}
+
+test "plugin image paste respects hide=false for GIF and PNG (#1744)" {
+    provide { std.sys.Host, HttpSimStore, ClipboardSimStore, AppTest } { provide { Http.Sim, Clipboard.Sim, PluginImgShellOk } {
+        let tmp = "${std.sys.temp_dir()}/sb-plug-img-hide-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Plugin, false)
+        st.home = resolve_store_home(tmp, "$tmp/sb")
+        st.visible = true
+        st.live.plugin.slug = "pics"
+        st.live.plugin.title = "Pics"
+        st.live.plugin.instance_id = 3
+        st.live.plugin.grants = plugin.Grants { http: ["cdn.example.com"], clipboard: .Write }
+        let ctx = PluginClipContext { slug: "pics", title: "Pics", instance_id: 3, grants: st.live.plugin.grants.clone(), is_root: false }
+        let t0: u64 = 1_000_000_000
+
+        // GIF paste with hide: false keeps panel visible.
+        let gif_url = "https://cdn.example.com/loop.gif"
+        let _ = plugin_apply_clip_paste(mut st, host, ctx, plugin.ReqId { raw: 1 }, plugin.Clip { image_url: gif_url.clone() }, false, t0)
+        app_plugin_images_tick(mut st, host, t0 + 1_000_000)
+        let r0 = HttpSimControl.requests()[0].req_id
+        HttpSimControl.push_event(pit_http_bytes(r0, 200, "image/gif", gif_make_single_frame(true), 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 2_000_000)
+        assert st.visible && ClipboardSimControl.writes()[0].tag == "paste_file"
+
+        // PNG paste with hide: false keeps panel visible.
+        let png_url = "https://cdn.example.com/still.png"
+        let _ = plugin_apply_clip_paste(mut st, host, ctx, plugin.ReqId { raw: 2 }, plugin.Clip { image_url: png_url }, false, t0 + 3_000_000)
+        app_plugin_images_tick(mut st, host, t0 + 4_000_000)
+        let r1 = HttpSimControl.requests()[1].req_id
+        let png_bytes: Vec<u8> = [0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]
+        HttpSimControl.push_event(pit_http_bytes(r1, 200, "image/png", png_bytes, 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 5_000_000)
+        let .Some(pc) = st.live.plugin.images.pending_clip else { assert false; return () }
+        HttpSimControl.push_event(pit_http_bytes(pc.req_id, 200, "", [], 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 6_000_000)
+        assert st.visible && ClipboardSimControl.writes()[1].tag == "paste_image"
+
+        // Cached GIF paste with hide: true closes the panel.
+        let _ = plugin_apply_clip_paste(mut st, host, ctx, plugin.ReqId { raw: 3 }, plugin.Clip { image_url: gif_url }, true, t0 + 7_000_000)
+        app_plugin_images_tick(mut st, host, t0 + 8_000_000)
+        assert !st.visible && ClipboardSimControl.writes().len() == 3
+    } }
+}
+
+test "plugin image copy and preview refetch after cache eviction or deletion (#1747)" {
+    provide { std.sys.Host, HttpSimStore, ClipboardSimStore, AppTest } { provide { Http.Sim, Clipboard.Sim, PluginImgShellOk } {
+        let tmp = "${std.sys.temp_dir()}/sb-plug-img-evict-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Plugin, false)
+        st.home = resolve_store_home(tmp, "$tmp/sb")
+        st.visible = true
+        st.live.plugin.slug = "gifs"
+        st.live.plugin.title = "GIFs"
+        st.live.plugin.instance_id = 9
+        st.live.plugin.grants = plugin.Grants { http: ["cdn.example.com"], clipboard: .Write }
+        let ctx = PluginClipContext { slug: "gifs", title: "GIFs", instance_id: 9, grants: st.live.plugin.grants.clone(), is_root: false }
+        let gif = gif_make_single_frame(true)
+        let u1 = "https://cdn.example.com/one.gif"
+        let u2 = "https://cdn.example.com/two.gif"
+        let t0: u64 = 3_000_000_000
+
+        // Fetch and copy u1.
+        assert plugin_apply_clip_write(mut st, host, ctx, plugin.Clip { image_url: u1.clone() }, t0)
+        app_plugin_images_tick(mut st, host, t0 + 1_000_000)
+        assert HttpSimControl.requests().len() == 1
+        HttpSimControl.push_event(pit_http_bytes(HttpSimControl.requests()[0].req_id, 200, "image/gif", gif, 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 2_000_000)
+        let p1 = ClipboardSimControl.writes()[0].value.clone()
+        assert plugin_image_file_exists(p1)
+        assert plugin_image_ready_path(st.live.plugin.images, u1) is .Some
+
+        // Copying u1 again while cached avoids any new HTTP request.
+        assert plugin_apply_clip_write(mut st, host, ctx, plugin.Clip { image_url: u1.clone() }, t0 + 3_000_000)
+        app_plugin_images_tick(mut st, host, t0 + 4_000_000)
+        assert HttpSimControl.requests().len() == 1
+        assert ClipboardSimControl.writes().len() == 2
+
+        // Fill the cache up to PLUGIN_IMG_CACHE_MAX_FILES with newer entries so writing u2 evicts u1.
+        let dir = plugin_image_cache_dir(st.home)
+        let old_ts = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_000_000_000 } }
+        assert (try std.sys.Fs.set_times_nofollow(p1, std.sys.FileTime.Omit, old_ts)).is_ok()
+        let filler: Vec<u8> = [1]
+        for i: u64 in 0..(PLUGIN_IMG_CACHE_MAX_FILES - 1) {
+            assert (try std.sys.Fs.write("$dir/pad-$i.png", filler)).is_ok()
+        }
+        assert plugin_apply_clip_write(mut st, host, ctx, plugin.Clip { image_url: u2.clone() }, t0 + 5_000_000)
+        app_plugin_images_tick(mut st, host, t0 + 6_000_000)
+        assert HttpSimControl.requests().len() == 2
+        HttpSimControl.push_event(pit_http_bytes(HttpSimControl.requests()[1].req_id, 200, "image/gif", gif, 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 7_000_000)
+        assert !plugin_image_file_exists(p1)
+        assert plugin_image_ready_path(st.live.plugin.images, u1) is .None
+
+        // Copying evicted u1 refetches instead of handing a missing path to the clipboard.
+        let writes_before = ClipboardSimControl.writes().len()
+        assert plugin_apply_clip_write(mut st, host, ctx, plugin.Clip { image_url: u1.clone() }, t0 + 8_000_000)
+        app_plugin_images_tick(mut st, host, t0 + 9_000_000)
+        assert HttpSimControl.requests().len() == 3
+        assert ClipboardSimControl.writes().len() == writes_before
+        HttpSimControl.push_event(pit_http_bytes(HttpSimControl.requests()[2].req_id, 200, "image/gif", gif, 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 10_000_000)
+        let after_refetch = ClipboardSimControl.writes()
+        assert after_refetch.len() == writes_before + 1
+        assert plugin_image_file_exists(after_refetch[after_refetch.len() - 1].value)
+
+        // External deletion of a visible row's preview file clears the ready path and refetches it.
+        st.live.plugin.view = plugin.list(items: [plugin.item("g2", "Two", image: u2.clone())])
+        plugin_rebuild_flat(mut st.live.plugin, "")
+        let p2 = plugin_image_ready_path(st.live.plugin.images, u2) ?? { assert false; return () }
+        assert (try std.sys.Fs.remove(p2)).is_ok()
+        let reqs_before = HttpSimControl.requests().len()
+        app_plugin_images_tick(mut st, host, t0 + 11_000_000)
+        assert plugin_image_ready_path(st.live.plugin.images, u2) is .None
+        assert HttpSimControl.requests().len() == reqs_before + 1
+        HttpSimControl.push_event(pit_http_bytes(HttpSimControl.requests()[reqs_before].req_id, 200, "image/gif", gif, 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 12_000_000)
+        let restored = plugin_image_ready_path(st.live.plugin.images, u2) ?? { assert false; return () }
+        assert plugin_image_file_exists(restored)
+
+        // Another tick while the file is present makes no extra request.
+        app_plugin_images_tick(mut st, host, t0 + 13_000_000)
+        assert HttpSimControl.requests().len() == reqs_before + 1
+    } }
+}

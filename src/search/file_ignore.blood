@@ -1,0 +1,447 @@
+/// Recursive folder exclusion (#469) and bounded, zero-allocation file-search glob patterns (#388).
+/// Kept strictly separate from Clipboard's `ignored_patterns`.
+namespace switchblade
+
+priv const FILE_IGNORE_PATTERN_MAX_BYTES: u64 = 128
+priv const FILE_IGNORE_PATTERNS_MAX: u64 = 64
+
+/// Snapshot of user file exclusions for background indexing and search filtering.
+pub struct FileIgnoreFilter {
+    pub hidden_paths: Vec<str> = []
+    pub patterns: Vec<str> = []
+    pub platform: Platform = Platform.MacOS
+}
+
+/// Case-insensitive path matching on macOS and Windows; case-sensitive on Linux.
+@inline
+priv fn file_ignore_ci(platform: Platform) -> bool {
+    !platform.is_linux()
+}
+
+pub fn FileIgnoreFilter.from_overrides(o: OverrideStore, platform: Platform) -> FileIgnoreFilter {
+    FileIgnoreFilter {
+        hidden_paths: o.hidden_file_paths.clone(),
+        patterns: o.file_ignore_patterns.clone(),
+        platform,
+    }
+}
+
+@inline
+pub fn FileIgnoreFilter.is_empty(f: FileIgnoreFilter) -> bool {
+    f.hidden_paths.len() == 0 && f.patterns.len() == 0
+}
+
+pub fn FileIgnoreFilter.excludes(f: FileIgnoreFilter, path: str, is_dir: bool) -> bool {
+    file_is_excluded(f.hidden_paths, f.patterns, path, is_dir, f.platform)
+}
+
+/// True when directory `path` and every possible descendant under it are excluded, so the
+/// indexer can skip descending into it without diverging from query-time filtering.
+pub fn FileIgnoreFilter.excludes_dir_subtree(f: FileIgnoreFilter, path: str) -> bool {
+    for ex in f.hidden_paths {
+        if file_path_matches_excluded(path, ex, f.platform) { return true }
+    }
+    for pat in f.patterns {
+        if file_glob_excludes_subtree(pat, path, f.platform) { return true }
+    }
+    false
+}
+
+/// Match one UTF-8 scalar at `a[ai..a_end]` against `b[bi..b_end]`, returning `(a_len, b_len)`
+/// or `(0, 0)` on mismatch. Fast-paths ASCII and applies Unicode simple case folding
+/// (`std.text.fold_char`, CaseFolding.txt C+S) when `ci` is true and either side is non-ASCII.
+@inline
+priv fn file_char_match(a: str, ai: u64, a_end: u64, b: str, bi: u64, b_end: u64, ci: bool) -> (u64, u64) {
+    let ab = a.byte(ai)
+    let bb = b.byte(bi)
+    if ab < 128 && bb < 128 {
+        if ab == bb || (ci && ascii_lower_byte(ab) == ascii_lower_byte(bb)) { return (1, 1) }
+        return (0, 0)
+    }
+    if !ci {
+        return if ab == bb { (1, 1) } else { (0, 0) }
+    }
+    let da = std.text.decode_char_bounded(a, ai, a_end)
+    let db = std.text.decode_char_bounded(b, bi, b_end)
+    if da.len == 0 || db.len == 0 { return (0, 0) }
+    if da.c == db.c || std.text.fold_char(da.c) == std.text.fold_char(db.c) {
+        (da.len, db.len)
+    } else {
+        (0, 0)
+    }
+}
+
+@inline
+priv fn file_leading_seps(s: str, len: u64, win: bool) -> u64 {
+    if len == 0 || !is_path_sep_on(s.byte(0), win) { 0 }
+    else if len >= 2 && is_path_sep_on(s.byte(1), win) { 2 }
+    else { 1 }
+}
+
+/// True when `path` equals `excluded` or is a strict descendant inside it on a path-segment
+/// boundary. Treats `\` as a separator only on Windows, collapses repeated interior separators,
+/// and preserves the distinction between `/` (1 leading sep) and UNC `\\` (2 leading seps).
+priv fn file_path_matches_excluded(path: str, excluded: str, platform: Platform) -> bool {
+    if path.len() == 0 || excluded.len() == 0 { return false }
+    let p_nfc = nfc_needs_work(path)
+    let e_nfc = nfc_needs_work(excluded)
+    if !p_nfc && !e_nfc { return file_path_matches_excluded_nfc(path, excluded, platform) }
+    let pn = if p_nfc { unicode_nfc(path) } else { path.clone() }
+    let en = if e_nfc { unicode_nfc(excluded) } else { excluded.clone() }
+    file_path_matches_excluded_nfc(pn, en, platform)
+}
+
+priv fn file_path_matches_excluded_nfc(path: str, excluded: str, platform: Platform) -> bool {
+    if path.len() == 0 || excluded.len() == 0 { return false }
+    let ci = file_ignore_ci(platform)
+    let win = platform.is_windows()
+    let pl = path_trimmed_len_on(path, win)
+    let el = path_trimmed_len_on(excluded, win)
+    let p_lead = file_leading_seps(path, pl, win)
+    let e_lead = file_leading_seps(excluded, el, win)
+    if p_lead != e_lead { return false }
+    let pi = p_lead
+    let ei = e_lead
+    while ei < el {
+        if pi >= pl { return false }
+        let pb = path.byte(pi)
+        let eb = excluded.byte(ei)
+        if is_path_sep_on(pb, win) && is_path_sep_on(eb, win) {
+            while pi < pl && is_path_sep_on(path.byte(pi), win) { pi = pi + 1 }
+            while ei < el && is_path_sep_on(excluded.byte(ei), win) { ei = ei + 1 }
+        } else {
+            let (plen, elen) = file_char_match(path, pi, pl, excluded, ei, el, ci)
+            if plen == 0 { return false }
+            pi = pi + plen
+            ei = ei + elen
+        }
+    }
+    if pi == pl { return true }
+    if is_path_sep_on(excluded.byte(el - 1), win) { return true }
+    is_path_sep_on(path.byte(pi), win)
+}
+
+/// Normalize a user-supplied file ignore glob: drop control whitespace (`\t`, `\r`, `\n`, `\0`),
+/// trim ASCII spaces, convert `\` to `/`, and collapse repeated `/`.
+priv fn normalize_file_ignore_pattern(raw: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_slash = false
+    for i: u64 in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\t' || b == '\r' || b == '\n' || b == 0 { continue }
+        if b == '/' || b == '\\' {
+            if !prev_slash { buf.push_byte('/') }
+            prev_slash = true
+        } else {
+            buf.push_byte(b)
+            prev_slash = false
+        }
+    }
+    std.text.trim(bytes_into_str(buf)).clone()
+}
+
+/// True when `pat` contains at least one non-whitespace, non-separator byte.
+priv fn file_pattern_has_body(pat: str) -> bool {
+    for i: u64 in 0..pat.len() {
+        let b = pat.byte(i)
+        if !std.text.is_ascii_space(b) && !is_path_sep(b) { return true }
+    }
+    false
+}
+
+@inline
+priv fn file_next_utf8(s: str, pos: u64, end: u64) -> u64 {
+    let next = pos + 1
+    while next < end && (s.byte(next) & 0xc0) == 0x80 { next = next + 1 }
+    next
+}
+
+/// Iterative two-pointer single-segment glob (`*` = 0+ chars, `?` = 1 UTF-8 scalar).
+/// Strictly O(|pat| * |seg|) with zero recursion and zero heap allocations.
+priv fn file_glob_seg_matches(pat: str, seg: str, ci: bool) -> bool {
+    let pn = pat.len()
+    let sn = seg.len()
+    let pi: u64 = 0
+    let si: u64 = 0
+    let has_star = false
+    let star_pi: u64 = 0
+    let star_si: u64 = 0
+    while si < sn {
+        if pi < pn && pat.byte(pi) == '*' {
+            while pi < pn && pat.byte(pi) == '*' { pi = pi + 1 }
+            if pi == pn { return true }
+            has_star = true
+            star_pi = pi
+            star_si = si
+        } else if pi < pn && pat.byte(pi) == '?' {
+            pi = pi + 1
+            si = file_next_utf8(seg, si, sn)
+        } else {
+            let (plen, slen): (u64, u64) = if pi < pn { file_char_match(pat, pi, pn, seg, si, sn, ci) } else { (0, 0) }
+            if plen > 0 {
+                pi = pi + plen
+                si = si + slen
+            } else if has_star {
+                star_si = file_next_utf8(seg, star_si, sn)
+                si = star_si
+                pi = star_pi
+            } else {
+                return false
+            }
+        }
+    }
+    while pi < pn && pat.byte(pi) == '*' { pi = pi + 1 }
+    pi == pn
+}
+
+/// Next non-empty path segment `(lo, hi)` starting at or after `pos` within `0..end`.
+/// Returns `(end, end)` when no segment remains.
+@inline
+priv fn file_next_seg(s: str, pos: u64, end: u64, win: bool) -> (u64, u64) {
+    let lo = pos
+    while lo < end && is_path_sep_on(s.byte(lo), win) { lo = lo + 1 }
+    let hi = lo
+    while hi < end && !is_path_sep_on(s.byte(hi), win) { hi = hi + 1 }
+    (lo, hi)
+}
+
+@inline
+priv fn file_seg_is_dstar(s: str, lo: u64, hi: u64) -> bool {
+    hi - lo == 2 && s.byte(lo) == '*' && s.byte(lo + 1) == '*'
+}
+
+priv fn file_seg_has_wild(s: str, lo: u64, hi: u64) -> bool {
+    for i: u64 in lo..hi {
+        let b = s.byte(i)
+        if b == '*' || b == '?' { return true }
+    }
+    false
+}
+
+priv fn file_glob_trim_bounds(pattern: str, win: bool) -> (u64, u64, bool, bool, bool, bool) {
+    let lo: u64 = 0
+    let hi: u64 = pattern.len()
+    while lo < hi && std.text.is_ascii_space(pattern.byte(lo)) { lo = lo + 1 }
+    while hi > lo && std.text.is_ascii_space(pattern.byte(hi - 1)) { hi = hi - 1 }
+    if lo >= hi { return (0, 0, false, false, false, false) }
+    let posix_abs = is_path_sep_on(pattern.byte(lo), win)
+    let win_abs = win && !posix_abs && (hi - lo) >= 3 && is_win_drive_prefix(pattern[lo..hi]) && is_path_sep(pattern.byte(lo + 2))
+    let subtree = false
+    while hi > lo {
+        if is_path_sep_on(pattern.byte(hi - 1), win) {
+            subtree = true
+            hi = hi - 1
+        } else if hi - lo >= 3 && pattern.byte(hi - 1) == '*' && pattern.byte(hi - 2) == '*' && is_path_sep_on(pattern.byte(hi - 3), win) {
+            subtree = true
+            hi = hi - 3
+        } else {
+            break ()
+        }
+    }
+    let has_sep = for i: u64 in lo..hi { if is_path_sep_on(pattern.byte(i), win) { break true } } else { false }
+    (lo, hi, posix_abs, win_abs, subtree, has_sep)
+}
+
+/// Iterative two-pointer segment matcher supporting `**` (0+ segments) with zero catastrophic
+/// backtracking. When `subtree` is true, matching a strict prefix of `path` returns true and
+/// matching all of `path` returns `is_dir`.
+priv fn file_glob_match_segments(pat: str, p_start: u64, p_end: u64, path: str, s_end: u64, anchored: bool, subtree: bool, is_dir: bool, ci: bool, win: bool) -> bool {
+    let pi = p_start
+    let si: u64 = 0
+    let has_dstar = !anchored
+    let dstar_pi = p_start
+    let dstar_si: u64 = 0
+    while true {
+        let (s_lo, s_hi) = file_next_seg(path, si, s_end, win)
+        if s_lo == s_hi { break () }
+        let (p_lo, p_hi) = file_next_seg(pat, pi, p_end, win)
+        if p_lo < p_hi && file_seg_is_dstar(pat, p_lo, p_hi) {
+            let np = p_hi
+            while true {
+                let (nl, nh) = file_next_seg(pat, np, p_end, win)
+                if nl < nh && file_seg_is_dstar(pat, nl, nh) { np = nh } else { break () }
+            }
+            let (rl, rh) = file_next_seg(pat, np, p_end, win)
+            if rl == rh { return true }
+            has_dstar = true
+            dstar_pi = rl
+            dstar_si = s_lo
+            pi = rl
+        } else if p_lo == p_hi && subtree {
+            return true
+        } else if p_lo < p_hi && file_glob_seg_matches(pat[p_lo..p_hi], path[s_lo..s_hi], ci) {
+            pi = p_hi
+            si = s_hi
+        } else if has_dstar {
+            let (_, ds_hi) = file_next_seg(path, dstar_si, s_end, win)
+            dstar_si = ds_hi
+            si = ds_hi
+            pi = dstar_pi
+        } else {
+            return false
+        }
+    }
+    while true {
+        let (p_lo, p_hi) = file_next_seg(pat, pi, p_end, win)
+        if p_lo == p_hi { return if subtree { is_dir } else { true } }
+        if !file_seg_is_dstar(pat, p_lo, p_hi) { return false }
+        pi = p_hi
+    }
+    false
+}
+
+/// Match a file-search ignore glob against `path` (treating `\` as a separator only on Windows):
+/// - No `/` and contains `*`/`?`: matches the basename only (`*.ts`, `*config*`, `foo?.txt`).
+/// - No `/` and literal: matches any path segment so `node_modules` hides the folder and its
+///   children, while `package.json` matches that filename anywhere.
+/// - Contains `/`: matches a path suffix (or from the root when starting with `/` or `C:/`),
+///   with `*` and `?` staying within one segment and `**` crossing segments.
+/// - Trailing `/` or `/**`: matches a directory (when `is_dir`) and everything inside it.
+priv fn file_glob_matches(pattern: str, path: str, is_dir: bool, platform: Platform) -> bool {
+    if path.len() == 0 || !file_pattern_has_body(pattern) { return false }
+    let pat_nfc = nfc_needs_work(pattern)
+    let path_nfc = nfc_needs_work(path)
+    if !pat_nfc && !path_nfc { return file_glob_matches_nfc(pattern, path, is_dir, platform) }
+    let pat_n = if pat_nfc { unicode_nfc(pattern) } else { pattern.clone() }
+    let path_n = if path_nfc { unicode_nfc(path) } else { path.clone() }
+    file_glob_matches_nfc(pat_n, path_n, is_dir, platform)
+}
+
+priv fn file_glob_matches_nfc(pattern: str, path: str, is_dir: bool, platform: Platform) -> bool {
+    if path.len() == 0 || !file_pattern_has_body(pattern) { return false }
+    let ci = file_ignore_ci(platform)
+    let win = platform.is_windows()
+    let (lo, hi, posix_abs, win_abs, subtree, has_sep) = file_glob_trim_bounds(pattern, win)
+    let anchored = posix_abs || win_abs
+    let pl = path_trimmed_len_on(path, win)
+    if !anchored && !subtree && !has_sep {
+        if file_seg_is_dstar(pattern, lo, hi) { return true }
+        let pat_seg = pattern[lo..hi]
+        if file_seg_has_wild(pattern, lo, hi) {
+            let b_lo = pl
+            while b_lo > 0 && !is_path_sep_on(path.byte(b_lo - 1), win) { b_lo = b_lo - 1 }
+            if b_lo == pl { return false }
+            return file_glob_seg_matches(pat_seg, path[b_lo..pl], ci)
+        }
+        let pos: u64 = 0
+        while true {
+            let (s_lo, s_hi) = file_next_seg(path, pos, pl, win)
+            if s_lo == s_hi { return false }
+            if file_glob_seg_matches(pat_seg, path[s_lo..s_hi], ci) { return true }
+            pos = s_hi
+        }
+        return false
+    }
+    if anchored {
+        let path_posix_abs = is_path_sep_on(path.byte(0), win)
+        let path_win_abs = win && !path_posix_abs && path.len() >= 3 && is_win_drive_prefix(path) && is_path_sep(path.byte(2))
+        if posix_abs && !path_posix_abs { return false }
+        if win_abs && !path_win_abs { return false }
+    }
+    if lo == hi { return subtree }
+    file_glob_match_segments(pattern, lo, hi, path, pl, anchored, subtree, is_dir, ci, win)
+}
+
+/// True when `pattern` matches directory `path` and guarantees every descendant also matches.
+priv fn file_glob_excludes_subtree(pattern: str, path: str, platform: Platform) -> bool {
+    if path.len() == 0 || !file_pattern_has_body(pattern) { return false }
+    let (lo, hi, posix_abs, win_abs, subtree, has_sep) = file_glob_trim_bounds(pattern, platform.is_windows())
+    let anchored = posix_abs || win_abs
+    let covers_subtree = subtree || (!anchored && !has_sep && (file_seg_is_dstar(pattern, lo, hi) || !file_seg_has_wild(pattern, lo, hi)))
+    covers_subtree && file_glob_matches(pattern, path, true, platform)
+}
+
+/// True when `path` is hidden directly, lives inside a hidden folder, or matches a file ignore glob.
+priv fn file_is_excluded(hidden_paths: Vec<str>, patterns: Vec<str>, path: str, is_dir: bool, platform: Platform) -> bool {
+    for ex in hidden_paths {
+        if file_path_matches_excluded(path, ex, platform) { return true }
+    }
+    for pat in patterns {
+        if file_glob_matches(pat, path, is_dir, platform) { return true }
+    }
+    false
+}
+
+/// True when a file or folder `path` is excluded by `X` (`file:`) rows or `FG` ignore globs.
+pub fn OverrideStore.is_file_excluded(o: OverrideStore, path: str, is_dir: bool, platform: Platform) -> bool {
+    file_is_excluded(o.hidden_file_paths, o.file_ignore_patterns, path, is_dir, platform)
+}
+
+/// Like `OverrideStore.is_hidden`, applying recursive folder exclusion and file ignore globs to `file:` keys.
+pub fn OverrideStore.is_key_hidden_on(o: OverrideStore, key: str, platform: Platform) -> bool {
+    if OverrideStore.is_hidden(o, key) { return true }
+    if std.text.starts_with(key, "file:") {
+        return OverrideStore.is_file_excluded(o, key[5..key.len()], false, platform)
+    }
+    false
+}
+
+/// Add a file-search ignore glob: normalized, non-empty, unique, and capped at 64 entries (128 bytes each).
+pub fn OverrideStore.ignore_file_pattern(mut o: OverrideStore, raw: str) -> bool {
+    let s = normalize_file_ignore_pattern(raw)
+    if s.len() < 1 || s.len() > FILE_IGNORE_PATTERN_MAX_BYTES || o.file_ignore_patterns.len() >= FILE_IGNORE_PATTERNS_MAX || !file_pattern_has_body(s) {
+        return false
+    }
+    for existing in o.file_ignore_patterns {
+        if existing == s { return false }
+    }
+    o.file_ignore_patterns.push(s)
+    true
+}
+
+/// User-facing reason `ignore_file_pattern` refused `raw` in the Settings editor.
+priv fn file_ignore_refusal_note(o: OverrideStore, raw: str) -> str {
+    let s = normalize_file_ignore_pattern(raw)
+    if s.len() >= 1 && s.len() <= FILE_IGNORE_PATTERN_MAX_BYTES && file_pattern_has_body(s) && !o.file_ignore_patterns.contains(s) && o.file_ignore_patterns.len() >= FILE_IGNORE_PATTERNS_MAX {
+        IGNORE_LIST_FULL_NOTE
+    } else {
+        "Already ignored, or empty pattern"
+    }
+}
+
+/// Drop one file-search ignore glob; false when it was not listed.
+pub fn OverrideStore.unignore_file_pattern(mut o: OverrideStore, raw: str) -> bool {
+    let target = normalize_file_ignore_pattern(raw)
+    let before = o.file_ignore_patterns.len()
+    o.file_ignore_patterns.retain(|s: str| -> bool { s != target })
+    o.file_ignore_patterns.len() < before
+}
+
+/// Rebuild the cached `file:` subset of `o.hidden` (used after key migration).
+priv fn ov_rebuild_hidden_file_paths(mut o: OverrideStore) {
+    let next: Vec<str> = []
+    for h in o.hidden {
+        if std.text.starts_with(h, "file:") && h.len() > 5 {
+            next.push(h[5..h.len()].clone())
+        }
+    }
+    o.hidden_file_paths = next
+}
+
+/// Drop currently cached Root file rows that are now excluded by `st.overrides`.
+priv fn app_prune_excluded_file_rows(mut st: LauncherState) {
+    if st.overrides.hidden_file_paths.len() == 0 && st.overrides.file_ignore_patterns.len() == 0 { return () }
+    let platform = st.platform
+    let hidden_paths = st.overrides.hidden_file_paths.clone()
+    let patterns = st.overrides.file_ignore_patterns.clone()
+    st.rows.retain(|r: DisplayRow| -> bool {
+        if !(r.kind is DisplayRowKind.Entry) { return true }
+        let path = if std.text.starts_with(r.uri_key, "file:") { r.uri_key[5..r.uri_key.len()] } else { r.copy_text }
+        if path.len() == 0 { return true }
+        let is_dir = r.kind_label == "Folder"
+        !file_is_excluded(hidden_paths, patterns, path, is_dir, platform)
+    })
+    app_clamp_root_selection(mut st)
+}
+
+/// Keep `st.selected` and `st.scroll_y` in bounds after removing entries from `st.rows`.
+priv fn app_clamp_root_selection(mut st: LauncherState) {
+    if !(st.mode is ViewMode.Root) { return () }
+    if app_mode_list_info(st) is .Some(info) && info.count > 0 {
+        if st.selected >= info.count { st.selected = info.count - 1 }
+        st.scroll_y = info.viewport.clamp(st.scroll_y)
+    } else {
+        st.selected = 0
+        st.scroll_y = 0.0
+    }
+}

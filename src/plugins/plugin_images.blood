@@ -1,0 +1,797 @@
+/// Bounded async image fetch, decode-to-PNG, 0600 LRU disk cache, and clipboard copy/paste for
+/// `schema = 2` WASM plugins. All URLs must be public `https://` hosts in the plugin's `http`
+/// allowlist; `--demo` never touches the network, disk cache, or system clipboard.
+namespace switchblade
+
+priv const PLUGIN_IMG_CACHE_SUB: str = "plugin-images"
+priv const PLUGIN_IMG_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024
+priv const PLUGIN_IMG_CACHE_MAX_FILES: u64 = 512
+priv const PLUGIN_IMG_PREVIEW_MAX_BYTES: u64 = 4 * 1024 * 1024
+priv const PLUGIN_IMG_FULL_MAX_BYTES: u64 = 8 * 1024 * 1024
+priv const PLUGIN_IMG_PREVIEW_TIMEOUT_MS: u64 = 10_000
+priv const PLUGIN_IMG_FULL_TIMEOUT_MS: u64 = 15_000
+priv const PLUGIN_IMG_PREVIEW_MAX_DIM: u64 = 512
+priv const PLUGIN_IMG_FULL_MAX_DIM: u64 = 2048
+priv const PLUGIN_IMG_GIF_MAX_DIM: u32 = 4096
+priv const PLUGIN_IMG_MAX_IN_FLIGHT: u64 = 4
+priv const PLUGIN_IMG_MEM_MAX_ENTRIES: u64 = 256
+
+/// Cached per-session status for one plugin image URL.
+@derive(Eq)
+pub struct PluginImageEntry {
+    pub url: str
+    pub path: str = ""
+    pub full_path: str = ""
+    pub is_gif: bool = false
+    pub failed: bool = false
+}
+
+/// Phase of an in-flight plugin image preview or clipboard job.
+@derive(Eq, Copy)
+pub enum PluginImagePhase {
+    Queued,
+    Fetching,
+    Decoding,
+}
+
+/// One in-flight preview download or `host_image_to_png` transcode.
+@derive(Eq)
+pub struct PluginImageFetch {
+    pub req_id: u64
+    pub slug: str
+    pub url: str
+    pub dest: str = ""
+    pub phase: PluginImagePhase = PluginImagePhase.Fetching
+}
+
+/// Deferred image copy or paste triggered by a user-gestured `ClipWrite` / `ClipPaste`.
+@derive(Eq)
+pub struct PluginPendingClip {
+    pub req_id: u64 = 0
+    pub instance_id: u64
+    pub slug: str
+    pub title: str
+    pub url: str
+    pub dest: str = ""
+    pub is_paste: bool
+    pub hide: bool
+    pub is_root: bool
+    pub paste_req_id: plugin.ReqId = plugin.ReqId { raw: 0 }
+    pub phase: PluginImagePhase = PluginImagePhase.Queued
+}
+
+/// Host-side image state for the active plugin view and any pending plugin image clipboard action.
+pub struct PluginImageState {
+    pub entries: Vec<PluginImageEntry> = []
+    pub in_flight: Vec<PluginImageFetch> = []
+    pub pending_clip: Option<PluginPendingClip> = .None
+}
+
+/// Caller metadata shared by `plugin_apply_clip_write` and `plugin_apply_clip_paste`.
+priv struct PluginClipContext {
+    slug: str
+    title: str
+    instance_id: u64
+    grants: plugin.Grants
+    is_root: bool
+}
+
+priv struct PluginImgDiskEntry {
+    name: str
+    len: u64
+    mtime_ns: i64
+}
+
+/// True when `url` is a valid public `https://` URL permitted by `allowlist` and SSRF host rules.
+priv fn plugin_image_url_permitted(url: str, allowlist: Vec<str>) -> bool {
+    if !plugin.image_url_allowed(url, allowlist) { return false }
+    let host = link_extract_host(std.text.lower(url))
+    preview_host_is_public(host)
+}
+
+/// Safe 64-char lowercase hex BLAKE3 key scoped to `(slug, url)` (no path separators or traversal).
+priv fn plugin_image_cache_key(slug: str, url: str) -> str {
+    gif_cache_key("$slug\n$url")
+}
+
+priv fn plugin_image_cache_dir(home: str) -> str {
+    host_cache_dir(home, PLUGIN_IMG_CACHE_SUB)
+}
+
+@derive(Eq, Copy)
+priv enum PluginImgSlot { PreviewPng, FullPng, Gif }
+
+priv fn plugin_image_path_in(dir: str, slug: str, url: str, slot: PluginImgSlot) -> str {
+    if dir.len() == 0 || slug.len() == 0 || url.len() == 0 { return "" }
+    let suffix = match slot { .PreviewPng => ".png", .FullPng => "-full.png", .Gif => ".gif" }
+    "$dir/${plugin_image_cache_key(slug, url)}$suffix"
+}
+
+priv fn plugin_image_is_cache_name(name: str) -> bool {
+    name.ends_with(".png") || name.ends_with(".gif")
+}
+
+/// True when `bytes` begins with a PNG, JPEG, or WebP magic signature.
+@budget(max_heap_allocs: 0)
+priv fn plugin_image_has_raster_magic(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n >= 8
+        && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+        && bytes[4] == 0x0d && bytes[5] == 0x0a && bytes[6] == 0x1a && bytes[7] == 0x0a {
+        return true
+    }
+    if n >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return true
+    }
+    if n >= 12
+        && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P' {
+        return true
+    }
+    false
+}
+
+/// True when `path` is still a non-empty regular file (never a symlink), without touching mtime.
+priv fn plugin_image_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)).ok() is .Some(m) && m.kind is std.sys.FileKind.File && m.len > 0
+}
+
+/// Clear cached preview/full paths whose files are no longer on disk (e.g. after cache pruning).
+priv fn plugin_image_drop_missing(mut imgs: PluginImageState) needs { std.sys.Fs } {
+    for i in 0..imgs.entries.len() {
+        let p = imgs.entries[i].path.clone()
+        if p.len() > 0 && !plugin_image_file_exists(p) { imgs.entries[i].path = "" }
+        let fp = imgs.entries[i].full_path.clone()
+        if fp.len() > 0 && !plugin_image_file_exists(fp) { imgs.entries[i].full_path = "" }
+    }
+}
+
+/// Return `path` if it is a non-empty regular file (never a symlink) within `max_bytes`, touching mtime.
+priv fn plugin_image_stat_regular(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    if path.len() == 0 { return .None }
+    let meta = (try std.sys.Fs.lstat(path)).ok() ?? return .None
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > max_bytes {
+        return .None
+    }
+    let _ = (try std.sys.Fs.set_times_nofollow(path, std.sys.FileTime.Omit, std.sys.FileTime.Now)).ok()
+    .Some(path.clone())
+}
+
+/// Look up a cached preview file (`.png` or `.gif`) for `(slug, url)` in `dir`.
+priv fn plugin_image_lookup_preview_in(dir: str, slug: str, url: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let png = plugin_image_path_in(dir, slug, url, .PreviewPng)
+    if plugin_image_stat_regular(png, PLUGIN_IMG_CACHE_MAX_BYTES) is .Some(p) {
+        return .Some((p, false))
+    }
+    let gif = plugin_image_path_in(dir, slug, url, .Gif)
+    if plugin_image_stat_regular(gif, PLUGIN_IMG_FULL_MAX_BYTES) is .Some(p) {
+        return .Some((p, true))
+    }
+    .None
+}
+
+/// Look up a cached full image file (`.gif` or `-full.png`) for `(slug, url)` in `dir`.
+priv fn plugin_image_lookup_full_in(dir: str, slug: str, url: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let gif = plugin_image_path_in(dir, slug, url, .Gif)
+    if plugin_image_stat_regular(gif, PLUGIN_IMG_FULL_MAX_BYTES) is .Some(p) {
+        return .Some((p, true))
+    }
+    let png = plugin_image_path_in(dir, slug, url, .FullPng)
+    if plugin_image_stat_regular(png, PLUGIN_IMG_CACHE_MAX_BYTES) is .Some(p) {
+        return .Some((p, false))
+    }
+    .None
+}
+
+/// Evict least-recently-modified `.png`/`.gif` files in `dir` until `max_bytes` and `max_files` hold.
+priv fn plugin_image_cache_prune(dir: str, max_bytes: u64, max_files: u64) needs { std.sys.Fs } {
+    let listed = (try std.sys.Fs.list(dir)).ok() ?? return ()
+    let entries: Vec<PluginImgDiskEntry> = []
+    let total: u64 = 0
+    for e in listed {
+        if !(e.kind is std.sys.FileKind.File) || !plugin_image_is_cache_name(e.name) { continue }
+        let meta = (try std.sys.Fs.lstat("$dir/${e.name}")).ok() ?? continue
+        if !(meta.kind is std.sys.FileKind.File) { continue }
+        total = total + meta.len
+        entries.push(PluginImgDiskEntry { name: e.name.clone(), len: meta.len, mtime_ns: meta.modified.ns })
+    }
+    if total <= max_bytes && entries.len() <= max_files { return () }
+    entries.sort_by(|a: PluginImgDiskEntry, b: PluginImgDiskEntry| -> std.Ordering {
+        if a.mtime_ns != b.mtime_ns { std.Ord.cmp(a.mtime_ns, b.mtime_ns) } else { a.name.cmp(b.name) }
+    })
+    let remaining = entries.len()
+    for i in 0..entries.len() {
+        if total <= max_bytes && remaining <= max_files { break () }
+        let p = "$dir/${entries[i].name}"
+        if (try std.sys.Fs.remove(p)).is_ok() {
+            total = if total >= entries[i].len { total - entries[i].len } else { 0 }
+            remaining = remaining - 1
+        }
+    }
+}
+
+/// Validate a GIF header and dimensions, atomically write `bytes` with mode `0600`, and prune `dir`.
+priv fn plugin_image_write_gif_in(
+    dir: str,
+    slug: str,
+    url: str,
+    bytes: [u8],
+    max_bytes: u64,
+    max_files: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    if dir.len() == 0 || slug.len() == 0 || url.len() == 0 { return .None }
+    if bytes.len() == 0 || bytes.len() > PLUGIN_IMG_FULL_MAX_BYTES { return .None }
+    let (w, h) = gif_probe_dims(bytes) ?? return .None
+    if w > PLUGIN_IMG_GIF_MAX_DIM || h > PLUGIN_IMG_GIF_MAX_DIM { return .None }
+    if !gif_cache_ensure_dir(dir) { return .None }
+    let key = plugin_image_cache_key(slug, url)
+    let dest = "$dir/$key.gif"
+    let (pid, seed) = std.sys.Fs.temp_seed(key)
+    let tmp = "$dir/.tmp-$key-$pid-$seed"
+    let wrote = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, GIF_CACHE_FILE_MODE)?
+        let wr = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+        let cl = (try std.sys.Fs.close(move fd)).is_ok()
+        wr && cl
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        let _ = (try std.sys.Fs.remove(tmp)).ok()
+        return .None
+    }
+    if !(try std.sys.Fs.rename(tmp, dest)).is_ok() {
+        let _ = (try std.sys.Fs.remove(tmp)).ok()
+        return .None
+    }
+    plugin_image_cache_prune(dir, max_bytes, max_files)
+    if (try std.sys.Fs.lstat(dest)).ok() is .Some(m) && m.kind is std.sys.FileKind.File {
+        .Some(dest)
+    } else {
+        .None
+    }
+}
+
+priv fn plugin_image_http_spec(url: str, is_full: bool) -> HttpSpec {
+    HttpSpec {
+        method: "GET",
+        url: url.clone(),
+        flags: HTTP_NO_REDIRECT | HTTP_PUBLIC_ONLY,
+        timeout_ms: if is_full { PLUGIN_IMG_FULL_TIMEOUT_MS } else { PLUGIN_IMG_PREVIEW_TIMEOUT_MS },
+        max_bytes: if is_full { PLUGIN_IMG_FULL_MAX_BYTES } else { PLUGIN_IMG_PREVIEW_MAX_BYTES },
+        headers: [HttpHeader { name: "Accept", value: "image/png,image/jpeg,image/webp,image/gif" }],
+    }
+}
+
+/// Return the cached local preview path for `url` when ready, or `.None` to show the fallback icon.
+priv fn plugin_image_ready_path(imgs: PluginImageState, url: str) -> Option<str> {
+    if url.len() == 0 { return .None }
+    for i in 0..imgs.entries.len() {
+        if imgs.entries[i].url == url {
+            if imgs.entries[i].path.len() > 0 { return .Some(imgs.entries[i].path.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_image_find_entry(imgs: PluginImageState, url: str) -> Option<u64> {
+    for i in 0..imgs.entries.len() {
+        if imgs.entries[i].url == url { return .Some(i) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_image_in_flight(imgs: PluginImageState, url: str) -> bool {
+    for i in 0..imgs.in_flight.len() {
+        if imgs.in_flight[i].url == url { return true }
+    }
+    false
+}
+
+priv fn plugin_image_record(mut imgs: PluginImageState, url: str, path: str, is_gif: bool, is_full: bool, failed: bool) {
+    if plugin_image_find_entry(imgs, url) is .Some(ix) {
+        if failed {
+            if !is_full { imgs.entries[ix].failed = true }
+            return ()
+        }
+        imgs.entries[ix].failed = false
+        imgs.entries[ix].is_gif = is_gif
+        if is_full {
+            imgs.entries[ix].full_path = path.clone()
+            if is_gif && imgs.entries[ix].path.len() == 0 { imgs.entries[ix].path = path.clone() }
+        } else {
+            imgs.entries[ix].path = path.clone()
+            if is_gif { imgs.entries[ix].full_path = path.clone() }
+        }
+        return ()
+    }
+    if imgs.entries.len() >= PLUGIN_IMG_MEM_MAX_ENTRIES {
+        let kept: Vec<PluginImageEntry> = Vec.with_capacity<PluginImageEntry>(PLUGIN_IMG_MEM_MAX_ENTRIES)
+        for i in 1..imgs.entries.len() { kept.push(imgs.entries[i].clone()) }
+        imgs.entries = move kept
+    }
+    imgs.entries.push(PluginImageEntry {
+        url: url.clone(),
+        path: if !failed && (!is_full || is_gif) { path.clone() } else { "" },
+        full_path: if !failed && (is_full || is_gif) { path.clone() } else { "" },
+        is_gif: !failed && is_gif,
+        failed: failed && !is_full,
+    })
+}
+
+priv fn plugin_image_cancel_req(mut http: HttpRouter, host: HostHandle, req_id: u64) needs { Http } {
+    if req_id == 0 { return () }
+    HttpRouter.remove(mut http, req_id)
+    let _ = host_http_cancel(host, req_id)
+}
+
+/// Cancel all in-flight preview fetches/decodes while keeping any user-initiated clipboard job.
+priv fn app_plugin_images_cancel_previews(mut st: LauncherState, host: HostHandle) needs { Http } {
+    if st.live.plugin.images.in_flight.len() == 0 { return () }
+    let list = std.mem.take(mut st.live.plugin.images.in_flight)
+    for f in list {
+        plugin_image_cancel_req(mut st.live.http, host, f.req_id)
+    }
+}
+
+priv fn app_plugin_images_cancel_pending_clip(mut st: LauncherState, host: HostHandle) needs { Http } {
+    let prev = std.mem.take(mut st.live.plugin.images.pending_clip)
+    if prev is .Some(pc) {
+        plugin_image_cancel_req(mut st.live.http, host, pc.req_id)
+    }
+}
+
+/// Cancel all in-flight plugin image preview and clipboard requests.
+priv fn app_plugin_images_cancel_all(mut st: LauncherState, host: HostHandle) needs { Http } {
+    app_plugin_images_cancel_previews(mut st, host)
+    app_plugin_images_cancel_pending_clip(mut st, host)
+}
+
+priv fn app_plugin_image_try_queue(mut st: LauncherState, host: HostHandle, url: str) needs { Http, std.sys.Fs } {
+    if url.len() == 0 { return () }
+    let slug = st.live.plugin.slug.clone()
+    if slug.len() == 0 { return () }
+    if plugin_image_find_entry(st.live.plugin.images, url) is .Some(ix) {
+        if st.live.plugin.images.entries[ix].failed { return () }
+        let cur = st.live.plugin.images.entries[ix].path.clone()
+        if cur.len() > 0 {
+            if plugin_image_file_exists(cur) { return () }
+            st.live.plugin.images.entries[ix].path = ""
+            if st.live.plugin.images.entries[ix].full_path == cur { st.live.plugin.images.entries[ix].full_path = "" }
+            st.dirty = true
+        }
+    }
+    if plugin_image_in_flight(st.live.plugin.images, url) { return () }
+    if !plugin_image_url_permitted(url, st.live.plugin.grants.http) {
+        plugin_image_record(mut st.live.plugin.images, url, "", false, false, true)
+        return ()
+    }
+    let dir = plugin_image_cache_dir(st.home)
+    if plugin_image_lookup_preview_in(dir, slug, url) is .Some((cached, is_gif)) {
+        plugin_image_record(mut st.live.plugin.images, url, cached, is_gif, false, false)
+        st.dirty = true
+        return ()
+    }
+    if st.live.plugin.images.in_flight.len() >= PLUGIN_IMG_MAX_IN_FLIGHT { return () }
+    let req_id = HttpRouter.alloc_id(mut st.live.http)
+    let spec = plugin_image_http_spec(url, false)
+    let empty: [u8; 0] = []
+    if host_http_send(host, req_id, spec, empty) {
+        HttpRouter.register(mut st.live.http, req_id, HttpOwner.PluginImage { seq: req_id })
+        st.live.plugin.images.in_flight.push(PluginImageFetch {
+            req_id,
+            slug,
+            url: url.clone(),
+            phase: PluginImagePhase.Fetching,
+        })
+    } else {
+        plugin_image_record(mut st.live.plugin.images, url, "", false, false, true)
+    }
+}
+
+/// Queue preview downloads strictly for visible list rows or grid tiles (selected item first).
+priv fn app_plugin_images_pump_previews(mut st: LauncherState, host: HostHandle) needs { Http, std.sys.Fs } {
+    if !st.is_live() || !st.visible || !(st.mode is ViewMode.Plugin) { return () }
+    if st.live.plugin.last_trap is .Some || st.live.plugin.error_msg.len() > 0 { return () }
+    let urls: Vec<str> = []
+    match st.live.plugin.view {
+        .List(_) => {
+            let n = st.live.plugin.flat_items.len()
+            if n == 0 { return () }
+            let vp = plugin_list_viewport(st.live.plugin)
+            let first = std.num.min(vp.first_row(st.scroll_y), n)
+            let end = std.num.min(vp.end_row(st.scroll_y), n)
+            if st.selected >= first && st.selected < end {
+                let u = st.live.plugin.flat_items[st.selected].image
+                if u.len() > 0 { urls.push(u.clone()) }
+            }
+            for i in first..end {
+                if i == st.selected { continue }
+                let u = st.live.plugin.flat_items[i].image
+                if u.len() > 0 { urls.push(u.clone()) }
+            }
+        }
+        .Grid(gv) => {
+            let n = st.live.plugin.flat_grid.len()
+            if n == 0 { return () }
+            let top = plugin_content_top(st.live.plugin)
+            let cols = plugin_grid_cols(gv.columns)
+            if st.selected < n {
+                let sr = plugin_grid_tile_rect(cols, st.selected, st.scroll_y, top)
+                if sr.bottom() >= top && sr.y <= LIST_BOTTOM {
+                    let u = st.live.plugin.flat_grid[st.selected].image
+                    if u.len() > 0 { urls.push(u.clone()) }
+                }
+            }
+            for i in 0..n {
+                if i == st.selected { continue }
+                let r = plugin_grid_tile_rect(cols, i, st.scroll_y, top)
+                if r.bottom() < top || r.y > LIST_BOTTOM { continue }
+                let u = st.live.plugin.flat_grid[i].image
+                if u.len() > 0 { urls.push(u.clone()) }
+            }
+        }
+        _ => return ()
+    }
+    for u in urls {
+        app_plugin_image_try_queue(mut st, host, u)
+    }
+}
+
+priv fn plugin_clip_toast(mut st: LauncherState, host: HostHandle, title: str, slug: str, is_root: bool, msg: str, now_ns: u64) needs { Notify } {
+    if is_root {
+        plugin_root_toast(mut st, host, title, slug, msg, now_ns)
+    } else {
+        app_plugin_toast(mut st, host, msg, now_ns)
+    }
+}
+
+priv fn plugin_clip_fail_toast(mut st: LauncherState, host: HostHandle, title: str, slug: str, is_root: bool, msg: str, now_ns: u64) needs { Notify } {
+    plugin_clip_toast(mut st, host, title, slug, is_root, msg, now_ns)
+    if st.visible {
+        st.overlay.feedback.phase = ToastPhase.Failure
+        st.overlay.feedback.announce = true
+    }
+}
+
+/// Write or paste a validated local image file. GIFs use the file pasteboard to preserve animation.
+priv fn plugin_commit_image_clip(
+    mut st: LauncherState,
+    host: HostHandle,
+    path: str,
+    is_gif: bool,
+    is_paste: bool,
+    hide: bool,
+    title: str,
+    slug: str,
+    is_root: bool,
+    now_ns: u64,
+) -> (bool, bool) needs { AppServices, std.sys.Clock } {
+    let label = if title.len() > 0 { title.clone() } else { "image" }
+    if is_paste {
+        let ok = if is_gif {
+            app_paste_back_file(mut st, host, path, label, hide, now_ns)
+        } else {
+            app_paste_back_image(mut st, host, path, hide, now_ns)
+        }
+        if !ok {
+            plugin_clip_fail_toast(mut st, host, title, slug, is_root, "Couldn’t paste image", now_ns)
+            return (false, false)
+        }
+        let want_hide = hide && st.visible && st.is_live() && (st.overlay.card is PanelCard.None)
+        (true, want_hide)
+    } else {
+        let ok = if is_gif {
+            host_write_clipboard_file(host, path)
+        } else {
+            host_write_clipboard_image(host, path)
+        }
+        if !ok {
+            plugin_clip_fail_toast(mut st, host, title, slug, is_root, "Couldn’t copy image", now_ns)
+            return (false, false)
+        }
+        plugin_clip_toast(mut st, host, title, slug, is_root, "Copied image", now_ns)
+        (true, false)
+    }
+}
+
+priv fn plugin_notify_paste_done(mut st: LauncherState, host: HostHandle, pc: PluginPendingClip, ok: bool, detail: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !pc.is_paste || pc.is_root || pc.instance_id == 0 { return () }
+    if st.live.plugin.instance_id != pc.instance_id || st.live.plugin.inst is .None { return () }
+    let res: Result<(), plugin.Error> = if ok {
+        .Ok(())
+    } else {
+        .Err(plugin.Error { kind: .Network, detail: detail.clone() })
+    }
+    app_plugin_send_event(mut st, host, .PasteDone { id: pc.paste_req_id, result: res }, now_ns)
+}
+
+priv fn plugin_finish_pending_clip(mut st: LauncherState, host: HostHandle, pc: PluginPendingClip, path: str, is_gif: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if path.len() == 0 {
+        plugin_clip_fail_toast(mut st, host, pc.title, pc.slug, pc.is_root, "Couldn’t download image", now_ns)
+        plugin_notify_paste_done(mut st, host, pc, false, "image download failed", now_ns)
+        st.dirty = true
+        return ()
+    }
+    if !pc.is_root && st.live.plugin.slug == pc.slug {
+        plugin_image_record(mut st.live.plugin.images, pc.url, path, is_gif, true, false)
+    }
+    let (ok, want_hide) = plugin_commit_image_clip(mut st, host, path, is_gif, pc.is_paste, pc.hide, pc.title, pc.slug, pc.is_root, now_ns)
+    if want_hide { app_hide(mut st, host) }
+    plugin_notify_paste_done(mut st, host, pc, ok, "clipboard image write failed", now_ns)
+    st.dirty = true
+}
+
+priv fn plugin_stage_image_clip(
+    mut st: LauncherState, host: HostHandle, ctx: PluginClipContext, url: str,
+    is_paste: bool, hide: bool, paste_req_id: plugin.ReqId, now_ns: u64,
+) -> (bool, Option<plugin.Event>, bool) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        plugin_clip_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Plugin image downloads are disabled in demo", now_ns)
+        let ev: Option<plugin.Event> = if is_paste { .Some(.PasteDone { id: paste_req_id, result: .Ok(()) }) } else { .None }
+        return (false, ev, false)
+    }
+    if ctx.slug.len() == 0 || !plugin_image_url_permitted(url, ctx.grants.http) {
+        plugin_clip_fail_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Image URL is not allowed", now_ns)
+        let ev: Option<plugin.Event> = if is_paste {
+            .Some(.PasteDone { id: paste_req_id, result: .Err(plugin.Error { kind: .Denied, detail: "image URL is not allowed" }) })
+        } else { .None }
+        return (false, ev, false)
+    }
+    app_plugin_images_cancel_pending_clip(mut st, host)
+    if !ctx.is_root && st.live.plugin.slug == ctx.slug && plugin_image_find_entry(st.live.plugin.images, url) is .Some(ix) {
+        let entry = st.live.plugin.images.entries[ix].clone()
+        if entry.full_path.len() > 0 {
+            let (ok, want_hide) = plugin_commit_image_clip(mut st, host, entry.full_path, entry.is_gif, is_paste, hide, ctx.title, ctx.slug, ctx.is_root, now_ns)
+            if !ok && ix < st.live.plugin.images.entries.len() { st.live.plugin.images.entries[ix].full_path = "" }
+            let res: Result<(), plugin.Error> = if ok { .Ok(()) } else { .Err(plugin.Error { kind: .Io, detail: "clipboard image write failed" }) }
+            return (ok, if is_paste { .Some(.PasteDone { id: paste_req_id, result: res }) } else { .None }, want_hide)
+        }
+    }
+    st.live.plugin.images.pending_clip = .Some(PluginPendingClip {
+        instance_id: ctx.instance_id, slug: ctx.slug.clone(), title: ctx.title.clone(), url: url.clone(),
+        is_paste, hide, is_root: ctx.is_root, paste_req_id, phase: PluginImagePhase.Queued,
+    })
+    st.dirty = true
+    (true, .None, false)
+}
+
+/// Apply a `HostEffect.ClipWrite` for either the active plugin view or an inline/widget plugin.
+/// Returns `false` when the write fails or is refused immediately (after showing a failure toast).
+priv fn plugin_apply_clip_write(mut st: LauncherState, host: HostHandle, ctx: PluginClipContext, clip: plugin.Clip, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if clip.image_url.len() > 0 {
+        return plugin_stage_image_clip(mut st, host, ctx, clip.image_url, false, false, plugin.ReqId { raw: 0 }, now_ns).0
+    }
+    let ok = if clip.html.len() > 0 && !clip.concealed {
+        Clipboard.write_rich(host, clip.text, "", clip.html)
+    } else {
+        let kind = if clip.concealed { ClipboardWriteKind.ConcealedSecret } else { ClipboardWriteKind.Standard }
+        Clipboard.write_text(host, clip.text, kind)
+    }
+    if !ok {
+        plugin_clip_fail_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Couldn’t copy to clipboard", now_ns)
+    }
+    ok
+}
+
+/// Apply a `HostEffect.ClipPaste`, returning `(immediate_paste_done, want_hide)`.
+priv fn plugin_apply_clip_paste(
+    mut st: LauncherState,
+    host: HostHandle,
+    ctx: PluginClipContext,
+    req_id: plugin.ReqId,
+    clip: plugin.Clip,
+    hide: bool,
+    now_ns: u64,
+) -> (Option<plugin.Event>, bool) needs { AppServices, std.sys.Clock } {
+    if clip.image_url.len() > 0 {
+        let (_, ev, want_hide) = plugin_stage_image_clip(mut st, host, ctx, clip.image_url, true, hide, req_id, now_ns)
+        return (ev, want_hide)
+    }
+    if clip.concealed {
+        let trusted = st.is_live() && host_ax_is_trusted()
+        let res: Result<(), plugin.Error> = if !st.is_live() {
+            plugin_clip_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Pasted secret", now_ns)
+            .Ok(())
+        } else if trusted && host_ax_paste_back_secret(host, clip.text) {
+            if hide { app_hide(mut st, host) }
+            .Ok(())
+        } else if !host_clipboard_set_secret(host, clip.text) {
+            plugin_clip_fail_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Couldn’t copy to clipboard", now_ns)
+            .Err(plugin.Error { kind: .Io, detail: "clipboard write failed" })
+        } else if !trusted {
+            st.overlay.card = PanelCard.AxPrimer { copied: "it", emoji: false, window_mgmt: false }
+            st.dirty = true
+            .Err(plugin.Error { kind: .Denied, detail: "accessibility permission required; copied secret" })
+        } else {
+            plugin_clip_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Couldn’t paste; copied secret", now_ns)
+            .Err(plugin.Error { kind: .Io, detail: "paste failed; copied secret" })
+        }
+        return (.Some(.PasteDone { id: req_id, result: res }), false)
+    }
+    let label = if ctx.title.len() > 0 { ctx.title.clone() } else { "plugin text" }
+    if clip.html.len() > 0 {
+        let _ = app_paste_back_rich_text(mut st, host, RichPasteText { text: clip.text.clone(), html: clip.html.clone() }, label, hide, now_ns)
+    } else {
+        let _ = app_paste_back_text_hide(mut st, host, clip.text, label, false, hide, now_ns)
+    }
+    let want_hide = hide && st.visible && st.is_live() && (st.overlay.card is PanelCard.None)
+    (.Some(.PasteDone { id: req_id, result: .Ok(()) }), want_hide)
+}
+
+priv fn app_plugin_images_start_queued_clip(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let is_queued = match st.live.plugin.images.pending_clip {
+        .Some(pc) => pc.phase is PluginImagePhase.Queued
+        .None => false
+    }
+    if !is_queued { return () }
+    let .Some(pc) = std.mem.take(mut st.live.plugin.images.pending_clip) else { return () }
+    let dir = plugin_image_cache_dir(st.home)
+    if plugin_image_lookup_full_in(dir, pc.slug, pc.url) is .Some((cached, is_gif)) {
+        plugin_finish_pending_clip(mut st, host, pc, cached, is_gif, now_ns)
+        if app_plugin_no_view_idle(st) { app_plugin_close(mut st, host) }
+        return ()
+    }
+    if !pc.is_root && st.live.plugin.slug == pc.slug { plugin_image_drop_missing(mut st.live.plugin.images) }
+    let req_id = HttpRouter.alloc_id(mut st.live.http)
+    let spec = plugin_image_http_spec(pc.url, true)
+    let empty: [u8; 0] = []
+    if host_http_send(host, req_id, spec, empty) {
+        HttpRouter.register(mut st.live.http, req_id, HttpOwner.PluginImage { seq: req_id })
+        let next = pc.clone()
+        next.req_id = req_id
+        next.phase = PluginImagePhase.Fetching
+        st.live.plugin.images.pending_clip = .Some(next)
+        plugin_clip_toast(mut st, host, pc.title, pc.slug, pc.is_root, "Downloading image…", now_ns)
+    } else {
+        plugin_finish_pending_clip(mut st, host, pc, "", false, now_ns)
+        if app_plugin_no_view_idle(st) { app_plugin_close(mut st, host) }
+    }
+}
+
+/// Drive queued plugin image clipboard downloads and visible-row preview fetches each frame.
+priv fn app_plugin_images_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.is_live() {
+        app_plugin_images_cancel_all(mut st, host)
+        return ()
+    }
+    app_plugin_images_start_queued_clip(mut st, host, now_ns)
+    if !st.visible || !(st.mode is ViewMode.Plugin) {
+        app_plugin_images_cancel_previews(mut st, host)
+        return ()
+    }
+    app_plugin_images_pump_previews(mut st, host)
+}
+
+/// Start an async `host_image_to_png` transcode into `dest`, returning the new `req_id` or `0`.
+priv fn plugin_image_start_decode(mut http: HttpRouter, host: HostHandle, dir: str, dest: str, data: [u8], max_dim: u64) -> u64 needs { Shell, std.sys.Fs } {
+    if !gif_cache_ensure_dir(dir) || dest.len() == 0 { return 0 }
+    let req_id = HttpRouter.alloc_id(mut http)
+    if host_image_to_png(host, req_id, data, max_dim, max_dim, dest) {
+        HttpRouter.register(mut http, req_id, HttpOwner.PluginImage { seq: req_id })
+        req_id
+    } else {
+        0
+    }
+}
+
+priv fn plugin_image_response_ok(ev: HttpEvent, max_bytes: u64) -> bool {
+    if !(ev.kind is HttpEventKind.Response) || ev.status != 200 { return false }
+    if (ev.rflags & HTTP_RFLAG_TRUNCATED) != 0 { return false }
+    let len = ev.body.view_of().len()
+    if len == 0 || len > max_bytes { return false }
+    let ct_lower = std.text.lower(http_meta_get(ev.meta, "content-type"))
+    lp_image_ct_ok(ct_lower)
+}
+
+priv fn app_plugin_image_on_clip_http(mut st: LauncherState, host: HostHandle, pc: PluginPendingClip, ev: HttpEvent, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let dir = plugin_image_cache_dir(st.home)
+    match pc.phase {
+        PluginImagePhase.Fetching => {
+            if !st.is_live() || !plugin_image_response_ok(ev, PLUGIN_IMG_FULL_MAX_BYTES) {
+                plugin_finish_pending_clip(mut st, host, pc, "", false, now_ns)
+            } else {
+                let body = ev.body.view_of()
+                if gif_probe_dims(body) is .Some {
+                    let saved = plugin_image_write_gif_in(dir, pc.slug, pc.url, body, PLUGIN_IMG_CACHE_MAX_BYTES, PLUGIN_IMG_CACHE_MAX_FILES) ?? ""
+                    plugin_image_drop_missing(mut st.live.plugin.images)
+                    plugin_finish_pending_clip(mut st, host, pc, saved, true, now_ns)
+                } else if plugin_image_has_raster_magic(body) {
+                    let dest = plugin_image_path_in(dir, pc.slug, pc.url, .FullPng)
+                    let rid = plugin_image_start_decode(mut st.live.http, host, dir, dest, body, PLUGIN_IMG_FULL_MAX_DIM)
+                    if rid != 0 {
+                        let next = pc.clone()
+                        next.req_id = rid
+                        next.dest = dest
+                        next.phase = PluginImagePhase.Decoding
+                        st.live.plugin.images.pending_clip = .Some(next)
+                        return ()
+                    }
+                    plugin_finish_pending_clip(mut st, host, pc, "", false, now_ns)
+                } else {
+                    plugin_finish_pending_clip(mut st, host, pc, "", false, now_ns)
+                }
+            }
+        }
+        PluginImagePhase.Decoding => {
+            let ok = st.is_live() && ev.kind is HttpEventKind.Response && ev.status == 200
+            let saved = if ok { plugin_image_stat_regular(pc.dest, PLUGIN_IMG_CACHE_MAX_BYTES) ?? "" } else { "" }
+            if saved.len() > 0 {
+                plugin_image_cache_prune(dir, PLUGIN_IMG_CACHE_MAX_BYTES, PLUGIN_IMG_CACHE_MAX_FILES)
+                plugin_image_drop_missing(mut st.live.plugin.images)
+            }
+            plugin_finish_pending_clip(mut st, host, pc, saved, false, now_ns)
+        }
+        PluginImagePhase.Queued => ()
+    }
+    if app_plugin_no_view_idle(st) { app_plugin_close(mut st, host) }
+}
+
+/// Handle a routed `HttpOwner.PluginImage { seq }` frame for a preview fetch/decode or pending clip.
+priv fn app_plugin_image_on_http(mut st: LauncherState, host: HostHandle, seq: u64, ev: HttpEvent, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if ev.kind is HttpEventKind.Headers | HttpEventKind.Chunk { return () }
+    if st.live.plugin.images.pending_clip is .Some(pc) && pc.req_id == seq {
+        if std.mem.take(mut st.live.plugin.images.pending_clip) is .Some(taken) {
+            app_plugin_image_on_clip_http(mut st, host, taken, ev, now_ns)
+        }
+        return ()
+    }
+    let found: Option<PluginImageFetch> = .None
+    let kept: Vec<PluginImageFetch> = []
+    for f in st.live.plugin.images.in_flight {
+        if f.req_id == seq && found is .None { found = .Some(f.clone()) } else { kept.push(f.clone()) }
+    }
+    let .Some(job) = found else { return () }
+    st.live.plugin.images.in_flight = kept
+    let dir = plugin_image_cache_dir(st.home)
+    match job.phase {
+        PluginImagePhase.Fetching => {
+            if !st.is_live() || !plugin_image_response_ok(ev, PLUGIN_IMG_PREVIEW_MAX_BYTES) {
+                plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
+            } else {
+                let body = ev.body.view_of()
+                if gif_probe_dims(body) is .Some {
+                    match plugin_image_write_gif_in(dir, job.slug, job.url, body, PLUGIN_IMG_CACHE_MAX_BYTES, PLUGIN_IMG_CACHE_MAX_FILES) {
+                        .Some(path) => plugin_image_record(mut st.live.plugin.images, job.url, path, true, false, false)
+                        .None => plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
+                    }
+                    plugin_image_drop_missing(mut st.live.plugin.images)
+                } else if plugin_image_has_raster_magic(body) {
+                    let dest = plugin_image_path_in(dir, job.slug, job.url, .PreviewPng)
+                    let rid = plugin_image_start_decode(mut st.live.http, host, dir, dest, body, PLUGIN_IMG_PREVIEW_MAX_DIM)
+                    if rid != 0 {
+                        st.live.plugin.images.in_flight.push(PluginImageFetch {
+                            req_id: rid,
+                            slug: job.slug,
+                            url: job.url,
+                            dest,
+                            phase: PluginImagePhase.Decoding,
+                        })
+                        return ()
+                    }
+                    plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
+                } else {
+                    plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
+                }
+            }
+        }
+        PluginImagePhase.Decoding => {
+            let ok = st.is_live() && ev.kind is HttpEventKind.Response && ev.status == 200
+            let saved: Option<str> = if ok { plugin_image_stat_regular(job.dest, PLUGIN_IMG_CACHE_MAX_BYTES) } else { .None }
+            match saved {
+                .Some(path) => {
+                    plugin_image_cache_prune(dir, PLUGIN_IMG_CACHE_MAX_BYTES, PLUGIN_IMG_CACHE_MAX_FILES)
+                    plugin_image_drop_missing(mut st.live.plugin.images)
+                    plugin_image_record(mut st.live.plugin.images, job.url, path, false, false, false)
+                }
+                .None => plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
+            }
+        }
+        PluginImagePhase.Queued => ()
+    }
+    app_plugin_images_pump_previews(mut st, host)
+    st.dirty = true
+}

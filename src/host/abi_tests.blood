@@ -1,0 +1,794 @@
+/// Pins the Switchblade desktop ABI and the ui frame ABI: `SwitchbladeGlassKnobs` layout, the checked-in
+/// `libs/switchblade_host/mac/switchblade_abi.h` against `libs/switchblade_host/host.blood`, the event/menu codes
+/// both sides share, and zero-allocation warm encoding into `ui.FrameBuffers`.
+namespace switchblade
+
+/// One `switchblade_mac_*` op as one side of the C seam declares it: its machine-word arity (a slice
+/// parameter passes a pointer and its count, so it takes two words) and whether it returns a value.
+pub struct AbiSignature {
+    pub symbol: str
+    pub arity: u64
+    pub returns_value: bool
+}
+
+/// A `#define` in `switchblade_abi.h` and the Blood constant it must equal.
+pub struct AbiCode {
+    pub name: str
+    pub code: i32
+}
+
+/// Whether `b` can appear in an identifier or a C type name.
+priv fn abi_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// The first index at or past `from` that is not ASCII whitespace.
+priv fn abi_skip_spaces(s: str, from: u64) -> u64 {
+    let at: u64 = from
+    while at < s.len() && std.text.is_ascii_space(s.byte(at)) { at = at + 1 }
+    at
+}
+
+/// The first index past the identifier that starts at `from`.
+priv fn abi_ident_end(s: str, from: u64) -> u64 {
+    let end: u64 = from
+    for i in from..s.len() {
+        if !abi_word_byte(s.byte(i)) { break }
+        end = i + 1
+    }
+    end
+}
+
+/// The index of the `)` closing the `(` at `open`, or None when it never closes.
+priv fn abi_close_paren(s: str, open: u64) -> Option<u64> {
+    loop (i: u64 = open + 1, depth: u64 = 1) {
+        if i >= s.len() {
+            break .None
+        } else if s.byte(i) == '(' {
+            continue(i + 1, depth + 1)
+        } else if s.byte(i) == ')' {
+            if depth == 1 { break .Some(i) } else { continue(i + 1, depth - 1) }
+        } else {
+            continue(i + 1, depth)
+        }
+    }
+}
+
+/// Commas in `s` outside nested parentheses.
+priv fn abi_top_level_commas(s: str) -> u64 {
+    let n: u64 = 0
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '(' {
+            depth = depth + 1
+        } else if b == ')' {
+            depth = depth - 1
+        } else if b == ',' && depth == 0 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// The C arity of a parameter list: `void` and an empty list are zero, and everything else is
+/// one parameter per top-level comma plus one.
+priv fn abi_c_arity(inside: str) -> u64 {
+    let body = std.text.trim(inside)
+    if body.len() == 0 || body == "void" { 0 } else { abi_top_level_commas(body) + 1 }
+}
+
+/// The machine-word arity of a Blood parameter list: each slice passes a pointer and a count.
+priv fn abi_blood_arity(inside: str) -> u64 {
+    let body = std.text.trim(inside)
+    if body.len() == 0 { return 0 }
+    let n: u64 = 0
+    for param in std.text.split(body, ",") {
+        let p = std.text.trim(param)
+        let colon = (try std.text.find(p, ":")).ok()
+        if colon is .Some(at) {
+            let ty = std.text.trim(p[at + 1..p.len()])
+            n = n + if std.text.starts_with(ty, "[") { 2 } else { 1 }
+        } else {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// Whether the C prototype whose symbol starts at `at` returns a value rather than `void`.
+priv fn abi_c_returns_value(abi: str, at: u64) -> bool {
+    let end: u64 = at
+    while end > 0 && std.text.is_ascii_space(abi.byte(end - 1)) { end = end - 1 }
+    let begin: u64 = end
+    while begin > 0 && abi_word_byte(abi.byte(begin - 1)) { begin = begin - 1 }
+    abi[begin..end] != "void"
+}
+
+/// The shape of the C prototype whose `prefix` symbol starts at `at`, and None when the mention
+/// is not a prototype (a comment, say) rather than a call-ready `name(`.
+priv fn abi_c_shape(abi: str, at: u64) -> Option<AbiSignature> {
+    let end = abi_ident_end(abi, at)
+    let open = abi_skip_spaces(abi, end)
+    if open >= abi.len() || abi.byte(open) != '(' { return Option<AbiSignature>.None }
+    let close = abi_close_paren(abi, open) ?? return Option<AbiSignature>.None
+    Option<AbiSignature>.Some(AbiSignature {
+            symbol: abi[at..end].clone(),
+            arity: abi_c_arity(abi[open + 1..close]),
+            returns_value: abi_c_returns_value(abi, at),
+        })
+}
+
+/// Every `prefix` prototype `abi` declares, with its C arity and return kind.
+priv fn abi_c_signatures(abi: str, prefix: str) -> Vec<AbiSignature> {
+    let out: Vec<AbiSignature> = []
+    loop (from: u64 = 0) {
+        let at = (try std.text.find_from(abi, prefix, from)).ok()
+        if at is .Some(start) {
+            if abi_c_shape(abi, start) is .Some(sig) {
+                let next = start + sig.symbol.len()
+                out.push(sig)
+                continue(next)
+            } else {
+                continue(start + 1)
+            }
+        } else {
+            break out
+        }
+    }
+}
+
+/// The shape an extern op's declaration line names: its bound symbol and Blood arity/return kind.
+priv fn abi_blood_shape(decl: str) -> Option<AbiSignature> {
+    let marker = (try std.text.find(decl, "\"switchblade_mac_")).ok() ?? return Option<AbiSignature>.None
+    let open = (try std.text.find(decl, "(")).ok() ?? return Option<AbiSignature>.None
+    let close = abi_close_paren(decl, open) ?? return Option<AbiSignature>.None
+    let sym_from = marker + 1
+    Option<AbiSignature>.Some(AbiSignature {
+            symbol: decl[sym_from..abi_ident_end(decl, sym_from)].clone(),
+            arity: abi_blood_arity(decl[open + 1..close]),
+            returns_value: std.text.starts_with(std.text.trim(decl[close + 1..decl.len()]), "->"),
+        })
+}
+
+/// Every extern op `host` binds to a `switchblade_mac_*` symbol.
+priv fn abi_blood_signatures(host: str) -> Vec<AbiSignature> {
+    let out: Vec<AbiSignature> = []
+    for line in std.text.split(host, "\n") {
+        let decl = std.text.trim(line)
+        if !std.text.starts_with(decl, "fn ") { continue }
+        if abi_blood_shape(decl) is .Some(sig) { out.push(sig) }
+    }
+    out
+}
+
+/// `ops` as one `<symbol> <arity> <returns>` line each, sorted so the two sides' declaration
+/// order never matters.
+priv fn abi_wire(ops: Vec<AbiSignature>) -> str {
+    let lines: Vec<str> = []
+    for sig in ops { lines.push("${sig.symbol} ${sig.arity} ${sig.returns_value}") }
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+/// The integer value of `#define <name> <value>` in `header`, or None when it is absent.
+priv fn abi_define_value(header: str, name: str) -> Option<u64> {
+    let prefix = "#define ${name}"
+    for line in std.text.split(header, "\n") {
+        let l = std.text.trim(line)
+        if std.text.starts_with(l, prefix) {
+            let raw = std.text.trim(l[prefix.len()..l.len()])
+            let digits: u64 = 0
+            while digits < raw.len() && std.text.is_ascii_digit(raw.byte(digits)) { digits = digits + 1 }
+            if digits == 0 { return Option<u64>.None }
+            let parsed: Option<u64> = try std.num.parse_u64(raw[0..digits])
+            return parsed
+        }
+    }
+    Option<u64>.None
+}
+
+/// The nine host boundary files plus the ui/switchblade_host convergence bridge, which may name the seams.
+priv fn abi_seam_files() -> Vec<str> {
+    [
+        "host_surface.blood", "ui_helpers.blood",
+        "http_service.blood", "clipboard_service.blood", "apps_service.blood",
+        "windows_service.blood", "store_service.blood", "key_store_service.blood", "notify_service.blood",
+        "shell_service.blood", "input_service.blood", "calendar_service.blood",
+        "contacts_service.blood", "tabs_service.blood", "devices_service.blood",
+        "system_service.blood", "lookup_service.blood", "extensions_service.blood",
+        "updater_service.blood", "panel_service.blood", "control_service.blood",
+    ]
+}
+
+/// Concatenated text of every `.m` (and optionally `.h`) file in `libs/switchblade_host/mac/` matching `prefix`,
+/// skipping the `host_sec_*tests.m` harness files so ABI and capability checks cover split Objective-C modules cleanly.
+priv fn abi_read_host_mac(prefix: str, include_headers: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let parts: Vec<str> = []
+    let entries = std.sys.Fs.list("libs/switchblade_host/mac")?
+    for e in entries {
+        if e.name.starts_with("host_sec_") { continue }
+        let ok_ext = e.name.ends_with(".m") || e.name.ends_with(".c") || (include_headers && e.name.ends_with(".h"))
+        if ok_ext && e.name.starts_with(prefix) {
+            parts.push(std.sys.Fs.read_text("libs/switchblade_host/mac/${e.name}")?)
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+test "SwitchbladeGlassKnobs is the 64-byte struct switchblade_abi.h asserts" {
+    assert std.mem.size_of<switchblade_host.SwitchbladeGlassKnobs>() == 64u64
+    assert std.mem.align_of<switchblade_host.SwitchbladeGlassKnobs>() == 4u64
+    provide { std.sys.Host } {
+        let abi: str = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_abi.h")?
+        assert abi.contains("typedef struct SwitchbladeGlassKnobs {\n")
+        assert abi.contains("_Static_assert(sizeof(SwitchbladeGlassKnobs) == 64, \"SwitchbladeGlassKnobs: size\");")
+        assert abi.contains("_Static_assert(_Alignof(SwitchbladeGlassKnobs) == 4, \"SwitchbladeGlassKnobs: align\");")
+        assert abi.contains("_Static_assert(offsetof(SwitchbladeGlassKnobs, preset_id) == 52, \"SwitchbladeGlassKnobs.preset_id: offset\");")
+        assert abi.contains("_Static_assert(offsetof(SwitchbladeGlassKnobs, rim_rgb) == 60, \"SwitchbladeGlassKnobs.rim_rgb: offset\");")
+        let derived: str = switchblade_host.abi_c_header()
+        assert derived.contains("SWITCHBLADE_TYPES_H")
+        for field: str in [
+            "native_style", "glass_opacity", "backdrop_frost", "native_tint", "shadow_opacity",
+            "fill_alpha", "rim_alpha", "edge_glow", "edge_band_px", "rim_focus", "inner_wash",
+            "pill_fill", "pill_rim", "preset_id", "fill_rgb", "rim_rgb",
+        ] {
+            assert abi.contains("${field};") && derived.contains("${field};")
+        }
+    }
+}
+
+test "switchblade_abi.h mirrors every Menu, Tick and thread kind the host names" {
+    provide { std.sys.Host } {
+        let abi: str = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_abi.h")?
+        let codes: Vec<AbiCode> = [
+            AbiCode { name: "SWITCHBLADE_EV_TICK", code: 1 },
+            AbiCode { name: "SWITCHBLADE_EV_RESIZE", code: 2 },
+            AbiCode { name: "SWITCHBLADE_EV_MOVE", code: 3 },
+            AbiCode { name: "SWITCHBLADE_EV_DOWN", code: 4 },
+            AbiCode { name: "SWITCHBLADE_EV_UP", code: 5 },
+            AbiCode { name: "SWITCHBLADE_EV_SCROLL", code: 6 },
+            AbiCode { name: "SWITCHBLADE_EV_KEY", code: 7 },
+            AbiCode { name: "SWITCHBLADE_EV_TEXT", code: 8 },
+            AbiCode { name: "SWITCHBLADE_EV_MENU", code: 9 },
+            AbiCode { name: "SWITCHBLADE_EV_QUIT", code: 10 },
+            AbiCode { name: "SWITCHBLADE_EV_HOTKEY", code: 11 },
+            AbiCode { name: "SWITCHBLADE_EV_BLUR", code: 12 },
+            AbiCode { name: "SWITCHBLADE_EV_FOCUS", code: 13 },
+            AbiCode { name: "SWITCHBLADE_EV_MODS", code: 14 },
+            AbiCode { name: "SWITCHBLADE_MENU_KNOBS_CLOSED", code: MENU_KNOBS_CLOSED },
+            AbiCode { name: "SWITCHBLADE_MENU_STATUS_OPEN", code: MENU_STATUS_OPEN },
+            AbiCode { name: "SWITCHBLADE_MENU_STATUS_SETTINGS", code: MENU_STATUS_SETTINGS },
+            AbiCode { name: "SWITCHBLADE_MENU_TOGGLE_MENUBAR", code: MENU_TOGGLE_MENUBAR },
+            AbiCode { name: "SWITCHBLADE_MENU_STATUS_JOIN_MEETING", code: MENU_STATUS_JOIN_MEETING },
+            AbiCode { name: "SWITCHBLADE_MENU_STATUS_KEEP_AWAKE_OFF", code: MENU_STATUS_KEEP_AWAKE_OFF },
+            AbiCode { name: "SWITCHBLADE_MENU_STATUS_OPEN_SCHEDULE", code: MENU_STATUS_OPEN_SCHEDULE },
+            AbiCode { name: "SWITCHBLADE_MENU_STATUS_DISMISS_MEETING", code: MENU_STATUS_DISMISS_MEETING },
+            AbiCode { name: "SWITCHBLADE_MENU_COLOR_PICKED", code: MENU_COLOR_PICKED },
+            AbiCode { name: "SWITCHBLADE_MENU_COLOR_CANCELLED", code: MENU_COLOR_CANCELLED },
+            AbiCode { name: "SWITCHBLADE_MENU_SCHEDULE_READY", code: MENU_SCHEDULE_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_CLIP_OCR_READY", code: MENU_CLIP_OCR_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_SCREEN_OCR_READY", code: MENU_SCREEN_OCR_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_SCRIPT_DONE", code: MENU_SCRIPT_DONE },
+            AbiCode { name: "SWITCHBLADE_MENU_UPDATE_READY", code: MENU_UPDATE_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_CONTROL_REQ", code: MENU_CONTROL_REQ },
+            AbiCode { name: "SWITCHBLADE_MENU_DICT_READY", code: MENU_DICT_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_TABS_READY", code: MENU_TABS_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_MEDIA_READY", code: MENU_MEDIA_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_APPS_READY", code: MENU_APPS_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_SYSTEM_WAKE", code: MENU_SYSTEM_WAKE },
+            AbiCode { name: "SWITCHBLADE_MENU_RUNNING_APPS_CHANGED", code: MENU_RUNNING_APPS_CHANGED },
+            AbiCode { name: "SWITCHBLADE_MENU_FILES_CHANGED", code: MENU_FILES_CHANGED },
+            AbiCode { name: "SWITCHBLADE_MENU_WINDOWS_READY", code: MENU_WINDOWS_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_CMD_TAB_NEXT", code: MENU_CMD_TAB_NEXT },
+            AbiCode { name: "SWITCHBLADE_MENU_CMD_TAB_PREV", code: MENU_CMD_TAB_PREV },
+            AbiCode { name: "SWITCHBLADE_MENU_CMD_TAB_APP", code: MENU_CMD_TAB_APP },
+            AbiCode { name: "SWITCHBLADE_MENU_CMD_TAB_APP_PREV", code: MENU_CMD_TAB_APP_PREV },
+            AbiCode { name: "SWITCHBLADE_MENU_CMD_TAB_COMMIT", code: MENU_CMD_TAB_COMMIT },
+            AbiCode { name: "SWITCHBLADE_MENU_CMD_TAB_CANCEL", code: MENU_CMD_TAB_CANCEL },
+            AbiCode { name: "SWITCHBLADE_MENU_UNINSTALL_SCAN_READY", code: MENU_UNINSTALL_SCAN_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_UNINSTALL_DONE", code: MENU_UNINSTALL_DONE },
+            AbiCode { name: "SWITCHBLADE_MENU_FOCUS_CHECK", code: MENU_FOCUS_CHECK },
+            AbiCode { name: "SWITCHBLADE_MENU_BLUETOOTH_READY", code: MENU_BLUETOOTH_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_MENU_ITEMS_READY", code: MENU_MENU_ITEMS_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_SCHEDULE_CREATE_DONE", code: MENU_SCHEDULE_CREATE_DONE },
+            AbiCode { name: "SWITCHBLADE_MENU_HTTP_READY", code: MENU_HTTP_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_FILES_DROPPED", code: MENU_FILES_DROPPED },
+            AbiCode { name: "SWITCHBLADE_MENU_SCREEN_CAPTURE_READY", code: MENU_SCREEN_CAPTURE_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_TRANSLATE_READY", code: MENU_TRANSLATE_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_CONTACTS_READY", code: MENU_CONTACTS_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_APPEARANCE_CHANGED", code: MENU_APPEARANCE_CHANGED },
+            AbiCode { name: "SWITCHBLADE_MENU_AUDIO_READY", code: MENU_AUDIO_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_HOTKEY_STATUS", code: MENU_HOTKEY_STATUS },
+            AbiCode { name: "SWITCHBLADE_MENU_EJECT_FAILED", code: MENU_EJECT_FAILED },
+            AbiCode { name: "SWITCHBLADE_MENU_STORAGE_READY", code: MENU_STORAGE_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_PASTE_DISPATCHED", code: MENU_PASTE_DISPATCHED },
+            AbiCode { name: "SWITCHBLADE_MENU_PASTE_PARTIAL", code: MENU_PASTE_PARTIAL },
+            AbiCode { name: "SWITCHBLADE_MENU_CONTEXT_READY", code: MENU_CONTEXT_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_EMOJI_SEMANTIC_READY", code: switchblade_host.MENU_EMOJI_SEMANTIC_READY },
+            AbiCode { name: "SWITCHBLADE_TICK_CAMERA_FRAME", code: TICK_CAMERA_FRAME },
+            AbiCode { name: "SWITCHBLADE_TICK_ANIMATION", code: TICK_ANIMATION },
+            AbiCode { name: "SWITCHBLADE_TICK_AX_CHANGED", code: TICK_AX_CHANGED },
+            AbiCode { name: "SWITCHBLADE_TICK_CLIPBOARD", code: TICK_CLIPBOARD },
+            AbiCode { name: "SWITCHBLADE_CAMERA_EXTERNAL_SLOT", code: switchblade_host.CAMERA_EXTERNAL_SLOT.to_i32() },
+            AbiCode { name: "SWITCHBLADE_THUMB_MINI", code: switchblade_host.THUMB_MINI.to_i32() },
+            AbiCode { name: "SWITCHBLADE_THUMB_FAVICON", code: switchblade_host.THUMB_FAVICON.to_i32() },
+            AbiCode { name: "SWITCHBLADE_THUMB_CARD", code: switchblade_host.THUMB_CARD.to_i32() },
+            AbiCode { name: "SWITCHBLADE_THUMB_PREVIEW", code: switchblade_host.THUMB_PREVIEW.to_i32() },
+            AbiCode { name: "SWITCHBLADE_THUMB_CONTACT", code: switchblade_host.THUMB_CONTACT.to_i32() },
+            AbiCode { name: "SWITCHBLADE_THUMB_PEEK", code: switchblade_host.THUMB_PEEK.to_i32() },
+            AbiCode { name: "SWITCHBLADE_APP_OP_QUIT", code: switchblade_host.APP_OP_QUIT.to_i32() },
+            AbiCode { name: "SWITCHBLADE_APP_OP_FORCE_QUIT", code: switchblade_host.APP_OP_FORCE_QUIT.to_i32() },
+            AbiCode { name: "SWITCHBLADE_APP_OP_RESTART", code: switchblade_host.APP_OP_RESTART.to_i32() },
+            AbiCode { name: "SWITCHBLADE_APP_OP_HIDE", code: switchblade_host.APP_OP_HIDE.to_i32() },
+            AbiCode { name: "SWITCHBLADE_APP_OP_UNHIDE", code: switchblade_host.APP_OP_UNHIDE.to_i32() },
+            AbiCode { name: "SWITCHBLADE_APP_OP_TRACK_QUIT", code: switchblade_host.APP_OP_TRACK_QUIT.to_i32() },
+            AbiCode { name: "SWITCHBLADE_APP_OP_TRACK_FORCE_QUIT", code: switchblade_host.APP_OP_TRACK_FORCE_QUIT.to_i32() },
+            AbiCode { name: "SWITCHBLADE_APP_OP_QUIT_STATUS", code: switchblade_host.APP_OP_QUIT_STATUS.to_i32() },
+            AbiCode { name: "SWITCHBLADE_APP_OP_HIDE_IF_FRONTMOST", code: switchblade_host.APP_OP_HIDE_IF_FRONTMOST.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_KEEP_AWAKE_STATUS", code: switchblade_host.SYS_OP_KEEP_AWAKE_STATUS.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_KEEP_AWAKE_TOGGLE", code: switchblade_host.SYS_OP_KEEP_AWAKE_TOGGLE.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_HIDDEN_FILES_STATUS", code: switchblade_host.SYS_OP_HIDDEN_FILES_STATUS.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_HIDDEN_FILES_TOGGLE", code: switchblade_host.SYS_OP_HIDDEN_FILES_TOGGLE.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_MIC_MUTE_TOGGLE", code: switchblade_host.SYS_OP_MIC_MUTE_TOGGLE.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_EJECT_ALL_DISKS", code: switchblade_host.SYS_OP_EJECT_ALL_DISKS.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_DISMISS_NOTIFICATIONS", code: switchblade_host.SYS_OP_DISMISS_NOTIFICATIONS.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_LOGIN_ITEM_STATUS", code: switchblade_host.SYS_OP_LOGIN_ITEM_STATUS.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_LOGIN_ITEM_ENABLE", code: switchblade_host.SYS_OP_LOGIN_ITEM_ENABLE.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_LOGIN_ITEM_DISABLE", code: switchblade_host.SYS_OP_LOGIN_ITEM_DISABLE.to_i32() },
+            AbiCode { name: "SWITCHBLADE_WIN_OP_FOCUS", code: switchblade_host.WIN_OP_FOCUS.to_i32() },
+            AbiCode { name: "SWITCHBLADE_WIN_OP_CLOSE", code: switchblade_host.WIN_OP_CLOSE.to_i32() },
+            AbiCode { name: "SWITCHBLADE_WIN_OP_MINIMIZE", code: switchblade_host.WIN_OP_MINIMIZE.to_i32() },
+            AbiCode { name: "SWITCHBLADE_WIN_OP_QUIT", code: switchblade_host.WIN_OP_QUIT.to_i32() },
+            AbiCode { name: "SWITCHBLADE_BT_OP_CONNECT", code: switchblade_host.BT_OP_CONNECT.to_i32() },
+            AbiCode { name: "SWITCHBLADE_BT_OP_DISCONNECT", code: switchblade_host.BT_OP_DISCONNECT.to_i32() },
+        ]
+        for list in [cmd_tab_abi_codes(), hyperkey_abi_codes(), http_abi_codes(), secret_abi_codes(), glass_abi_codes(), floating_timer_abi_codes(), lock_screen_abi_codes()] {
+            for code in list { codes.push(code.clone()) }
+        }
+        assert std.text.count(abi, "\n#define SWITCHBLADE_") == codes.len()
+        let internal_hdr: str = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_internal.h")?
+        assert !internal_hdr.contains("GUI2_MENU_")
+        for c in codes {
+            assert abi_define_value(abi, c.name) is .Some(v) && v.to_i64() == c.code.to_i64()
+        }
+    }
+}
+
+test "switchblade_abi.h declares every switchblade_mac symbol the DesktopHost service binds" {
+    provide { std.sys.Host } {
+        let abi: str = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_abi.h")?
+        let host: str = std.sys.Fs.read_text("libs/switchblade_host/host.blood")?
+        let ops: Vec<AbiSignature> = abi_blood_signatures(host)
+        assert ops.len() == 197
+        for op in ops { assert abi.contains(" ${op.symbol}(") }
+    }
+}
+
+test "every switchblade_mac op agrees with its C prototype on arity and return kind" {
+    provide { std.sys.Host } {
+        let abi: str = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_abi.h")?
+        let host: str = std.sys.Fs.read_text("libs/switchblade_host/host.blood")?
+        let linux_c: str = std.sys.Fs.read_text("libs/gui2/linux/os_linux.c")?
+        let linux_net_c: str = std.sys.Fs.read_text("libs/gui2/linux/os_linux_http.c")?
+        let linux_apps_c: str = std.sys.Fs.read_text("libs/gui2/linux/os_linux_apps.c")?
+        let all_mac_m: str = abi_read_host_mac("", false)?
+        let desktop_m: str = abi_read_host_mac("desktop", true)?
+        let c_ops: Vec<AbiSignature> = abi_c_signatures(abi, "switchblade_mac_")
+        let blood_ops: Vec<AbiSignature> = abi_blood_signatures(host)
+        assert blood_ops.len() == 197
+        assert std.text.count(host, "= \"switchblade_mac_") == blood_ops.len()
+        assert c_ops.len() == blood_ops.len()
+        for i in 0..blood_ops.len() {
+            assert all_mac_m.contains(" ${blood_ops[i].symbol}(")
+        }
+        assert abi_wire(c_ops) == abi_wire(blood_ops)
+        for sym in [
+            "switchblade_mac_set_panel_height",
+            "switchblade_mac_set_panel_resizable",
+            "switchblade_mac_set_menu_bar_title",
+            "switchblade_mac_camera_scan_read",
+            "switchblade_mac_spotlight_cmd_space_active",
+            "switchblade_mac_set_spotlight_cmd_space",
+            "switchblade_mac_open_keyboard_shortcuts",
+            "switchblade_mac_set_app_icon",
+            "switchblade_mac_app_icon_path",
+            "switchblade_mac_ext_read_manifest",
+            "switchblade_mac_ext_verify_app_bundle",
+            "switchblade_mac_ext_check_exec",
+            "switchblade_mac_ext_run_argv",
+            "switchblade_mac_app_lifecycle",
+            "switchblade_mac_system_command",
+            "switchblade_mac_apps_for_file",
+            "switchblade_mac_open_file_with",
+            "switchblade_mac_write_clipboard_file",
+            "switchblade_mac_emoji_semantic_init",
+            "switchblade_mac_emoji_semantic_query",
+            "switchblade_mac_snippets_sync",
+            "switchblade_mac_snippets_pending",
+            "switchblade_mac_snippets_take",
+            "switchblade_mac_snippets_apply",
+            "switchblade_mac_set_summon_keys", "switchblade_mac_set_double_tap_hotkey",
+            "switchblade_mac_set_hotkey_recorder",
+            "switchblade_mac_read_summon_hotkey",
+            "switchblade_mac_read_hotkey_trigger",
+            "switchblade_mac_set_cmd_tab_switcher",
+            "switchblade_mac_windows_request",
+            "switchblade_mac_windows_read",
+            "switchblade_mac_windows_action",
+            "switchblade_mac_window_metrics_read",
+            "switchblade_mac_window_set_frame",
+            "switchblade_mac_uninstall_scan",
+            "switchblade_mac_uninstall_read",
+            "switchblade_mac_uninstall_exec",
+            "switchblade_mac_reassert_panel_key",
+            "switchblade_mac_bluetooth_request",
+            "switchblade_mac_bluetooth_read",
+            "switchblade_mac_bluetooth_action",
+            "switchblade_mac_weather_locale",
+            "switchblade_mac_menu_items_request",
+            "switchblade_mac_menu_items_read",
+            "switchblade_mac_menu_items_press",
+            "switchblade_mac_confetti_fire",
+            "switchblade_mac_set_menu_bar_meeting",
+            "switchblade_mac_notify_meetings_sync",
+            "switchblade_mac_schedule_create",
+            "switchblade_mac_open_calendar_app",
+            "switchblade_mac_hyperkey_set",
+            "switchblade_mac_hyperkey_read_mapping",
+            "switchblade_mac_http_send",
+            "switchblade_mac_http_cancel",
+            "switchblade_mac_http_drain",
+            "switchblade_mac_image_to_png",
+            "switchblade_mac_contacts_request",
+            "switchblade_mac_contacts_read",
+            "switchblade_mac_open_contacts_settings",
+            "switchblade_mac_ai_capture_selection",
+            "switchblade_mac_ai_toast",
+            "switchblade_mac_ai_pin_target",
+            "switchblade_mac_ai_paste_back",
+            "switchblade_mac_sysmon_read",
+            "switchblade_mac_clipboard_watch",
+            "switchblade_mac_present_diag",
+            "switchblade_mac_clipboard_read_rich", "switchblade_mac_write_clipboard_rich", "switchblade_mac_ax_paste_back_rich", "switchblade_mac_ax_paste_back_secret", "switchblade_mac_ax_paste_back_file",
+            "switchblade_mac_storage_scan",
+            "switchblade_mac_system_is_dark",
+            "switchblade_mac_storage_read",
+            "switchblade_mac_storage_trash",
+            "switchblade_mac_pick_import",
+            "switchblade_mac_import_review",
+            "switchblade_mac_import_password",
+        ] {
+            assert abi.contains(" ${sym}(") && host.contains("\"${sym}\"") && (linux_c.contains(" ${sym}(") || linux_net_c.contains(" ${sym}("))
+        }
+        assert linux_apps_c.contains("switchblade_mac_apps_for_file(")
+        assert linux_apps_c.contains("switchblade_mac_open_file_with(")
+        assert !linux_apps_c.contains("popen(")
+        assert desktop_m.contains("[NSApp setApplicationIconImage:img];")
+        assert !desktop_m.contains("setIcon:")
+        let shell_lin: str = std.sys.Fs.read_text("libs/gui2/linux/shell_linux.c")?
+        let win_panel: str = std.sys.Fs.read_text("libs/switchblade_host/win/panel_win.c")?
+        assert shell_lin.contains(" switchblade_mac_reset_panel_position(") && shell_lin.contains(" switchblade_mac_start_file_drag(")
+        assert win_panel.contains(" switchblade_mac_reset_panel_position(") && win_panel.contains(" switchblade_mac_start_file_drag(") && win_panel.contains(" switchblade_mac_set_panel_resizable(")
+        let lin_clip: str = std.sys.Fs.read_text("libs/gui2/linux/os_linux_clip.c")?
+        let win_clip: str = std.sys.Fs.read_text("libs/switchblade_host/win/clip_win.c")?
+        assert lin_clip.contains(" switchblade_mac_read_clipboard_for_paste(") && lin_clip.contains(" switchblade_mac_read_clipboard_image(") && lin_clip.contains(" switchblade_mac_drop_read(") && lin_clip.contains(" switchblade_mac_ax_paste_back_file(")
+        assert win_clip.contains(" switchblade_mac_read_clipboard_for_paste(") && win_clip.contains(" switchblade_mac_read_clipboard_image(") && win_clip.contains(" switchblade_mac_drop_read(") && win_clip.contains(" switchblade_mac_ax_paste_back_file(")
+        let lin_bm: str = std.sys.Fs.read_text("libs/gui2/linux/bookmarks_linux.c")?
+        let win_bm: str = std.sys.Fs.read_text("libs/switchblade_host/win/bookmarks_win.c")?
+        assert lin_bm.contains(" switchblade_mac_firefox_bookmarks_read(") && win_bm.contains(" switchblade_mac_firefox_bookmarks_read(")
+        let lin_tools: str = std.sys.Fs.read_text("libs/gui2/linux/os_linux_scripts_tools.c")?
+        let win_stubs: str = std.sys.Fs.read_text("libs/switchblade_host/win/stubs_win.c")?
+        assert lin_tools.contains(" switchblade_mac_screen_capture(") && lin_tools.contains(" switchblade_mac_screen_capture_read(")
+        assert win_stubs.contains(" switchblade_mac_screen_capture(") && win_stubs.contains(" switchblade_mac_screen_capture_read(")
+        let win_audio: str = std.sys.Fs.read_text("libs/switchblade_host/win/audio_media_win.c")?
+        assert lin_tools.contains(" switchblade_mac_audio_read_passive(") && win_audio.contains(" switchblade_mac_audio_read_passive(")
+        for ui_sym in [
+            "blood_ui_present_frame",
+            "blood_ui_poll",
+            "blood_ui_post_event",
+            "blood_ui_set_ui_scale",
+        ] {
+            assert shell_lin.contains(" ${ui_sym}(")
+        }
+        // Every `ui.WindowHost` symbol has a Linux definition, so the Linux link never misses one.
+        let wh: str = std.sys.Fs.read_text("libs/ui/host_abi.blood")?
+        let wh_lin: str = std.sys.Fs.read_text("libs/gui2/linux/window_host_linux.c")?
+        let n_syms: u64 = 0
+        for line in std.text.split(wh, "\n") {
+            let at = (try std.text.find(line, "= \"blood_ui_")).ok() ?? line.len()
+            if at < line.len() {
+                let rest = line[(at + 3)..line.len()]
+                let end = (try std.text.find(rest, "\"")).ok() ?? rest.len()
+                let sym = rest[0..end]
+                assert wh_lin.contains(" ${sym}(") || shell_lin.contains(" ${sym}(") || linux_c.contains(" ${sym}(")
+                n_syms = n_syms + 1
+            }
+        }
+        assert n_syms == 48
+    }
+}
+
+test "a host event's raw kind maps to its HostEventKind" {
+    let ev = host_event_zero()
+    assert host_event_kind(ui.HostEvent { kind: 1u32, ..ev }) is HostEventKind.Tick
+    assert host_event_kind(ui.HostEvent { kind: 2u32, ..ev }) is HostEventKind.Resize
+    assert host_event_kind(ui.HostEvent { kind: 3u32, ..ev }) is HostEventKind.Move
+    assert host_event_kind(ui.HostEvent { kind: 4u32, ..ev }) is HostEventKind.Down
+    assert host_event_kind(ui.HostEvent { kind: 5u32, ..ev }) is HostEventKind.Up
+    assert host_event_kind(ui.HostEvent { kind: 6u32, ..ev }) is HostEventKind.Scroll
+    assert host_event_kind(ui.HostEvent { kind: 7u32, ..ev }) is HostEventKind.Key
+    assert host_event_kind(ui.HostEvent { kind: 8u32, ..ev }) is HostEventKind.Text
+    assert host_event_kind(ui.HostEvent { kind: 9u32, ..ev }) is HostEventKind.Menu
+    assert host_event_kind(ui.HostEvent { kind: 10u32, ..ev }) is HostEventKind.Quit
+    assert host_event_kind(ui.HostEvent { kind: 11u32, ..ev }) is HostEventKind.Hotkey
+    assert host_event_kind(ui.HostEvent { kind: 12u32, ..ev }) is HostEventKind.Blur
+    assert host_event_kind(ui.HostEvent { kind: 13u32, ..ev }) is HostEventKind.Focus
+    assert host_event_kind(ui.HostEvent { kind: 14u32, ..ev }) is HostEventKind.Mods
+    assert host_event_kind(ev) is HostEventKind.Unknown
+}
+
+test "every Menu event code maps to its HostMenuEvent" {
+    let ev = ui.HostEvent { kind: 9u32, ..host_event_zero() }
+    assert host_menu_event(ui.HostEvent { a: MENU_GLASS_CHANGED, ..ev }) == HostMenuEvent.GlassChanged
+    assert host_menu_event(ui.HostEvent { a: MENU_GLASS_SAVE, ..ev }) == HostMenuEvent.GlassSave
+    assert host_menu_event(ui.HostEvent { a: MENU_GLASS_COPY, ..ev }) == HostMenuEvent.GlassCopy
+    assert host_menu_event(ui.HostEvent { a: MENU_GLASS_PRESET, ..ev }) == HostMenuEvent.GlassPreset
+    assert host_menu_event(ui.HostEvent { a: MENU_KNOBS_CLOSED, ..ev }) == HostMenuEvent.KnobsClosed
+    assert host_menu_event(ui.HostEvent { a: MENU_STATUS_OPEN, ..ev }) == HostMenuEvent.StatusOpen
+    assert host_menu_event(ui.HostEvent { a: MENU_STATUS_SETTINGS, ..ev }) == HostMenuEvent.StatusSettings
+    assert host_menu_event(ui.HostEvent { a: MENU_TOGGLE_MENUBAR, ..ev }) == HostMenuEvent.ToggleMenuBar
+    assert host_menu_event(ui.HostEvent { a: MENU_STATUS_JOIN_MEETING, ..ev }) == HostMenuEvent.StatusJoinMeeting
+    assert host_menu_event(ui.HostEvent { a: MENU_STATUS_KEEP_AWAKE_OFF, ..ev }) == HostMenuEvent.StatusKeepAwakeOff
+    assert host_menu_event(ui.HostEvent { a: MENU_COLOR_PICKED, ..ev }) == HostMenuEvent.ColorPicked
+    assert host_menu_event(ui.HostEvent { a: MENU_COLOR_CANCELLED, ..ev }) == HostMenuEvent.ColorCancelled
+    assert host_menu_event(ui.HostEvent { a: MENU_SCHEDULE_READY, ..ev }) == HostMenuEvent.ScheduleReady
+    assert host_menu_event(ui.HostEvent { a: MENU_CLIP_OCR_READY, ..ev }) == HostMenuEvent.ClipOcrReady
+    assert host_menu_event(ui.HostEvent { a: MENU_SCREEN_OCR_READY, ..ev }) == HostMenuEvent.ScreenOcrReady
+    assert host_menu_event(ui.HostEvent { a: MENU_SCRIPT_DONE, ..ev }) == HostMenuEvent.ScriptDone
+    assert host_menu_event(ui.HostEvent { a: MENU_UPDATE_READY, ..ev }) == HostMenuEvent.UpdateReady
+    assert host_menu_event(ui.HostEvent { a: MENU_CONTROL_REQ, ..ev }) == HostMenuEvent.ControlReq
+    assert host_menu_event(ui.HostEvent { a: MENU_DICT_READY, ..ev }) == HostMenuEvent.DictReady
+    assert host_menu_event(ui.HostEvent { a: MENU_HTTP_READY, ..ev }) == HostMenuEvent.HttpReady
+    assert host_menu_event(ui.HostEvent { a: MENU_FILES_DROPPED, ..ev }) == HostMenuEvent.FilesDropped
+    assert host_menu_event(ui.HostEvent { a: MENU_SCREEN_CAPTURE_READY, ..ev }) == HostMenuEvent.ScreenCaptureReady
+    assert host_menu_event(ui.HostEvent { a: MENU_TABS_READY, ..ev }) == HostMenuEvent.TabsReady
+    assert host_menu_event(ui.HostEvent { a: MENU_UNINSTALL_SCAN_READY, ..ev }) == HostMenuEvent.UninstallScanReady
+    assert host_menu_event(ui.HostEvent { a: MENU_UNINSTALL_DONE, ..ev }) == HostMenuEvent.UninstallDone
+    assert host_menu_event(ui.HostEvent { a: MENU_FOCUS_CHECK, ..ev }) == HostMenuEvent.FocusCheck
+    assert host_menu_event(ui.HostEvent { a: MENU_BLUETOOTH_READY, ..ev }) == HostMenuEvent.BluetoothReady
+    assert host_menu_event(ui.HostEvent { a: MENU_SCHEDULE_CREATE_DONE, ..ev }) == HostMenuEvent.ScheduleCreateDone
+    assert host_menu_event(ui.HostEvent { a: MENU_CONTACTS_READY, ..ev }) == HostMenuEvent.ContactsReady
+    assert host_menu_event(ui.HostEvent { a: MENU_STORAGE_READY, ..ev }) == HostMenuEvent.StorageReady
+    assert host_menu_event(ui.HostEvent { a: MENU_AUDIO_READY, ..ev }) == HostMenuEvent.AudioReady
+    assert host_menu_event(ui.HostEvent { a: MENU_HOTKEY_STATUS, ..ev }) == HostMenuEvent.HotkeyStatus
+    assert host_menu_event(ui.HostEvent { a: MENU_EJECT_FAILED, ..ev }) == HostMenuEvent.EjectFailed
+    assert host_menu_event(ui.HostEvent { a: MENU_MEDIA_READY, ..ev }) == HostMenuEvent.MediaReady
+    assert host_menu_event(ui.HostEvent { a: MENU_APPS_READY, ..ev }) == HostMenuEvent.AppsReady
+    assert host_menu_event(ui.HostEvent { a: MENU_SYSTEM_WAKE, ..ev }) == HostMenuEvent.SystemWake
+    assert host_menu_event(ui.HostEvent { a: MENU_RUNNING_APPS_CHANGED, ..ev }) == HostMenuEvent.RunningAppsChanged
+    assert host_menu_event(ui.HostEvent { a: MENU_FILES_CHANGED, ..ev }) == HostMenuEvent.FilesChanged
+    assert host_menu_event(ui.HostEvent { a: MENU_CONTEXT_READY, ..ev }) == HostMenuEvent.ContextReady
+    assert host_menu_event(ui.HostEvent { a: MENU_PASTE_DISPATCHED, ..ev }) == HostMenuEvent.PasteDispatched
+    assert host_menu_event(ui.HostEvent { a: MENU_PASTE_PARTIAL, ..ev }) == HostMenuEvent.PastePartial
+    assert host_menu_event(ui.HostEvent { a: MENU_EMOJI_SEMANTIC_READY, ..ev }) == HostMenuEvent.EmojiSemanticReady
+    assert host_menu_event(ui.HostEvent { a: MENU_MENU_ITEMS_READY, ..ev }) == HostMenuEvent.MenuItemsReady
+    assert host_menu_event(ui.HostEvent { a: 0, ..ev }) == HostMenuEvent.Unknown
+    assert host_menu_event(ui.HostEvent { a: 999, ..ev }) == HostMenuEvent.Unknown
+}
+
+test "warm ui quad, glass, text, icon and image encoding into reserved buffers allocates nothing" {
+    let fb = ui.FrameBuffers.new()
+    let icons: Vec<ui.IconRun> = reserved(256u64, icon_run_zero())
+    let clip = ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H)
+    let fill = ui.Color { r: 0.15, g: 0.15, b: 0.16, a: 1.0 }
+    let clear = ui.Color.clear()
+    let allocs0: u64 = std.perf.heap_allocs()
+    for pass: u64 in 0..2u64 {
+        ui.FrameBuffers.clear(mut fb)
+        icons.clear()
+        for i: u64 in 0..200u64 {
+            let row = ui.Rect.new(10.0, 20.0 + i.to_f32() + pass.to_f32(), 300.0, ROW_H)
+            encode_quad(mut fb, row, clip, ui.QUAD_RECT, 1u32, 8.0, 1.0, fill, clear, 4.0, 2.0, 0.3, 1.0)
+            encode_glass_quad_styled(mut fb, row, clip, ui.QUAD_GLASS_PILL, 0, 10.0, 1.0, 2.0, 0.5, 0.1, fill, fill, 0.2, 0.1, 0.3, 0.0)
+            encode_text_run(mut fb, row, clip, 0u32, 5u32, 13.0, 1u8, 0u8, 20u8, 20u8, 20u8, 255u8)
+            encode_icon_run(mut icons, row, clip, 0u32, 4u32, ui.ICON_SYMBOL, 2u8, 15.0, 20u8, 20u8, 20u8, 255u8)
+            if i < 32u64 { encode_image_uv(mut fb, row, clip, ui.ImageId.none(), 0.0, 0.0, 1.0, 1.0, 0u32, 1.0) }
+        }
+    }
+    let allocs1: u64 = std.perf.heap_allocs()
+    assert fb.quads.len() == 400u64 && fb.runs.len() == 200u64 && fb.images.len() == 32u64
+    assert icons.len() == 200u64
+    assert allocs1 == allocs0
+}
+
+test "ui runs keep every field where the Mac shell reads it" {
+    let r = ui.Rect.new(1.0, 2.0, 3.0, 4.0)
+    let fb = ui.FrameBuffers.new()
+    encode_text_run(mut fb, r, r, 7u32, 9u32, 13.5, 2u8, 1u8, 11u8, 22u8, 33u8, 44u8)
+    let t = fb.runs[0u64]
+    assert std.simd.f32x4.to_array(t.rect)[3u64] == 4.0 && t.byte_off == 7u32 && t.byte_len == 9u32
+    assert t.size_milli == 216u16 && t.face == 2u8 && t.align == 1u8
+    assert t.rgba[0u64] == 11u8 && t.rgba[3u64] == 44u8
+    let icons: Vec<ui.IconRun> = reserved(4u64, icon_run_zero())
+    encode_icon_run(mut icons, r, r, 3u32, 5u32, ui.ICON_EMOJI, 1u8, 18.0, 1u8, 2u8, 3u8, 4u8)
+    let ic = icons[0u64]
+    assert ic.kind == ui.ICON_EMOJI && ic.weight == 1u8 && ic.size_milli == 288u16 && ic.rgba[2u64] == 3u8
+}
+
+test "ui ABI structs have the size and alignment ui_types.h asserts" {
+    assert std.mem.size_of<ui.QuadInst>() == 80 && std.mem.align_of<ui.QuadInst>() == 16
+    assert std.mem.size_of<ui.GlyphInst>() == 32 && std.mem.align_of<ui.GlyphInst>() == 8
+    assert std.mem.size_of<ui.StrokeInst>() == 64 && std.mem.align_of<ui.StrokeInst>() == 16
+    assert std.mem.size_of<ui.TextRun>() == 64 && std.mem.align_of<ui.TextRun>() == 16
+    assert std.mem.size_of<ui.IconRun>() == 48 && std.mem.align_of<ui.IconRun>() == 16
+    assert std.mem.size_of<ui.ImageInst>() == 64 && std.mem.align_of<ui.ImageInst>() == 16
+    assert std.mem.size_of<ui.HostEvent>() == 24 && std.mem.align_of<ui.HostEvent>() == 8
+    assert std.mem.size_of<ui.FrameUniforms>() == 16 && std.mem.align_of<ui.FrameUniforms>() == 8
+    assert std.mem.size_of<ui.FrostUniforms>() == 48 && std.mem.align_of<ui.FrostUniforms>() == 16
+    assert std.mem.size_of<ui.GlassStyle>() == 4 && std.mem.align_of<ui.GlassStyle>() == 4
+    assert std.mem.size_of<ui.GlassAppearance>() == 4 && std.mem.align_of<ui.GlassAppearance>() == 4
+    assert std.mem.size_of<ui.GlassKnobs>() == 28 && std.mem.align_of<ui.GlassKnobs>() == 4
+}
+
+test "SwitchbladeGlassKnobs lowers to the 28-byte ui.GlassKnobs with the panel radius" {
+    let k = switchblade_host.SwitchbladeGlassKnobs.zero()
+    let g = to_ui_glass_knobs(k, PANEL_RADIUS, false)
+    assert g.corner_radius == PANEL_RADIUS && g.glass_opacity == 0.0 && g.frost_opacity == 0.0
+    assert g.tint_rgb == 921102u32 && g.style is ui.GlassStyle.Regular
+}
+
+test "the host boundary files name the ui/switchblade_host seams and no other file does" {
+    provide { std.sys.Host } {
+        let legacy_pkg = "gui2"
+        let allowed: Vec<str> = abi_seam_files()
+        let dirs: Vec<str> = ["src"]
+        let scanned: u64 = 0
+        while dirs.len() > 0 {
+            let dir = dirs.pop() ?? break
+            for e in std.sys.Fs.list(dir)? {
+                let path = "$dir/${e.name}"
+                if e.kind is std.sys.FileKind.Dir {
+                    dirs.push(path)
+                } else if e.name.ends_with(".blood") {
+                    let body = std.sys.Fs.read_text(path)?
+                    assert !body.contains("${legacy_pkg}.")
+                    if !e.name.ends_with("_tests.blood") {
+                        let ok: bool = false
+                        for a in allowed { if e.name == a { ok = true } }
+                        if !ok {
+                            assert !body.contains("switchblade_host.DesktopHost.")
+                            assert !body.contains("ui.WindowHost.")
+                        }
+                    }
+                    scanned = scanned + 1
+                }
+            }
+        }
+        assert scanned > 300
+    }
+}
+
+test "Linux shell emits the AppKit/ui key codes that ui_helpers.blood decodes" {
+    provide { std.sys.Host } {
+        let c: str = std.sys.Fs.read_text("libs/gui2/linux/shell_linux.c")?
+        let xkb: str = std.sys.Fs.read_text("libs/gui2/linux/shell_linux_xkb.c")?
+        assert c.contains("ev.kind = GUI2_EV_KEY; ev.a = 0xF701;")
+        for needle in [
+            "if (sym == XKB_KEY_BackSpace) return 127;",
+            "if (sym == XKB_KEY_space) return 32;",
+            "if (sym == XKB_KEY_Up || sym == XKB_KEY_KP_Up) return 0xF700;",
+            "if (sym == XKB_KEY_Down || sym == XKB_KEY_KP_Down) return 0xF701;",
+            "if (sym == XKB_KEY_Left || sym == XKB_KEY_KP_Left) return 0xF702;",
+            "if (sym == XKB_KEY_Right || sym == XKB_KEY_KP_Right) return 0xF703;",
+            "if (sym == XKB_KEY_Delete || sym == XKB_KEY_KP_Delete) return 0xF728;",
+            "if (sym == XKB_KEY_Home || sym == XKB_KEY_KP_Home) return 0xF729;",
+            "if (sym == XKB_KEY_End || sym == XKB_KEY_KP_End) return 0xF72B;",
+            "if (sym == XKB_KEY_Page_Up || sym == XKB_KEY_KP_Page_Up) return 0xF72C;",
+            "if (sym == XKB_KEY_Page_Down || sym == XKB_KEY_KP_Page_Down) return 0xF72D;",
+            "sym >= XKB_KEY_F1 && sym <= XKB_KEY_F20)",
+            ".kind = GUI2_EV_KEY",
+        ] {
+            assert xkb.contains(needle)
+        }
+    }
+}
+
+test "macOS desktop panel takes key without activating NSApp and preserves previous-app capture and paste-back yield" {
+    provide { std.sys.Host } {
+        let desktop: str = abi_read_host_mac("desktop", true)?
+        let shell: str = std.sys.Fs.read_text("libs/ui/mac/shell_mac.m")?
+        assert !desktop.contains("[win makeKeyWindow];")
+        assert shell.contains("if (s->activating) mask &= ~NSWindowStyleMaskNonactivatingPanel;")
+        let surface: str = std.sys.Fs.read_text("src/host/host_surface.blood")?
+        assert surface.contains("focus: if std.os.windows() { .Activating } else { .NonActivating }") && !surface.contains("focus: .Activating")
+        assert !desktop.contains("activateIgnoringOtherApps")
+        for needle in [
+            "blood_ui_launch_prev_pid(host)",
+            "blood_ui_hide_to_app(host, (int32_t)prev_pid)",
+            "[win makeKeyAndOrderFront:nil];",
+            "SWITCHBLADE_MENU_FOCUS_CHECK",
+            "switchblade_mac_reassert_panel_key",
+        ] {
+            assert desktop.contains(needle)
+        }
+        for needle in [
+            "g_launch_prev_pid = (int32_t)front.processIdentifier;",
+            "[NSApp activateIgnoringOtherApps:YES];",
+            "[s->window makeKeyAndOrderFront:nil];",
+            "[NSApp yieldActivationToApplication:target];",
+            "[NSApp hide:nil];",
+            "focus_nonactivating_panel(s);",
+            "if (!s || s->headless || !s->is_panel || s->no_key) return;",
+        ] {
+            assert shell.contains(needle)
+        }
+    }
+}
+
+test "native host capabilities guard AX window yield, UI scale, clipboard file copy, URL opening, and privacy-safe snippet tap" {
+    provide { std.sys.Host, ui.WindowHost, switchblade_host.DesktopHost, Clipboard.Live, Panel.Live, Input.Live, Lookup.Live, Shell.Live } {
+        let null_host = HostHandle { raw: 0 }
+        assert !host_set_ui_scale(null_host, 1150)
+        assert !host_set_window_level(null_host, ui.WindowLevel.Normal)
+        assert !host_reset_panel_position(null_host)
+        assert !host_write_clipboard_file(null_host, "/tmp/nonexistent")
+        assert !host_clipboard_set_secret(null_host, "s3cr3t")
+        assert !host_snippets_sync(null_host, "")
+        assert !host_ax_paste_back_cursor(null_host, "hi", 1)
+        assert !host_ax_paste_back_secret(null_host, "s3cr3t")
+        assert !host_ax_paste_back_file(null_host, "/tmp/nonexistent")
+        assert !host_emoji_semantic_init(null_host, "0\tgrinning face happy\n")
+        assert host_emoji_semantic_query(null_host, "feeling grateful") == ""
+        assert host_pick_import(null_host) == ""
+        assert open_url_allowed("https://example.com/page") && !open_url_allowed("opencode://session/ses_abc123") && !open_url_allowed("opencode://other/x")
+
+        let desktop: str = abi_read_host_mac("desktop", true)?
+        for needle in [
+            "desktop_yield_window_for_system_ui()",
+            "win.level = NSNormalWindowLevel;",
+            "[win orderBack:nil];",
+            "[NSApp deactivate];",
+            "cfg.activates = YES;",
+            "if (atomic_load(&g_ax_perm_prompt_active)) return;",
+            "[pb writeObjects:@[url]]",
+        ] {
+            assert desktop.contains(needle)
+        }
+
+        let sys_m: str = abi_read_host_mac("sys", false)?
+        assert sys_m.contains("req.automaticallyDetectsLanguage = YES;")
+
+        for needle in [
+            "_Atomic uint64_t   last_show_ns;",
+            "switchblade_mac_clipboard_set_secret",
+            "switchblade_mac_ax_paste_back_secret",
+            "switchblade_mac_ax_paste_back_file",
+            "org.nspasteboard.ConcealedType",
+            "org.nspasteboard.AutoGeneratedType",
+        ] {
+            assert desktop.contains(needle)
+        }
+
+        let snip_m: str = std.sys.Fs.read_text("libs/switchblade_host/mac/snippets_mac.m")?
+        for needle in [
+            "IsSecureEventInputEnabled()",
+            "ax_is_password_manager_bundle",
+            "kCGKeyboardEventAutorepeat",
+            "kCGEventTapOptionListenOnly",
+            "SWITCHBLADE_SYNTH_EVENT_TAG",
+            "CGEventKeyboardGetUnicodeString",
+        ] {
+            assert snip_m.contains(needle)
+        }
+        assert !snip_m.contains("printf") && !snip_m.contains("NSLog")
+        let imp_m: str = std.sys.Fs.read_text("libs/switchblade_host/mac/launcher_import.m")?
+        assert imp_m.contains("O_NOFOLLOW") && imp_m.contains("NSModalPanelWindowLevel") && desktop.contains("launcher_import_panel_active()")
+        for banned in ["popen(", "system(", "NSTask", "NSAppleScript", "/bin/sh"] { assert !imp_m.contains(banned) }
+        // Even diagnostics must go through the live Accessibility check.
+        for source in [desktop, snip_m] {
+            assert source.contains("ax_can_post_events()")
+            assert !source.contains("CGPreflightPostEventAccess(") && !source.contains("CGRequestPostEventAccess(")
+        }
+    }
+}

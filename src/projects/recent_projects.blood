@@ -1,0 +1,596 @@
+/// Read-only recent editor project discovery (VS Code family `storage.json` and JetBrains
+/// `recentProjects.xml`), mtime-cached refresh, Root search injection, and safe editor launch.
+/// Real editor state is read only in live mode; demo uses synthetic projects and headless stays empty.
+namespace switchblade
+
+priv const PROJECT_MAX_FILE_BYTES: u64 = 1_048_576
+priv const PROJECT_MAX_PER_EDITOR: u64 = 100
+priv const PROJECT_MAX_TOTAL: u64 = 300
+priv const PROJECT_MAX_PATH_BYTES: u64 = 1024
+priv const PROJECT_MAX_JB_DIRS: u64 = 32
+priv const PROJECT_MAX_ROOT_HITS: u64 = 8
+priv const PROJECT_PRIOR_CB: i64 = 960
+
+/// One deduplicated, existing local folder (or solution file for Rider) recently opened in an installed editor.
+pub struct RecentProjectEntry {
+    pub editor_id: str
+    pub editor_name: str
+    pub editor_lower: str
+    pub editor_app_path: str
+    pub name: str
+    pub name_lower: str
+    pub path: str
+    pub path_lower: str
+    pub path_display: str
+    pub uri_key: str
+    pub ws_mask: u64
+    pub is_file: bool = false
+}
+
+/// A parsed recent project path that was absent on disk during the last refresh.
+pub struct RecentProjectMissing {
+    pub path: str
+    pub allow_file: bool = false
+}
+
+/// In-memory recent editor projects cache; never persisted to disk.
+pub struct RecentProjectsState {
+    pub items: Vec<RecentProjectEntry> = []
+    pub missing: Vec<RecentProjectMissing> = []
+    pub sig: str = ""
+    pub checked: bool = false
+}
+
+priv struct VsCodeEditorSpec {
+    id: str
+    name: str
+    config_dir: str
+    bundle_id: str
+    titles: Vec<str>
+    desktop_ids: Vec<str>
+}
+
+priv struct JetBrainsEditorSpec {
+    id: str
+    name: str
+    dir_prefixes: Vec<str>
+    bundle_prefix: str
+    title_prefix: str
+    desktop_prefix: str
+    recent_file: str = "recentProjects.xml"
+    allow_file: bool = false
+}
+
+priv struct ProjectEditorRef {
+    id: str
+    name: str
+    app_path: str = ""
+}
+
+priv fn project_make_entry(
+    editor: ProjectEditorRef,
+    path: str,
+    path_display: str,
+    is_windows: bool,
+) -> RecentProjectEntry {
+    let name = quicklink_path_base_any(bm_trim_slashes(path, is_windows))
+    let uri_key = "project:${editor.id}:${path}"
+    let name_lower = idx_lower(name)
+    let ws_mask = if name.len() == name_lower.len() { compute_word_starts(name) } else { compute_word_starts(name_lower) }
+    RecentProjectEntry {
+        editor_lower: std.text.ascii_lower_str(editor.name),
+        name_lower,
+        path_lower: idx_lower(path),
+        ws_mask,
+        editor_id: editor.id.clone(),
+        editor_name: editor.name.clone(),
+        editor_app_path: editor.app_path.clone(),
+        name,
+        path: path.clone(),
+        path_display: path_display.clone(),
+        uri_key,
+    }
+}
+
+/// Synthetic recent editor projects for `--demo` screenshots so real editor state is never shown.
+pub fn RecentProjectsState.demo(platform: Platform) -> RecentProjectsState {
+    let vscode = ProjectEditorRef { id: "vscode", name: "VS Code" }
+    let cursor = ProjectEditorRef { id: "cursor", name: "Cursor" }
+    let goland = ProjectEditorRef { id: "goland", name: "GoLand" }
+    let codium = ProjectEditorRef { id: "vscodium", name: "VSCodium" }
+    let items: Vec<RecentProjectEntry> = if platform.is_windows() {
+        [
+            project_make_entry(vscode, "C:\\Users\\alex\\code\\acme-web", "~\\code\\acme-web", true),
+            project_make_entry(cursor, "C:\\Users\\alex\\code\\northwind-api", "~\\code\\northwind-api", true),
+            project_make_entry(goland, "C:\\Users\\alex\\code\\ledger-worker", "~\\code\\ledger-worker", true),
+            project_make_entry(codium, "C:\\Users\\alex\\code\\field-notes", "~\\code\\field-notes", true),
+        ]
+    } else {
+        let base = if platform.is_macos() { "/Users/alex/code" } else { "/home/alex/code" }
+        [
+            project_make_entry(vscode, "${base}/acme-web", "~/code/acme-web", false),
+            project_make_entry(cursor, "${base}/northwind-api", "~/code/northwind-api", false),
+            project_make_entry(goland, "${base}/ledger-worker", "~/code/ledger-worker", false),
+            project_make_entry(codium, "${base}/field-notes", "~/code/field-notes", false),
+        ]
+    }
+    RecentProjectsState { items, sig: "demo", checked: true }
+}
+
+priv fn vscode_editor_specs() -> Vec<VsCodeEditorSpec> {
+    [
+        VsCodeEditorSpec {
+            id: "vscode",
+            name: "VS Code",
+            config_dir: "Code",
+            bundle_id: "com.microsoft.vscode",
+            titles: ["visual studio code", "vs code", "code"],
+            desktop_ids: ["code.desktop", "com.visualstudio.code.desktop", "visual-studio-code.desktop", "code-oss.desktop"],
+        },
+        VsCodeEditorSpec {
+            id: "vscode-insiders",
+            name: "VS Code Insiders",
+            config_dir: "Code - Insiders",
+            bundle_id: "com.microsoft.vscodeinsiders",
+            titles: ["visual studio code - insiders", "vs code insiders", "code - insiders"],
+            desktop_ids: ["code-insiders.desktop", "com.visualstudio.code.insiders.desktop"],
+        },
+        VsCodeEditorSpec {
+            id: "cursor",
+            name: "Cursor",
+            config_dir: "Cursor",
+            bundle_id: "com.todesktop.230313mzl4w4u92",
+            titles: ["cursor"],
+            desktop_ids: ["cursor.desktop"],
+        },
+        VsCodeEditorSpec {
+            id: "vscodium",
+            name: "VSCodium",
+            config_dir: "VSCodium",
+            bundle_id: "com.vscodium",
+            titles: ["vscodium", "codium"],
+            desktop_ids: ["codium.desktop", "vscodium.desktop", "com.vscodium.codium.desktop"],
+        },
+        VsCodeEditorSpec {
+            id: "windsurf",
+            name: "Windsurf",
+            config_dir: "Windsurf",
+            bundle_id: "com.exafunction.windsurf",
+            titles: ["windsurf"],
+            desktop_ids: ["windsurf.desktop"],
+        },
+    ]
+}
+
+priv fn jetbrains_editor_specs() -> Vec<JetBrainsEditorSpec> {
+    [
+        JetBrainsEditorSpec { id: "idea", name: "IntelliJ IDEA", dir_prefixes: ["intellijidea", "ideaic"], bundle_prefix: "com.jetbrains.intellij", title_prefix: "intellij idea", desktop_prefix: "jetbrains-idea" },
+        JetBrainsEditorSpec { id: "pycharm", name: "PyCharm", dir_prefixes: ["pycharm"], bundle_prefix: "com.jetbrains.pycharm", title_prefix: "pycharm", desktop_prefix: "jetbrains-pycharm" },
+        JetBrainsEditorSpec { id: "webstorm", name: "WebStorm", dir_prefixes: ["webstorm"], bundle_prefix: "com.jetbrains.webstorm", title_prefix: "webstorm", desktop_prefix: "jetbrains-webstorm" },
+        JetBrainsEditorSpec { id: "goland", name: "GoLand", dir_prefixes: ["goland"], bundle_prefix: "com.jetbrains.goland", title_prefix: "goland", desktop_prefix: "jetbrains-goland" },
+        JetBrainsEditorSpec { id: "rustrover", name: "RustRover", dir_prefixes: ["rustrover"], bundle_prefix: "com.jetbrains.rustrover", title_prefix: "rustrover", desktop_prefix: "jetbrains-rustrover" },
+        JetBrainsEditorSpec { id: "clion", name: "CLion", dir_prefixes: ["clion"], bundle_prefix: "com.jetbrains.clion", title_prefix: "clion", desktop_prefix: "jetbrains-clion" },
+        JetBrainsEditorSpec { id: "phpstorm", name: "PhpStorm", dir_prefixes: ["phpstorm"], bundle_prefix: "com.jetbrains.phpstorm", title_prefix: "phpstorm", desktop_prefix: "jetbrains-phpstorm" },
+        JetBrainsEditorSpec { id: "rubymine", name: "RubyMine", dir_prefixes: ["rubymine"], bundle_prefix: "com.jetbrains.rubymine", title_prefix: "rubymine", desktop_prefix: "jetbrains-rubymine" },
+        JetBrainsEditorSpec { id: "rider", name: "Rider", dir_prefixes: ["rider"], bundle_prefix: "com.jetbrains.rider", title_prefix: "rider", desktop_prefix: "jetbrains-rider", recent_file: "recentSolutions.xml", allow_file: true },
+        JetBrainsEditorSpec { id: "datagrip", name: "DataGrip", dir_prefixes: ["datagrip"], bundle_prefix: "com.jetbrains.datagrip", title_prefix: "datagrip", desktop_prefix: "jetbrains-datagrip" },
+    ]
+}
+
+priv fn project_find_vscode_app(cat: CatalogIndex, spec: VsCodeEditorSpec) -> str {
+    for app in cat.apps {
+        if app.path.len() == 0 { continue }
+        if app.bundle_id.len() > 0 && std.text.eq_ignore_ascii_case(app.bundle_id, spec.bundle_id) {
+            return app.path.clone()
+        }
+    }
+    for app in cat.apps {
+        if app.path.len() == 0 { continue }
+        let base_low = std.text.ascii_lower_str(quicklink_path_base_any(app.path))
+        for did in spec.desktop_ids {
+            if base_low == did { return app.path.clone() }
+        }
+        for t in spec.titles {
+            if app.title_lower == t { return app.path.clone() }
+        }
+    }
+    ""
+}
+
+priv fn project_find_jetbrains_app(cat: CatalogIndex, spec: JetBrainsEditorSpec) -> str {
+    for app in cat.apps {
+        if app.path.len() == 0 { continue }
+        let bid_low = std.text.ascii_lower_str(app.bundle_id)
+        if bid_low == spec.bundle_prefix || bid_low.starts_with("${spec.bundle_prefix}.") || bid_low.starts_with("${spec.bundle_prefix}-") {
+            return app.path.clone()
+        }
+    }
+    for app in cat.apps {
+        if app.path.len() == 0 { continue }
+        let base_low = std.text.ascii_lower_str(quicklink_path_base_any(app.path))
+        if base_low.starts_with(spec.desktop_prefix) && base_low.ends_with(".desktop") {
+            return app.path.clone()
+        }
+        if app.title_lower == spec.title_prefix || app.title_lower.starts_with("${spec.title_prefix} ") {
+            return app.path.clone()
+        }
+    }
+    ""
+}
+
+/// Platform base directory holding editor config folders (`Code`, `Cursor`, `JetBrains`, ...).
+priv fn project_config_root(platform: Platform, user_home: str, win_env: WinEnv, xdg_config_home: str) -> str {
+    match platform {
+        Platform.MacOS => {
+            if user_home.len() > 0 { bm_join_path(user_home, "Library/Application Support", false) } else { "" }
+        }
+        Platform.Linux => {
+            let cfg = std.text.trim(xdg_config_home)
+            if cfg.len() > 0 && cfg.byte(0) == '/' && !bm_has_control_byte(cfg) {
+                bm_trim_slashes(cfg, false)
+            } else if user_home.len() > 0 {
+                bm_join_path(user_home, ".config", false)
+            } else {
+                ""
+            }
+        }
+        Platform.Windows => {
+            let appdata = win_env.vars.get_cloned("APPDATA") ?? ""
+            if appdata.len() > 0 && !bm_has_control_byte(appdata) {
+                bm_trim_slashes(appdata, true)
+            } else if user_home.len() > 0 {
+                bm_join_path(user_home, "AppData\\Roaming", true)
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+priv struct ProjectSourceFile {
+    editor: ProjectEditorRef
+    file_path: str
+    is_jetbrains: bool
+    allow_file: bool = false
+}
+
+priv fn project_kind_allowed(kind: std.sys.FileKind, allow_file: bool) -> bool {
+    kind is std.sys.FileKind.Dir || (allow_file && kind is std.sys.FileKind.File)
+}
+
+priv fn project_path_exists(path: str, allow_file: bool) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() {
+        .Some(m) => project_kind_allowed(m.kind, allow_file)
+        .None => false
+    }
+}
+
+priv fn project_missing_reappeared(missing: Vec<RecentProjectMissing>) -> bool needs { std.sys.Fs } {
+    for m in missing {
+        if project_path_exists(m.path, m.allow_file) { return true }
+    }
+    false
+}
+
+priv fn project_match_jb_dir(dir_name: str, specs: Vec<JetBrainsEditorSpec>) -> Option<u64> {
+    let low = std.text.ascii_lower_str(dir_name)
+    for i: u64 in 0..specs.len() {
+        for pfx in specs[i].dir_prefixes {
+            if low.starts_with(pfx) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn project_discover_sources(
+    cfg_root: str,
+    cat: CatalogIndex,
+    is_windows: bool,
+) -> (Vec<ProjectSourceFile>, str) needs { std.sys.Fs } {
+    let sources: Vec<ProjectSourceFile> = []
+    let sig_buf = std.bytes.Bytes.new()
+    if cfg_root.len() == 0 { return (sources, "") }
+
+    for spec in vscode_editor_specs() {
+        let app_path = project_find_vscode_app(cat, spec)
+        if app_path.len() == 0 { continue }
+        let rel = if is_windows { "${spec.config_dir}\\User\\globalStorage\\storage.json" } else { "${spec.config_dir}/User/globalStorage/storage.json" }
+        let fp = bm_join_path(cfg_root, rel, is_windows)
+        let meta = (try std.sys.Fs.stat(fp)).ok() ?? continue
+        if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > PROJECT_MAX_FILE_BYTES { continue }
+        sig_buf.push_str("V:${spec.id}:${app_path}:${fp}:${meta.len}:${meta.modified.ns}|")
+        sources.push(ProjectSourceFile {
+            editor: ProjectEditorRef { id: spec.id.clone(), name: spec.name.clone(), app_path },
+            file_path: fp,
+            is_jetbrains: false,
+        })
+    }
+
+    let jb_root = bm_join_path(cfg_root, "JetBrains", is_windows)
+    let jb_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(jb_root) ?? []
+    if jb_entries.len() > 0 {
+        let jb_specs = jetbrains_editor_specs()
+        let dir_names: Vec<str> = []
+        for e in jb_entries {
+            if e.kind is std.sys.FileKind.Dir && e.name.len() > 0 && e.name.byte(0) != '.' {
+                dir_names.push(e.name.clone())
+            }
+        }
+        // Newest product-version directory first (e.g. GoLand2026.1 before GoLand2025.3).
+        dir_names.sort_by(|a: str, b: str| -> std.Ordering { std.Ord.cmp(b, a) })
+        let checked_dirs: u64 = 0
+        for dn in dir_names {
+            if checked_dirs >= PROJECT_MAX_JB_DIRS { break () }
+            let si = project_match_jb_dir(dn, jb_specs) ?? continue
+            checked_dirs = checked_dirs + 1
+            let spec = jb_specs[si]
+            let app_path = project_find_jetbrains_app(cat, spec)
+            if app_path.len() == 0 { continue }
+            let rel = if is_windows { "${dn}\\options\\${spec.recent_file}" } else { "${dn}/options/${spec.recent_file}" }
+            let fp = bm_join_path(jb_root, rel, is_windows)
+            let meta = (try std.sys.Fs.stat(fp)).ok() ?? continue
+            if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > PROJECT_MAX_FILE_BYTES { continue }
+            sig_buf.push_str("J:${spec.id}:${app_path}:${fp}:${meta.len}:${meta.modified.ns}|")
+            sources.push(ProjectSourceFile {
+                editor: ProjectEditorRef { id: spec.id.clone(), name: spec.name.clone(), app_path },
+                file_path: fp,
+                is_jetbrains: true,
+                allow_file: spec.allow_file,
+            })
+        }
+    }
+    (sources, bytes_into_str(sig_buf))
+}
+
+/// Reload recent editor projects when installed-editor paths or source file size/mtime change,
+/// or when a previously missing project path reappears on disk (e.g. a reconnected drive).
+/// Skips editors absent from `cat` and local paths that do not exist on disk.
+priv fn projects_refresh_from_env(
+    mut ps: RecentProjectsState,
+    platform: Platform,
+    user_home: str,
+    win_env: WinEnv,
+    xdg_config_home: str,
+    cat: CatalogIndex,
+) -> bool needs { std.sys.Fs } {
+    let is_windows = platform.is_windows()
+    let cfg_root = project_config_root(platform, user_home, win_env, xdg_config_home)
+    let (sources, sig) = project_discover_sources(cfg_root, cat, is_windows)
+    if ps.checked && sig == ps.sig && !project_missing_reappeared(ps.missing) { return false }
+    if sources.len() == 0 {
+        let had = ps.items.len() > 0
+        if had { ps.items = [] }
+        ps.missing = []
+        ps.sig = ""
+        ps.checked = true
+        return had
+    }
+    let next: Vec<RecentProjectEntry> = []
+    let missing: Vec<RecentProjectMissing> = []
+    let seen: Map<str, bool> = Map.new()
+    for src in sources {
+        if next.len() >= PROJECT_MAX_TOTAL { break () }
+        let raw = (try std.sys.Fs.read_text(src.file_path)).ok() ?? continue
+        let paths = if src.is_jetbrains {
+            project_parse_jetbrains_xml(raw, user_home, is_windows)
+        } else {
+            project_parse_vscode_storage(raw, is_windows)
+        }
+        for p in paths {
+            if next.len() >= PROJECT_MAX_TOTAL { break () }
+            let dk = "${src.editor.id}:${project_dedup_key(p, is_windows)}"
+            if seen.contains_str(dk) { continue }
+            seen.insert(dk, true)
+            let meta = match (try std.sys.Fs.stat(p)).ok() {
+                .Some(m) => m
+                .None => {
+                    if missing.len() < PROJECT_MAX_TOTAL {
+                        missing.push(RecentProjectMissing { path: p.clone(), allow_file: src.allow_file })
+                    }
+                    continue
+                }
+            }
+            if !project_kind_allowed(meta.kind, src.allow_file) { continue }
+            let disp = format_dir_display(p, user_home)
+            let entry = project_make_entry(src.editor, p, disp, is_windows)
+            entry.is_file = meta.kind is std.sys.FileKind.File
+            next.push(entry)
+        }
+    }
+    ps.items = next
+    ps.missing = missing
+    ps.sig = sig
+    ps.checked = true
+    true
+}
+
+/// Refresh live recent editor projects when state files or installed editors change. No-op in demo/headless.
+priv fn app_projects_refresh(mut st: LauncherState) -> bool needs { std.sys.Fs } {
+    if !st.is_live() { return false }
+    projects_refresh_from_env(mut st.live.projects, st.platform, st.rt.user_home, st.rt.win_env, st.rt.xdg_config_home, st.catalog.cat)
+}
+
+priv fn project_score(p: RecentProjectEntry, terms: Vec<str>) -> MatchReceipt {
+    let tot: i64 = 0
+    let hl: u64 = 0
+    let best_cls = MatchClass.None
+    for t in terms {
+        let nm = match_sw_full(p.name, p.name_lower, p.ws_mask, t, false)
+        let best_cb = nm.lexical_cb
+        let best_hl = nm.hl_mask64
+        let t_cls = nm.class
+        let em = match_contiguous(p.editor_lower, p.editor_lower, 0, t)
+        if em.lexical_cb > 0 {
+            let scaled = (em.lexical_cb * 60) / 100
+            if scaled > best_cb {
+                best_cb = scaled
+                best_hl = 0
+                t_cls = em.class
+            }
+        }
+        let pm = match_contiguous(p.path_lower, p.path_lower, 0, t)
+        if pm.lexical_cb > 0 {
+            let scaled = (pm.lexical_cb * 55) / 100
+            if scaled > best_cb {
+                best_cb = scaled
+                best_hl = 0
+                t_cls = pm.class
+            }
+        }
+        if best_cb <= 0 { return MatchReceipt {} }
+        tot = tot + best_cb
+        hl = hl | best_hl
+        best_cls = t_cls
+    }
+    MatchReceipt { class: best_cls, lexical_cb: tot, hl_mask64: hl }
+}
+
+priv struct ScoredProject {
+    idx: u64
+    rc: RankReceipt
+}
+
+/// Insert up to `PROJECT_MAX_ROOT_HITS` ranked recent editor projects into Root search for 2+ char queries.
+priv fn inject_root_project_hits(
+    mut rows: Vec<DisplayRow>,
+    ps: RecentProjectsState,
+    usage: UsageStore,
+    query: str,
+    now_s: i64,
+    limit: u64,
+) {
+    if ps.items.len() == 0 || limit == 0 { return () }
+    let trimmed = std.text.trim(query)
+    if trimmed.len() < 2 { return () }
+    let terms = split_query_terms(trimmed)
+    if terms.len() == 0 { return () }
+    let q_low = std.text.lower(trimmed)
+    let cap = std.num.min(PROJECT_MAX_ROOT_HITS, limit)
+    let top: Vec<ScoredProject> = []
+    let has_usage = usage.stats.len() > 0
+    for i: u64 in 0..ps.items.len() {
+        let p = ps.items[i]
+        let mr = project_score(p, terms)
+        if mr.lexical_cb <= 0 { continue }
+        let (frec, aff, latched): (i64, i64, bool) = if has_usage {
+            let f = UsageStore.frecency_cb(usage, p.uri_key, now_s)
+            let (a, l) = UsageStore.affinity_cb_and_latch(usage, p.uri_key, q_low, now_s)
+            (f, a, l)
+        } else {
+            (0, 0, false)
+        }
+        let stratum: u64 = if latched { 4 } else { 3 }
+        let post = PROJECT_PRIOR_CB + frec + mr.lexical_cb + aff
+        let tie = 35000 - std.num.min(i, 35000)
+        let rk = pack_rank_key(stratum, post, mr.lexical_cb, 0, tie)
+        if top.len() >= cap && rk <= top[cap - 1].rc.rank_key { continue }
+        let rc = RankReceipt {
+            rank_key: rk,
+            stratum,
+            prior_cb: PROJECT_PRIOR_CB,
+            frecency_cb: frec,
+            lexical_cb: mr.lexical_cb,
+            affinity_cb: aff,
+            hl_mask64: mr.hl_mask64,
+            class: mr.class,
+        }
+        top.insert_top_k(ScoredProject { idx: i, rc }, cap, |a: ScoredProject, b: ScoredProject| -> bool {
+            a.rc.rank_key > b.rc.rank_key
+        })
+    }
+    for hit in top {
+        let p = ps.items[hit.idx]
+        let rc = hit.rc.clone()
+        res_insert_ranked(mut rows, DisplayRow {
+            kind: DisplayRowKind.RecentProject,
+            title: p.name.clone(),
+            subtitle: "${p.editor_name} · ${p.path_display}",
+            kind_label: "Project",
+            copy_text: p.path.clone(),
+            uri_key: p.uri_key.clone(),
+            run_label: "Open in ${p.editor_name}",
+            hl_mask64: rc.hl_mask64,
+            rank_key: rc.rank_key,
+            receipt: rc,
+            sf_symbol: "chevron.left.forwardslash.chevron.right",
+        }, limit)
+    }
+}
+
+/// Actions shown in the Root ⌘K menu for a recent editor project row.
+priv fn build_recent_project_actions(open_label: str) -> Vec<RowAction> {
+    let lbl = if open_label.len() > 0 { open_label.clone() } else { "Open in Editor" }
+    [
+        act_make(RowActionKind.Open, lbl, "arrow.up.forward.app", "↵"),
+        act_make(RowActionKind.OpenInTerminal, "Open in Terminal", "terminal", "⌘T"),
+        act_reveal_item("folder", "⌘↵"),
+        act_with_divider(act_make(RowActionKind.CopyPath, "Copy Path", "doc.on.doc", "⌘⇧C")),
+    ]
+}
+
+/// Launch `project_path` with `app_path` strictly as separate arguments (never via a shell string).
+priv fn project_open_in_editor(project_path: str, app_path: str, platform: Platform) -> bool needs { Apps, Shell } {
+    if project_path.len() == 0 || app_path.len() == 0 { return false }
+    if bm_has_control_byte(project_path) || bm_has_control_byte(app_path) { return false }
+    if platform.is_linux() {
+        if app_path.byte(0) == '/' && run_process_ok("gio", ["launch", app_path.clone(), project_path.clone()]) {
+            return true
+        }
+        let did = quicklink_path_base_any(app_path)
+        if did.len() == 0 { return false }
+        run_process_ok("gtk-launch", [did, project_path.clone()])
+    } else {
+        host_open_file_with(project_path, app_path)
+    }
+}
+
+priv fn project_find_by_uri(ps: RecentProjectsState, uri_key: str) -> Option<RecentProjectEntry> {
+    for p in ps.items {
+        if p.uri_key == uri_key { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Open a recent editor project in its matching editor (no-op toast in demo/headless).
+priv fn app_open_recent_project(mut st: LauncherState, host: HostHandle, row_idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if row_idx >= st.rows.len() { return () }
+    let ruri = st.rows[row_idx].uri_key.clone()
+    let entry = project_find_by_uri(st.live.projects, ruri) ?? return ()
+    if !st.is_live() {
+        app_set_toast(mut st, "Opened ${entry.name} in ${entry.editor_name} (demo)", now_ns)
+        return ()
+    }
+    if !project_path_exists(entry.path, entry.is_file) {
+        let msg = if entry.is_file { "File no longer exists" } else { "Folder no longer exists" }
+        app_set_toast(mut st, msg, now_ns)
+        return ()
+    }
+    if project_open_in_editor(entry.path, entry.editor_app_path, st.platform) {
+        app_record_and_hide(mut st, host, entry.uri_key, true)
+    } else {
+        host_log(mut st.logs, "switchblade: failed to open ${entry.name} in ${entry.editor_name}")
+        app_set_toast(mut st, "Couldn't open ${entry.name} in ${entry.editor_name}", now_ns)
+    }
+}
+
+/// Open a recent editor project's folder in a terminal (no-op toast in demo/headless).
+priv fn app_open_project_in_terminal(mut st: LauncherState, host: HostHandle, row_idx: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if row_idx >= st.rows.len() { return () }
+    let raw_path = st.rows[row_idx].copy_text.clone()
+    let ruri = st.rows[row_idx].uri_key.clone()
+    let path = match project_find_by_uri(st.live.projects, ruri) {
+        .Some(e) if e.is_file => path_parent_dir(e.path)
+        _ => raw_path
+    }
+    let name = st.rows[row_idx].title.clone()
+    if !st.is_live() {
+        app_set_toast(mut st, "Opened $name in Terminal (demo)", now_ns)
+        return ()
+    }
+    if open_in_terminal(path) {
+        app_hide(mut st, host)
+    } else {
+        host_log(mut st.logs, "switchblade: failed to open terminal in $path")
+        app_set_toast(mut st, "Couldn't open terminal", now_ns)
+    }
+}

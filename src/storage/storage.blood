@@ -1,0 +1,479 @@
+/// Storage keeps two levels of a physical scan. A page owns its navigation and
+/// hit-test data, so going back doesn't need another filesystem traversal.
+namespace switchblade
+
+pub const STORAGE_DISK: str = "/System/Volumes/Data"
+pub const STORAGE_CACHE_TTL_S: i64 = 900
+priv const STORAGE_CACHE_LIMIT: u64 = 16
+priv const STORAGE_LIMIT: u64 = 512
+
+pub struct StoragePart {
+    pub name: str
+    pub folder: bool
+    pub bytes: u64
+    pub device: u64 = 0
+    pub inode: u64 = 0
+}
+
+pub struct StorageRow {
+    pub item: StoragePart
+    pub color: u64 = 0
+    pub children: Vec<StoragePart> = []
+}
+
+@derive(Eq, Copy)
+pub enum StorageStatus { Scanning, Ready, Failed }
+
+pub struct StoragePage {
+    pub path: str = ""
+    pub title: str = ""
+    pub status: StorageStatus = .Scanning
+    pub total: u64 = 0
+    pub visited: u64 = 0
+    pub measuring: str = ""
+    pub revision: u64 = 0
+    pub live_ranks: bool = false
+    pub track_selection: bool = false
+    pub skipped: u64 = 0
+    pub skip_denied: u64 = 0
+    pub skip_unreadable: u64 = 0
+    pub skip_deep: u64 = 0
+    pub free: u64 = 0
+    pub count: u64 = 0
+    pub scanned_at_s: i64 = 0
+    pub rows: Vec<StorageRow> = []
+    pub visible: Vec<u64> = []
+    pub arcs: Vec<StorageArc> = []
+}
+
+pub struct StorageBack {
+    pub page: StoragePage
+    pub query: str
+    pub selected: u64
+    pub scroll: f32
+}
+
+pub struct StorageState {
+    pub cleanup: StorageCleanup = StorageCleanup {}
+    pub page: StoragePage = StoragePage {}
+    pub background: Option<StoragePage> = .None
+    pub parents: Vec<StorageBack> = []
+    pub cache: Vec<StoragePage> = []
+    pub cache_live: bool = false
+    pub last_path: str = ""
+    pub last_title: str = ""
+    pub request: u64 = 0
+    pub awaiting_focus: bool = false
+}
+
+pub fn storage_is_disk_path(path: str) -> bool {
+    path == STORAGE_DISK || path.starts_with("$STORAGE_DISK/")
+}
+
+/// Top-level macOS APFS firmlinks shared between / and /System/Volumes/Data.
+/// Non-firmlink paths such as /System and /usr live on distinct volumes and must not alias.
+priv const STORAGE_FIRMLINKS: [str; 7] = [
+    "/Users", "/Applications", "/Library", "/Volumes", "/opt", "/private", "/usr/local",
+]
+
+priv fn storage_cache_key(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let trimmed = path[0..end].clone()
+    if trimmed.starts_with("$STORAGE_DISK/") {
+        let rest = trimmed[STORAGE_DISK.len()..trimmed.len()].clone()
+        for fl in STORAGE_FIRMLINKS {
+            if rest == fl || rest.starts_with("$fl/") { return rest }
+        }
+    }
+    trimmed
+}
+
+pub fn storage_fresh(scanned_at_s: i64, now_s: i64) -> bool {
+    scanned_at_s > 0 && now_s >= scanned_at_s && now_s - scanned_at_s < STORAGE_CACHE_TTL_S
+}
+
+priv fn storage_stamp(scanned_at_s: i64, now_s: i64) -> i64 {
+    if scanned_at_s > 0 && scanned_at_s < now_s { scanned_at_s } else { now_s }
+}
+
+pub fn storage_age_label(scanned_at_s: i64, now_s: i64) -> str {
+    if scanned_at_s <= 0 || now_s < scanned_at_s { return "" }
+    let age = now_s - scanned_at_s
+    if age < 60 { return "Scanned just now" }
+    let mins = age / 60
+    if mins < 60 { return "Scanned ${mins}m ago" }
+    let hrs = mins / 60
+    "Scanned ${hrs}h ago"
+}
+
+/// Drop cached scans and remembered location when switching between demo and live.
+pub fn StorageState.sync_mode(mut s: StorageState, live: bool) {
+    if s.cache_live == live { return }
+    s.cache.clear()
+    s.background = .None
+    s.parents.clear()
+    s.last_path = ""
+    s.last_title = ""
+    s.cache_live = live
+}
+
+pub fn StorageState.cache_put(mut s: StorageState, page: StoragePage, live: bool, now_s: i64) {
+    if page.status != StorageStatus.Ready || page.path.len() == 0 || now_s <= 0 { return }
+    s.sync_mode(live)
+    let key = storage_cache_key(page.path)
+    let i = s.cache.len()
+    while i > 0 {
+        i -= 1
+        if storage_cache_key(s.cache[i].path) == key || !storage_fresh(s.cache[i].scanned_at_s, now_s) {
+            let _ = (try s.cache.remove(i)).ok()
+        }
+    }
+    let stamp = storage_stamp(page.scanned_at_s, now_s)
+    if !storage_fresh(stamp, now_s) { return }
+    if s.cache.len() >= STORAGE_CACHE_LIMIT {
+        let _ = (try s.cache.remove(0)).ok()
+    }
+    let entry = page.clone()
+    entry.scanned_at_s = stamp
+    entry.track_selection = false
+    s.cache.push(entry)
+}
+
+pub fn StorageState.cache_get(mut s: StorageState, path: str, live: bool, now_s: i64) -> Option<StoragePage> {
+    s.sync_mode(live)
+    let key = storage_cache_key(path)
+    let idx = s.cache.find_index(|p: StoragePage| -> bool { storage_cache_key(p.path) == key }) ?? return .None
+    if !storage_fresh(s.cache[idx].scanned_at_s, now_s) {
+        let _ = (try s.cache.remove(idx)).ok()
+        return .None
+    }
+    let entry = (try s.cache.remove(idx)).ok() ?? return .None
+    let out = entry.clone()
+    // Preserve the requested path so storage_is_disk_path reflects the active scope.
+    out.path = path.clone()
+    s.cache.push(entry)
+    .Some(out)
+}
+
+priv fn storage_path_is_trash(path: str) -> bool {
+    for part in std.text.split(path, "/") {
+        if part == ".Trash" || part == ".Trashes" { return true }
+    }
+    false
+}
+
+priv fn storage_path_affected(entry_path: str, target: str) -> bool {
+    let cached = storage_local_path(storage_cache_key(entry_path))
+    if cached.len() == 0 { return false }
+    if target == STORAGE_DISK || target == "/" { return true }
+    let is_disk_root = cached == STORAGE_DISK && target.starts_with("/")
+    let is_same = cached == target
+    let is_desc = cached.starts_with("$target/")
+    let is_anc = cached == "/" || target.starts_with("$cached/")
+    is_disk_root || is_same || is_desc || is_anc
+}
+
+/// Remove cached pages and mark saved Back-history pages stale when affected by
+/// rescanning or trashing `path`: the item itself, any descendant, and any
+/// ancestor whose totals included it.
+pub fn StorageState.cache_invalidate_path(mut s: StorageState, path: str) {
+    let target = storage_local_path(storage_cache_key(path))
+    if target.len() == 0 { return }
+    let i = s.cache.len()
+    while i > 0 {
+        i -= 1
+        if storage_path_affected(s.cache[i].path, target) {
+            let _ = (try s.cache.remove(i)).ok()
+        }
+    }
+    for parent in mut s.parents {
+        if storage_path_affected(parent.page.path, target) {
+            parent.page.status = .Scanning
+            parent.page.scanned_at_s = 0
+        }
+    }
+}
+
+/// Remove cached Trash folders and their ancestors after a successful Move to Trash.
+pub fn StorageState.cache_invalidate_trash(mut s: StorageState) {
+    let paths: Vec<str> = []
+    for entry in s.cache {
+        if storage_path_is_trash(entry.path) { paths.push(entry.path.clone()) }
+    }
+    for parent in s.parents {
+        if storage_path_is_trash(parent.page.path) { paths.push(parent.page.path.clone()) }
+    }
+    for p in paths { s.cache_invalidate_path(p) }
+}
+
+pub fn StoragePage.filter(mut p: StoragePage, query: str) {
+    p.track_selection = false
+    let term = idx_lower(std.text.trim(query))
+    p.visible.clear()
+    for i: u64 in 0..p.rows.len() {
+        if term.len() == 0 || idx_lower(p.rows[i].item.name).contains(term) { p.visible.push(i) }
+    }
+}
+
+priv fn storage_size(bytes: u64) -> str {
+    if bytes < 1_000_000_000_000 { return uninstall_format_bytes(bytes) }
+    let tenths = (bytes + 50_000_000_000) / 100_000_000_000
+    "${tenths / 10}.${tenths % 10} TB"
+}
+
+priv fn storage_component(raw: str) -> bool {
+    raw.len() > 0 && raw != "." && raw != ".." && !raw.contains("/") && !raw.contains("\x00")
+}
+
+/// The outer ring already contains the largest children. They become a usable
+/// first page immediately, while the full listing and next ring are measured.
+pub fn storage_drill(p: StoragePage, t: StorageTarget) -> StoragePage {
+    let part = storage_part(p, t)
+    let next = StoragePage { path: storage_target_path(p, t), title: part.name, total: part.bytes, free: p.free }
+    if t.child is .None {
+        for child in p.rows[t.row].children {
+            next.rows.push(StorageRow { item: child.clone(), color: next.rows.len() })
+        }
+        next.arcs = storage_arcs(next)
+        next.filter("")
+    }
+    next
+}
+
+/// Keep a folder's swatch as it moves through the first ten ranks. Without
+/// this, two growing folders swapping places flash each other's colors.
+priv fn storage_assign_colors(mut p: StoragePage, previous: StoragePage) {
+    let n = std.num.min(p.rows.len(), 10)
+    let used: [bool; 10] = [false; 10]
+    for i: u64 in 0..n {
+        p.rows[i].color = 10
+        for j: u64 in 0..std.num.min(previous.rows.len(), 10) {
+            if p.rows[i].item.name == previous.rows[j].item.name {
+                let slot = previous.rows[j].color
+                if slot < 10 && !used[slot] {
+                    p.rows[i].color = slot
+                    used[slot] = true
+                }
+                break ()
+            }
+        }
+    }
+    let k: u64 = 0
+    for i: u64 in 0..n {
+        if p.rows[i].color < 10 { continue }
+        while k < 10 && used[k] { k += 1 }
+        p.rows[i].color = k
+        k += 1
+    }
+}
+
+/// A partial size is a lower bound. Keep the previous occupant of each
+/// rank until a challenger is over 10% larger. Take the largest remaining
+/// item when it wins, so a chain of close neighbors can't hide a big lead.
+/// Only the live list moves. Map indices and final results stay size-sorted.
+priv fn StoragePage.hold_near_ties(mut p: StoragePage, old: StoragePage) {
+    if !p.live_ranks || !old.live_ranks || p.rows.len() > 32 { return }
+    let prior: [u64; 32] = [32; 32]
+    for row in p.visible {
+        let name = p.rows[row].item.name
+        prior[row] = old.visible.find_index(|j: u64| -> bool { old.rows[j].item.name == name }) ?? 32
+    }
+    for i: u64 in 0..p.visible.len() {
+        // The unplaced tail is still sorted by the latest measurement.
+        let k = i
+        for j: u64 in (i + 1)..p.visible.len() {
+            if prior[p.visible[j]] < prior[p.visible[k]] { k = j }
+        }
+        if k == i { continue }
+        let row = p.visible[k]
+        let size = p.rows[row].item.bytes
+        let largest = p.rows[p.visible[i]].item.bytes
+        if largest > size && largest - size > size / 10 { continue }
+        while k > i { p.visible[k] = p.visible[k - 1]; k -= 1 }
+        p.visible[i] = row
+    }
+}
+
+/// Optional eighth header column reports denied, unreadable and depth skips.
+/// Older seven-column snapshots keep their total with an unknown breakdown.
+priv fn storage_skip_counts(fields: Vec<str>) -> (u64, u64, u64) {
+    if fields.len() < 8 { return (0, 0, 0) }
+    let parts = std.text.split(fields[7], ":")
+    if parts.len() != 3 { return (0, 0, 0) }
+    (std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0, std.num.parse_u64(parts[2]) ?? 0)
+}
+
+priv fn storage_skip_detail(skipped: u64, denied: u64, unreadable: u64, deep: u64) -> str {
+    if skipped == 0 { return "" }
+    let parts: Vec<str> = []
+    if denied > 0 { parts.push(if denied == 1 { "1 needs permission" } else { "$denied need permission" }) }
+    if unreadable > 0 { parts.push("$unreadable unreadable") }
+    if deep > 0 { parts.push("$deep nested too deeply") }
+    let known = denied + unreadable + deep
+    if known < skipped {
+        let rest = skipped - known
+        parts.push(if rest == 1 { "1 reason unknown" } else { "$rest reasons unknown" })
+    }
+    if parts.len() == 0 { return "${format_u64_commas(skipped)} skipped" }
+    "${format_u64_commas(skipped)} skipped: ${std.text.join(parts, ", ")}"
+}
+
+pub fn StoragePage.skip_detail(p: StoragePage) -> str {
+    storage_skip_detail(p.skipped, p.skip_denied, p.skip_unreadable, p.skip_deep)
+}
+
+pub fn StoragePage.empty_note(p: StoragePage, q: str) -> str {
+    if p.status == StorageStatus.Scanning { return "" }
+    if p.status == StorageStatus.Failed {
+        if p.skipped > 0 && p.skip_denied == p.skipped { return "No permission to read this folder" }
+        return "Can’t read this folder"
+    }
+    if q.len() > 0 { return "No matching items" }
+    if p.skipped > 0 {
+        if p.skip_denied == p.skipped { return "No permission to read items here" }
+        if p.skip_deep == p.skipped { return "Items are nested too deeply" }
+        if p.skip_unreadable == p.skipped { return "Items couldn’t be read" }
+        return "Some items weren’t scanned"
+    }
+    "Empty folder"
+}
+
+/// Requests are superseded by a refresh, folder change, or leaving Storage.
+/// Ignore both late results and progress notifications queued behind completion.
+pub fn StorageState.accept(mut s: StorageState, raw: str, query: str) -> bool {
+    if s.request == 0 || raw.len() == 0 { return false }
+    let lines = std.text.split(raw, "\n")
+    let fields = std.text.split(lines[0], "\t")
+    if fields.len() < 7 || fields.len() > 9 || (std.num.parse_u64(fields[0]) ?? 0) != s.request { return false }
+    let status: StorageStatus = match fields[1] {
+        "done" => .Ready,
+        "scan" => .Scanning,
+        _ => .Failed,
+    }
+    let scanning = status == StorageStatus.Scanning
+    let warm = s.page.rows.len() > 0 && !s.page.live_ranks
+    if scanning && (warm || lines.len() < 2 || !lines[1].starts_with("row\t")) {
+        // Keep the parent's measured sizes stable as the new ring fills in.
+        if s.page.rows.len() == 0 { s.page.total = std.num.parse_u64(fields[2]) ?? 0 }
+        s.page.visited = std.num.parse_u64(fields[3]) ?? 0
+        s.page.skipped = std.num.parse_u64(fields[4]) ?? 0
+        let (denied, unreadable, deep) = storage_skip_counts(fields)
+        s.page.skip_denied = denied
+        s.page.skip_unreadable = unreadable
+        s.page.skip_deep = deep
+        s.page.free = std.num.parse_u64(fields[5]) ?? 0
+        s.page.measuring = tsv_unescape(fields[6])
+        return true
+    }
+    let (denied, unreadable, deep) = storage_skip_counts(fields)
+    let raw_at: i64 = if !scanning && fields.len() == 9 { std.num.parse_i64(fields[8]) ?? 0 } else { 0 }
+    let p = StoragePage {
+        path: s.page.path.clone(), title: s.page.title.clone(), status,
+        total: std.num.parse_u64(fields[2]) ?? 0,
+        visited: std.num.parse_u64(fields[3]) ?? 0,
+        skipped: std.num.parse_u64(fields[4]) ?? 0,
+        skip_denied: denied, skip_unreadable: unreadable, skip_deep: deep,
+        free: std.num.parse_u64(fields[5]) ?? 0,
+        count: if scanning { 0 } else { std.num.parse_u64(fields[6]) ?? 0 },
+        scanned_at_s: if raw_at > 0 { raw_at } else { 0 },
+        measuring: if scanning { tsv_unescape(fields[6]) } else { "" },
+        revision: s.page.revision + 1, live_ranks: scanning,
+    }
+    if status != StorageStatus.Failed {
+        for i: u64 in 1..lines.len() {
+            let f = std.text.split(lines[i], "\t")
+            if (f.len() != 4 && f.len() != 6) || (f[2] != "1" && f[2] != "0") { continue }
+            let name = tsv_unescape(f[3])
+            if !storage_component(name) { continue }
+            let bytes = std.num.parse_u64(f[1]) ?? continue
+            let item = StoragePart { name, bytes, folder: f[2] == "1" }
+            if f.len() == 6 {
+                item.device = std.num.parse_u64(f[4]) ?? 0
+                item.inode = std.num.parse_u64(f[5]) ?? 0
+            }
+            if f[0] == "row" {
+                if p.rows.len() >= STORAGE_LIMIT { break () }
+                p.rows.push(StorageRow { item, color: p.rows.len() })
+            } else {
+                let parent = std.num.parse_u64(f[0]) ?? continue
+                if parent < p.rows.len() && p.rows[parent].item.folder && p.rows[parent].children.len() < 12 {
+                    p.rows[parent].children.push(item)
+                }
+            }
+        }
+        storage_assign_colors(mut p, s.page)
+        p.arcs = storage_arcs(p)
+        p.filter(query)
+        p.hold_near_ties(s.page)
+    }
+    if !scanning { s.request = 0 }
+    s.page = p
+    true
+}
+
+/// The same angular intervals drive the list colors, the two ring layers and picking.
+@derive(Eq, Copy)
+pub struct StorageTarget {
+    pub row: u64
+    pub child: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct StorageArc {
+    pub target: StorageTarget
+    pub start: f32
+    pub end: f32
+}
+
+priv fn storage_arcs(p: StoragePage) -> Vec<StorageArc> {
+    let arcs: Vec<StorageArc> = []
+    if p.total == 0 { return arcs }
+    let start: f32 = 0.0
+    for i: u64 in 0..std.num.min(p.rows.len(), 48) {
+        let row = p.rows[i]
+        let end = std.num.min(1.0, start + row.item.bytes.to_f32() / p.total.to_f32())
+        // Below five points at the narrow edge, collect the sorted tail
+        // into the unassigned sector. The list still exposes every item.
+        if end - start < 0.012 { break () }
+        arcs.push(StorageArc { target: StorageTarget { row: i }, start, end })
+        let at = start
+        for j: u64 in 0..row.children.len() {
+            let next = std.num.min(end, at + row.children[j].bytes.to_f32() / p.total.to_f32())
+            if next - at < 0.007 { break () }
+            arcs.push(StorageArc { target: StorageTarget { row: i, child: .Some(j) }, start: at, end: next })
+            at = next
+        }
+        start = end
+    }
+    arcs
+}
+
+pub fn storage_selected(p: StoragePage, selected: u64) -> Option<StorageTarget> {
+    if selected >= p.visible.len() { return .None }
+    .Some(StorageTarget { row: p.visible[selected] })
+}
+
+priv fn storage_target_path(p: StoragePage, t: StorageTarget) -> str {
+    let row = p.rows[t.row]
+    let path = "${p.path}/${row.item.name}"
+    if t.child is .Some(i) { "$path/${row.children[i].name}" } else { path }
+}
+
+pub fn storage_part(p: StoragePage, t: StorageTarget) -> StoragePart {
+    if t.child is .Some(i) { p.rows[t.row].children[i].clone() } else { p.rows[t.row].item.clone() }
+}
+
+/// Demo data passes through the exact same summary decoder as the native walk.
+pub fn storage_demo(path: str, request: u64) -> str {
+    let home = "/Demo"
+    if path == STORAGE_DISK {
+        return "$request\tdone\t432000000000\t2012451\t3\t68000000000\t4\t2:1:0\nrow\t293000000000\t1\tUsers\nrow\t83000000000\t1\tApplications\nrow\t38000000000\t1\tLibrary\nrow\t18000000000\t1\tprivate\n0\t274000000000\t1\tHome\n0\t19000000000\t1\tShared\n"
+    }
+    if path == home {
+        return "$request\tdone\t274000000000\t612942\t0\t68000000000\t9\nrow\t96000000000\t1\tLibrary\nrow\t58000000000\t1\tMovies\nrow\t43000000000\t1\tProjects\nrow\t32000000000\t1\tPictures\nrow\t18000000000\t1\tDownloads\nrow\t12000000000\t1\tMusic\nrow\t8600000000\t1\tDocuments\nrow\t4800000000\t1\tDesktop\nrow\t1600000000\t0\tArchive.zip\n0\t42000000000\t1\tApplication Support\n0\t23000000000\t1\tDeveloper\n0\t18000000000\t1\tCaches\n0\t9200000000\t1\tContainers\n0\t3800000000\t1\tLogs\n1\t30000000000\t1\tFootage\n1\t18600000000\t0\tStudio.mov\n1\t9400000000\t1\tExports\n2\t24000000000\t1\tBuilds\n2\t15000000000\t1\tSources\n2\t4000000000\t1\tPackages\n3\t26800000000\t1\tPhoto Library\n3\t5200000000\t1\tEdits\n4\t11200000000\t0\tInstaller.dmg\n4\t6800000000\t1\tAssets\n5\t12000000000\t1\tAlbums\n6\t8600000000\t1\tWork\n7\t4800000000\t0\tCapture.mov\n"
+    }
+    if path == "$home/Library" { return "$request\tdone\t96000000000\t392001\t0\t68000000000\t5\nrow\t42000000000\t1\tApplication Support\nrow\t23000000000\t1\tDeveloper\nrow\t18000000000\t1\tCaches\nrow\t9200000000\t1\tContainers\nrow\t3800000000\t1\tLogs\n0\t23000000000\t1\tMedia\n0\t12000000000\t1\tEditors\n0\t7000000000\t1\tBrowsers\n1\t10800000000\t1\tSimulators\n1\t5800000000\t1\tDerived Data\n1\t3600000000\t1\tArchives\n1\t2100000000\t1\tDevice Support\n1\t700000000\t1\tDocumentation\n2\t12300000000\t1\tBuilds\n2\t5700000000\t1\tPreviews\n3\t6100000000\t1\tMail\n3\t3100000000\t1\tMaps\n4\t3400000000\t1\tDiagnostic Reports\n4\t400000000\t1\tInstall\n" }
+    if path == "$home/Library/Developer" { return "$request\tdone\t23000000000\t121837\t0\t68000000000\t5\nrow\t10800000000\t1\tSimulators\nrow\t5800000000\t1\tDerived Data\nrow\t3600000000\t1\tArchives\nrow\t2100000000\t1\tDevice Support\nrow\t700000000\t1\tDocumentation\n0\t7100000000\t1\tiOS\n0\t2300000000\t1\twatchOS\n0\t1400000000\t1\ttvOS\n1\t3200000000\t1\tVamp\n1\t1500000000\t1\tAtlas\n1\t1100000000\t1\tOrbit\n2\t1900000000\t1\tDecember\n2\t1100000000\t1\tNovember\n2\t600000000\t1\tOctober\n3\t1600000000\t1\tiPhone\n3\t500000000\t1\tiPad\n4\t700000000\t1\tSwift\n" }
+    "$request\tdone\t5100000000\t2\t0\t68000000000\t2\nrow\t4200000000\t0\tProject archive.zip\nrow\t900000000\t0\tPreview.mov\n"
+}

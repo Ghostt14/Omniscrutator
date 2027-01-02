@@ -1,0 +1,771 @@
+/// Sandboxed, fuel-metered WebAssembly plugin instance implementing `plugin_abi = 1`.
+namespace plugin.host
+
+priv const HOST_INPUT_READ: u32 = 1
+priv const HOST_OUTPUT_WRITE: u32 = 2
+priv const HOST_CALL: u32 = 3
+priv const HOST_REPLY: u32 = 4
+
+priv const MIN_MEMORY_MB: u32 = 16
+priv const MAX_MEMORY_MB: u32 = 64
+priv const PAGES_PER_MB: u32 = 16
+
+/// Source of random bytes for `OP_RANDOM_BYTES` host calls.
+pub service Entropy {
+    fn bytes(count: u32) -> Vec<u8>
+}
+
+/// Stateless deterministic `Entropy` layer for reproducible tests.
+pub layer Entropy.Deterministic: Entropy {
+    fn bytes(count: u32) -> Vec<u8> {
+        let total: u64 = count.to_u64()
+        let out: Vec<u8> = Vec.with_capacity<u8>(total)
+        for i in 0..total {
+            out.push(deterministic_byte(i))
+        }
+        out
+    }
+}
+
+@overflow(wrap)
+priv fn deterministic_byte(index: u64) -> u8 {
+    let mixed: u64 = (index + 1) * 0x9e37_79b9_7f4a_7c15u64
+    let step1: u64 = (mixed ^ (mixed >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    let step2: u64 = (step1 ^ (step1 >> 27)) * 0x94d0_49bb_1331_11ebu64
+    ((step2 ^ (step2 >> 31)) & 0xff).to_u8()
+}
+
+/// Execution limits enforced on a `PluginInstance`.
+@derive(Copy, Eq)
+pub struct Config {
+    pub event_fuel: u64 = 5_000_000u64
+    pub view_fuel: u64 = 10_000_000u64
+    pub max_payload_bytes: u64 = 4_194_304u64
+    pub max_call_depth: u32 = 512u32
+    pub max_table_elements: u32 = 65_536u32
+}
+
+/// Per-turn host snapshot supplied to `spawn` and `send_event`.
+@derive(Eq)
+pub struct TurnInput {
+    pub now_ms: i64
+    pub mono_ms: u64
+    pub clipboard_text: str = ""
+    pub clipboard_html: str = ""
+}
+
+/// Validated outbound HTTP request ready for the embedding host to execute.
+@derive(Eq)
+pub struct OutboundHttp {
+    pub req_id: plugin.ReqId
+    pub method: str
+    pub url: str
+    pub headers: Vec<plugin.Header>
+    pub body: Vec<u8>
+    pub stream: bool
+    pub timeout_ms: u32
+}
+
+/// Side effect emitted by a plugin during `spawn` or `send_event`.
+@derive(Eq)
+pub enum Effect {
+    HttpSend(OutboundHttp)
+    HttpCancel(plugin.ReqId)
+    ClipWrite { clip: plugin.Clip, ttl_ms: u32 }
+    ClipPaste { req_id: plugin.ReqId, clip: plugin.Clip, hide: bool }
+    Toast { message: str }
+    OpenUrl { url: str }
+    ClosePanel
+    StoreDirty
+    SecretsDirty
+    YieldRequested
+}
+
+/// Result of executing a single plugin turn (`plugin_init` or `plugin_update`).
+@derive(Eq)
+pub struct TurnOutcome {
+    pub dirty: bool
+    pub effects: Vec<Effect>
+    pub pending_events: Vec<plugin.Event>
+}
+
+/// Live, isolated WebAssembly plugin instance owning its `bwasm.Store` and host-side state.
+pub struct PluginInstance {
+    priv store: bwasm.Store
+    priv inst_id: u32
+    priv handle: u64
+    priv grants: plugin.Grants
+    priv config: Config
+    priv kv: PluginKv
+    priv secrets: PluginKv
+    priv timers: PluginTimers
+    priv logs: LogRing
+    priv next_req_id: u64
+    priv in_flight_http: Vec<u64>
+    priv trapped: bool
+    priv last_trap: Option<plugin.TrapInfo>
+    priv closed: bool
+    priv fa_init: u32
+    priv fa_update: u32
+    priv fa_view: u32
+    priv cur_input: Vec<u8>
+    priv cur_output: Vec<u8>
+    priv last_reply: Vec<u8>
+}
+
+priv fn make_engine_config(memory_mb: u32, config: Config) -> bwasm.Config {
+    let clamped_mb: u32 = std.num.clamp(memory_mb, MIN_MEMORY_MB, MAX_MEMORY_MB)
+    let engine_config = bwasm.Config.default()
+    engine_config.fuel_metering = true
+    engine_config.enable_threaded_dispatch = false
+    engine_config.max_memory_pages = clamped_mb * PAGES_PER_MB
+    engine_config.max_call_depth = config.max_call_depth
+    engine_config.max_table_elements = config.max_table_elements
+    engine_config
+}
+
+/// Validate and compile a WebAssembly module under the plugin host's memory and fuel limits
+/// without instantiating it or executing guest code.
+pub fn validate_wasm(wasm_bytes: [u8], memory_mb: u32) -> Result<(), str> {
+    if wasm_bytes.len() < 8
+        || wasm_bytes[0] != 0x00 || wasm_bytes[1] != 0x61 || wasm_bytes[2] != 0x73 || wasm_bytes[3] != 0x6d
+        || wasm_bytes[4] != 0x01 || wasm_bytes[5] != 0x00 || wasm_bytes[6] != 0x00 || wasm_bytes[7] != 0x00 {
+        return .Err("invalid WebAssembly header (expected \\0asm version 1)")
+    }
+    let engine_config = make_engine_config(memory_mb, Config {})
+    let _compiled: bwasm.Module = try { bwasm.compile_with(wasm_bytes, engine_config)? } catch {
+        error => return .Err(bwasm.wasm_error_message(error)),
+    }
+    .Ok(())
+}
+
+/// Compile, instantiate, verify exports and ABI version, run optional constructors, and invoke
+/// `plugin_init`. Zeros all guest linear memory before returning `Err(TrapInfo)`.
+pub fn PluginInstance.spawn(
+    wasm_bytes: [u8],
+    grants: plugin.Grants,
+    config: Config,
+    kv: PluginKv,
+    secrets: PluginKv,
+    init_context: plugin.InitContext,
+    turn: TurnInput,
+) -> Result<(PluginInstance, TurnOutcome), plugin.TrapInfo> needs { Entropy } {
+    let engine_config = make_engine_config(grants.memory_mb, config)
+
+    let compiled: bwasm.Module = try { bwasm.compile_with(wasm_bytes, engine_config)? } catch {
+        error => return .Err(make_trap(bwasm.wasm_error_message(error), 0, turn.now_ms)),
+    }
+
+    let store = bwasm.Store.new(engine_config)
+    let linker = bwasm.Linker.new()
+    define_abi_imports(mut store, mut linker)
+    let module_id: u32 = store.add_module(move compiled)
+
+    let (inst_id, start_addr) = try { store.instantiate_no_start(module_id, linker)? } catch {
+        error => {
+            zero_store_memories(mut store)
+            return .Err(make_trap(bwasm.wasm_error_message(error), 0, turn.now_ms))
+        },
+    }
+
+    if store.export_memory(inst_id, "memory") is .None {
+        zero_store_memories(mut store)
+        return .Err(make_trap("missing required export: memory", 0, turn.now_ms))
+    }
+
+    let fa_version = match require_export_func(store, inst_id, "plugin_abi_version", [], [bwasm.VAL_I32]) {
+        .Ok(addr) => addr,
+        .Err(reason) => {
+            zero_store_memories(mut store)
+            return .Err(make_trap(reason, 0, turn.now_ms))
+        },
+    }
+    let fa_init = match require_export_func(store, inst_id, "plugin_init", [bwasm.VAL_I32], [bwasm.VAL_I64]) {
+        .Ok(addr) => addr,
+        .Err(reason) => {
+            zero_store_memories(mut store)
+            return .Err(make_trap(reason, 0, turn.now_ms))
+        },
+    }
+    let fa_update = match require_export_func(store, inst_id, "plugin_update", [bwasm.VAL_I64, bwasm.VAL_I32], [bwasm.VAL_I32]) {
+        .Ok(addr) => addr,
+        .Err(reason) => {
+            zero_store_memories(mut store)
+            return .Err(make_trap(reason, 0, turn.now_ms))
+        },
+    }
+    let fa_view = match require_export_func(store, inst_id, "plugin_view", [bwasm.VAL_I64, bwasm.VAL_I32], [bwasm.VAL_I32]) {
+        .Ok(addr) => addr,
+        .Err(reason) => {
+            zero_store_memories(mut store)
+            return .Err(make_trap(reason, 0, turn.now_ms))
+        },
+    }
+    let fa_ctors: Option<u32> = if store.find_export(inst_id, "__wasm_call_ctors") is .Some(_) {
+        match require_export_func(store, inst_id, "__wasm_call_ctors", [], []) {
+            .Ok(addr) => .Some(addr),
+            .Err(reason) => {
+                zero_store_memories(mut store)
+                return .Err(make_trap(reason, 0, turn.now_ms))
+            },
+        }
+    } else {
+        .None
+    }
+
+    let inst = PluginInstance {
+        store: move store,
+        inst_id: inst_id,
+        handle: 0,
+        grants: grants.clone(),
+        config: config,
+        kv: kv.clone(),
+        secrets: secrets.clone(),
+        timers: PluginTimers.new(),
+        logs: LogRing.new(),
+        next_req_id: 1,
+        in_flight_http: [],
+        trapped: false,
+        last_trap: .None,
+        closed: false,
+        fa_init: fa_init,
+        fa_update: fa_update,
+        fa_view: fa_view,
+        cur_input: [],
+        cur_output: [],
+        last_reply: [],
+    }
+
+    let empty_args: Vec<bwasm.Val> = []
+    if start_addr is .Some(fa_start) {
+        if run_pure(mut inst, fa_start, empty_args, config.event_fuel) is .Err(error) {
+            return .Err(record_trap(mut inst, bwasm.wasm_error_message(error), config.event_fuel, turn.now_ms))
+        }
+    }
+    if fa_ctors is .Some(ctor_addr) {
+        if run_pure(mut inst, ctor_addr, empty_args, config.event_fuel) is .Err(error) {
+            return .Err(record_trap(mut inst, bwasm.wasm_error_message(error), config.event_fuel, turn.now_ms))
+        }
+    }
+
+    let version_values = match run_pure(mut inst, fa_version, empty_args, config.event_fuel) {
+        .Ok(values) => values,
+        .Err(error) => {
+            return .Err(record_trap(mut inst, bwasm.wasm_error_message(error), config.event_fuel, turn.now_ms))
+        },
+    }
+    let version: u32 = version_values[0].as_u32()
+    if version != plugin.PLUGIN_ABI_VERSION {
+        let reason = "unsupported plugin_abi_version: $version (expected ${plugin.PLUGIN_ABI_VERSION})"
+        return .Err(record_trap(mut inst, reason, config.event_fuel, turn.now_ms))
+    }
+
+    let encoded_init = plugin.encode_init_context(init_context)
+    if encoded_init.len() > config.max_payload_bytes || encoded_init.len() > std.u32.MAX.to_u64() {
+        inst.zero_memory()
+        return .Err(make_trap("init context exceeds max_payload_bytes", 0, turn.now_ms))
+    }
+    let input_len: u32 = encoded_init.len().to_u32()
+    inst.cur_input = move encoded_init
+    inst.cur_output.clear()
+    inst.last_reply.clear()
+
+    let user_gesture: bool = init_context.trigger is .Command { .. }
+    let outcome = TurnOutcome { dirty: false, effects: [], pending_events: [] }
+    let init_args: Vec<bwasm.Val> = [bwasm.val_u32(input_len)]
+    let init_values = match run_effectful(mut inst, fa_init, init_args, config.event_fuel, turn, user_gesture, mut outcome) {
+        .Ok(values) => values,
+        .Err(error) => {
+            return .Err(record_trap(mut inst, bwasm.wasm_error_message(error), config.event_fuel, turn.now_ms))
+        },
+    }
+    let handle: u64 = init_values[0].lo
+    if handle == 0 {
+        let detail = decode_output_error(inst.cur_output, "plugin_init refused")
+        return .Err(record_trap(mut inst, detail, config.event_fuel, turn.now_ms))
+    }
+    inst.handle = handle
+    inst.cur_input.clear()
+    inst.cur_output.clear()
+    inst.last_reply.clear()
+    .Ok((move inst, move outcome))
+}
+
+/// Deliver a single `Event` to `plugin_update`.
+/// Suppresses stale or cancelled `HttpHead`, `Chunk`, and `HttpDone` events whose request ID is
+/// not currently in flight. On trap or error return, zeros guest memory and marks `inst` trapped.
+pub fn PluginInstance.send_event(
+    mut inst: PluginInstance,
+    event: plugin.Event,
+    turn: TurnInput,
+) -> Result<TurnOutcome, plugin.TrapInfo> needs { Entropy } {
+    if !inst.is_alive() {
+        return .Err(dead_trap(inst, turn.now_ms))
+    }
+    match event {
+        .HttpHead { id, .. } => {
+            if !has_in_flight_http(inst, id.raw) {
+                return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
+            }
+        },
+        .Chunk { id, .. } => {
+            if !has_in_flight_http(inst, id.raw) {
+                return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
+            }
+        },
+        .HttpDone { id, .. } => {
+            if !remove_in_flight_http(mut inst, id.raw) {
+                return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
+            }
+        },
+        _ => {},
+    }
+
+    let encoded = plugin.encode_event(event)
+    let fuel_limit: u64 = inst.config.event_fuel
+    if encoded.len() > inst.config.max_payload_bytes || encoded.len() > std.u32.MAX.to_u64() {
+        return .Err(record_trap_with_fuel(mut inst, "event payload exceeds max_payload_bytes", 0, turn.now_ms))
+    }
+    let input_len: u32 = encoded.len().to_u32()
+    inst.cur_input = move encoded
+    inst.cur_output.clear()
+    inst.last_reply.clear()
+
+    let user_gesture: bool = plugin.event_is_user_gesture(event)
+    let outcome = TurnOutcome { dirty: false, effects: [], pending_events: [] }
+    let args: Vec<bwasm.Val> = [val_u64_i64(inst.handle), bwasm.val_u32(input_len)]
+    let values = match run_effectful(mut inst, inst.fa_update, args, fuel_limit, turn, user_gesture, mut outcome) {
+        .Ok(result) => result,
+        .Err(error) => {
+            return .Err(record_trap(mut inst, bwasm.wasm_error_message(error), fuel_limit, turn.now_ms))
+        },
+    }
+    let status: u32 = values[0].as_u32()
+    if status == plugin.UPDATE_UNCHANGED {
+        outcome.dirty = false
+    } else if status == plugin.UPDATE_DIRTY {
+        outcome.dirty = true
+    } else if status == plugin.UPDATE_ERROR {
+        let detail = decode_output_error(inst.cur_output, "plugin_update failed")
+        return .Err(record_trap(mut inst, detail, fuel_limit, turn.now_ms))
+    } else {
+        return .Err(record_trap(mut inst, "plugin_update returned invalid status: $status", fuel_limit, turn.now_ms))
+    }
+
+    inst.cur_input.clear()
+    inst.cur_output.clear()
+    inst.last_reply.clear()
+    .Ok(move outcome)
+}
+
+/// Invoke `plugin_view(handle, slot_id)` under `config.view_fuel` with host calls forbidden,
+/// decode the CBOR `View`, and return the sanitized result.
+pub fn PluginInstance.render_view(
+    mut inst: PluginInstance,
+    slot_id: u32,
+    now_ms: i64,
+) -> Result<plugin.View, plugin.TrapInfo> {
+    if !inst.is_alive() {
+        return .Err(dead_trap(inst, now_ms))
+    }
+    let fuel_limit: u64 = inst.config.view_fuel
+    inst.cur_input.clear()
+    inst.cur_output.clear()
+    inst.last_reply.clear()
+
+    let args: Vec<bwasm.Val> = [val_u64_i64(inst.handle), bwasm.val_u32(slot_id)]
+    let values = match run_pure(mut inst, inst.fa_view, args, fuel_limit) {
+        .Ok(result) => result,
+        .Err(error) => {
+            return .Err(record_trap(mut inst, bwasm.wasm_error_message(error), fuel_limit, now_ms))
+        },
+    }
+    let status: u32 = values[0].as_u32()
+    if status == plugin.VIEW_ERROR {
+        let detail = decode_output_error(inst.cur_output, "plugin_view failed")
+        return .Err(record_trap(mut inst, detail, fuel_limit, now_ms))
+    }
+    if status != plugin.VIEW_OK {
+        return .Err(record_trap(mut inst, "plugin_view returned invalid status: $status", fuel_limit, now_ms))
+    }
+    let decoded = match plugin.decode_view(inst.cur_output) {
+        .Ok(view) => view,
+        .Err(reason) => {
+            return .Err(record_trap(mut inst, "invalid view cbor: $reason", fuel_limit, now_ms))
+        },
+    }
+    inst.cur_output.clear()
+    .Ok(plugin.sanitize_view_for_grants(decoded, inst.grants))
+}
+
+/// Close the instance, cancelling timers and in-flight HTTP tracking, clearing scratch buffers,
+/// and zeroing every byte of guest linear memory.
+pub fn PluginInstance.close(mut inst: PluginInstance) {
+    inst.timers.clear()
+    inst.in_flight_http.clear()
+    inst.cur_input.clear()
+    inst.cur_output.clear()
+    inst.last_reply.clear()
+    inst.zero_memory()
+    inst.closed = true
+}
+
+/// Zero every byte of every guest linear memory in `inst.store.memories`.
+pub fn PluginInstance.zero_memory(mut inst: PluginInstance) {
+    zero_store_memories(mut inst.store)
+}
+
+/// Return true if the instance has neither trapped nor been closed.
+pub fn PluginInstance.is_alive(inst: PluginInstance) -> bool {
+    !inst.trapped && !inst.closed
+}
+
+/// Return true if the instance has trapped.
+pub fn PluginInstance.is_trapped(inst: PluginInstance) -> bool {
+    inst.trapped
+}
+
+/// Return the recorded `TrapInfo`, if the instance has trapped.
+pub fn PluginInstance.last_trap(inst: PluginInstance) -> Option<plugin.TrapInfo> {
+    inst.last_trap.clone()
+}
+
+/// Return the number of currently in-flight HTTP requests.
+pub fn PluginInstance.in_flight_count(inst: PluginInstance) -> u64 {
+    inst.in_flight_http.len()
+}
+
+/// Serialize the plugin's key-value store as lowercase hex-encoded CBOR.
+pub fn PluginInstance.kv_text(inst: PluginInstance) -> str {
+    inst.kv.encode_text()
+}
+
+/// Serialize the plugin's secrets store as lowercase hex-encoded CBOR.
+pub fn PluginInstance.secrets_text(inst: PluginInstance) -> str {
+    inst.secrets.encode_text()
+}
+
+/// True when the plugin's key-value store failed to load and must not overwrite disk.
+pub fn PluginInstance.kv_is_corrupt(inst: PluginInstance) -> bool {
+    inst.kv.is_corrupt()
+}
+
+/// True when the plugin's secrets store failed to load and must not overwrite disk.
+pub fn PluginInstance.secrets_is_corrupt(inst: PluginInstance) -> bool {
+    inst.secrets.is_corrupt()
+}
+
+/// Return a cloned snapshot of the plugin's key-value store for syncing sibling instances.
+pub fn PluginInstance.kv_snapshot(inst: PluginInstance) -> PluginKv {
+    inst.kv.clone()
+}
+
+/// Return a cloned snapshot of the plugin's secrets store for syncing sibling instances.
+pub fn PluginInstance.secrets_snapshot(inst: PluginInstance) -> PluginKv {
+    inst.secrets.clone()
+}
+
+/// Replace the plugin's in-memory key-value store with a newer snapshot from a sibling instance.
+pub fn PluginInstance.replace_kv(mut inst: PluginInstance, move kv: PluginKv) {
+    inst.kv = move kv
+}
+
+/// Replace the plugin's in-memory secrets store with a newer snapshot from a sibling instance.
+pub fn PluginInstance.replace_secrets(mut inst: PluginInstance, move secrets: PluginKv) {
+    inst.secrets = move secrets
+}
+
+/// Return retained log entries ordered from oldest to newest.
+pub fn PluginInstance.logs(inst: PluginInstance) -> Vec<LogEntry> {
+    inst.logs.entries()
+}
+
+/// Return the total number of log entries pushed to this instance (including evicted ones).
+pub fn PluginInstance.log_seq(inst: PluginInstance) -> u64 {
+    inst.logs.seq()
+}
+
+/// Return the earliest active timer deadline in monotonic milliseconds, if any.
+pub fn PluginInstance.next_timer_ms(inst: PluginInstance) -> Option<u64> {
+    inst.timers.next_deadline_ms()
+}
+
+/// Pop and return the earliest timer due at `now_mono_ms` as `(TimerId, dt_ms)`, if any.
+pub fn PluginInstance.pop_due_timer(mut inst: PluginInstance, now_mono_ms: u64) -> Option<(plugin.TimerId, u32)> {
+    inst.timers.pop_due(now_mono_ms)
+}
+
+priv fn define_abi_imports(mut store: bwasm.Store, mut linker: bwasm.Linker) {
+    let _ = store.define_host_func(mut linker, "env", "plugin_input_read", [bwasm.VAL_I32, bwasm.VAL_I32], [bwasm.VAL_I32], HOST_INPUT_READ)
+    let _ = store.define_host_func(mut linker, "env", "plugin_output_write", [bwasm.VAL_I32, bwasm.VAL_I32], [], HOST_OUTPUT_WRITE)
+    let _ = store.define_host_func(mut linker, "env", "plugin_host_call", [bwasm.VAL_I32, bwasm.VAL_I32, bwasm.VAL_I32], [bwasm.VAL_I32], HOST_CALL)
+    let _ = store.define_host_func(mut linker, "env", "plugin_host_reply", [bwasm.VAL_I32, bwasm.VAL_I32], [bwasm.VAL_I32], HOST_REPLY)
+}
+
+priv fn require_export_func(
+    store: bwasm.Store,
+    inst_id: u32,
+    name: str,
+    params: [u8],
+    results: [u8],
+) -> Result<u32, str> {
+    let .Some(addr) = store.export_func(inst_id, name) else {
+        return .Err("missing required export: $name")
+    }
+    let func_type = store.funcs[addr.to_u64()].ty
+    if func_type.params.len() != params.len() || func_type.results.len() != results.len() {
+        return .Err("invalid signature for export: $name")
+    }
+    for i in 0..params.len() {
+        if func_type.params[i] != params[i] {
+            return .Err("invalid signature for export: $name")
+        }
+    }
+    for i in 0..results.len() {
+        if func_type.results[i] != results[i] {
+            return .Err("invalid signature for export: $name")
+        }
+    }
+    .Ok(addr)
+}
+
+priv fn handle_io_import(mut inst: PluginInstance, host_id: u32) -> bool fails { bwasm.WasmError } {
+    if host_id == HOST_INPUT_READ {
+        let ptr: u64 = inst.store.host_args[0].as_u32().to_u64()
+        let requested: u64 = inst.store.host_args[1].as_u32().to_u64()
+        if requested == 0 {
+            inst.store.host_results.push(bwasm.val_u32(0))
+            return true
+        }
+        let available: u64 = inst.cur_input.len()
+        let count: u64 = if requested < available { requested } else { available }
+        if count > 0 {
+            inst.store.memory_write(inst.inst_id, ptr, inst.cur_input[0..count])?
+        }
+        inst.store.host_results.push(bwasm.val_u32(count.to_u32()))
+        return true
+    }
+    if host_id == HOST_OUTPUT_WRITE {
+        let ptr: u64 = inst.store.host_args[0].as_u32().to_u64()
+        let requested: u64 = inst.store.host_args[1].as_u32().to_u64()
+        if requested > inst.config.max_payload_bytes {
+            fail .HostError("plugin_output_write exceeds max_payload_bytes")
+        }
+        if requested == 0 {
+            inst.cur_output.clear()
+        } else {
+            let bytes: Vec<u8> = inst.store.memory_read_bytes(inst.inst_id, ptr, requested)?
+            inst.cur_output = move bytes
+        }
+        return true
+    }
+    if host_id == HOST_REPLY {
+        let ptr: u64 = inst.store.host_args[0].as_u32().to_u64()
+        let requested: u64 = inst.store.host_args[1].as_u32().to_u64()
+        if requested == 0 {
+            inst.store.host_results.push(bwasm.val_u32(0))
+            return true
+        }
+        let available: u64 = inst.last_reply.len()
+        let count: u64 = if requested < available { requested } else { available }
+        if count > 0 {
+            inst.store.memory_write(inst.inst_id, ptr, inst.last_reply[0..count])?
+        }
+        inst.store.host_results.push(bwasm.val_u32(count.to_u32()))
+        return true
+    }
+    false
+}
+
+priv fn run_pure(
+    mut inst: PluginInstance,
+    func_addr: u32,
+    args: [bwasm.Val],
+    fuel_limit: u64,
+) -> Result<Vec<bwasm.Val>, bwasm.WasmError> {
+    inst.store.set_fuel(fuel_limit)
+    let session: bwasm.ExecSession = try { inst.store.call_func_addr_begin(func_addr, args)? } catch {
+        error => return .Err(move error),
+    }
+    while true {
+        let step: bwasm.StepResult = try { inst.store.call_step(mut session)? } catch {
+            error => {
+                inst.store.call_cancel()
+                return .Err(move error)
+            },
+        }
+        match step {
+            .Done => break,
+            .HostCall(host_id) => {
+                inst.store.host_results.clear()
+                if host_id == HOST_CALL {
+                    inst.store.call_cancel()
+                    return .Err(.HostError("plugin_view must be pure: host call forbidden"))
+                }
+                let handled: bool = try { handle_io_import(mut inst, host_id)? } catch {
+                    error => {
+                        inst.store.call_cancel()
+                        return .Err(move error)
+                    },
+                }
+                if !handled {
+                    inst.store.call_cancel()
+                    return .Err(.HostError("unknown host function $host_id"))
+                }
+                try { inst.store.call_resume_host(mut session)? } catch {
+                    error => {
+                        inst.store.call_cancel()
+                        return .Err(move error)
+                    },
+                }
+            },
+        }
+    }
+    .Ok(inst.store.call_finish(session))
+}
+
+priv fn run_effectful(
+    mut inst: PluginInstance,
+    func_addr: u32,
+    args: [bwasm.Val],
+    fuel_limit: u64,
+    turn: TurnInput,
+    user_gesture: bool,
+    mut outcome: TurnOutcome,
+) -> Result<Vec<bwasm.Val>, bwasm.WasmError> needs { Entropy } {
+    inst.store.set_fuel(fuel_limit)
+    let session: bwasm.ExecSession = try { inst.store.call_func_addr_begin(func_addr, args)? } catch {
+        error => return .Err(move error),
+    }
+    while true {
+        let step: bwasm.StepResult = try { inst.store.call_step(mut session)? } catch {
+            error => {
+                inst.store.call_cancel()
+                return .Err(move error)
+            },
+        }
+        match step {
+            .Done => break,
+            .HostCall(host_id) => {
+                inst.store.host_results.clear()
+                if host_id == HOST_CALL {
+                    let op: u32 = inst.store.host_args[0].as_u32()
+                    let ptr: u64 = inst.store.host_args[1].as_u32().to_u64()
+                    let requested: u64 = inst.store.host_args[2].as_u32().to_u64()
+                    if requested > inst.config.max_payload_bytes {
+                        inst.store.call_cancel()
+                        return .Err(.HostError("plugin_host_call exceeds max_payload_bytes"))
+                    }
+                    let payload: Vec<u8> = if requested == 0 {
+                        []
+                    } else {
+                        try { inst.store.memory_read_bytes(inst.inst_id, ptr, requested)? } catch {
+                            error => {
+                                inst.store.call_cancel()
+                                return .Err(move error)
+                            },
+                        }
+                    }
+                    let reply: plugin.HostReply = match plugin.decode_host_call(op, payload) {
+                        .Ok(call) => dispatch_host_call(mut inst, call, turn, user_gesture, mut outcome),
+                        .Err(detail) => .Err(plugin.Error {
+                            kind: .InvalidInput,
+                            detail: move detail,
+                        }),
+                    }
+                    let encoded_reply = plugin.encode_host_reply(reply)
+                    if encoded_reply.len() > std.u32.MAX.to_u64() {
+                        inst.store.call_cancel()
+                        return .Err(.HostError("encoded host reply exceeds u32 length"))
+                    }
+                    let reply_len: u32 = encoded_reply.len().to_u32()
+                    inst.last_reply = move encoded_reply
+                    inst.store.host_results.push(bwasm.val_u32(reply_len))
+                } else {
+                    let handled: bool = try { handle_io_import(mut inst, host_id)? } catch {
+                        error => {
+                            inst.store.call_cancel()
+                            return .Err(move error)
+                        },
+                    }
+                    if !handled {
+                        inst.store.call_cancel()
+                        return .Err(.HostError("unknown host function $host_id"))
+                    }
+                }
+                try { inst.store.call_resume_host(mut session)? } catch {
+                    error => {
+                        inst.store.call_cancel()
+                        return .Err(move error)
+                    },
+                }
+            },
+        }
+    }
+    .Ok(inst.store.call_finish(session))
+}
+
+priv fn val_u64_i64(bits: u64) -> bwasm.Val {
+    bwasm.Val { ty: bwasm.VAL_I64, lo: bits, hi: 0 }
+}
+
+priv fn zero_store_memories(mut store: bwasm.Store) {
+    for i in 0..store.memories.len() {
+        let length: u64 = store.memories[i].data.len()
+        if length > 0 {
+            let slice = store.memories[i].data.slice_mut(0, length)
+            let offset: u64 = 0
+            while offset + 8 <= length {
+                std.bytes.store_u64_le_slice(mut slice, offset, 0)
+                offset += 8
+            }
+            while offset < length {
+                slice[offset] = 0
+                offset += 1
+            }
+        }
+    }
+}
+
+priv fn decode_output_error(bytes: Vec<u8>, fallback: str) -> str {
+    if bytes.is_empty() {
+        return fallback.clone()
+    }
+    try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => "$fallback (invalid UTF-8 error message)",
+    }
+}
+
+priv fn make_trap(reason: str, fuel_used: u64, at_ms: i64) -> plugin.TrapInfo {
+    plugin.TrapInfo {
+        reason: reason.clone(),
+        fuel_used: fuel_used,
+        at_ms: at_ms,
+    }
+}
+
+priv fn dead_trap(inst: PluginInstance, at_ms: i64) -> plugin.TrapInfo {
+    let reason: str = if inst.closed {
+        "plugin instance is closed"
+    } else {
+        "plugin instance has trapped"
+    }
+    make_trap(reason, 0, at_ms)
+}
+
+priv fn record_trap(mut inst: PluginInstance, reason: str, fuel_limit: u64, at_ms: i64) -> plugin.TrapInfo {
+    let remaining: u64 = inst.store.get_fuel()
+    let used: u64 = if fuel_limit >= remaining { fuel_limit - remaining } else { 0 }
+    record_trap_with_fuel(mut inst, reason, used, at_ms)
+}
+
+priv fn record_trap_with_fuel(mut inst: PluginInstance, reason: str, fuel_used: u64, at_ms: i64) -> plugin.TrapInfo {
+    let info = make_trap(reason, fuel_used, at_ms)
+    inst.trapped = true
+    inst.last_trap = .Some(info.clone())
+    inst.cur_input.clear()
+    inst.cur_output.clear()
+    inst.last_reply.clear()
+    inst.zero_memory()
+    info
+}

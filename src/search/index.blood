@@ -1,0 +1,699 @@
+/// Breadth-first filesystem and application indexer storing a cache-friendly Structure-of-Arrays SearchIndex.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub struct EntryId {
+    pub raw: u32
+}
+
+@derive(Eq, Copy)
+pub enum EntryKind {
+    App,
+    Dir,
+    Code,
+    Doc,
+    Media,
+    File,
+}
+
+/// Materialized view of one indexed entry; `SearchIndex` stores it compactly.
+pub struct FileEntry {
+    pub name: str
+    pub name_lower: str
+    pub path: str
+    pub path_lower: str
+    pub dir_display: str
+    pub ext: str
+    pub kind_label: str
+    pub kind: EntryKind
+    pub depth: u32
+}
+
+/// Structure-of-Arrays search index keeping 64-bit ASCII presence, bigram, and word-start masks L2-resident.
+pub struct SearchIndex {
+    pub entries: Vec<IndexSlot>
+    pub name_masks: Vec<u64>
+    pub name_bigrams: Vec<u64>
+    pub path_masks: Vec<u64>
+    pub path_bigrams: Vec<u64>
+    pub word_starts: Vec<u64>
+    pub first_bytes: Vec<u8>
+    store: IndexStore = IndexStore {}
+    pub free_slots: Vec<u32> = []
+    pub home_lower: str = ""
+}
+
+@inline
+pub fn SearchIndex.len(idx: SearchIndex) -> u64 {
+    idx.store.live
+}
+
+pub fn SearchIndex.entry(idx: SearchIndex, id: EntryId) -> FileEntry {
+    idx_materialize(idx, id.raw.to_u64())
+}
+
+@inline
+pub fn SearchIndex.find_path(idx: SearchIndex, path: str) -> Option<EntryId> {
+    let raw = idx_lookup(idx, path) ?? return .None
+    Option<EntryId>.Some(EntryId { raw: raw })
+}
+
+priv const SLASH_MASK_BIT: u64 = 1 << 39
+priv const APP_MASK_BIT: u64 = 1 << 63
+priv const INDEX_LIVE_CAP: u64 = 44096
+
+@inline
+priv fn bigram_bit(b0: u8, b1: u8) -> u64 {
+    1 << ((b0.to_u64() * 31 + b1.to_u64()) & 63)
+}
+
+@inline
+priv fn ascii_byte_bit(b: u8) -> u64 {
+    if std.text.is_ascii_lower(b) { 1 << (b - 'a').to_u64() }
+    else if std.text.is_ascii_digit(b) { 1 << (26 + (b - '0').to_u64()) }
+    else if b == '_' { 1 << 36 }
+    else if b == '-' { 1 << 37 }
+    else if b == '.' { 1 << 38 }
+    else if b == '/' || b == '\\' { SLASH_MASK_BIT }
+    else if b == ' ' { 1 << 40 }
+    else { 0 }
+}
+
+@inline
+priv fn ascii_char_mask(lower: str) -> u64 {
+    let lb: [u8] = lower
+    let m: u64 = 0
+    for i: u64 in 0..lb.len {
+        m = m | ascii_byte_bit(lb[i])
+    }
+    m
+}
+
+@inline
+priv fn idx_word_le(s: str, off: u64) -> u64 { std.bytes.load_u64_le(s, off) }
+
+/// Presence mask and bigram mask of `lower` in one 8-byte SWAR pass: bit-identical to `(ascii_char_mask(lower), ascii_bigram_mask(lower))`.
+priv fn ascii_masks(lower: str) -> (u64, u64) {
+    let n = lower.len()
+    let m: u64 = 0
+    let bi: u64 = 0
+    if n > 0 {
+        let i: u64 = 0
+        let prev: u8 = 0
+        let has_prev = false
+        while i + 8 <= n {
+            let w = idx_word_le(lower, i)
+            let b0 = (w & SWAR_LANE).to_u8()
+            let b1 = ((w >> 8) & SWAR_LANE).to_u8()
+            let b2 = ((w >> 16) & SWAR_LANE).to_u8()
+            let b3 = ((w >> 24) & SWAR_LANE).to_u8()
+            let b4 = ((w >> 32) & SWAR_LANE).to_u8()
+            let b5 = ((w >> 40) & SWAR_LANE).to_u8()
+            let b6 = ((w >> 48) & SWAR_LANE).to_u8()
+            let b7 = ((w >> 56) & SWAR_LANE).to_u8()
+            m = m | ascii_byte_bit(b0) | ascii_byte_bit(b1) | ascii_byte_bit(b2) | ascii_byte_bit(b3)
+                  | ascii_byte_bit(b4) | ascii_byte_bit(b5) | ascii_byte_bit(b6) | ascii_byte_bit(b7)
+            if has_prev { bi = bi | bigram_bit(prev, b0) }
+            bi = bi | bigram_bit(b0, b1) | bigram_bit(b1, b2) | bigram_bit(b2, b3)
+                    | bigram_bit(b3, b4) | bigram_bit(b4, b5) | bigram_bit(b5, b6) | bigram_bit(b6, b7)
+            prev = b7
+            has_prev = true
+            i = i + 8
+        }
+        while i < n {
+            let b = lower.byte(i)
+            m = m | ascii_byte_bit(b)
+            if has_prev { bi = bi | bigram_bit(prev, b) }
+            prev = b
+            has_prev = true
+            i = i + 1
+        }
+    }
+    (m, bi)
+}
+
+/// Apply Unicode simple case folding (CaseFolding.txt C+S, so Greek final `ς` matches `Σ`/`σ`),
+/// plus Turkish capital dotted `İ` (U+0130) and `i` + combining dot above (U+0307) to `i`.
+priv fn idx_fold_unicode(s: str) -> str {
+    let n = s.len()
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    let prev_i = false
+    while i < n {
+        let b = s.byte(i)
+        if b < 128 {
+            let lo = ascii_lower_byte(b)
+            let _ = out.push_scalar(lo.to_u32())
+            prev_i = lo == 'i'
+            i = i + 1
+        } else {
+            let dec = std.text.decode_char_bounded(s, i, n)
+            if dec.c == 0x0130 {
+                let _ = out.push_scalar('i')
+                prev_i = true
+            } else if prev_i && dec.c == 0x0307 {
+                prev_i = false
+            } else {
+                let _ = out.push_scalar(std.text.fold_char(dec.c))
+                prev_i = false
+            }
+            i = i + (if dec.len > 0 { dec.len } else { 1 })
+        }
+    }
+    out.finish()
+}
+
+/// True when `idx_lower(s)` returns an exact copy of `s` (plain ASCII with no `A`–`Z`).
+@inline
+priv fn idx_is_lower_ascii(s: str) -> bool {
+    let b: [u8] = s
+    for i: u64 in 0..b.len {
+        let c = b[i]
+        if c >= 128 || std.text.is_ascii_upper(c) { return false }
+    }
+    true
+}
+
+/// Case-fold and NFC-normalize a search key, copying plain lowercase ASCII unchanged.
+priv fn idx_lower(name: str) -> str {
+    let nb: [u8] = name
+    let has_upper = false
+    let has_non_ascii = for i: u64 in 0..nb.len {
+        let b = nb[i]
+        if b >= 128 { break true }
+        if std.text.is_ascii_upper(b) { has_upper = true }
+    } else { false }
+    if !has_non_ascii {
+        return if has_upper { std.text.ascii_lower_str(name) } else { name.clone() }
+    }
+    if nfc_needs_work(name) { idx_fold_unicode(unicode_nfc(name)) } else { idx_fold_unicode(name) }
+}
+
+priv fn extract_ext(name_lower: str) -> str {
+    idx_ext_view(name_lower).to_owned()
+}
+
+/// The text after the last dot of `name_lower`, ignoring a leading or trailing dot.
+priv fn idx_ext_view(name_lower: str) -> view str from { name_lower } {
+    if name_lower.len() < 2 { return "" }
+    let dot: Option<u64> = loop (i: u64 = name_lower.len() - 1) {
+        if i == 0 { break Option<u64>.None }
+        if name_lower.byte(i) == '.' { break Option<u64>.Some(i) }
+        continue(i - 1)
+    }
+    if dot is .Some(pos) && pos + 1 < name_lower.len() {
+        name_lower[(pos + 1)..name_lower.len()]
+    } else {
+        ""
+    }
+}
+
+/// Fast length-switched check skipping hidden, build, dependency, and macOS media/cache directories.
+priv fn is_excluded_dir(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || name.byte(0) == '.' { return true }
+    if n >= 8 && name.byte(n - 8) == '.' && std.text.eq_ignore_ascii_case(name[(n - 8)..n], ".noindex") { return true }
+    if std.os.windows() && is_excluded_dir_win(name) { return true }
+    if n == 4 { name == "Pods" || name == "dist" || name == "objs" || name == "venv" }
+    else if n == 5 { name == "build" || name == "packs" || name == "Music" || name == "cache" || name == "Cache" }
+    else if n == 6 { name == "target" || name == "Caches" || name == "vendor" || name == "Movies" }
+    else if n == 7 { name == "Library" || name == "derived" }
+    else if n == 8 { name == "Pictures" || name == "GPUCache" || name == "Carthage" }
+    else if n == 9 { name == "worktrees" || name == "zig-cache" || name == "elm-stuff" || name == "artifacts" }
+    else if n == 10 { name == "Code Cache" || name == "xcuserdata" }
+    else if n == 11 { name == "DerivedData" || name == "__pycache__" }
+    else if n == 12 { name == "Applications" || name == "node_modules" }
+    else if n == 13 { name == "site-packages" || name == "oss-harnesses" }
+    else if n == 14 { name == "__pypackages__" }
+    else if n == 16 { name == "bower_components" }
+    else if n == 17 { name == "cmake-build-debug" }
+    else if n == 19 { name == "cmake-build-release" }
+    else { false }
+}
+
+/// True for an OS-hidden entry: a dot name (POSIX convention) or the Windows hidden attribute.
+priv fn idx_entry_hidden(name: str, hidden: bool) -> bool {
+    hidden || name.len() == 0 || name.byte(0) == '.'
+}
+
+/// Windows profile-root exclusions (AppData and Scoop's package/bucket tree, whose thousands of
+/// manifest JSONs otherwise exhaust the 40,000-entry cap). AppData is also in `is_excluded_dir_win`.
+priv fn idx_profile_appdata(name: str, skip_profile_appdata: bool) -> bool {
+    skip_profile_appdata && std.os.windows()
+        && (std.text.eq_ignore_ascii_case(name, "AppData") || std.text.eq_ignore_ascii_case(name, "scoop"))
+}
+
+priv fn idx_dir_allowed(name: str, skip_profile_appdata: bool) -> bool {
+    !is_excluded_dir(name) && !idx_profile_appdata(name, skip_profile_appdata)
+}
+
+priv fn idx_scan_entry_allowed(name: str, hidden: bool, is_dir: bool, skip_profile_appdata: bool) -> bool {
+    if idx_entry_hidden(name, hidden) { return false }
+    if !is_dir { return !(std.os.windows() && is_excluded_file_win(name)) }
+    idx_dir_allowed(name, skip_profile_appdata)
+}
+
+/// True when a watcher-shaped relative path names the Windows profile AppData or scoop directory.
+priv fn idx_profile_appdata_path(rel: str, root: str, home: str) -> bool {
+    if !std.os.windows() || root.len() == 0 || home.len() == 0 || !path_eq_win_trimmed(root, home) || rel.len() < 5 { return false }
+    let end: u64 = 0
+    while end < rel.len() && !is_path_sep(rel.byte(end)) { end = end + 1 }
+    (end == 7 && std.text.eq_ignore_ascii_case(rel[0..end], "AppData"))
+        || (end == 5 && std.text.eq_ignore_ascii_case(rel[0..end], "scoop"))
+}
+
+priv fn idx_is_bundle(name_lower: str) -> bool {
+    name_lower.ends_with(".app")
+        || name_lower.ends_with(".xcodeproj")
+        || name_lower.ends_with(".xcworkspace")
+        || name_lower.ends_with(".framework")
+        || name_lower.ends_with(".bundle")
+        || name_lower.ends_with(".pkg")
+        || name_lower.ends_with(".photoslibrary")
+        || name_lower.ends_with(".screenstudio")
+        || name_lower.ends_with(".mindnode")
+}
+
+priv fn idx_classify_ext1(ext: str) -> (EntryKind, str) {
+    if ext == "m" { (EntryKind.Code, "Objective-C") }
+    else if ext == "c" || ext == "h" { (EntryKind.Code, "C") }
+    else { (EntryKind.File, "File") }
+}
+
+priv fn idx_classify_ext2(ext: str) -> (EntryKind, str) {
+    if ext == "rs" { (EntryKind.Code, "Rust") }
+    else if ext == "ts" { (EntryKind.Code, "TypeScript") }
+    else if ext == "js" { (EntryKind.Code, "JavaScript") }
+    else if ext == "md" { (EntryKind.Doc, "Markdown") }
+    else if ext == "py" { (EntryKind.Code, "Python") }
+    else if ext == "sh" { (EntryKind.Code, "Shell") }
+    else if ext == "mm" { (EntryKind.Code, "Objective-C") }
+    else if ext == "cs" { (EntryKind.Code, "C#") }
+    else if ext == "7z" { (EntryKind.File, "Archive") }
+    else { (EntryKind.File, "File") }
+}
+
+priv fn idx_classify_ext3(ext: str) -> (EntryKind, str) {
+    if ext == "tsx" { (EntryKind.Code, "TypeScript") }
+    else if ext == "jsx" { (EntryKind.Code, "JavaScript") }
+    else if ext == "cpp" { (EntryKind.Code, "C++") }
+    else if ext == "ps1" { (EntryKind.Code, "PowerShell") }
+    else if ext == "bat" || ext == "cmd" { (EntryKind.Code, "Batch") }
+    else if ext == "sln" { (EntryKind.Code, "Solution") }
+    else if ext == "png" || ext == "jpg" || ext == "svg" { (EntryKind.Media, "Image") }
+    else if ext == "txt" { (EntryKind.Doc, "Text") }
+    else if ext == "pdf" { (EntryKind.Doc, "PDF") }
+    else if ext == "csv" { (EntryKind.Doc, "CSV") }
+    else if ext == "log" { (EntryKind.Doc, "Log") }
+    else if ext == "yml" || ext == "ini" { (EntryKind.Doc, "Config") }
+    else if ext == "reg" { (EntryKind.Doc, "Registry") }
+    else if ext == "zsh" { (EntryKind.Code, "Shell") }
+    else if ext == "exe" { (EntryKind.File, "Executable") }
+    else if ext == "msi" { (EntryKind.File, "Installer") }
+    else if ext == "lnk" || ext == "url" { (EntryKind.File, "Shortcut") }
+    else if ext == "dll" { (EntryKind.File, "Library") }
+    else if ext == "zip" || ext == "rar" { (EntryKind.File, "Archive") }
+    else if ext == "iso" { (EntryKind.File, "Disk Image") }
+    else if ext == "mp4" || ext == "mov" { (EntryKind.Media, "Video") }
+    else if ext == "mp3" || ext == "wav" { (EntryKind.Media, "Audio") }
+    else { (EntryKind.File, "File") }
+}
+
+priv fn idx_classify_ext4(ext: str) -> (EntryKind, str) {
+    if ext == "json" { (EntryKind.Doc, "JSON") }
+    else if ext == "toml" || ext == "yaml" { (EntryKind.Doc, "Config") }
+    else if ext == "docx" { (EntryKind.Doc, "Word") }
+    else if ext == "xlsx" { (EntryKind.Doc, "Excel") }
+    else if ext == "pptx" { (EntryKind.Doc, "PowerPoint") }
+    else if ext == "jpeg" || ext == "webp" { (EntryKind.Media, "Image") }
+    else { (EntryKind.File, "File") }
+}
+
+priv fn idx_classify_ext5(ext: str) -> (EntryKind, str) {
+    if ext == "blood" { (EntryKind.Code, "Blood") }
+    else if ext == "swift" { (EntryKind.Code, "Swift") }
+    else if ext == "metal" { (EntryKind.Code, "Metal") }
+    else { (EntryKind.File, "File") }
+}
+
+/// Kind and label of an entry; dispatches on extension length so a file compares against a handful of extensions, not all of them.
+priv fn idx_classify(name_lower: str, ext: str, is_dir: bool) -> (EntryKind, str) {
+    if name_lower.ends_with(".app") { (EntryKind.App, "Application") }
+    else if is_dir { (EntryKind.Dir, "Folder") }
+    else if ext.len() == 1 { idx_classify_ext1(ext) }
+    else if ext.len() == 2 { idx_classify_ext2(ext) }
+    else if ext.len() == 3 { idx_classify_ext3(ext) }
+    else if ext.len() == 4 { idx_classify_ext4(ext) }
+    else if ext.len() == 5 { idx_classify_ext5(ext) }
+    else { (EntryKind.File, "File") }
+}
+
+/// Zero-allocation static `.rodata` kind label for a borrowed `FileEntry`.
+priv fn idx_entry_kind_label(e: FileEntry) -> str {
+    idx_kind_label(e.kind, e.ext)
+}
+
+priv fn idx_kind_label(kind: EntryKind, ext: str) -> str {
+    if kind is EntryKind.App { "Application" }
+    else if kind is EntryKind.Dir { "Folder" }
+    else if ext.len() == 1 { idx_classify_ext1(ext).1 }
+    else if ext.len() == 2 { idx_classify_ext2(ext).1 }
+    else if ext.len() == 3 { idx_classify_ext3(ext).1 }
+    else if ext.len() == 4 { idx_classify_ext4(ext).1 }
+    else if ext.len() == 5 { idx_classify_ext5(ext).1 }
+    else { "File" }
+}
+
+priv fn format_dir_display(dir_path: str, home: str) -> str {
+    if home.len() == 0 { return win_normalize_fs_path(dir_path) }
+    let hlen = path_trimmed_len(home)
+    let h = home[0..hlen]
+    let win_like = std.os.windows() || is_win_drive_prefix(h) || is_win_unc_path(h)
+    if win_like {
+        let dlen = path_trimmed_len(dir_path)
+        if dlen == hlen && path_starts_with_win(dir_path[0..dlen], h) {
+            return "~"
+        }
+        if dir_path.len() > hlen && path_starts_with_win(dir_path, h) && is_path_sep(dir_path.byte(hlen)) {
+            let raw_tail = dir_path[hlen..dir_path.len()].clone()
+            let tail = if is_win_path_like(dir_path) || is_win_path_like(h) { win_normalize_copy_path(raw_tail) } else { raw_tail }
+            return "~$tail"
+        }
+        return win_normalize_fs_path(dir_path)
+    }
+    if dir_path == h {
+        "~"
+    } else if dir_path.len() > hlen && dir_path.starts_with(h) && is_path_sep(dir_path.byte(hlen)) {
+        let tail = dir_path[hlen..dir_path.len()].clone()
+        "~$tail"
+    } else {
+        dir_path.clone()
+    }
+}
+
+/// True when `dir_path` uses Windows path syntax (Windows host, drive prefix, or UNC prefix).
+/// Unlike `is_win_path_like`, ignores interior `\` so POSIX folders containing `\` stay untouched.
+@inline
+priv fn idx_is_win_dir(dir_path: str) -> bool {
+    std.os.windows() || is_win_drive_prefix(dir_path) || is_win_unc_path(dir_path)
+}
+
+/// Fold a parent folder's display string into its search key, using `/` on Windows so `path_lower`
+/// and its bigram masks match both `\` and `/` queries consistently.
+priv fn idx_dir_lower(dir_path: str, dir_disp: str) -> str {
+    let low = idx_lower(dir_disp)
+    if idx_is_win_dir(dir_path) && low.contains("\\") { low.replace("\\", "/") } else { low }
+}
+
+/// Construct a FileEntry reusing pre-lowercased name and parent path strings.
+pub struct IndexDir { pub path: str, pub lower: str, pub disp: str }
+
+/// Shared `(prefix, lower_prefix)` such that `new_entry_prelowered` yields `prefix + name` and
+/// `lower_prefix + raw_lower` for every child of `dir`.
+priv fn idx_dir_prefixes(dir: IndexDir) -> (str, str) {
+    let prefix = path_join_child(dir.path, "")
+    let win_dir = idx_is_win_dir(dir.path)
+    let lower_prefix = if win_dir && dir.lower.contains("\\") {
+        path_join_child_on(dir.lower.replace("\\", "/"), "", false)
+    } else {
+        path_join_child_on(dir.lower, "", win_dir)
+    }
+    (prefix, lower_prefix)
+}
+
+pub fn new_entry_prelowered(name: str, raw_lower: str, dir: IndexDir, is_dir: bool, depth: u32) -> FileEntry {
+    let full_path = path_join_child(dir.path, name)
+    let win_dir = idx_is_win_dir(dir.path)
+    let path_lower = if win_dir && dir.lower.contains("\\") {
+        path_join_child_on(dir.lower.replace("\\", "/"), raw_lower, false)
+    } else {
+        path_join_child_on(dir.lower, raw_lower, win_dir)
+    }
+    let ext = if is_dir { "" } else { extract_ext(raw_lower) }
+    let (kind, kind_label) = idx_classify(raw_lower, ext, is_dir)
+    let is_app = kind is EntryKind.App
+    let display_name = if is_app && name.len() > 4 { name[0..(name.len() - 4)].clone() } else { name.clone() }
+    let name_lower = if is_app && raw_lower.len() > 4 { raw_lower[0..(raw_lower.len() - 4)].clone() } else { raw_lower.clone() }
+    let sub = if is_app && (dir.path == "/Applications" || dir.path == "/System/Applications") { "" } else { dir.disp.clone() }
+    FileEntry { name: display_name, name_lower, path: full_path, path_lower, dir_display: sub, ext, kind_label, kind, depth }
+}
+
+/// The parallel masks of one entry, computed exactly as a full walk computes them.
+@derive(Copy)
+priv struct SlotMasks {
+    nm: u64
+    nb: u64
+    pm: u64
+    pb: u64
+    ws: u64
+    fb: u8
+}
+
+priv fn idx_masks_for_parts(name: str, name_lower: str, raw_lower: str, is_app: bool, dir_mask: u64, dir_bigrams: u64, dir_last_b: u8) -> SlotMasks {
+    let (raw_mask, raw_bi) = ascii_masks(raw_lower)
+    let sep: u8 = '/'
+    let join_bi = (if dir_last_b != 0 && dir_last_b != '/' { bigram_bit(dir_last_b, sep) } else { 0 })
+        | (if raw_lower.len() > 0 { bigram_bit(sep, raw_lower.byte(0)) } else { 0 })
+    let (nm_raw, nb) = if is_app { ascii_masks(name_lower) } else { (raw_mask, raw_bi) }
+    let nm = if is_app { nm_raw | APP_MASK_BIT } else { nm_raw }
+    SlotMasks {
+        nm: nm,
+        nb: nb,
+        pm: dir_mask | raw_mask | SLASH_MASK_BIT,
+        pb: dir_bigrams | raw_bi | join_bi,
+        ws: if name.len() == name_lower.len() { compute_word_starts(name) } else { compute_word_starts(name_lower) },
+        fb: if name_lower.len() > 0 { name_lower.byte(0) } else { 0 },
+    }
+}
+
+priv fn idx_masks_for(entry: FileEntry, raw_lower: str, dir_mask: u64, dir_bigrams: u64, dir_last_b: u8) -> SlotMasks {
+    idx_masks_for_parts(entry.name, entry.name_lower, raw_lower, entry.kind is EntryKind.App, dir_mask, dir_bigrams, dir_last_b)
+}
+
+@inline
+priv fn idx_push_masks(mut idx: SearchIndex, m: SlotMasks) {
+    idx.name_masks.push(m.nm)
+    idx.name_bigrams.push(m.nb)
+    idx.path_masks.push(m.pm)
+    idx.path_bigrams.push(m.pb)
+    idx.word_starts.push(m.ws)
+    idx.first_bytes.push(m.fb)
+}
+
+@inline
+priv fn idx_set_masks(mut idx: SearchIndex, slot: u64, m: SlotMasks) {
+    idx.name_masks[slot] = m.nm
+    idx.name_bigrams[slot] = m.nb
+    idx.path_masks[slot] = m.pm
+    idx.path_bigrams[slot] = m.pb
+    idx.word_starts[slot] = m.ws
+    idx.first_bytes[slot] = m.fb
+}
+
+/// Writes an entry and its masks at `slot`, appending when `slot` is the end.
+priv fn idx_store(mut idx: SearchIndex, slot: u64, entry: FileEntry, m: SlotMasks) {
+    idx_compact(mut idx)
+    // Encode first so an in-place update keeps sharing its folder.
+    let packed = idx_encode(mut idx, entry)
+    if slot == idx.entries.len() {
+        idx.entries.push(packed)
+        idx_push_masks(mut idx, m)
+    } else {
+        idx_release(mut idx, slot)
+        idx.entries[slot] = packed
+        idx_set_masks(mut idx, slot, m)
+    }
+    idx_table_insert(mut idx, entry.path, slot)
+}
+
+/// Tombstones `i` in one pass: the APP bit makes the hot search loops skip it without a branch.
+priv fn idx_clear_slot(mut idx: SearchIndex, i: u64) {
+    if idx_path_len(idx, i) > 0 {
+        idx_table_remove(mut idx, i)
+    }
+    idx_release(mut idx, i)
+    idx_set_masks(mut idx, i, SlotMasks { nm: APP_MASK_BIT, nb: 0, pm: 0, pb: 0, ws: 0, fb: 0 })
+}
+
+/// Evicts the last live slot at depth 5 or deeper, falling back to the last live non-App slot (or tail)
+/// when all indexed entries are shallow (`depth <= 4`) so a live upsert at capacity always lands.
+priv fn idx_evict_tail(mut idx: SearchIndex) -> Option<u64> {
+    let n = idx.entries.len()
+    if n == 0 { return .None }
+    let fallback: Option<u64> = .None
+    let i = n - 1
+    while true {
+        if idx_path_len(idx, i) > 0 {
+            if idx.entries[i].depth >= 5 {
+                idx_clear_slot(mut idx, i)
+                return .Some(i)
+            }
+            if fallback is .None && !(idx.entries[i].kind is EntryKind.App) {
+                fallback = .Some(i)
+            }
+        }
+        if i == 0 { break () }
+        i = i - 1
+    }
+    let slot = fallback ?? (n - 1)
+    idx_clear_slot(mut idx, slot)
+    .Some(slot)
+}
+
+/// Grows the parallel SoA vectors without doubling past `limit` (`Vec` has no `shrink_to_fit`).
+priv fn idx_reserve_to(mut idx: SearchIndex, limit: u64) {
+    let used = idx.entries.len()
+    let cur = idx.entries.cap()
+    if used == cur && used < limit {
+        let grown = if cur == 0 { 16 } else if cur > limit - cur { limit } else { cur * 2 }
+        let next = std.num.min(grown, limit)
+        let spare = next - used
+        idx.entries.reserve(spare)
+        if idx.name_masks.cap() < next { idx.name_masks.reserve(spare) }
+        if idx.name_bigrams.cap() < next { idx.name_bigrams.reserve(spare) }
+        if idx.path_masks.cap() < next { idx.path_masks.reserve(spare) }
+        if idx.path_bigrams.cap() < next { idx.path_bigrams.reserve(spare) }
+        if idx.word_starts.cap() < next { idx.word_starts.reserve(spare) }
+        if idx.first_bytes.cap() < next { idx.first_bytes.reserve(spare) }
+    }
+}
+
+/// Inserts or updates `entry`: in place for a known path, else a free slot, the live cap, or the deepest tail.
+priv fn idx_put(mut idx: SearchIndex, entry: FileEntry, m: SlotMasks) -> bool {
+    idx_put_capped(mut idx, entry, m, INDEX_LIVE_CAP)
+}
+
+/// `idx_put` with the live cap as a parameter so a test can exercise eviction on a small index.
+priv fn idx_put_capped(mut idx: SearchIndex, entry: FileEntry, m: SlotMasks, cap: u64) -> bool {
+    if idx_lookup(idx, entry.path) is .Some(raw) {
+        idx_store(mut idx, raw.to_u64(), entry, m)
+        return true
+    }
+    if idx.free_slots.len() > 0 {
+        let slot = idx.free_slots.pop() ?? 0u32
+        idx_store(mut idx, slot.to_u64(), entry, m)
+        true
+    } else if idx.entries.len() < cap {
+        idx_reserve_to(mut idx, cap)
+        let slot = idx.entries.len()
+        idx_store(mut idx, slot, entry, m)
+        true
+    } else if idx_evict_tail(mut idx) is .Some(slot) {
+        idx_store(mut idx, slot, entry, m)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn idx_descendant_prefixes(abs_path: str) -> (str, str) {
+    let win_like = idx_is_win_like(abs_path, std.os.windows())
+    let has_sep = is_path_sep_on(abs_path.byte(abs_path.len() - 1), win_like)
+    let prefix = if has_sep { abs_path.clone() } else { "$abs_path/" }
+    let prefix_bs = if win_like && !has_sep { "$abs_path\\" } else { "" }
+    (prefix, prefix_bs)
+}
+
+@inline
+priv fn idx_matches_descendant(idx: SearchIndex, slot: u64, prefix: str, prefix_bs: str) -> bool {
+    idx_path_len(idx, slot) > 0 && (idx_path_starts_with(idx, slot, prefix) || (prefix_bs.len() > 0 && idx_path_starts_with(idx, slot, prefix_bs)))
+}
+
+priv fn idx_remove_descendants(mut idx: SearchIndex, abs_path: str) -> bool {
+    let (prefix, prefix_bs) = idx_descendant_prefixes(abs_path)
+    let removed = false
+    let n = idx.entries.len()
+    for j: u64 in 0..n {
+        if idx_matches_descendant(idx, j, prefix, prefix_bs) {
+            idx_clear_slot(mut idx, j)
+            idx.free_slots.push(j.to_u32())
+            removed = true
+        }
+    }
+    removed
+}
+
+/// Removes indexed descendants of `abs_path` that are no longer regular files or directories on
+/// disk (for example after a folder is replaced in place by two quick renames).
+priv fn idx_prune_missing_descendants(mut idx: SearchIndex, abs_path: str) -> bool needs { std.sys.Fs } {
+    let (prefix, prefix_bs) = idx_descendant_prefixes(abs_path)
+    let removed = false
+    let dead_dirs: Vec<str> = []
+    let buf = ""
+    let n = idx.entries.len()
+    for j: u64 in 0..n {
+        if !idx_matches_descendant(idx, j, prefix, prefix_bs) { continue }
+        idx_path_into(mut buf, idx, j)
+        let was_dir = idx.entries[j].kind is EntryKind.Dir
+        let keep = match (try std.sys.Fs.stat(buf)).ok() {
+            .Some(st) => !(st.kind is std.sys.FileKind.Symlink || st.kind is std.sys.FileKind.Other)
+            .None => false
+        }
+        if !keep {
+            if was_dir { dead_dirs.push(buf.clone()) }
+            idx_clear_slot(mut idx, j)
+            idx.free_slots.push(j.to_u32())
+            removed = true
+        }
+    }
+    for d in dead_dirs {
+        if idx_remove_descendants(mut idx, d) { removed = true }
+    }
+    if removed { idx_compact(mut idx) }
+    removed
+}
+
+pub fn SearchIndex.remove_path(mut idx: SearchIndex, abs_path: str) -> bool {
+    if abs_path.len() == 0 { return false }
+    if idx_lookup(idx, abs_path) is .Some(raw) {
+        let i = raw.to_u64()
+        let was_dir = idx.entries[i].kind is EntryKind.Dir
+        idx_clear_slot(mut idx, i)
+        idx.free_slots.push(i.to_u32())
+        if was_dir { let _ = idx_remove_descendants(mut idx, abs_path) }
+        idx_compact(mut idx)
+        true
+    } else {
+        // A folder hidden by a basename ignore pattern is absent from paths while its children stay indexed.
+        let removed = idx_remove_descendants(mut idx, abs_path)
+        idx_compact(mut idx)
+        removed
+    }
+}
+
+/// Synthetic developer file entries for --demo and --headless-render proofs (zero personal paths).
+priv fn demo_file_entries() -> Vec<FileEntry> {
+    let home = "/Users/demo"
+    [
+        new_entry_prelowered("main.blood", "main.blood", IndexDir { path: "/Users/demo/code/switchblade/src", lower: "~/code/switchblade/src", disp: "~/code/switchblade/src" }, false, 3),
+        new_entry_prelowered("matcher.blood", "matcher.blood", IndexDir { path: "/Users/demo/code/switchblade/src", lower: "~/code/switchblade/src", disp: "~/code/switchblade/src" }, false, 3),
+        new_entry_prelowered("shell_mac.m", "shell_mac.m", IndexDir { path: "/Users/demo/code/switchblade/libs/ui/mac", lower: "~/code/switchblade/libs/ui/mac", disp: "~/code/switchblade/libs/ui/mac" }, false, 4),
+        new_entry_prelowered("README.md", "readme.md", IndexDir { path: "/Users/demo/code/switchblade", lower: "~/code/switchblade", disp: "~/code/switchblade" }, false, 2),
+        new_entry_prelowered("run", "run", IndexDir { path: "/Users/demo/code/demo-tools", lower: "~/code/demo-tools", disp: "~/code/demo-tools" }, false, 3),
+        new_entry_prelowered("roadmap.md", "roadmap.md", IndexDir { path: "$home/Documents", lower: "~/documents", disp: "~/Documents" }, false, 2),
+    ]
+}
+
+/// Build a SearchIndex from an in-memory entry list (used by fixtures and tests).
+pub fn SearchIndex.from_entries(entries: Vec<FileEntry>) -> SearchIndex {
+    let idx = idx_new_index(entries.len())
+    if entries.len() > 0 { idx_table_grow(mut idx, entries.len()) }
+    for e in entries {
+        let (nm_raw, nb) = ascii_masks(e.name_lower)
+        let (pm, pb) = ascii_masks(e.path_lower)
+        let nm = if e.kind is EntryKind.App { nm_raw | APP_MASK_BIT } else { nm_raw }
+        idx_push_masks(mut idx, SlotMasks {
+            nm: nm,
+            nb: nb,
+            pm: pm,
+            pb: pb,
+            ws: if e.name.len() == e.name_lower.len() { compute_word_starts(e.name) } else { compute_word_starts(e.name_lower) },
+            fb: if e.name_lower.len() > 0 { e.name_lower.byte(0) } else { 0 },
+        })
+        let packed = idx_encode(mut idx, e)
+        idx.entries.push(packed)
+        let slot = idx.entries.len() - 1
+        idx_table_insert(mut idx, e.path, slot)
+    }
+    idx
+}

@@ -1,0 +1,771 @@
+/// Phase 2, the layout kernel. Two passes, one per axis, each a sweep up (sizes from content)
+/// then a sweep down (sizes and positions from the parent): widths first, so text wraps at its
+/// final width, then heights, so containers hold the wrapped text. Containers state how they
+/// flex as data (`Len`), so only text is measured: once on one line, and once more, wrapped,
+/// when the width pass gave it less than that line. Empty labels and exact host
+/// cache hits need neither call. `Laid.probes` counts calls to the text system.
+namespace ui.slab
+
+/// Horizontal and vertical room a button keeps around its label in point-based media.
+pub const BUTTON_PAD_X: f32 = 8.0
+pub const BUTTON_PAD_Y: f32 = 4.0
+/// Vertical chrome inset for a multiline editor field (16 pt body line + 2 * 9 pt = 34 pt single-line floor).
+pub const FIELD_PAD_Y: f32 = 9.0
+
+/// Horizontal and vertical room a button keeps around its label in cell-based (terminal) media.
+pub const CELL_BUTTON_PAD_X: f32 = 1.0
+pub const CELL_BUTTON_PAD_Y: f32 = 0.0
+
+@budget(max_heap_allocs: 0)
+priv fn is_cell_medium(ink: ui.slab.Ink, font: ui.slab.Font) -> bool {
+    let sc = font.effective_scale()
+    (ink.h > 0.0 && ink.h <= 1.0 && ink.base == ink.h) || (sc > 0.0 && ink.h > 0.0 && ink.h / sc <= 2.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_pad(p: ui.slab.Insets) -> bool {
+    ui.nonneg_f32(p.left) > 0.0 || ui.nonneg_f32(p.right) > 0.0
+        || ui.nonneg_f32(p.top) > 0.0 || ui.nonneg_f32(p.bottom) > 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn button_pad(style_pad: ui.slab.Insets, ink: ui.slab.Ink, font: ui.slab.Font) -> ui.slab.Insets {
+    if has_pad(style_pad) { style_pad }
+    else if is_cell_medium(ink, font) { ui.slab.Insets.xy(CELL_BUTTON_PAD_X, CELL_BUTTON_PAD_Y) }
+    else { ui.slab.Insets.xy(BUTTON_PAD_X, BUTTON_PAD_Y) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn editor_pad(style_pad: ui.slab.Insets, ink: ui.slab.Ink, font: ui.slab.Font) -> ui.slab.Insets {
+    if has_pad(style_pad) { style_pad }
+    else if is_cell_medium(ink, font) { ui.slab.Insets.xy(CELL_BUTTON_PAD_X, CELL_BUTTON_PAD_Y) }
+    else { ui.slab.Insets.xy(BUTTON_PAD_X, FIELD_PAD_Y) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn is_multiline_field(decl: ui.slab.Decl, i: u64) -> bool {
+    if !decl.has_routes || decl.marks.len() == 0u64 || decl.msg[i] is Option.Some { return false }
+    for mk in decl.marks {
+        if mk.multiline_field && mk.node.to_u64() == i { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn span_has_newline(decl: ui.slab.Decl, i: u64) -> bool {
+    let start = decl.text_at[i].to_u64()
+    let end = start + decl.text_len[i].to_u64()
+    if end > decl.bytes.len() { return false }
+    for k: u64 in start..end {
+        if decl.bytes[k] == 10u8 { return true }
+    }
+    false
+}
+
+/// Match the custom label insets used by button measurement. A trailing accessory
+/// can share the press target without covering the end of a long label.
+@budget(max_heap_allocs: 0)
+pub fn button_text_rect(at: ui.Rect, pad: ui.slab.Insets) -> ui.Rect {
+    if !has_pad(pad) { return at.inset_xy(BUTTON_PAD_X, BUTTON_PAD_Y) }
+    ui.Rect.new(at.x + ui.nonneg_f32(pad.left), at.y + ui.nonneg_f32(pad.top),
+        ui.nonneg_f32(at.w - pad_x(pad)), ui.nonneg_f32(at.h - pad_y(pad)))
+}
+
+/// Match the custom content insets used by multiline editor measurement (`FIELD_PAD_Y = 9.0`).
+@budget(max_heap_allocs: 0)
+pub fn editor_text_rect(at: ui.Rect, pad: ui.slab.Insets) -> ui.Rect {
+    if !has_pad(pad) { return at.inset_xy(BUTTON_PAD_X, FIELD_PAD_Y) }
+    ui.Rect.new(at.x + ui.nonneg_f32(pad.left), at.y + ui.nonneg_f32(pad.top),
+        ui.nonneg_f32(at.w - pad_x(pad)), ui.nonneg_f32(at.h - pad_y(pad)))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fixed_or(l: ui.slab.Len, content: f32) -> f32 {
+    if l is ui.slab.Len.Fixed { pt } { ui.nonneg_f32(pt) } else { ui.nonneg_f32(content) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn more(a: f32, b: f32) -> f32 {
+    let sa = ui.nonneg_f32(a)
+    let sb = ui.nonneg_f32(b)
+    if sb > sa { sb } else { sa }
+}
+
+@budget(max_heap_allocs: 0)
+fn pad_x(p: ui.slab.Insets) -> f32 { ui.nonneg_f32(p.left) + ui.nonneg_f32(p.right) }
+
+@budget(max_heap_allocs: 0)
+priv fn pad_y(p: ui.slab.Insets) -> f32 { ui.nonneg_f32(p.top) + ui.nonneg_f32(p.bottom) }
+
+@budget(max_heap_allocs: 0)
+priv fn gap_of(decl: ui.slab.Decl, i: u64) -> f32 { ui.nonneg_f32(decl.gap[i]) }
+
+/// A child's length across its parent: all of `room` when it fills, its natural length
+/// otherwise, and no more than `room` when it hugs.
+@budget(max_heap_allocs: 0)
+priv fn across_len(l: ui.slab.Len, room: f32, nat: f32) -> f32 {
+    match l {
+        ui.slab.Len.Fill => room
+        ui.slab.Len.Fixed { pt } => ui.nonneg_f32(pt)
+        ui.slab.Len.Hug => if nat < room { ui.nonneg_f32(nat) } else { room }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gaps(decl: ui.slab.Decl, i: u64, count: u64) -> f32 {
+    if count > 1 { gap_of(decl, i) * (count - 1).to_f32() } else { 0.0 }
+}
+
+/// The face layout and GPU encoding use for a node: an explicit face wins, otherwise a
+/// theme-bold ink (`Title`, keyword code) promotes regular body text to `FACE_BOLD` before
+/// measurement so line wrapping and glyph emission agree.
+@budget(max_heap_allocs: 0)
+pub fn effective_face(f: ui.slab.Font, st: ui.slab.Style) -> u8 {
+    if f.explicit_face || f.face != 0u8 { return f.face }
+    match st.ink {
+        ui.Ink.Title => ui.FACE_BOLD
+        ui.Ink.Code { tok } => if tok is ui.Tok.Keyword { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+        _ => ui.FACE_REGULAR
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn layout_font(decl: ui.slab.Decl, i: u64) -> ui.slab.Font {
+    let f = decl.font[i]
+    let face = effective_face(f, decl.style_of(i))
+    if face == f.face { f } else { ui.slab.Font { face, ..f } }
+}
+
+/// Measures node `i`'s text on one line, or wrapped to `width`, and counts the probe.
+priv fn measure_ink<T: ui.slab.TextSystem>(decl: ui.slab.Decl, i: u64, font: ui.slab.Font, t: T, mut laid: ui.slab.Laid, width: Option<f32>) -> ui.slab.Ink needs { HostTextOps } {
+    laid.probes[i] = laid.probes[i] + 1u8
+    let raw = match width {
+        Option.Some { value } => text_wrap(t, font, decl.bytes, decl.text_at[i], decl.text_len[i], ui.nonneg_f32(value))
+        Option.None => text_line(t, font, decl.bytes, decl.text_at[i], decl.text_len[i])
+    }
+    ui.slab.Ink { w: ui.nonneg_f32(raw.w), h: ui.nonneg_f32(raw.h), base: ui.nonneg_f32(raw.base) }
+}
+
+@budget(max_heap_allocs: 0)
+fn cacheable_probe(d: Decl, i: u64) -> bool {
+    d.text_len[i] <= 96
+}
+
+/// Only a typed host entry opens the cursor. An unwrapped line and a wrap
+/// share storage, but never a key, even when the requested width is zero.
+fn probe<T: TextSystem>(decl: Decl, i: u64, t: T, mut laid: Laid, width: Option<f32>) -> Ink needs { HostTextOps } {
+    let slot = laid.memo.next
+    let len = decl.text_len[i].to_u64()
+    let font = layout_font(decl, i)
+    if slot >= laid.memo.limit || !cacheable_probe(decl, i) {
+        return measure_ink(decl, i, font, t, mut laid, width)
+    }
+    let start = decl.text_at[i].to_u64()
+    if start + len > decl.bytes.len() { return measure_ink(decl, i, font, t, mut laid, width) }
+    let bytes = decl.bytes.view_of()[start..start + len]
+    laid.memo.next += 1
+    if laid.memo.find(slot, bytes, font, width) is .Some(ink) { return ink }
+    let ink = measure_ink(decl, i, font, t, mut laid, width)
+    laid.memo.record(slot, bytes, font, width, ink)
+    ink
+}
+
+/// The content height of a column's children with its gaps: what a scroll view can move through.
+@budget(max_heap_allocs: 0)
+pub fn content_h(decl: ui.slab.Decl, i: u64, nat: Vec<ui.slab.Size>) -> f32 {
+    let end = decl.end[i].to_u64()
+    let total: f32 = 0.0
+    let count: u64 = 0
+    loop (j: u64 = i + 1) {
+        if j >= end { break () } else {
+            total = total + nat[j].h
+            count = count + 1
+            continue(decl.end[j].to_u64())
+        }
+    }
+    total + gaps(decl, i, count) + pad_y(decl.style_of(i).pad)
+}
+
+/// The laid content height of a column's children with its gaps, using the heights layout
+/// actually assigned (a `Len.Fill` child inside a scroll is clamped to the viewport share).
+@budget(max_heap_allocs: 0)
+pub fn content_h_laid(decl: ui.slab.Decl, i: u64, target: Vec<ui.Rect>) -> f32 {
+    let end = decl.end[i].to_u64()
+    let total: f32 = 0.0
+    let count: u64 = 0
+    loop (j: u64 = i + 1) {
+        if j >= end { break () } else {
+            total = total + target[j].h
+            count = count + 1
+            continue(decl.end[j].to_u64())
+        }
+    }
+    total + gaps(decl, i, count) + pad_y(decl.style_of(i).pad)
+}
+
+/// Grid `i`'s natural column widths: fixed tracks their width, the rest their widest cell.
+@budget(max_heap_allocs: 0)
+priv fn fit_tracks(decl: ui.slab.Decl, i: u64, at: u64, cols: u64, mut laid: ui.slab.Laid) -> f32 {
+    for c: u64 in 0..cols {
+        laid.track_w[at + c] = if decl.tracks[at + c] is ui.slab.Track.Fixed { pt } { ui.nonneg_f32(pt) } else { 0.0 }
+    }
+    if cols > 0 {
+        let end = decl.end[i].to_u64()
+        let k: u64 = 0
+        loop (j: u64 = i + 1) {
+            if j >= end { break () } else {
+                let c = at + k % cols
+                if !(decl.tracks[c] is ui.slab.Track.Fixed { pt: _ }) { laid.track_w[c] = more(laid.track_w[c], laid.nat[j].w) }
+                k = k + 1
+                continue(decl.end[j].to_u64())
+            }
+        }
+    }
+    let total: f32 = 0.0
+    for c: u64 in 0..cols { total = total + laid.track_w[at + c] }
+    total + gaps(decl, i, cols)
+}
+
+/// Empty labels read the text system's empty-line metrics for their font without counting a
+/// shaping probe or calling `line`/`wrap` with a zero-length span.
+fn line_ink<T: TextSystem>(decl: Decl, i: u64, t: T, mut laid: Laid) -> Ink needs { HostTextOps } {
+    if decl.text_len[i] != 0 { return probe(decl, i, t, mut laid, .None) }
+    let raw = text_empty(t, layout_font(decl, i))
+    Ink { w: 0.0, h: ui.nonneg_f32(raw.h), base: ui.nonneg_f32(raw.base) }
+}
+
+/// Pass 1 up: node `i`'s natural width from its children's (and, for a leaf, its height too).
+priv fn fit_w<T: ui.slab.TextSystem>(decl: ui.slab.Decl, widths: Vec<Len>, heights: Vec<Len>, i: u64, t: T, mut laid: ui.slab.Laid) needs { HostTextOps } {
+    let end = decl.end[i].to_u64()
+    let px = pad_x(decl.style_of(i).pad)
+    let content: f32 = match decl.kind[i] {
+        ui.slab.Kind.Text => {
+            let pad = decl.style_of(i).pad
+            let ink = if decl.text_len[i] != 0u32 && span_has_newline(decl, i) {
+                probe(decl, i, t, mut laid, Option<f32>.Some { value: 1.0e9 })
+            } else {
+                line_ink(decl, i, t, mut laid)
+            }
+            laid.line[i] = ink.w
+            laid.nat[i].h = fixed_or(heights[i], ink.h + pad_y(pad))
+            laid.base[i] = ink.base + ui.nonneg_f32(pad.top)
+            ink.w + px
+        }
+        ui.slab.Kind.Button => {
+            let ink = line_ink(decl, i, t, mut laid)
+            laid.line[i] = ink.w
+            let bp = if is_multiline_field(decl, i) { editor_pad(decl.style_of(i).pad, ink, decl.font[i]) }
+                else { button_pad(decl.style_of(i).pad, ink, decl.font[i]) }
+            let pt = ui.nonneg_f32(bp.top)
+            let pb = ui.nonneg_f32(bp.bottom)
+            laid.nat[i].h = fixed_or(heights[i], ink.h + pt + pb)
+            laid.base[i] = ink.base + pt
+            ink.w + ui.nonneg_f32(bp.left) + ui.nonneg_f32(bp.right)
+        }
+        ui.slab.Kind.Spacer | ui.slab.Kind.Icon | ui.slab.Kind.Surface { slot: _ } => {
+            laid.nat[i].h = fixed_or(heights[i], 0.0)
+            laid.base[i] = laid.nat[i].h
+            0.0
+        }
+        ui.slab.Kind.Row { align: _ } => {
+            let sum: f32 = 0.0
+            let count: u64 = 0
+            loop (j: u64 = i + 1) {
+                if j >= end { break () } else {
+                    sum = sum + laid.nat[j].w
+                    count = count + 1
+                    continue(decl.end[j].to_u64())
+                }
+            }
+            sum + gaps(decl, i, count) + px
+        }
+        ui.slab.Kind.Grid { at, cols } => fit_tracks(decl, i, at.to_u64(), cols.to_u64(), mut laid) + px
+        ui.slab.Kind.Col | ui.slab.Kind.Scroll | ui.slab.Kind.List { at: _ } | ui.slab.Kind.Stack => widest(decl, i, laid) + px
+    }
+    laid.nat[i].w = fixed_or(widths[i], content)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn widest(decl: ui.slab.Decl, i: u64, laid: ui.slab.Laid) -> f32 {
+    let end = decl.end[i].to_u64()
+    let w: f32 = 0.0
+    loop (j: u64 = i + 1) {
+        if j >= end { break () } else {
+            w = more(w, laid.nat[j].w)
+            continue(decl.end[j].to_u64())
+        }
+    }
+    w
+}
+
+/// Pass 1 down: node `i` has its width; text narrower than its line wraps (the second probe),
+/// and each child gets its width and x.
+priv fn grow_w<T: ui.slab.TextSystem>(decl: ui.slab.Decl, widths: Vec<Len>, heights: Vec<Len>, i: u64, t: T, mut laid: ui.slab.Laid) needs { HostTextOps } {
+    let r = laid.target[i]
+    let end = decl.end[i].to_u64()
+    let pad = decl.style_of(i).pad
+    let inner_w = ui.nonneg_f32(r.w - pad_x(pad))
+    let x0 = r.x + ui.nonneg_f32(pad.left)
+    match decl.kind[i] {
+        ui.slab.Kind.Text => {
+            if inner_w < laid.line[i] {
+                let ink = probe(decl, i, t, mut laid, Option<f32>.Some { value: inner_w })
+                laid.nat[i].h = fixed_or(heights[i], ink.h + pad_y(pad))
+            }
+        }
+        ui.slab.Kind.Row { align: _ } => {
+            let fixed_total: f32 = 0.0
+            let hug_wanted: f32 = 0.0
+            let hugs: u64 = 0
+            let fills: u64 = 0
+            let count: u64 = 0
+            loop (j: u64 = i + 1) {
+                if j >= end { break () } else {
+                    match widths[j] {
+                        ui.slab.Len.Fill => fills = fills + 1
+                        ui.slab.Len.Fixed { pt } => fixed_total = fixed_total + ui.nonneg_f32(pt)
+                        ui.slab.Len.Hug => {
+                            hug_wanted = hug_wanted + laid.nat[j].w
+                            hugs = hugs + 1
+                        }
+                    }
+                    count = count + 1
+                    continue(decl.end[j].to_u64())
+                }
+            }
+            let available = ui.nonneg_f32(inner_w - fixed_total - gaps(decl, i, count))
+            let hug_total = if hug_wanted < available { hug_wanted } else { available }
+            let hug_cap = if hug_wanted > available && hugs > 1u64 {
+                row_hug_cap(decl, widths, laid, i, end, hug_total, hugs)
+            } else { hug_total }
+            let left_for_fills = ui.nonneg_f32(available - hug_total)
+            let share: f32 = if fills > 0 { left_for_fills / fills.to_f32() } else { 0.0 }
+            let hug_left = hug_total
+            let x = x0
+            loop (j: u64 = i + 1) {
+                if j >= end { break () } else {
+                    let w = match widths[j] {
+                        ui.slab.Len.Fill => share
+                        ui.slab.Len.Fixed { pt } => ui.nonneg_f32(pt)
+                        ui.slab.Len.Hug => {
+                            let want = laid.nat[j].w
+                            let capped = if want < hug_cap { want } else { hug_cap }
+                            let got = if capped < hug_left { capped } else { hug_left }
+                            hug_left = ui.nonneg_f32(hug_left - got)
+                            got
+                        }
+                    }
+                    laid.target[j].x = x
+                    laid.target[j].w = w
+                    x = x + w + gap_of(decl, i)
+                    continue(decl.end[j].to_u64())
+                }
+            }
+        }
+        ui.slab.Kind.Grid { at, cols } => {
+            let a = at.to_u64()
+            let n = cols.to_u64()
+            let fixed: f32 = 0.0
+            let frs: f32 = 0.0
+            for c: u64 in 0..n {
+                if decl.tracks[a + c] is ui.slab.Track.Fr { n: weight } {
+                    let w = ui.nonneg_f32(weight)
+                    if w - w == 0.0 { frs = frs + w }
+                } else { fixed = fixed + laid.track_w[a + c] }
+            }
+            let left = ui.nonneg_f32(inner_w - fixed - gaps(decl, i, n))
+            if frs > 0.0 && frs - frs == 0.0 {
+                for c: u64 in 0..n {
+                    if decl.tracks[a + c] is ui.slab.Track.Fr { n: weight } {
+                        let w = ui.nonneg_f32(weight)
+                        laid.track_w[a + c] = if w - w == 0.0 { left * (w / frs) } else { 0.0 }
+                    }
+                }
+            }
+            if n > 0 {
+                let k: u64 = 0
+                let x = x0
+                loop (j: u64 = i + 1) {
+                    if j >= end { break () } else {
+                        let c = k % n
+                        if c == 0 { x = x0 }
+                        let tw = laid.track_w[a + c]
+                        laid.target[j].x = x
+                        laid.target[j].w = across_len(widths[j], tw, laid.nat[j].w)
+                        x = x + tw + gap_of(decl, i)
+                        k = k + 1
+                        continue(decl.end[j].to_u64())
+                    }
+                }
+            }
+        }
+        ui.slab.Kind.Col | ui.slab.Kind.Scroll | ui.slab.Kind.List { at: _ } | ui.slab.Kind.Stack => stretch_w(decl, widths, i, x0, inner_w, mut laid)
+        ui.slab.Kind.Button => {
+            if !(heights[i] is ui.slab.Len.Fixed { pt: _ }) && decl.text_len[i] != 0u32 && is_multiline_field(decl, i) {
+                let ep = editor_pad(pad, ui.slab.Ink { w: laid.line[i], h: laid.nat[i].h, base: laid.base[i] }, decl.font[i])
+                let text_w = ui.nonneg_f32(r.w - pad_x(ep))
+                if text_w < laid.line[i] || span_has_newline(decl, i) {
+                    let ink = probe(decl, i, t, mut laid, Option<f32>.Some { value: text_w })
+                    laid.nat[i].h = fixed_or(heights[i], ink.h + pad_y(ep))
+                }
+            }
+        }
+        ui.slab.Kind.Spacer | ui.slab.Kind.Icon | ui.slab.Kind.Surface { slot: _ } => ()
+    }
+}
+
+/// Fair water-filling width cap across multiple `Len.Hug` children in an overflowing `Row`:
+/// compact `Hug` siblings (`nat.w <= remaining / remaining_hugs`) keep their full width, while
+/// wider `Hug` siblings share the rest instead of the first wide child starving later siblings to 0.
+@budget(max_heap_allocs: 0)
+priv fn row_hug_cap(decl: ui.slab.Decl, widths: Vec<Len>, laid: ui.slab.Laid, i: u64, end: u64, available: f32, hugs: u64) -> f32 {
+    if hugs <= 1u64 { return available }
+    let rem_room = available
+    let rem_hugs = hugs
+    let floor: f32 = -1.0
+    loop {
+        if rem_hugs == 0u64 { break available }
+        let share = rem_room / rem_hugs.to_f32()
+        let small_sum: f32 = 0.0
+        let small_count: u64 = 0u64
+        loop (j: u64 = i + 1) {
+            if j >= end { break () } else {
+                if widths[j] is ui.slab.Len.Hug {
+                    let w = laid.nat[j].w
+                    if w > floor && w <= share {
+                        small_sum = small_sum + w
+                        small_count = small_count + 1u64
+                    }
+                }
+                continue(decl.end[j].to_u64())
+            }
+        }
+        if small_count == 0u64 { break if share > floor { share } else { floor } }
+        rem_room = ui.nonneg_f32(rem_room - small_sum)
+        rem_hugs = rem_hugs - small_count
+        floor = share
+    }
+}
+
+/// Children across a column (or over a stack): each at its parent's inner x, as wide as `across_len` says.
+@budget(max_heap_allocs: 0)
+priv fn stretch_w(decl: ui.slab.Decl, widths: Vec<Len>, i: u64, x0: f32, room: f32, mut laid: ui.slab.Laid) {
+    let end = decl.end[i].to_u64()
+    loop (j: u64 = i + 1) {
+        if j >= end { break () } else {
+            laid.target[j].x = x0
+            laid.target[j].w = across_len(widths[j], room, laid.nat[j].w)
+            continue(decl.end[j].to_u64())
+        }
+    }
+}
+
+/// One row of a grid: its height, and the child that starts the next row.
+@derive(Copy)
+pub struct GridRow { h: f32, next: u64 }
+
+/// The grid row of `cols` cells starting at child `j`.
+@budget(max_heap_allocs: 0)
+priv fn grid_row(decl: ui.slab.Decl, j: u64, end: u64, cols: u64, laid: ui.slab.Laid) -> ui.slab.GridRow {
+    let h: f32 = 0.0
+    let k: u64 = 0
+    let next = loop (c: u64 = j) {
+        if c >= end || k == cols { break c } else {
+            h = more(h, laid.nat[c].h)
+            k = k + 1
+            continue(decl.end[c].to_u64())
+        }
+    }
+    ui.slab.GridRow { h, next }
+}
+
+/// A container's natural height and its first baseline below its top.
+@derive(Copy)
+pub struct Fit { h: f32, base: f32 }
+
+@budget(max_heap_allocs: 0)
+priv fn fit_of(h: f32, base: f32) -> Option<ui.slab.Fit> { Option<ui.slab.Fit>.Some { value: ui.slab.Fit { h, base } } }
+
+/// Pass 2 up: node `i`'s natural height and first baseline from its children's, now that text
+/// has wrapped. A baseline row is as tall as its tallest ascent plus its deepest descent.
+@budget(max_heap_allocs: 0)
+priv fn fit_h(decl: ui.slab.Decl, heights: Vec<Len>, i: u64, mut laid: ui.slab.Laid) {
+    let end = decl.end[i].to_u64()
+    let pad = decl.style_of(i).pad
+    let pt = ui.nonneg_f32(pad.top)
+    let py = pad_y(pad)
+    let first = if end > i + 1 { laid.base[i + 1] } else { 0.0 }
+    let fit = match decl.kind[i] {
+        ui.slab.Kind.Text | ui.slab.Kind.Button | ui.slab.Kind.Spacer | ui.slab.Kind.Icon | ui.slab.Kind.Surface { slot: _ } => Option<ui.slab.Fit>.None
+        ui.slab.Kind.Row { align } => {
+            let up: f32 = 0.0
+            let down: f32 = 0.0
+            let tall: f32 = 0.0
+            loop (j: u64 = i + 1) {
+                if j >= end { break () } else {
+                    up = more(up, laid.base[j])
+                    down = more(down, laid.nat[j].h - laid.base[j])
+                    tall = more(tall, laid.nat[j].h)
+                    continue(decl.end[j].to_u64())
+                }
+            }
+            if align == ui.slab.Align.Baseline {
+                fit_of(up + down + py, up + pt)
+            } else {
+                let natural = tall + py
+                let inner = ui.nonneg_f32(fixed_or(heights[i], natural) - py)
+                let first_h = if end > i + 1 { across_len(heights[i + 1], inner, laid.nat[i + 1].h) } else { 0.0 }
+                let offset = match align {
+                    ui.slab.Align.Center => (inner - first_h) / 2.0
+                    ui.slab.Align.End => inner - first_h
+                    _ => 0.0
+                }
+                fit_of(natural, first + pt + offset)
+            }
+        }
+        ui.slab.Kind.Grid { at: _, cols } => {
+            let n = cols.to_u64()
+            let total: f32 = 0.0
+            let rows: u64 = 0
+            if n > 0 {
+                loop (j: u64 = i + 1) {
+                    if j >= end { break () } else {
+                        let row = grid_row(decl, j, end, n, laid)
+                        total = total + row.h
+                        rows = rows + 1
+                        continue(row.next)
+                    }
+                }
+            }
+            fit_of(total + gaps(decl, i, rows) + py, first + pt)
+        }
+        ui.slab.Kind.Stack => {
+            let tall: f32 = 0.0
+            loop (j: u64 = i + 1) {
+                if j >= end { break () } else {
+                    tall = more(tall, laid.nat[j].h)
+                    continue(decl.end[j].to_u64())
+                }
+            }
+            fit_of(tall + py, first + pt)
+        }
+        ui.slab.Kind.Col | ui.slab.Kind.Scroll | ui.slab.Kind.List { at: _ } => fit_of(content_h(decl, i, laid.nat), first + pt)
+    }
+    if fit is Option.Some { value } {
+        laid.base[i] = value.base
+        laid.nat[i].h = fixed_or(heights[i], value.h)
+    }
+}
+
+/// Pass 2 down: node `i` has its height; each child gets its height and y.
+@budget(max_heap_allocs: 0)
+priv fn grow_h(decl: ui.slab.Decl, heights: Vec<Len>, i: u64, mut laid: ui.slab.Laid) {
+    let r = laid.target[i]
+    let end = decl.end[i].to_u64()
+    let pad = decl.style_of(i).pad
+    let inner_h = ui.nonneg_f32(r.h - pad_y(pad))
+    let y0 = r.y + ui.nonneg_f32(pad.top)
+    match decl.kind[i] {
+        ui.slab.Kind.Col | ui.slab.Kind.Scroll => stack_h(decl, heights, i, mut laid, y0, inner_h, true)
+        ui.slab.Kind.List { at } => {
+            let la = decl.lists[at.to_u64()]
+            let above: f32 = 0.0
+            let k: u64 = 0
+            loop (j: u64 = i + 1) {
+                if j >= end || la.first >= la.anchor || k >= la.anchor - la.first { break () } else {
+                    above = above + laid.nat[j].h
+                    k = k + 1
+                    continue(decl.end[j].to_u64())
+                }
+            }
+            stack_h(decl, heights, i, mut laid, y0 + la.top - above, inner_h, false)
+            if la.sticky is Option.Some { value } {
+                let count: u64 = 0
+                let last: u64 = end
+                let dup: u64 = end
+                let has_dup = la.first <= value.row && value.row < la.end
+                let dup_k = if has_dup { value.row - la.first } else { 0 }
+                loop (j: u64 = i + 1) {
+                    if j >= end { break () }
+                    if has_dup && count == dup_k { dup = j }
+                    last = j
+                    count += 1
+                    continue(decl.end[j].to_u64())
+                }
+                let realized = if la.end > la.first { la.end - la.first } else { 0 }
+                if last < end { laid.target[last].y = y0 + value.y }
+                if count > realized && dup < last {
+                    let hide_y = r.y - ui.nonneg_f32(laid.target[dup].h)
+                    if laid.target[dup].y > hide_y { laid.target[dup].y = hide_y }
+                }
+            }
+        }
+        ui.slab.Kind.Row { align } => {
+            loop (j: u64 = i + 1) {
+                if j >= end { break () } else {
+                    let h = across_len(heights[j], inner_h, laid.nat[j].h)
+                    laid.target[j].h = h
+                    laid.target[j].y = match align {
+                        ui.slab.Align.Start => y0
+                        ui.slab.Align.Center => y0 + (inner_h - h) / 2.0
+                        ui.slab.Align.End => y0 + inner_h - h
+                        ui.slab.Align.Baseline => r.y + laid.base[i] - laid.base[j]
+                    }
+                    continue(decl.end[j].to_u64())
+                }
+            }
+        }
+        ui.slab.Kind.Stack => {
+            loop (j: u64 = i + 1) {
+                if j >= end { break () } else {
+                    laid.target[j].y = y0
+                    laid.target[j].h = across_len(heights[j], inner_h, laid.nat[j].h)
+                    continue(decl.end[j].to_u64())
+                }
+            }
+        }
+        ui.slab.Kind.Grid { at: _, cols } => {
+            let n = cols.to_u64()
+            if n > 0 {
+                let y = y0
+                loop (j: u64 = i + 1) {
+                    if j >= end { break () } else {
+                        let row = grid_row(decl, j, end, n, laid)
+                        let next = row.next
+                        loop (c: u64 = j) {
+                            if c >= next { break () } else {
+                                laid.target[c].y = y
+                                laid.target[c].h = if heights[c] is ui.slab.Len.Fill { row.h } else { laid.nat[c].h }
+                                continue(decl.end[c].to_u64())
+                            }
+                        }
+                        y = y + row.h + gap_of(decl, i)
+                        continue(next)
+                    }
+                }
+            }
+        }
+        ui.slab.Kind.Text | ui.slab.Kind.Button | ui.slab.Kind.Spacer | ui.slab.Kind.Icon | ui.slab.Kind.Surface { slot: _ } => ()
+    }
+}
+
+/// Children down a column from `top`: fixed and hugging children take their natural height and,
+/// when `fill`, `Fill` children share what is left (a list's rows keep their own).
+@budget(max_heap_allocs: 0)
+priv fn stack_h(decl: ui.slab.Decl, heights: Vec<Len>, i: u64, mut laid: ui.slab.Laid, top: f32, room: f32, fill: bool) {
+    let end = decl.end[i].to_u64()
+    let used: f32 = 0.0
+    let fills: u64 = 0
+    let count: u64 = 0
+    loop (j: u64 = i + 1) {
+        if j >= end { break () } else {
+            if fill && heights[j] is ui.slab.Len.Fill { fills = fills + 1 } else { used = used + laid.nat[j].h }
+            count = count + 1
+            continue(decl.end[j].to_u64())
+        }
+    }
+    let left = room - used - gaps(decl, i, count)
+    let share: f32 = if fills > 0 && left > 0.0 { left / fills.to_f32() } else { 0.0 }
+    let y = top
+    loop (j: u64 = i + 1) {
+        if j >= end { break () } else {
+            let h = if fill && heights[j] is ui.slab.Len.Fill { share } else { laid.nat[j].h }
+            laid.target[j].y = y
+            laid.target[j].h = h
+            y = y + h + gap_of(decl, i)
+            continue(decl.end[j].to_u64())
+        }
+    }
+}
+
+/// Phase 2: widths up and down, then heights up and down, from the viewport. Reads `decl`,
+/// writes only `laid`.
+@derive(Copy)
+priv struct LayoutNoText {}
+
+impl ui.slab.TextSystem for LayoutNoText {
+    @budget(max_heap_allocs: 0)
+    fn line(_t: LayoutNoText, _font: ui.slab.Font, _bytes: Vec<u8>, _at: u32, _len: u32) -> ui.slab.Ink { ui.slab.Ink { w: 0.0, h: 0.0, base: 0.0 } }
+    @budget(max_heap_allocs: 0)
+    fn wrap(_t: LayoutNoText, _font: ui.slab.Font, _bytes: Vec<u8>, _at: u32, _len: u32, _width: f32) -> ui.slab.Ink { ui.slab.Ink { w: 0.0, h: 0.0, base: 0.0 } }
+    @budget(max_heap_allocs: 0)
+    fn empty(_t: LayoutNoText, _font: ui.slab.Font) -> ui.slab.Ink { ui.slab.Ink { w: 0.0, h: 0.0, base: 0.0 } }
+}
+
+fn place_with<T: ui.slab.TextSystem>(decl: ui.slab.Decl, vw: f32, vh: f32, t: T, mut laid: ui.slab.Laid) needs { HostTextOps } {
+    place_axes(decl, decl.w, decl.h, vw, vh, t, mut laid)
+}
+
+pub fn place<T: ui.slab.TextSystem>(decl: ui.slab.Decl, vw: f32, vh: f32, t: T, mut laid: ui.slab.Laid) {
+    provide { NoHostText } { place_with(decl, vw, vh, t, mut laid) }
+}
+
+fn place_host_text(decl: ui.slab.Decl, vw: f32, vh: f32, text: ui.HostText, mut laid: ui.slab.Laid) needs { ui.WindowHost } {
+    provide { LiveHostText(text) } { place_with(decl, vw, vh, LayoutNoText {}, mut laid) }
+}
+
+@budget(max_heap_allocs: 0)
+fn place_frame_with<T: TextSystem>(d: Decl, vw: f32, vh: f32, text: T,
+    motion: Tracks, now: u64, mut sizes: SizeInputs, mut laid: Laid) needs { HostTextOps } {
+    if motion.sizing && sizes.active.len() > 0 {
+        motion.sizes(now, mut sizes)
+        place_axes(d, sizes.widths, sizes.heights, vw, vh, text, mut laid)
+    } else {
+        place_with(d, vw, vh, text, mut laid)
+    }
+}
+
+/// The scheduler and native live resize take exactly the same input path.
+/// No length copies or per-cell override lookups on an ordinary layout.
+@budget(max_heap_allocs: 0)
+pub fn place_frame<T: TextSystem>(d: Decl, vw: f32, vh: f32, text: T,
+    motion: Tracks, now: u64, mut sizes: SizeInputs, mut laid: Laid) {
+    provide { NoHostText } { place_frame_with(d, vw, vh, text, motion, now, mut sizes, mut laid) }
+}
+
+@budget(max_heap_allocs: 0)
+fn place_frame_host_text(d: Decl, vw: f32, vh: f32, text: ui.HostText,
+    motion: Tracks, now: u64, mut sizes: SizeInputs, mut laid: Laid) needs { ui.WindowHost } {
+    provide { LiveHostText(text) } { place_frame_with(d, vw, vh, LayoutNoText {}, motion, now, mut sizes, mut laid) }
+}
+
+fn init_axes(decl: Decl, mut laid: Laid) {
+    let n = decl.len()
+    laid.nat.clear()
+    laid.target.clear()
+    laid.base.clear()
+    laid.line.clear()
+    laid.probes.clear()
+    laid.track_w.clear()
+    for i: u64 in 0..n {
+        laid.nat.push(ui.slab.Size { w: 0.0, h: 0.0 })
+        laid.target.push(ui.Rect.zero())
+        laid.base.push(0.0)
+        laid.line.push(0.0)
+        laid.probes.push(0u8)
+    }
+    for c: u64 in 0..decl.tracks.len() { laid.track_w.push(0.0) }
+}
+
+fn place_axes<T: TextSystem>(decl: Decl, widths: Vec<Len>, heights: Vec<Len>,
+    vw: f32, vh: f32, t: T, mut laid: Laid) needs { HostTextOps } {
+    let n = decl.len()
+    init_axes(decl, mut laid)
+    for k: u64 in 0..n { fit_w(decl, widths, heights, n - 1 - k, t, mut laid) }
+    if n > 0 {
+        laid.target[0] = ui.Rect.new(0.0, 0.0, ui.nonneg_f32(vw), ui.nonneg_f32(vh))
+        for i: u64 in 0..n { grow_w(decl, widths, heights, i, t, mut laid) }
+        for k: u64 in 0..n { fit_h(decl, heights, n - 1 - k, mut laid) }
+        for i: u64 in 0..n { grow_h(decl, heights, i, mut laid) }
+    }
+}
+
+/// The node declared with `id`, if this frame has one.
+@budget(max_heap_allocs: 0)
+pub fn Decl.find(d: ui.slab.Decl, id: ui.Id) -> Option<u32> {
+    let found = Option<u32>.None
+    for i: u64 in 0..d.len() {
+        if d.id[i] == id { found = Option<u32>.Some { value: i.to_u32() }; break }
+    }
+    found
+}

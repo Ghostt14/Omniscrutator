@@ -1,0 +1,303 @@
+/// Tests for the macOS menu bar next-meeting countdown, its 4 timing/privacy knobs, per-occurrence
+/// dismissal, timer precedence, wall-clock-aligned wake scheduling, and config/Settings wiring.
+namespace switchblade
+
+priv fn mbm_ev(start_s: i64, end_s: i64, move title: str, has_link: bool) -> ScheduleEvent {
+    ScheduleEvent {
+        start_s, end_s, all_day: false,
+        cal_name: "Work", title, location: "", url: "", notes: "",
+        video_provider: if has_link { VideoProvider.GoogleMeet } else { VideoProvider.None },
+        video_url: if has_link { "https://meet.google.com/abc-defg-hij" } else { "" },
+    }
+}
+
+priv fn mbm_sched(move events: Vec<ScheduleEvent>, now_s: i64) -> ScheduleState {
+    ScheduleState { status: ScheduleStatus.Ready, events, fetched_s: now_s }
+}
+
+priv fn mbm_state(now_s: i64) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, true)
+    st.platform = Platform.MacOS
+    st.headless = false
+    st.visible = false
+    st.overrides.show_menu_bar_icon = true
+    st.overrides.menu_bar_meeting.enabled = true
+    st.live.schedule = mbm_sched([], now_s)
+    st
+}
+
+test "menu bar meeting: defaults, overrides TSV round-trip, clamping, and preset stepping" {
+    let fresh = OverrideStore.decode_tsv("")
+    let d = fresh.menu_bar_meeting
+    assert !d.enabled && d.lead_min == 30 && d.hide_after == MeetingHideAfter.UntilEnd && !d.hide_titles && !d.links_only
+    let enc0 = OverrideStore.encode_tsv(fresh)
+    for tag in ["MM\t", "ML\t", "MH\t", "MT\t", "MK\t"] {
+        assert !std.text.contains(enc0, tag)
+    }
+
+    let custom = OverrideStore.new()
+    custom.menu_bar_meeting = MenuBarMeetingConfig {
+        enabled: true, lead_min: 10, hide_after: MeetingHideAfter.Min5, hide_titles: true, links_only: true,
+    }
+    let back = OverrideStore.decode_tsv(OverrideStore.encode_tsv(custom))
+    assert back.menu_bar_meeting == custom.menu_bar_meeting
+
+    assert OverrideStore.decode_tsv("ML\t0\n").menu_bar_meeting.lead_min == 2
+    assert OverrideStore.decode_tsv("ML\t1\n").menu_bar_meeting.lead_min == 2
+    assert OverrideStore.decode_tsv("ML\t99\n").menu_bar_meeting.lead_min == 60
+    assert OverrideStore.decode_tsv("ML\tbad\n").menu_bar_meeting.lead_min == 30
+    assert OverrideStore.decode_tsv("MH\t0\n").menu_bar_meeting.hide_after == MeetingHideAfter.AtStart
+    assert OverrideStore.decode_tsv("MH\tbogus\n").menu_bar_meeting.hide_after == MeetingHideAfter.UntilEnd
+
+    assert menu_meeting_lead_step(2, false) == 60
+    assert menu_meeting_lead_step(60, true) == 2
+    assert menu_meeting_lead_step(30, true) == 45
+    assert menu_meeting_lead_step(30, false) == 15
+    assert menu_meeting_lead_step(12, true) == 15
+    assert menu_meeting_lead_step(12, false) == 10
+    assert MeetingHideAfter.UntilEnd.step(true) == MeetingHideAfter.AtStart
+    assert MeetingHideAfter.AtStart.step(false) == MeetingHideAfter.UntilEnd
+    assert MeetingHideAfter.Min2.step(true) == MeetingHideAfter.Min5
+}
+
+test "menu bar meeting: countdown formatting, control-char stripping, and UTF-8 truncation" {
+    let start_s = days_from_civil(2027, 1, 15) * 86400 + 10 * 3600
+    let cfg = MenuBarMeetingConfig { enabled: true, lead_min: 10, hide_after: MeetingHideAfter.Min5 }
+    let sc = mbm_sched([mbm_ev(start_s, start_s + 1800, "Team Meeting", true)], start_s - 600)
+
+    assert ScheduleState.menu_bar_countdown_title(sc, cfg, start_s - 601) == ""
+    assert ScheduleState.menu_bar_countdown_title(sc, cfg, start_s - 600) == "Team Meeting · in 10m"
+    assert ScheduleState.menu_bar_countdown_title(sc, cfg, start_s - 120) == "Team Meeting · in 2m"
+    assert ScheduleState.menu_bar_countdown_title(sc, cfg, start_s - 60) == "Team Meeting · in 1m"
+    assert ScheduleState.menu_bar_countdown_title(sc, cfg, start_s - 1) == "Team Meeting · in 1m"
+    assert ScheduleState.menu_bar_countdown_title(sc, cfg, start_s) == "Team Meeting · now"
+    assert ScheduleState.menu_bar_countdown_title(sc, cfg, start_s + 59) == "Team Meeting · now"
+    assert ScheduleState.menu_bar_countdown_title(sc, cfg, start_s + 60) == "Team Meeting · 1m ago"
+    assert ScheduleState.menu_bar_countdown_title(sc, cfg, start_s + 299) == "Team Meeting · 4m ago"
+    assert ScheduleState.menu_bar_countdown_title(sc, cfg, start_s + 300) == ""
+
+    // Control characters and newlines collapse to single spaces; empty becomes Meeting.
+    assert menu_meeting_clean_title("  Q1\n\rRoadmap\t\tSync  ", 22) == "Q1 Roadmap Sync"
+    assert menu_meeting_clean_title("\n\t\r   ", 22) == "Meeting"
+    assert menu_meeting_clean_title("Switchblade Ranking & Motion Review", 22) == "Switchblade Ranking &…"
+
+    // Multi-byte UTF-8 truncation never splits a scalar value.
+    let cjk = "一二三四五六七八九十一二三四五六七八九十一二三四五"
+    let cut = menu_meeting_clean_title(cjk, 22)
+    assert cut == "一二三四五六七八九十一二三四五六七八九十一二…"
+
+    // Status-menu line strips tabs so an event title cannot spoof the dismiss marker.
+    let spoof = mbm_ev(start_s, start_s + 1800, "Sync\tD", true)
+    let line = sched_format_meeting_line(spoof, 0, LocaleFormat {})
+    assert !std.text.contains(line, "\t")
+    assert line == "Sync D · 10:00 AM"
+}
+
+test "menu bar meeting: hide_after, end_s cap, links_only, hide_titles, and priority" {
+    let start_s = days_from_civil(2027, 1, 15) * 86400 + 10 * 3600
+    let short_sc = mbm_sched([mbm_ev(start_s, start_s + 600, "Quick Check", true)], start_s)
+
+    let at_start = MenuBarMeetingConfig { enabled: true, hide_after: MeetingHideAfter.AtStart }
+    assert ScheduleState.menu_bar_countdown_title(short_sc, at_start, start_s - 1) == "Quick Check · in 1m"
+    assert ScheduleState.menu_bar_countdown_title(short_sc, at_start, start_s) == ""
+
+    // Min30 never outlives end_s on a 10-minute meeting.
+    let min30 = MenuBarMeetingConfig { enabled: true, hide_after: MeetingHideAfter.Min30 }
+    assert ScheduleState.menu_bar_countdown_title(short_sc, min30, start_s + 599) == "Quick Check · 9m ago"
+    assert ScheduleState.menu_bar_countdown_title(short_sc, min30, start_s + 600) == ""
+
+    // All-day and birthday events are skipped; links_only filters linkless events.
+    let all_day = ScheduleEvent { all_day: true, ..mbm_ev(start_s - 3600, start_s + 86400, "Offsite", true) }
+    let focus = mbm_ev(start_s + 300, start_s + 3900, "Focus Block", false)
+    let sc = mbm_sched([all_day, focus], start_s)
+    let all_cfg = MenuBarMeetingConfig { enabled: true, links_only: false }
+    let link_cfg = MenuBarMeetingConfig { enabled: true, links_only: true }
+    assert ScheduleState.menu_bar_countdown_title(sc, all_cfg, start_s) == "Focus Block · in 5m"
+    assert ScheduleState.menu_bar_countdown_title(sc, link_cfg, start_s) == ""
+
+    // Hide Event Titles redacts both linkless and link-bearing titles and the menu join label.
+    let hidden_cfg = MenuBarMeetingConfig { enabled: true, hide_titles: true }
+    assert ScheduleState.menu_bar_countdown_title(sc, hidden_cfg, start_s) == "Event · in 5m"
+    assert menu_meeting_status_payload(sc, hidden_cfg, start_s, 0, true) == "\tD"
+
+    let call = mbm_ev(start_s + 600, start_s + 2400, "Secret Board Call", true)
+    let both = mbm_sched([mbm_ev(start_s - 600, start_s + 3600, "Focus Block", false), call], start_s)
+    // Joinable call in window beats a long linkless ongoing block.
+    assert ScheduleState.menu_bar_countdown_title(both, all_cfg, start_s) == "Secret Board Call · in 10m"
+    assert ScheduleState.menu_bar_countdown_title(both, hidden_cfg, start_s) == "Meeting · in 10m"
+    let payload = menu_meeting_status_payload(both, hidden_cfg, start_s, 0, true)
+    assert payload == "Join Meeting\tD"
+    assert !std.text.contains(payload, "Secret")
+}
+
+test "menu bar meeting: timer precedence, visibility/headless/platform gates, and dismissal" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let start_s = days_from_civil(2027, 1, 15) * 86400 + 13 * 3600
+        let now_s = start_s - 120
+        let st = mbm_state(now_s)
+        let ev1 = mbm_ev(start_s, start_s + 1800, "Standup", true)
+        let ev2 = ScheduleEvent {
+            video_url: "https://meet.google.com/zzz-yyyy-xxx",
+            ..mbm_ev(start_s + 600, start_s + 2400, "Design Review", true)
+        }
+        let repeat = mbm_ev(start_s + 86400, start_s + 86400 + 1800, "Standup", true)
+        st.live.schedule = mbm_sched([ev1, ev2, repeat], now_s)
+
+        // Disabled preserves exact legacy right-click line and empty title.
+        st.overrides.menu_bar_meeting.enabled = false
+        app_sync_menu_bar_meeting(mut st, host, now_s)
+        assert st.live.menu_bar_title == "" && st.live.menu_bar_meeting == "Standup · 1:00 PM"
+
+        // Hide titles also redacts the legacy right-click line on macOS.
+        st.overrides.menu_bar_meeting.hide_titles = true
+        app_sync_menu_bar_meeting(mut st, host, now_s)
+        assert st.live.menu_bar_meeting == "Join Meeting"
+        st.overrides.menu_bar_meeting.hide_titles = false
+
+        // Enabled on macOS shows countdown and dismiss marker.
+        st.overrides.menu_bar_meeting.enabled = true
+        app_sync_menu_bar_meeting(mut st, host, now_s)
+        assert st.live.menu_bar_title == "Standup · in 2m"
+        assert st.live.menu_bar_meeting == "Standup · 1:00 PM\tD"
+
+        // Headless, hidden icon, and non-macOS never display the countdown or dismiss marker.
+        st.headless = true
+        app_sync_menu_bar_meeting(mut st, host, now_s)
+        assert st.live.menu_bar_title == "" && st.live.menu_bar_meeting == "Standup · 1:00 PM"
+        st.headless = false
+        st.overrides.show_menu_bar_icon = false
+        app_sync_menu_bar_meeting(mut st, host, now_s)
+        assert st.live.menu_bar_title == "" && st.live.menu_bar_meeting == ""
+        st.overrides.show_menu_bar_icon = true
+        st.platform = Platform.Windows
+        app_sync_menu_bar_meeting(mut st, host, now_s)
+        assert st.live.menu_bar_title == "" && st.live.menu_bar_meeting == "Standup · 1:00 PM"
+        st.platform = Platform.MacOS
+
+        // Active live timer takes precedence and suppresses dismiss; finishing restores countdown.
+        app_start_timer_spec(mut st, host, TimerSpec { secs: 60, label: "Tea" }, now_s, 100)
+        assert st.live.menu_bar_title == "01:00"
+        assert st.live.menu_bar_meeting == "Standup · 1:00 PM"
+        app_dismiss_menu_bar_meeting(mut st, host, now_s)
+        assert st.live.schedule.dismissed_meetings.len() == 0
+
+        app_tick_clocks(mut st, host, now_s + 60, 60_000_000_000)
+        assert st.live.menu_bar_title == "Standup · in 1m"
+        assert st.live.menu_bar_meeting == "Standup · 1:00 PM\tD"
+
+        // Dismissing hides only this occurrence, advances immediately, and survives parse_tsv.
+        app_dismiss_menu_bar_meeting(mut st, host, now_s + 60)
+        assert st.live.menu_bar_title == "Design Review · in 11m"
+        assert st.live.menu_bar_meeting == "Design Review · 1:10 PM\tD"
+        assert ScheduleState.soon_event(st.live.schedule, now_s + 60) is .Some(ScheduleEvent { title: "Design Review", .. })
+
+        let tsv = "STATUS\tok\nEV\t$start_s\t${start_s + 1800}\t0\t0\t0\t0\tWork\tStandup\t\thttps://meet.google.com/abc-defg-hij\t\nEV\t${start_s + 86400}\t${start_s + 86400 + 1800}\t0\t0\t0\t0\tWork\tStandup\t\thttps://meet.google.com/abc-defg-hij\t\n"
+        ScheduleState.parse_tsv(mut st.live.schedule, tsv, now_s + 60)
+        app_sync_menu_bar_meeting(mut st, host, now_s + 60)
+        assert st.live.menu_bar_title == ""
+        // Tomorrow's repeat is untouched, and today's dismissed entry is pruned after end_s.
+        ScheduleState.prune_dismissed(mut st.live.schedule, start_s + 1800)
+        assert st.live.schedule.dismissed_meetings.len() == 0
+        app_sync_menu_bar_meeting(mut st, host, start_s + 86400 - 120)
+        assert st.live.menu_bar_title == "Standup · in 2m"
+
+        // Status menu Open Schedule summons straight into ViewMode.Schedule.
+        let vs = LauncherViewState.new()
+        let open_ev = ui.HostEvent { kind: 9, a: MENU_STATUS_OPEN_SCHEDULE, ..host_event_zero() }
+        app_handle_menu(mut st, mut vs, host, open_ev, 500)
+        assert st.visible && st.mode is ViewMode.Schedule
+    }
+}
+
+test "menu bar meeting: wake scheduling aligns to transitions without 1 Hz polling" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let start_s = days_from_civil(2027, 1, 15) * 86400 + 10 * 3600
+        let st = mbm_state(start_s - 3600)
+        st.overrides.menu_bar_meeting.lead_min = 10
+        st.overrides.menu_bar_meeting.hide_after = MeetingHideAfter.Min5
+        st.live.schedule = mbm_sched([mbm_ev(start_s, start_s + 1800, "Sync", true)], start_s - 3600)
+
+        // Far outside lead window: exact 60s idle.
+        assert app_wait_ms_for(st, WaitActivity {}, start_s - 3600, 0) == 60000
+        // 25s before entering the 10-minute lead window, with 250ms sub-second offset.
+        assert app_wait_ms_for(st, WaitActivity { wall_subsec_ms: 250 }, start_s - 625, 0) == 24754
+        // Inside window: 95s left -> drops from "in 2m" to "in 1m" in 35s.
+        assert app_wait_ms_for(st, WaitActivity {}, start_s - 95, 0) == 35004
+        // Exact minute boundary caps at 60000ms (or 59754ms with 250ms offset).
+        assert app_wait_ms_for(st, WaitActivity {}, start_s - 120, 0) == 60000
+        assert app_wait_ms_for(st, WaitActivity { wall_subsec_ms: 250 }, start_s - 120, 0) == 59754
+        // Ongoing: 10s before hide_after (start_s + 300).
+        assert app_wait_ms_for(st, WaitActivity {}, start_s + 290, 0) == 10004
+        // Disabled: back to 60s idle even 10s before start.
+        st.overrides.menu_bar_meeting.enabled = false
+        assert app_wait_ms_for(st, WaitActivity {}, start_s - 10, 0) == 60000
+        // Active timer keeps 1 Hz wall-clock alignment.
+        st.overrides.menu_bar_meeting.enabled = true
+        app_start_timer_spec(mut st, host, TimerSpec { secs: 90, label: "Egg" }, start_s - 95, 0)
+        assert app_wait_ms_for(st, WaitActivity { wall_subsec_ms: 250 }, start_s - 95, 0) == 754
+    }
+}
+
+test "menu bar meeting: ctl config validates, persists, and resets all 5 keys" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_mbm_cfg")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.enabled", "true")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.lead_min", "2")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.lead_min", "60")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.lead_min", "12")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.hide_after", "5")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.hide_titles", "true")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.links_only", "true")))
+
+            for bad in ["0", "1", "61", "-1", "4.5"] {
+                assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.lead_min", bad)))
+            }
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.hide_after", "\"7\"")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.hide_after", "\"never\"")))
+
+            let loaded = load_override_store(home).menu_bar_meeting
+            assert loaded.enabled && loaded.lead_min == 12 && loaded.hide_after == MeetingHideAfter.Min5 && loaded.hide_titles && loaded.links_only
+
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("menu_bar_meeting.hide_after", "\"end\"")))
+            assert load_override_store(home).menu_bar_meeting.hide_after == MeetingHideAfter.UntilEnd
+
+            for k in ["menu_bar_meeting.enabled", "menu_bar_meeting.lead_min", "menu_bar_meeting.hide_after", "menu_bar_meeting.hide_titles", "menu_bar_meeting.links_only"] {
+                assert ctl_response_is_ok(ctl_dispatch_offline(home, ctl_req_json("config.reset", CtlConfigResetArgs { key: k.clone() })))
+            }
+            assert load_override_store(home).menu_bar_meeting == MenuBarMeetingConfig {}
+        }
+    }
+}
+
+test "menu bar meeting: Settings Meetings group is macOS-only and never prompts when denied or off" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        assert SettingsGroup.Meetings.support() == PlatformSupport.MacOnly
+        assert settings_group_rows(SettingsGroup.Meetings, Platform.MacOS).len() == 6
+        assert settings_group_from_slug("meetings") == Option<SettingsGroup>.Some(SettingsGroup.Meetings)
+        assert SettingRow.MeetingNotifications.parent_group_for(Platform.MacOS) == Option<SettingsGroup>.Some(SettingsGroup.Meetings)
+        assert SettingRow.MeetingNotifications.parent_group_for(Platform.Windows) is .None
+
+        let win_rows = settings_visible_rows_for("", Platform.Windows)
+        let lin_rows = settings_visible_rows_for("", Platform.Linux)
+        for r in [SettingRow.GroupMeetings, SettingRow.MenuBarMeeting, SettingRow.MenuBarMeetingLead, SettingRow.MenuBarMeetingHideAfter, SettingRow.MenuBarMeetingHideTitles, SettingRow.MenuBarMeetingLinksOnly] {
+            assert !has_setting_row(win_rows, r)
+            assert !has_setting_row(lin_rows, r)
+        }
+
+        let st = mbm_state(1000)
+        st.demo = false
+        st.live.schedule.status = ScheduleStatus.Denied
+        st.live.schedule.refresh_asked_s = 0
+        st.overrides.menu_bar_meeting.enabled = false
+        app_toggle_menu_bar_meeting(mut st, host, 10)
+        assert st.overrides.menu_bar_meeting.enabled && st.live.schedule.refresh_asked_s == 0
+        app_toggle_menu_bar_meeting(mut st, host, 20)
+        assert !st.overrides.menu_bar_meeting.enabled && st.live.schedule.refresh_asked_s == 0
+    }
+}

@@ -1,0 +1,568 @@
+/// Strict value parsers and pure mutation/reset helpers for `ctl config`.
+namespace switchblade
+
+priv fn cfg_has_ctrl_ws(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\t' || b == '\r' || b == '\n' { return true }
+    }
+    false
+}
+
+priv fn cfg_has_ascii_space(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        if std.text.is_ascii_space(s.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn cfg_parse_bool(key: str, val: std.json.Value) -> Result<bool, str> {
+    match val {
+        std.json.Value.Bool { value } => .Ok(value)
+        std.json.Value.Str { value } => {
+            let low = std.text.lower(std.text.trim(value))
+            if low == "true" { .Ok(true) }
+            else if low == "false" { .Ok(false) }
+            else { .Err("invalid value for $key: expected true or false") }
+        }
+        _ => .Err("invalid value for $key: expected true or false")
+    }
+}
+
+priv fn cfg_parse_u64_range(key: str, val: std.json.Value, max_val: u64) -> Result<u64, str> {
+    cfg_parse_u64_bounds(key, val, 0, max_val)
+}
+
+priv fn cfg_parse_u64_bounds(key: str, val: std.json.Value, min_val: u64, max_val: u64) -> Result<u64, str> {
+    let err = "invalid value for $key: expected an integer from $min_val to $max_val"
+    let digits = match val {
+        std.json.Value.Number { value } => mcp_normalize_u32_json(value.text) ?? return .Err(err)
+        std.json.Value.Str { value } => {
+            let t = std.text.trim(value)
+            if t.len() == 0 { return .Err(err) }
+            for i: u64 in 0..t.len() {
+                if !std.text.is_ascii_digit(t.byte(i)) { return .Err(err) }
+            }
+            t
+        }
+        _ => return .Err(err)
+    }
+    let n = (try std.num.parse_u64(digits)).ok() ?? return .Err(err)
+    if n < min_val || n > max_val { return .Err(err) }
+    .Ok(n)
+}
+
+priv fn cfg_enum_err(key: str, raw: str, allowed: Vec<str>) -> str {
+    "invalid value for $key: '$raw' (allowed: ${std.text.join(allowed, ", ")})"
+}
+
+priv fn cfg_parse_enum_str(key: str, id: ConfigKey, val: std.json.Value, platform: Platform, allow_int: bool) -> Result<str, str> {
+    let allowed = config_allowed(id, platform)
+    let raw = match val {
+        std.json.Value.Str { value } => std.text.lower(std.text.trim(value))
+        std.json.Value.Number { value } => if allow_int {
+            mcp_normalize_u32_json(value.text) ?? return .Err(cfg_enum_err(key, value.text, allowed))
+        } else {
+            return .Err(cfg_enum_err(key, value.text, allowed))
+        }
+        _ => return .Err("invalid value for $key: expected one of ${std.text.join(allowed, ", ")}")
+    }
+    for a in allowed {
+        if a == raw { return .Ok(raw) }
+    }
+    .Err(cfg_enum_err(key, raw, allowed))
+}
+
+priv fn cfg_json_list_to_strs(key: str, items: buf<std.json.Value>) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i: u64 in 0..items.len() {
+        match items[i] {
+            std.json.Value.Str { value } => out.push(value.clone())
+            _ => return .Err("invalid value for $key: every list element must be a string")
+        }
+    }
+    .Ok(out)
+}
+
+/// Parse a list setting from a JSON array of strings, a JSON-array string, or a comma-separated string.
+priv fn cfg_parse_list_items(key: str, val: std.json.Value) -> Result<Vec<str>, str> {
+    match val {
+        std.json.Value.List { items } => cfg_json_list_to_strs(key, items)
+        std.json.Value.Str { value } => {
+            let t = std.text.trim(value)
+            if t.len() == 0 { return .Ok([]) }
+            if t.starts_with("[") {
+                let parsed = json_parse(t) ?? return .Err("invalid value for $key: malformed JSON string array")
+                match parsed {
+                    std.json.Value.List { items } => cfg_json_list_to_strs(key, items)
+                    _ => .Err("invalid value for $key: expected a JSON string array")
+                }
+            } else {
+                let out: Vec<str> = []
+                for part in std.text.split(t, ",") {
+                    out.push(std.text.trim(part))
+                }
+                .Ok(out)
+            }
+        }
+        _ => .Err("invalid value for $key: expected a list of strings or a comma-separated string")
+    }
+}
+
+priv fn cfg_set_ignored_apps(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    let raw = cfg_parse_list_items("clipboard.ignored_apps", val)?
+    let next: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for item in raw {
+        let s = std.text.lower(std.text.trim(item))
+        if s.len() == 0 || s.len() > CFG_ITEM_MAX || cfg_has_ctrl_ws(s) {
+            return .Err("invalid value for clipboard.ignored_apps: each entry must be 1..$CFG_ITEM_MAX bytes with no tabs or newlines")
+        }
+        if !seen.contains(s) {
+            if next.len() >= CFG_LIST_MAX {
+                return .Err("invalid value for clipboard.ignored_apps: at most $CFG_LIST_MAX entries are allowed")
+            }
+            seen.insert(s.clone(), true)
+            next.push(s)
+        }
+    }
+    ov.clip_ignore = next
+    ov.clip_ignore_set = seen
+    ov.ignored_apps_custom = true
+    .Ok(())
+}
+
+priv fn cfg_set_ignored_patterns(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    let raw = cfg_parse_list_items("clipboard.ignored_patterns", val)?
+    let next: Vec<str> = []
+    for item in raw {
+        let s = normalize_clip_pattern(item)
+        if s.len() == 0 || s.len() > CFG_ITEM_MAX || !clip_pattern_has_body(s) {
+            return .Err("invalid value for clipboard.ignored_patterns: each pattern must be non-empty (1..$CFG_ITEM_MAX bytes)")
+        }
+        if !next.contains(s) {
+            if next.len() >= CFG_LIST_MAX {
+                return .Err("invalid value for clipboard.ignored_patterns: at most $CFG_LIST_MAX entries are allowed")
+            }
+            next.push(s)
+        }
+    }
+    ov.ignored_patterns = next
+    .Ok(())
+}
+
+priv fn cfg_set_file_include_folders(mut ov: OverrideStore, val: std.json.Value, platform: Platform, sys_drive: u8) -> Result<(), str> {
+    let raw = cfg_parse_list_items("search.file_include_folders", val)?
+    let next: Vec<str> = []
+    for item in raw {
+        let s = normalize_include_folder_with_sys(item, platform, sys_drive) ?? return .Err("invalid value for search.file_include_folders: each entry must be an absolute or ~/ folder path (1..$FILE_INCLUDE_FOLDER_MAX_BYTES bytes, no control characters, not / or the system drive root like C:\\)")
+        let seen = for cur in next { if include_folders_equal(cur, s, platform) { break true } } else { false }
+        if !seen {
+            if next.len() >= FILE_INCLUDE_FOLDERS_MAX {
+                return .Err("invalid value for search.file_include_folders: at most $FILE_INCLUDE_FOLDERS_MAX entries are allowed")
+            }
+            next.push(s)
+        }
+    }
+    ov.file_include_folders = next
+    .Ok(())
+}
+
+priv fn cfg_set_file_ignore_patterns(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    let raw = cfg_parse_list_items("search.file_ignore_patterns", val)?
+    let next: Vec<str> = []
+    for item in raw {
+        let s = normalize_file_ignore_pattern(item)
+        if s.len() == 0 || s.len() > CFG_ITEM_MAX || !file_pattern_has_body(s) {
+            return .Err("invalid value for search.file_ignore_patterns: each pattern must be non-empty (1..$CFG_ITEM_MAX bytes)")
+        }
+        if !next.contains(s) {
+            if next.len() >= CFG_LIST_MAX {
+                return .Err("invalid value for search.file_ignore_patterns: at most $CFG_LIST_MAX entries are allowed")
+            }
+            next.push(s)
+        }
+    }
+    ov.file_ignore_patterns = next
+    .Ok(())
+}
+
+priv fn cfg_set_fallbacks(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    if val is std.json.Value.Str { value } && std.text.lower(std.text.trim(value)) == "none" {
+        OverrideStore.set_fallback_keys(mut ov, [])
+        return .Ok(())
+    }
+    let raw = cfg_parse_list_items("search.fallbacks", val)?
+    let next: Vec<str> = []
+    for item in raw {
+        let p = std.text.lower(std.text.trim(item))
+        if p.len() == 0 || cfg_has_ascii_space(p) {
+            return .Err("invalid value for search.fallbacks: expected 'files', 'define', 'ai', or quicklink keywords (ql:<keyword>) without spaces")
+        }
+        let k = fallback_normalize_token(p)
+        if !fallback_is_valid_key(k) {
+            return .Err("invalid value for search.fallbacks: '$item' must be 'files', 'define', 'ai', a built-in fallback key, or 'ql:<keyword>'")
+        }
+        if !fallback_has(next, k) { next.push(k) }
+    }
+    OverrideStore.set_fallback_keys(mut ov, next)
+    .Ok(())
+}
+
+priv fn cfg_set_extensions_disabled(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    let raw = cfg_parse_list_items("extensions.disabled", val)?
+    let next: Vec<str> = []
+    for item in raw {
+        let k = std.text.trim(item)
+        if !k.starts_with("ext:") || k.len() <= 4 || cfg_has_ascii_space(k) {
+            return .Err("invalid value for extensions.disabled: '$k' must start with 'ext:' and contain no spaces")
+        }
+        if !next.contains(k) { next.push(k) }
+    }
+    ov.ext_off = next
+    .Ok(())
+}
+
+priv fn config_set_on_glass(mut g: GlassConfig, id: ConfigKey, val: std.json.Value, theme: Theme, platform: Platform) -> Result<(), str> {
+    match id {
+        ConfigKey.GlassPreset => {
+            let s = cfg_parse_enum_str("glass.preset", id, val, platform, false)?
+            let preset = match s {
+                "mist" => GlassPreset.Mist
+                "obsidian" => GlassPreset.Obsidian
+                "carbon" => GlassPreset.Carbon
+                "solid" => GlassPreset.Solid
+                _ => GlassPreset.Dusk
+            }
+            let bd = g.backdrop
+            g = GlassConfig.for_preset_in(preset, theme)
+            g.backdrop = bd
+            .Ok(())
+        }
+        ConfigKey.GlassBackdrop => {
+            let s = cfg_parse_enum_str("glass.backdrop", id, val, platform, false)?
+            g.backdrop = glass_backdrop_from_slug(s)
+            .Ok(())
+        }
+        _ => .Err("unsupported glass config key")
+    }
+}
+
+priv fn config_reset_on_glass(mut g: GlassConfig, id: ConfigKey, theme: Theme) {
+    match id {
+        ConfigKey.GlassPreset => {
+            let bd = g.backdrop
+            g = GlassConfig.for_preset_in(GlassPreset.Dusk, theme)
+            g.backdrop = bd
+        }
+        ConfigKey.GlassBackdrop => g.backdrop = GlassBackdrop.Auto
+        _ => ()
+    }
+}
+
+/// Validate `val` and write it into `ov` for an `Overrides`-backed key. Leaves `ov` untouched on error.
+priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.Value, platform: Platform) -> Result<(), str> {
+    config_set_on_overrides_with_sys(mut ov, idx, val, platform, 0)
+}
+
+/// Like `config_set_on_overrides`, also blocking `sys_drive` (e.g. `'e'`) as a Windows drive root
+/// in `search.file_include_folders` when non-zero.
+priv fn config_set_on_overrides_with_sys(mut ov: OverrideStore, idx: u64, val: std.json.Value, platform: Platform, sys_drive: u8) -> Result<(), str> {
+    let spec = CONFIG_SPECS[idx]
+    let key = spec.key
+    let id = spec.id
+    match id {
+        ConfigKey.MenuBarIcon => { ov.show_menu_bar_icon = cfg_parse_bool(key, val)?; ov.show_menu_bar_icon_set = true }
+        ConfigKey.DockIcon => { ov.show_dock_icon = cfg_parse_bool(key, val)?; ov.show_dock_icon_set = true }
+        ConfigKey.MeetingNotifications => { ov.meeting_notifications = cfg_parse_bool(key, val)?; ov.meeting_notifications_set = true }
+        ConfigKey.MenuBarMeeting => ov.menu_bar_meeting.enabled = cfg_parse_bool(key, val)?
+        ConfigKey.MenuBarMeetingLead => ov.menu_bar_meeting.lead_min = cfg_parse_u64_bounds(key, val, MENU_MEETING_LEAD_MIN, MENU_MEETING_LEAD_MAX)?
+        ConfigKey.MenuBarMeetingHideAfter => {
+            let s = cfg_parse_enum_str(key, id, val, platform, true)?
+            ov.menu_bar_meeting.hide_after = MeetingHideAfter.from_slug(s) ?? MeetingHideAfter.UntilEnd
+        }
+        ConfigKey.MenuBarMeetingHideTitles => ov.menu_bar_meeting.hide_titles = cfg_parse_bool(key, val)?
+        ConfigKey.MenuBarMeetingLinksOnly => ov.menu_bar_meeting.links_only = cfg_parse_bool(key, val)?
+        ConfigKey.CalcHistory => ov.record_calc_history = cfg_parse_bool(key, val)?
+        ConfigKey.DefaultCurrency => {
+            let raw = json_as_str(val) ?? return .Err("invalid value for default_currency: expected a 3-letter ISO fiat currency code")
+            ov.default_currency = rates_normalize_fiat_code(raw) ?? return .Err("invalid value for default_currency: expected a 3-letter ISO fiat currency code (for example USD, EUR, PLN)")
+            ov.default_currency_set = true
+        }
+        ConfigKey.EmojiSkinTone => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.emoji_skin_tone = EmojiSkinTone.from_slug(s) ?? EmojiSkinTone.Default
+        }
+        ConfigKey.WindowGaps => ov.window_gaps_pt = cfg_parse_u64_range(key, val, WIN_GAP_MAX_PT)?
+        ConfigKey.AlmostMaximizeSize => {
+            let s = cfg_parse_enum_str(key, id, val, platform, true)?
+            ov.almost_maximize_pct = win_almost_max_normalize(std.num.parse_u64(s) ?? WIN_ALMOST_MAX_DEFAULT_PCT)
+        }
+        ConfigKey.WindowCycling => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.window_cycling = WinHalfCycle.from_slug(s)
+        }
+        ConfigKey.ScreenSharePrivate => ov.screen_share_private = cfg_parse_bool(key, val)?
+        ConfigKey.AutoUpdates => { ov.auto_updates = cfg_parse_bool(key, val)?; ov.auto_updates_set = true }
+        ConfigKey.Appearance => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.appearance = if s == "dark" { AppearanceMode.Dark } else if s == "light" { AppearanceMode.Light } else { AppearanceMode.System }
+        }
+        ConfigKey.Accent => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.accent = match s {
+                "monochrome" => AccentPreset.Monochrome
+                "copper" => AccentPreset.Copper
+                "teal" => AccentPreset.Teal
+                _ => AccentPreset.Sapphire
+            }
+        }
+        ConfigKey.UiScale => ov.ui_scale = cfg_parse_enum_str(key, id, val, platform, false)?
+        ConfigKey.DefaultPanel => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.labs_focused_search = s == "compact"
+            ov.labs_focused_search_set = true
+        }
+        ConfigKey.AppIcon => ov.app_icon = cfg_parse_enum_str(key, id, val, platform, false)?
+        ConfigKey.AppIconThread => ov.app_icon_blood = cfg_parse_bool(key, val)?
+        ConfigKey.SearchFiles => ov.files_in_search = cfg_parse_bool(key, val)?
+        ConfigKey.SearchFileIncludeFolders => cfg_set_file_include_folders(mut ov, val, platform, sys_drive)?
+        ConfigKey.SearchFileIgnorePatterns => cfg_set_file_ignore_patterns(mut ov, val)?
+        ConfigKey.SearchClipboard => { ov.clip_in_search = cfg_parse_bool(key, val)?; ov.clip_in_search_set = true }
+        ConfigKey.SearchHideRowTypes => { ov.labs_hide_row_types = cfg_parse_bool(key, val)?; ov.labs_hide_row_types_set = true }
+        ConfigKey.SearchInlineAutocomplete => { ov.labs_inline_ghost = cfg_parse_bool(key, val)?; ov.labs_inline_ghost_set = true }
+        ConfigKey.SearchFallbacks => cfg_set_fallbacks(mut ov, val)?
+        ConfigKey.SummonHotkey => {
+            let raw = match val {
+                std.json.Value.Str { value } => value
+                _ => return .Err("invalid value for $key: expected auto or a shortcut chord (e.g. cmd+space, opt+space, ctrl+space, cmd+shift+space)")
+            }
+            if cfg_has_ctrl_ws(raw) {
+                return .Err("invalid value for $key: must not contain control whitespace")
+            }
+            let parsed = parse_summon_hotkey(raw, platform) ?? return .Err("invalid value for $key: '$raw' (expected auto, cmd+space, opt+space, ctrl+space, or a valid chord like cmd+shift+space)")
+            let explicit_custom = std.text.lower(std.text.trim(raw)).starts_with("custom:")
+            let keep_layout = !explicit_custom
+                && summon_hotkey_layout_ascii(ov.summon_hotkey) != 0
+                && summon_hotkey_slug_for(parsed, platform) == summon_hotkey_slug_for(ov.summon_hotkey, platform)
+            if !keep_layout {
+                if parsed != ov.summon_hotkey { ov.summon_hotkey_override = false }
+                ov.summon_hotkey = parsed
+            }
+        }
+        ConfigKey.CmdTabSwitcher => { ov.cmd_tab_switcher = cfg_parse_bool(key, val)?; ov.cmd_tab_switcher_set = true }
+        ConfigKey.CmdGraveSwitcher => ov.cmd_grave_switcher = cfg_parse_bool(key, val)?
+        ConfigKey.HotkeyToggleVisibility => ov.hotkey_toggle_visibility = cfg_parse_bool(key, val)?
+        ConfigKey.HyperkeyEnabled => ov.hyperkey.enabled = cfg_parse_bool(key, val)?
+        ConfigKey.HyperkeyKey => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.hyperkey.key = HyperkeyKey.from_slug(s)
+        }
+        ConfigKey.HyperkeyShift => ov.hyperkey.shift = cfg_parse_bool(key, val)?
+        ConfigKey.HyperkeyQuickPress => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.hyperkey.quick = match s {
+                "escape" => HyperkeyQuick.Escape, "caps" => HyperkeyQuick.CapsLock,
+                "summon" => HyperkeyQuick.Summon, _ => HyperkeyQuick.Nothing,
+            }
+        }
+        ConfigKey.SnippetsAutoExpand => {
+            let b = cfg_parse_bool(key, val)?
+            if platform.is_windows() {
+                ov.snippets_auto_expand_windows = b
+                ov.snippets_auto_expand_windows_set = true
+            } else {
+                ov.snippets_auto_expand = b
+                ov.snippets_auto_expand_set = true
+            }
+        }
+        ConfigKey.ScriptsScanPath => ov.scripts_scan_path = cfg_parse_bool(key, val)?
+        ConfigKey.ClipEnabled => { ov.clip_enabled = cfg_parse_bool(key, val)?; ov.clip_enabled_set = true }
+        ConfigKey.ClipEnterAction => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.clip_enter_action = if s == "copy" { ClipEnterAction.Copy } else { ClipEnterAction.Paste }
+        }
+        ConfigKey.ClipLinkPreviews => { ov.link_previews = cfg_parse_bool(key, val)?; ov.link_previews_set = true }
+        ConfigKey.ClipRetention => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.clip_retention = match s {
+                "1h" => ClipRetention.Hour, "1d" => ClipRetention.Day,
+                "7d" => ClipRetention.Week, "30d" => ClipRetention.Month,
+                "1y" => ClipRetention.Year, "forever" => ClipRetention.Forever,
+                _ => ClipRetention.Quarter,
+            }
+        }
+        ConfigKey.ClipMaxItems => {
+            let s = cfg_parse_enum_str(key, id, val, platform, true)?
+            ov.clip_max_items = match s {
+                "500" => ClipMaxItems.FiveHundred, "5000" => ClipMaxItems.FiveThousand,
+                "unlimited" => ClipMaxItems.Unlimited, _ => ClipMaxItems.TwoThousand,
+            }
+        }
+        ConfigKey.ClipMaxBytes => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.clip_max_bytes = match s {
+                "2gb" => ClipMaxBytes.Gb2, "5gb" => ClipMaxBytes.Gb5,
+                "unlimited" => ClipMaxBytes.Unlimited, _ => ClipMaxBytes.Mb512,
+            }
+        }
+        ConfigKey.ClipIgnoreSecrets => ov.ignore_secrets = cfg_parse_bool(key, val)?
+        ConfigKey.ClipEncrypt => ov.clip_encrypt = cfg_parse_bool(key, val)?
+        ConfigKey.ClipIgnoredApps => cfg_set_ignored_apps(mut ov, val)?
+        ConfigKey.ClipIgnoredPatterns => cfg_set_ignored_patterns(mut ov, val)?
+        ConfigKey.ExtensionsDisabled => cfg_set_extensions_disabled(mut ov, val)?
+        ConfigKey.LabsExpandMotion => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.labs_expand_spring = s == "spring"
+            ov.labs_expand_spring_set = true
+        }
+        ConfigKey.LaunchAtLogin | ConfigKey.GlassPreset | ConfigKey.GlassBackdrop
+            | ConfigKey.GifProvider | ConfigKey.GifKlipyKey | ConfigKey.GifGiphyKey => {
+            return .Err("unsupported overrides config key: $key")
+        }
+    }
+    .Ok(())
+}
+
+/// Reset one `Overrides`-backed key to its unset default so `OverrideStore.encode_tsv` omits its row.
+priv fn config_reset_on_overrides(mut ov: OverrideStore, id: ConfigKey, platform: Platform) {
+    match id {
+        ConfigKey.MenuBarIcon => { ov.show_menu_bar_icon = false; ov.show_menu_bar_icon_set = false }
+        ConfigKey.DockIcon => { ov.show_dock_icon = false; ov.show_dock_icon_set = false }
+        ConfigKey.MeetingNotifications => { ov.meeting_notifications = false; ov.meeting_notifications_set = false }
+        ConfigKey.MenuBarMeeting => ov.menu_bar_meeting.enabled = false
+        ConfigKey.MenuBarMeetingLead => ov.menu_bar_meeting.lead_min = MENU_MEETING_LEAD_DEFAULT
+        ConfigKey.MenuBarMeetingHideAfter => ov.menu_bar_meeting.hide_after = MeetingHideAfter.UntilEnd
+        ConfigKey.MenuBarMeetingHideTitles => ov.menu_bar_meeting.hide_titles = false
+        ConfigKey.MenuBarMeetingLinksOnly => ov.menu_bar_meeting.links_only = false
+        ConfigKey.CalcHistory => ov.record_calc_history = true
+        ConfigKey.DefaultCurrency => { ov.default_currency = DEFAULT_CURRENCY; ov.default_currency_set = false }
+        ConfigKey.EmojiSkinTone => ov.emoji_skin_tone = EmojiSkinTone.Default
+        ConfigKey.WindowGaps => ov.window_gaps_pt = 0
+        ConfigKey.AlmostMaximizeSize => ov.almost_maximize_pct = WIN_ALMOST_MAX_DEFAULT_PCT
+        ConfigKey.WindowCycling => ov.window_cycling = WinHalfCycle.Sizes
+        ConfigKey.ScreenSharePrivate => ov.screen_share_private = false
+        ConfigKey.AutoUpdates => { ov.auto_updates = true; ov.auto_updates_set = false }
+        ConfigKey.Appearance => ov.appearance = AppearanceMode.System
+        ConfigKey.Accent => ov.accent = AccentPreset.Sapphire
+        ConfigKey.UiScale => ov.ui_scale = "default"
+        ConfigKey.DefaultPanel => { ov.labs_focused_search = false; ov.labs_focused_search_set = false }
+        ConfigKey.AppIcon => ov.app_icon = DEFAULT_APP_ICON
+        ConfigKey.AppIconThread => ov.app_icon_blood = false
+        ConfigKey.SearchFiles => ov.files_in_search = true
+        ConfigKey.SearchFileIncludeFolders => ov.file_include_folders = []
+        ConfigKey.SearchFileIgnorePatterns => ov.file_ignore_patterns = []
+        ConfigKey.SearchClipboard => { ov.clip_in_search = true; ov.clip_in_search_set = false }
+        ConfigKey.SearchHideRowTypes => { ov.labs_hide_row_types = true; ov.labs_hide_row_types_set = false }
+        ConfigKey.SearchInlineAutocomplete => { ov.labs_inline_ghost = true; ov.labs_inline_ghost_set = false }
+        ConfigKey.SearchFallbacks => { ov.fallbacks = []; ov.fallbacks_set = false }
+        ConfigKey.SummonHotkey => { ov.summon_hotkey = SummonHotkey.Auto; ov.summon_hotkey_override = false }
+        ConfigKey.CmdTabSwitcher => { ov.cmd_tab_switcher = false; ov.cmd_tab_switcher_set = false }
+        ConfigKey.CmdGraveSwitcher => ov.cmd_grave_switcher = true
+        ConfigKey.HotkeyToggleVisibility => ov.hotkey_toggle_visibility = false
+        ConfigKey.HyperkeyEnabled => ov.hyperkey.enabled = false
+        ConfigKey.HyperkeyKey => ov.hyperkey.key = HyperkeyKey.CapsLock
+        ConfigKey.HyperkeyShift => ov.hyperkey.shift = false
+        ConfigKey.HyperkeyQuickPress => ov.hyperkey.quick = HyperkeyQuick.Nothing
+        ConfigKey.SnippetsAutoExpand => if platform.is_windows() {
+            ov.snippets_auto_expand_windows = false
+            ov.snippets_auto_expand_windows_set = false
+        } else {
+            ov.snippets_auto_expand = true
+            ov.snippets_auto_expand_set = false
+        }
+        ConfigKey.ScriptsScanPath => ov.scripts_scan_path = false
+        ConfigKey.ClipEnabled => { ov.clip_enabled = true; ov.clip_enabled_set = false }
+        ConfigKey.ClipEnterAction => ov.clip_enter_action = ClipEnterAction.Paste
+        ConfigKey.ClipLinkPreviews => { ov.link_previews = true; ov.link_previews_set = false }
+        ConfigKey.ClipRetention => ov.clip_retention = ClipRetention.Quarter
+        ConfigKey.ClipMaxItems => ov.clip_max_items = ClipMaxItems.TwoThousand
+        ConfigKey.ClipMaxBytes => ov.clip_max_bytes = ClipMaxBytes.Mb512
+        ConfigKey.ClipIgnoreSecrets => ov.ignore_secrets = true
+        ConfigKey.ClipEncrypt => ov.clip_encrypt = false
+        ConfigKey.ClipIgnoredApps => {
+            ov.clip_ignore = []
+            ov.clip_ignore_set = Map.new()
+            OverrideStore.seed_default_clip_ignore(mut ov)
+        }
+        ConfigKey.ClipIgnoredPatterns => ov.ignored_patterns = []
+        ConfigKey.ExtensionsDisabled => ov.ext_off = []
+        ConfigKey.LabsExpandMotion => { ov.labs_expand_spring = false; ov.labs_expand_spring_set = false }
+        ConfigKey.LaunchAtLogin | ConfigKey.GlassPreset | ConfigKey.GlassBackdrop
+            | ConfigKey.GifProvider | ConfigKey.GifKlipyKey | ConfigKey.GifGiphyKey => ()
+    }
+}
+
+/// Validate and apply one `Gif`-backed key (`gif.tsv`). Never echoes API key values in errors.
+priv fn config_set_on_gif(mut cfg: GifConfig, id: ConfigKey, key: str, val: std.json.Value, platform: Platform) -> Result<(), str> {
+    match id {
+        ConfigKey.GifProvider => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            cfg.provider = GifProvider.parse(s) ?? return .Err("invalid value for gif.provider")
+            .Ok(())
+        }
+        ConfigKey.GifKlipyKey | ConfigKey.GifGiphyKey => {
+            let raw = std.text.trim(json_as_str(val) ?? return .Err("invalid value for $key: expected a string"))
+            if raw.len() > 0 && !gif_api_key_valid(raw) {
+                return .Err("invalid value for $key: must be printable ASCII without spaces (max $GIF_ONLINE_MAX_KEY_LEN chars)")
+            }
+            if id is ConfigKey.GifKlipyKey { cfg.klipy_key = raw } else { cfg.giphy_key = raw }
+            .Ok(())
+        }
+        _ => .Err("unsupported gif config key: $key")
+    }
+}
+
+priv fn config_reset_on_gif(mut cfg: GifConfig, id: ConfigKey) {
+    match id {
+        ConfigKey.GifProvider => cfg.provider = GifProvider.Off
+        ConfigKey.GifKlipyKey => cfg.klipy_key = ""
+        ConfigKey.GifGiphyKey => cfg.giphy_key = ""
+        _ => ()
+    }
+}
+
+/// Reset every `Overrides`-backed setting while preserving pins, aliases, hotkeys, hidden items,
+/// and internal first-run state (`onboarding_done`, `contacts_opened`). Returns changed key indices.
+priv fn config_reset_all_overrides(mut ov: OverrideStore, platform: Platform) -> Vec<u64> {
+    let before = ConfigSnapshot { ov: ov.clone(), glass: GlassConfig {}, platform, login_item: false, }
+    let changed: Vec<u64> = []
+    for i: u64 in 0..CONFIG_SPEC_COUNT {
+        if !(CONFIG_SPECS[i].store is ConfigStoreKind.Overrides) { continue }
+        let id = CONFIG_SPECS[i].id
+        // Never silently decrypt clipboard history on reset --all; toggle clipboard.encrypt explicitly.
+        if id is ConfigKey.ClipEncrypt { continue }
+        let prev = config_value_json(id, before)
+        config_reset_on_overrides(mut ov, id, platform)
+        let after = config_default_json(id, platform)
+        if prev != after { changed.push(i) }
+    }
+    ov.snippets_auto_expand = true
+    ov.snippets_auto_expand_set = false
+    ov.snippets_auto_expand_windows = false
+    ov.snippets_auto_expand_windows_set = false
+    changed
+}
+
+/// Reset every override-backed setting and report `default_currency` in the changed indices
+/// only when its effective value (after applying `locale_currency`) actually changes.
+priv fn config_reset_all_overrides_for_locale(mut ov: OverrideStore, platform: Platform, locale_currency: str) -> Vec<u64> {
+    locale_apply_default_currency(mut ov, locale_currency)
+    let prev_currency = ov.default_currency.clone()
+    let raw = config_reset_all_overrides(mut ov, platform)
+    locale_apply_default_currency(mut ov, locale_currency)
+    let currency_changed = ov.default_currency != prev_currency
+    let out: Vec<u64> = []
+    let saw_currency = false
+    for ix in raw {
+        if CONFIG_SPECS[ix].id is ConfigKey.DefaultCurrency {
+            if !currency_changed { continue }
+            saw_currency = true
+        }
+        out.push(ix)
+    }
+    if currency_changed && !saw_currency {
+        if config_find_idx("default_currency") is .Some(ix) { out.push(ix) }
+    }
+    out
+}

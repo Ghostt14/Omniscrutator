@@ -1,0 +1,564 @@
+/// Read-only Firefox bookmark discovery, mtime-cached loading, parsing, and Root search injection.
+/// Real Firefox profiles are read only in live mode; demo/headless runs and unit tests never touch them.
+namespace switchblade
+
+pub const FIREFOX_BOOKMARKS_READ_CAP: u64 = 2_097_152
+priv const FIREFOX_MAX_PROFILES: u64 = 16
+priv const FIREFOX_MAX_INI_BYTES: u64 = 262_144
+priv const FIREFOX_MAX_DB_BYTES: u64 = 134_217_728
+priv const FIREFOX_MAX_BOOKMARKS: u64 = 5000
+priv const FIREFOX_MAX_TITLE_BYTES: u64 = 256
+priv const FIREFOX_MAX_FOLDER_BYTES: u64 = 256
+priv const FIREFOX_MAX_URL_BYTES: u64 = 2048
+priv const FIREFOX_MAX_PATH_BYTES: u64 = 1024
+priv const FIREFOX_MAX_ROOT_HITS: u64 = 8
+priv const FIREFOX_BOOKMARK_PRIOR_CB: i64 = 920
+priv const FIREFOX_WIRE_HEADER: str = "BM_V1"
+
+/// One deduplicated, sanitized Firefox bookmark kept in memory for Root search.
+pub struct BookmarkEntry {
+    pub title: str
+    pub title_lower: str
+    pub url: str
+    pub url_lower: str
+    pub folder: str
+    pub folder_lower: str
+    pub ws_mask: u64
+}
+
+/// Cached Firefox bookmark index; allocates zero heap bytes when Firefox is absent.
+pub struct BookmarksState {
+    pub items: Vec<BookmarkEntry> = []
+    pub sig: str = ""
+    pub checked: bool = false
+}
+
+priv fn bm_trim_slashes(path: str, is_windows: bool) -> str {
+    let end = path.len()
+    let min_len: u64 = if is_windows && end >= 3 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' { 3 } else if !is_windows && end >= 1 && path.byte(0) == '/' { 1 } else { 0 }
+    while end > min_len {
+        let b = path.byte(end - 1)
+        if b == '/' || (is_windows && b == '\\') {
+            end = end - 1
+        } else {
+            break ()
+        }
+    }
+    path[0..end].clone()
+}
+
+priv fn bm_join_path(base: str, child: str, is_windows: bool) -> str {
+    let sep = if is_windows { "\\" } else { "/" }
+    let b = bm_trim_slashes(base, is_windows)
+    if b.len() == 0 { return child.clone() }
+    let last = b.byte(b.len() - 1)
+    if last == '/' || (is_windows && last == '\\') { "${b}${child}" } else { "${b}${sep}${child}" }
+}
+
+/// XDG native Firefox profile root on Linux (Firefox 147+): absolute `$XDG_CONFIG_HOME/mozilla/firefox`,
+/// falling back to `~/.config/mozilla/firefox` when unset, empty, or relative per the XDG Base Directory spec.
+priv fn firefox_linux_xdg_root(user_home: str, xdg_config_home: str) -> str {
+    let cfg = std.text.trim(xdg_config_home)
+    if cfg.len() > 0 && cfg.byte(0) == '/' && !bm_has_control_byte(cfg) {
+        bm_join_path(cfg, "mozilla/firefox", false)
+    } else if user_home.len() > 0 {
+        bm_join_path(user_home, ".config/mozilla/firefox", false)
+    } else {
+        ""
+    }
+}
+
+priv fn bm_has_profiles_ini(root: str, is_windows: bool) -> bool needs { std.sys.Fs } {
+    let ini_path = bm_join_path(root, "profiles.ini", is_windows)
+    match (try std.sys.Fs.stat(ini_path)).ok() {
+        .Some(meta) => meta.kind is std.sys.FileKind.File && meta.len > 0
+        .None => false
+    }
+}
+
+/// Standard Firefox profile-root directories for `platform` (each may contain `profiles.ini`).
+/// On Linux, Firefox 147+ keeps `~/.mozilla/firefox` when it already exists or `MOZ_LEGACY_HOME=1`
+/// (`use_legacy_only`), and otherwise uses the XDG config directory.
+priv fn firefox_profile_roots(platform: Platform, user_home: str, win_env: WinEnv, xdg_config_home: str, use_legacy_only: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    match platform {
+        Platform.MacOS => {
+            if user_home.len() > 0 {
+                out.push(bm_join_path(user_home, "Library/Application Support/Firefox", false))
+            }
+        }
+        Platform.Linux => {
+            let legacy = if user_home.len() > 0 { bm_join_path(user_home, ".mozilla/firefox", false) } else { "" }
+            if legacy.len() > 0 {
+                out.push(legacy.clone())
+            }
+            if !use_legacy_only {
+                let xdg = firefox_linux_xdg_root(user_home, xdg_config_home)
+                if xdg.len() > 0 && xdg != legacy {
+                    out.push(xdg)
+                }
+            }
+            if user_home.len() > 0 {
+                out.push(bm_join_path(user_home, ".var/app/org.mozilla.firefox/.mozilla/firefox", false))
+                out.push(bm_join_path(user_home, "snap/firefox/common/.mozilla/firefox", false))
+            }
+        }
+        Platform.Windows => {
+            let appdata = win_env.vars.get_cloned("APPDATA") ?? ""
+            if appdata.len() > 0 {
+                out.push(bm_join_path(appdata, "Mozilla\\Firefox", true))
+            } else if user_home.len() > 0 {
+                out.push(bm_join_path(user_home, "AppData\\Roaming\\Mozilla\\Firefox", true))
+            }
+        }
+    }
+    out
+}
+
+priv fn bm_has_control_byte(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b == 0x7f { return true }
+    }
+    false
+}
+
+priv fn bm_has_drive_prefix(s: str) -> bool {
+    s.len() >= 2 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == ':'
+}
+
+priv fn bm_has_dotdot_segment(s: str) -> bool {
+    let start: u64 = 0
+    for i: u64 in 0..=s.len() {
+        let at_sep = i == s.len() || s.byte(i) == '/' || s.byte(i) == '\\'
+        if at_sep {
+            if i > start && s[start..i] == ".." { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn bm_resolve_profile_dir(root: str, raw_path: str, is_relative: bool, is_windows: bool) -> Option<str> {
+    let p = std.text.trim(raw_path)
+    if p.len() == 0 || p.len() > FIREFOX_MAX_PATH_BYTES || bm_has_control_byte(p) || bm_has_dotdot_segment(p) {
+        return .None
+    }
+    if is_relative {
+        let first = p.byte(0)
+        if first == '/' || first == '\\' || bm_has_drive_prefix(p) { return .None }
+        let norm = if is_windows { p.replace("/", "\\") } else {
+            if p.contains("\\") { return .None }
+            p.clone()
+        }
+        let cleaned = bm_trim_slashes(norm, is_windows)
+        if cleaned.len() == 0 || cleaned == "." { return .None }
+        .Some(bm_join_path(root, cleaned, is_windows))
+    } else if is_windows {
+        // Require a local drive-letter absolute path; skip UNC/network paths.
+        if p.len() < 3 || !bm_has_drive_prefix(p) { return .None }
+        let sep = p.byte(2)
+        if sep != '\\' && sep != '/' { return .None }
+        .Some(bm_trim_slashes(p.replace("/", "\\"), true))
+    } else {
+        if p.byte(0) != '/' { return .None }
+        .Some(bm_trim_slashes(p, false))
+    }
+}
+
+priv fn bm_flush_ini_profile(
+    root: str,
+    in_profile: bool,
+    raw_path: str,
+    is_relative: bool,
+    is_default: bool,
+    is_windows: bool,
+    mut defaults: Vec<str>,
+    mut others: Vec<str>,
+) {
+    if !in_profile || raw_path.len() == 0 { return () }
+    if bm_resolve_profile_dir(root, raw_path, is_relative, is_windows) is .Some(dir) {
+        if is_default { defaults.push(dir) } else { others.push(dir) }
+    }
+}
+
+/// Parse Firefox `profiles.ini` into bounded, deduplicated profile directories (default profiles first).
+priv fn firefox_parse_profiles_ini(root: str, ini: str, is_windows: bool) -> Vec<str> {
+    let defaults: Vec<str> = []
+    let others: Vec<str> = []
+    let in_profile = false
+    let cur_path = ""
+    let cur_rel = true
+    let cur_def = false
+    for raw_line in std.text.split(ini, "\n") {
+        let line = std.text.trim(raw_line)
+        if line.len() == 0 || line.byte(0) == ';' || line.byte(0) == '#' { continue }
+        if line.byte(0) == '[' && line.byte(line.len() - 1) == ']' {
+            bm_flush_ini_profile(root, in_profile, cur_path, cur_rel, cur_def, is_windows, mut defaults, mut others)
+            let sec = std.text.ascii_lower_str(std.text.trim(line[1..line.len() - 1]))
+            in_profile = sec.starts_with("profile")
+            cur_path = ""
+            cur_rel = true
+            cur_def = false
+            continue
+        }
+        if !in_profile { continue }
+        let eq = (try std.text.find(line, "=")).ok() ?? continue
+        let key = std.text.ascii_lower_str(std.text.trim(line[0..eq]))
+        let val = std.text.trim(line[eq + 1..line.len()])
+        if key == "path" {
+            cur_path = val.clone()
+        } else if key == "isrelative" {
+            cur_rel = val != "0"
+        } else if key == "default" {
+            cur_def = val == "1"
+        }
+    }
+    bm_flush_ini_profile(root, in_profile, cur_path, cur_rel, cur_def, is_windows, mut defaults, mut others)
+
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for d in defaults {
+        if out.len() >= FIREFOX_MAX_PROFILES { break () }
+        if !seen.contains_str(d) {
+            seen.insert(d.clone(), true)
+            out.push(d.clone())
+        }
+    }
+    for d in others {
+        if out.len() >= FIREFOX_MAX_PROFILES { break () }
+        if !seen.contains_str(d) {
+            seen.insert(d.clone(), true)
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Byte-wise ASCII case-insensitive prefix check (safe on arbitrary UTF-8 without slicing mid-codepoint).
+priv fn bm_starts_with_ascii_ci(s: str, lower_prefix: str) -> bool {
+    if s.len() < lower_prefix.len() { return false }
+    for i: u64 in 0..lower_prefix.len() {
+        let b = s.byte(i)
+        let lb: u8 = if b >= 'A' && b <= 'Z' { b + ('a' - 'A') } else { b }
+        if lb != lower_prefix.byte(i) { return false }
+    }
+    true
+}
+
+/// True only for `http://` and `https://` URLs with a non-empty host, no whitespace/control bytes, and bounded length.
+priv fn bookmark_url_allowed(url: str) -> bool {
+    if url.len() == 0 || url.len() > FIREFOX_MAX_URL_BYTES { return false }
+    let after: u64 = if url.len() > 8 && bm_starts_with_ascii_ci(url, "https://") {
+        8
+    } else if url.len() > 7 && bm_starts_with_ascii_ci(url, "http://") {
+        7
+    } else {
+        return false
+    }
+    let hb = url.byte(after)
+    if hb == '/' || hb == '?' || hb == '#' { return false }
+    for i: u64 in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b == 0x7f { return false }
+    }
+    true
+}
+
+/// Strip ASCII control bytes (including tabs and newlines), collapse runs of spaces, trim, and cap on a UTF-8 boundary.
+priv fn bookmark_clean_text(raw: str, max_bytes: u64) -> str {
+    if raw.len() == 0 || max_bytes == 0 { return "" }
+    let end = if raw.len() > max_bytes { raw.floor_char_boundary(max_bytes) } else { raw.len() }
+    let buf = std.bytes.Bytes.with_capacity(end)
+    let prev_space = true
+    for i: u64 in 0..end {
+        let b = raw.byte(i)
+        let ch: u8 = if b < ' ' || b == 0x7f { ' ' } else { b }
+        if ch == ' ' {
+            if prev_space { continue }
+            prev_space = true
+        } else {
+            prev_space = false
+        }
+        buf.push_byte(ch)
+    }
+    std.text.trim(bytes_into_str(buf)).clone()
+}
+
+priv fn bookmark_host_display(url: str) -> str {
+    let start: u64 = if bm_starts_with_ascii_ci(url, "https://") {
+        8
+    } else if bm_starts_with_ascii_ci(url, "http://") {
+        7
+    } else {
+        0
+    }
+    let rest = url[start..url.len()]
+    let host_start = if rest.len() > 4 && bm_starts_with_ascii_ci(rest, "www.") { start + 4 } else { start }
+    let end = host_start
+    while end < url.len() {
+        let b = url.byte(end)
+        if b == '/' || b == '?' || b == '#' { break () }
+        end = end + 1
+    }
+    if end > host_start { url[host_start..end].clone() } else { url.clone() }
+}
+
+/// Append validated, deduplicated rows from one `BM_V1` TSV payload into `out`.
+/// Returns `true` when `raw` begins with the `BM_V1` header (including a valid empty database).
+priv fn firefox_parse_bookmarks_tsv(raw: str, mut out: Vec<BookmarkEntry>, mut seen: Map<str, bool>) -> bool {
+    if raw.len() == 0 { return false }
+    let saw_header = false
+    for line in std.text.split(raw, "\n") {
+        if !saw_header {
+            if std.text.trim(line) != FIREFOX_WIRE_HEADER { return false }
+            saw_header = true
+            continue
+        }
+        if out.len() >= FIREFOX_MAX_BOOKMARKS { break () }
+        if line.len() == 0 { continue }
+        let cols = std.text.split(line, "\t")
+        if cols.len() < 2 { continue }
+        let url = std.text.trim(cols[1]).clone()
+        if !bookmark_url_allowed(url) { continue }
+        if seen.contains_str(url) { continue }
+        let raw_title = bookmark_clean_text(cols[0], FIREFOX_MAX_TITLE_BYTES)
+        let title = if raw_title.len() > 0 { raw_title } else { bookmark_host_display(url) }
+        let folder = if cols.len() >= 3 { bookmark_clean_text(cols[2], FIREFOX_MAX_FOLDER_BYTES) } else { "" }
+        let title_lower = idx_lower(title)
+        let url_lower = std.text.ascii_lower_str(url)
+        let folder_lower = if folder.len() > 0 { idx_lower(folder) } else { "" }
+        let ws_mask = if title.len() == title_lower.len() { compute_word_starts(title) } else { compute_word_starts(title_lower) }
+        seen.insert(url.clone(), true)
+        out.push(BookmarkEntry { title, title_lower, url, url_lower, folder, folder_lower, ws_mask })
+    }
+    true
+}
+
+/// Discover existing `places.sqlite` files and build their `(path, size, mtime, wal_size, wal_mtime)` signature.
+priv fn firefox_discover_dbs(roots: Vec<str>, is_windows: bool) -> (Vec<str>, str) needs { std.sys.Fs } {
+    let dbs: Vec<str> = []
+    let seen_db: Map<str, bool> = Map.new()
+    let sig_buf = std.bytes.Bytes.new()
+    for root in roots {
+        if dbs.len() >= FIREFOX_MAX_PROFILES { break () }
+        let ini_path = bm_join_path(root, "profiles.ini", is_windows)
+        let ini_meta = (try std.sys.Fs.stat(ini_path)).ok() ?? continue
+        if !(ini_meta.kind is std.sys.FileKind.File) || ini_meta.len == 0 || ini_meta.len > FIREFOX_MAX_INI_BYTES {
+            continue
+        }
+        let ini_text = (try std.sys.Fs.read_text(ini_path)).ok() ?? continue
+        let dirs = firefox_parse_profiles_ini(root, ini_text, is_windows)
+        for dir in dirs {
+            if dbs.len() >= FIREFOX_MAX_PROFILES { break () }
+            let db_path = bm_join_path(dir, "places.sqlite", is_windows)
+            if seen_db.contains_str(db_path) { continue }
+            let db_meta = (try std.sys.Fs.stat(db_path)).ok() ?? continue
+            if !(db_meta.kind is std.sys.FileKind.File) || db_meta.len == 0 || db_meta.len > FIREFOX_MAX_DB_BYTES {
+                continue
+            }
+            let wal_path = "${db_path}-wal"
+            let (wal_sz, wal_ns): (u64, i64) = match (try std.sys.Fs.stat(wal_path)).ok() {
+                .Some(wm) if wm.kind is std.sys.FileKind.File => (wm.len, wm.modified.ns)
+                _ => (0, 0)
+            }
+            seen_db.insert(db_path.clone(), true)
+            sig_buf.push_str("${db_path}:${db_meta.len}:${db_meta.modified.ns}:${wal_sz}:${wal_ns}|")
+            dbs.push(db_path)
+        }
+    }
+    (dbs, bytes_into_str(sig_buf))
+}
+
+/// Reload Firefox bookmarks from `roots` only when a `places.sqlite` or `-wal` size/mtime changes.
+/// Returns `true` when the in-memory bookmark list changed.
+priv fn bookmarks_refresh_from_roots(mut bs: BookmarksState, roots: Vec<str>, is_windows: bool) -> bool needs { Tabs, std.sys.Fs } {
+    let (dbs, sig) = firefox_discover_dbs(roots, is_windows)
+    if bs.checked && sig == bs.sig { return false }
+    if dbs.len() == 0 {
+        let had = bs.items.len() > 0
+        if had { bs.items = [] }
+        bs.sig = ""
+        bs.checked = true
+        return had
+    }
+    let next: Vec<BookmarkEntry> = []
+    let seen: Map<str, bool> = Map.new()
+    let any_ok = false
+    let any_failed = false
+    for db_path in dbs {
+        if next.len() >= FIREFOX_MAX_BOOKMARKS { break () }
+        let raw = Tabs.read_firefox_bookmarks(db_path)
+        if firefox_parse_bookmarks_tsv(raw, mut next, mut seen) {
+            any_ok = true
+        } else {
+            any_failed = true
+        }
+    }
+    if !any_ok {
+        // Keep previously loaded bookmarks across a transient mid-checkpoint read failure.
+        if bs.items.len() == 0 {
+            bs.sig = sig
+            bs.checked = true
+        }
+        return false
+    }
+    if any_failed {
+        // Keep previously loaded bookmarks and leave `sig` uncommitted so a failed profile is
+        // retried on the next refresh even when file sizes and mtimes do not change.
+        if bs.items.len() == 0 && next.len() > 0 {
+            bs.items = next
+            bs.checked = true
+            return true
+        }
+        return false
+    }
+    bs.items = next
+    bs.sig = sig
+    bs.checked = true
+    true
+}
+
+/// Refresh live Firefox bookmarks when `places.sqlite` / `-wal` changed. No-op in demo or headless runs.
+priv fn app_bookmarks_refresh(mut st: LauncherState) -> bool needs { Tabs, std.sys.Fs } {
+    if !st.is_live() { return false }
+    let use_legacy_only = st.platform is Platform.Linux && (
+        st.rt.moz_legacy_home
+        || (st.rt.user_home.len() > 0 && bm_has_profiles_ini(bm_join_path(st.rt.user_home, ".mozilla/firefox", false), false))
+    )
+    let roots = firefox_profile_roots(st.platform, st.rt.user_home, st.rt.win_env, st.rt.xdg_config_home, use_legacy_only)
+    if roots.len() == 0 { return false }
+    bookmarks_refresh_from_roots(mut st.live.bookmarks, roots, st.platform.is_windows())
+}
+
+priv fn bookmark_subtitle(b: BookmarkEntry) -> str {
+    let host = bookmark_host_display(b.url)
+    let show_host = host.len() > 0 && host != b.title
+    if b.folder.len() > 0 && show_host {
+        "Firefox · ${b.folder} · ${host}"
+    } else if b.folder.len() > 0 {
+        "Firefox · ${b.folder}"
+    } else if show_host {
+        "Firefox · ${host}"
+    } else {
+        "Firefox"
+    }
+}
+
+priv fn bookmark_score(b: BookmarkEntry, terms: Vec<str>) -> MatchReceipt {
+    let tot: i64 = 0
+    let hl: u64 = 0
+    let best_cls = MatchClass.None
+    for t in terms {
+        let tm = match_sw_full(b.title, b.title_lower, b.ws_mask, t, false)
+        let best_cb = tm.lexical_cb
+        let best_hl = tm.hl_mask64
+        let t_cls = tm.class
+        let um = match_contiguous(b.url_lower, b.url_lower, 0, t)
+        if um.lexical_cb > 0 {
+            let scaled = (um.lexical_cb * 65) / 100
+            if scaled > best_cb {
+                best_cb = scaled
+                best_hl = 0
+                t_cls = um.class
+            }
+        }
+        if b.folder_lower.len() > 0 {
+            let fm = match_contiguous(b.folder_lower, b.folder_lower, 0, t)
+            if fm.lexical_cb > 0 {
+                let scaled = (fm.lexical_cb * 60) / 100
+                if scaled > best_cb {
+                    best_cb = scaled
+                    best_hl = 0
+                    t_cls = fm.class
+                }
+            }
+        }
+        if best_cb <= 0 { return MatchReceipt {} }
+        tot = tot + best_cb
+        hl = hl | best_hl
+        best_cls = t_cls
+    }
+    MatchReceipt { class: best_cls, lexical_cb: tot, hl_mask64: hl }
+}
+
+priv struct ScoredBookmark {
+    idx: u64
+    rc: RankReceipt
+}
+
+/// Insert up to `FIREFOX_MAX_ROOT_HITS` ranked Firefox bookmark matches into Root search for 2+ char queries.
+priv fn inject_root_bookmark_hits(
+    mut rows: Vec<DisplayRow>,
+    bs: BookmarksState,
+    usage: UsageStore,
+    query: str,
+    now_s: i64,
+    limit: u64,
+) {
+    if bs.items.len() == 0 || limit == 0 { return () }
+    let trimmed = std.text.trim(query)
+    if trimmed.char_count() < 2 { return () }
+    let terms = split_query_terms(trimmed)
+    if terms.len() == 0 { return () }
+    let q_low = std.text.lower(trimmed)
+    let cap = std.num.min(FIREFOX_MAX_ROOT_HITS, limit)
+    let top: Vec<ScoredBookmark> = []
+    let has_usage = usage.stats.len() > 0
+    for i: u64 in 0..bs.items.len() {
+        let b = bs.items[i]
+        let mr = bookmark_score(b, terms)
+        if mr.lexical_cb <= 0 { continue }
+        let (frec, aff, latched): (i64, i64, bool) = if has_usage {
+            let uk = "bookmark:firefox:${b.url}"
+            let f = UsageStore.frecency_cb(usage, uk, now_s)
+            let (a, l) = UsageStore.affinity_cb_and_latch(usage, uk, q_low, now_s)
+            (f, a, l)
+        } else {
+            (0, 0, false)
+        }
+        let stratum: u64 = if latched { 4 } else { 3 }
+        let post = FIREFOX_BOOKMARK_PRIOR_CB + frec + mr.lexical_cb + aff
+        let tie = 30000 - std.num.min(i, 30000)
+        let rk = pack_rank_key(stratum, post, mr.lexical_cb, 0, tie)
+        if top.len() >= cap && rk <= top[cap - 1].rc.rank_key { continue }
+        let rc = RankReceipt {
+            rank_key: rk,
+            stratum,
+            prior_cb: FIREFOX_BOOKMARK_PRIOR_CB,
+            frecency_cb: frec,
+            lexical_cb: mr.lexical_cb,
+            affinity_cb: aff,
+            hl_mask64: mr.hl_mask64,
+            class: mr.class,
+        }
+        top.insert_top_k(ScoredBookmark { idx: i, rc }, cap, |a: ScoredBookmark, b: ScoredBookmark| -> bool {
+            a.rc.rank_key > b.rc.rank_key
+        })
+    }
+    for hit in top {
+        let b = bs.items[hit.idx]
+        let rc = hit.rc.clone()
+        res_insert_ranked(mut rows, DisplayRow {
+            kind: DisplayRowKind.Bookmark,
+            title: b.title.clone(),
+            subtitle: bookmark_subtitle(b),
+            kind_label: "Bookmark",
+            copy_text: b.url.clone(),
+            uri_key: "bookmark:firefox:${b.url}",
+            hl_mask64: rc.hl_mask64,
+            rank_key: rc.rank_key,
+            receipt: rc,
+            sf_symbol: "bookmark.fill",
+            url: b.url.clone(),
+        }, limit)
+    }
+}
+
+/// Actions shown in the Root ⌘K menu for a Firefox bookmark row.
+priv fn build_bookmark_actions() -> Vec<RowAction> {
+    [
+        act_make(RowActionKind.OpenUrl, "Open in Browser", "globe", "↵"),
+        act_make(RowActionKind.CopyUrl, "Copy URL", "link", "⌘⇧C"),
+    ]
+}

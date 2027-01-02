@@ -1,0 +1,738 @@
+/// Hermetic, real in-process reload proof. Run only in a disposable worktree.
+/// Requires an already-built hot host and a watch-capable Blood compiler and
+/// isolated store (scripts/hot-build.sh). Temporary source edits are restored on
+/// exit (both success and failure); all sockets and PNGs are scratch.
+namespace sb_hot_proof
+
+priv const NS_PER_SEC: u64 = 1_000_000_000
+priv const SIGTERM: i32 = 15
+
+priv struct ToolError { priv msg: str }
+priv struct Msg { priv source: str, priv raw: str, priv at_ns: u64 }
+priv struct StreamTail { priv name: str, priv path: str, priv off: u64 }
+priv struct LogState { priv tmp: str, priv tails: Vec<StreamTail>, priv messages: Vec<Msg> }
+
+@derive(Copy)
+priv enum WaitKind { HasOk, Ready, HasSwapUs, Gen { want: u64 }, SchemaReset }
+
+@derive(Copy)
+priv struct Measurement {
+    priv resident_build_ms: u64,
+    priv shards_compiled: u64,
+    priv swap_us: u64,
+    priv load_us: u64,
+    priv preparation_ticks: u64,
+    priv edit_to_frame_ns: u64,
+    priv edit_to_png_ns: u64,
+}
+
+priv struct ProofCtx {
+    priv root: str,
+    priv bin: str,
+    priv blood: str,
+    priv tmp: str,
+    priv settings_path: str,
+    priv main_path: str,
+    priv orig_settings: Vec<u8>,
+    priv orig_main: Vec<u8>,
+    priv env: Vec<str>,
+}
+
+priv fn check(cond: bool, msg: str) fails { ToolError } {
+    if !cond { fail ToolError { msg: msg.clone() } }
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str("$s\n")
+    let _ = std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+priv fn parent_dir(path: str) -> str {
+    if path.len() <= 1 { return path.clone() }
+    let end: u64 = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let i: u64 = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            return if i == 0 { "/" } else { path[0..i].clone() }
+        }
+    }
+    path.clone()
+}
+
+priv fn find_root() -> str needs { std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let env_root = std.os.env("SWITCHBLADE_ROOT") ?? ""
+    let start = if env_root.len() > 0 { env_root } else { "." }
+    let cur = try { std.sys.Fs.resolve(start)? } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_proof: cannot resolve repo root from $start" }
+    }
+    loop (steps: u64 = 0) {
+        if std.sys.Fs.exists("$cur/scripts/toolchain.sh") ?? false { return cur }
+        let up = parent_dir(cur)
+        check(up != cur && steps < 64, "hot_proof: could not locate repo root (scripts/toolchain.sh)")?
+        cur = up
+        continue(steps + 1)
+    }
+}
+
+priv fn read_blood_tag(root: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = "$root/scripts/toolchain.sh"
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_proof: cannot read $path" }
+        std.Malformed { .. } => fail ToolError { msg: "hot_proof: $path is not valid UTF-8" }
+    }
+    let prefix = "BLOOD_TAG=\""
+    for line in text.lines() {
+        if !line.starts_with(prefix) { continue }
+        let i: u64 = prefix.len()
+        while i < line.len() {
+            if line.byte(i) == '"' {
+                if i > prefix.len() { return line[prefix.len()..i].clone() }
+                break
+            }
+            i += 1
+        }
+    }
+    fail ToolError { msg: "hot_proof: missing BLOOD_TAG in $path" }
+}
+
+priv fn resolve_blood(root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let hot_blood = std.os.env("SWITCHBLADE_HOT_BLOOD") ?? ""
+    if hot_blood.len() > 0 { return hot_blood }
+    let sb_blood = std.os.env("SWITCHBLADE_BLOOD") ?? ""
+    if sb_blood.len() > 0 { return sb_blood }
+    let tag = read_blood_tag(root)?
+    "$root/.toolchain/$tag/blood"
+}
+
+priv fn make_cmd(prog: str, args: Vec<str>, cwd: str, env: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = .Some(env.clone())
+    cmd
+}
+
+priv fn run_cmd(prog: str, args: Vec<str>, label: str) -> str needs { std.sys.Process } fails { ToolError } {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_proof: $label failed to run" }
+    }
+    let ok = !out.timed_out && (out.status == std.sys.Exit.Code { code: 0 })
+    check(ok, "hot_proof: $label failed: ${out.stderr}")?
+    out.stdout
+}
+
+priv fn make_temp_dir() -> str needs { std.sys.Env, std.sys.Process } fails { ToolError } {
+    let base = std.os.env("TMPDIR") ?? ""
+    if base.len() == 0 { base = "/tmp" }
+    while base.len() > 1 && base.byte(base.len() - 1) == '/' {
+        base = base[0..base.len() - 1].clone()
+    }
+    let dir = std.text.trim(run_cmd("/usr/bin/mktemp", ["-d", "$base/h2-XXXXXX"], "mktemp")?)
+    check(dir.len() > 0, "hot_proof: mktemp returned empty path")?
+    dir
+}
+
+priv fn build_env(sb_home: str) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 1)
+    let replaced = false
+    for i in 0..vars.len() {
+        let k = vars[i].0.clone()
+        let v = vars[i].1.clone()
+        if k == "SWITCHBLADE_HOME" {
+            out.push("SWITCHBLADE_HOME=$sb_home")
+            replaced = true
+        } else {
+            out.push("$k=$v")
+        }
+    }
+    if !replaced { out.push("SWITCHBLADE_HOME=$sb_home") }
+    out
+}
+
+priv fn is_json_object(line: str) -> bool {
+    let b = std.bytes.of_str(line)
+    try {
+        let cur = std.json.Cursor.new(b.view_of())
+        if !(cur.kind()? == std.json.Kind.Object) { return false }
+        let _ = cur.raw()?
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn json_has_field(raw: str, key: str) -> bool {
+    let b = std.bytes.of_str(raw)
+    try {
+        let _ = std.json.Cursor.new(b.view_of()).field(key)?
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn json_bool_or(raw: str, key: str, fallback: bool) -> bool {
+    let b = std.bytes.of_str(raw)
+    try { std.json.Cursor.new(b.view_of()).bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn json_u64_opt(raw: str, key: str) -> Option<u64> {
+    let b = std.bytes.of_str(raw)
+    try { .Some(std.json.Cursor.new(b.view_of()).field(key)?.as_u64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn json_u64(raw: str, key: str) -> u64 fails { ToolError } {
+    let b = std.bytes.of_str(raw)
+    try { std.json.Cursor.new(b.view_of()).field(key)?.as_u64()? } catch {
+        std.json.Bad { .. } => fail ToolError { msg: "hot_proof: missing u64 '$key' in $raw" }
+    }
+}
+
+priv fn json_str(raw: str, key: str) -> str fails { ToolError } {
+    let b = std.bytes.of_str(raw)
+    try { std.json.Cursor.new(b.view_of()).field(key)?.as_str()? } catch {
+        std.json.Bad { .. } => fail ToolError { msg: "hot_proof: missing str '$key' in $raw" }
+    }
+}
+
+priv fn json_bool(raw: str, key: str) -> bool fails { ToolError } {
+    let b = std.bytes.of_str(raw)
+    try { std.json.Cursor.new(b.view_of()).field(key)?.as_bool()? } catch {
+        std.json.Bad { .. } => fail ToolError { msg: "hot_proof: missing bool '$key' in $raw" }
+    }
+}
+
+priv fn matches_wait(raw: str, kind: WaitKind) -> bool {
+    match kind {
+        WaitKind.HasOk => json_has_field(raw, "ok")
+        WaitKind.Ready => json_bool_or(raw, "ready", false)
+        WaitKind.HasSwapUs => json_has_field(raw, "swap_us")
+        WaitKind.Gen { want } => match json_u64_opt(raw, "gen") {
+            .Some(g) => g == want
+            .None => false
+        }
+        WaitKind.SchemaReset => json_bool_or(raw, "schema_reset", false)
+    }
+}
+
+priv fn pump_logs(mut logs: LogState) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for ti in 0..logs.tails.len() {
+        let name = logs.tails[ti].name.clone()
+        let path = logs.tails[ti].path.clone()
+        let off = logs.tails[ti].off
+        let bytes = match (try std.sys.Fs.read(path)).ok() {
+            .Some(b) => b
+            .None => continue
+        }
+        if bytes.len() <= off { continue }
+        let start: u64 = off
+        let i: u64 = off
+        while i < bytes.len() {
+            if bytes[i] == '\n' {
+                let chunk = bytes.slice(start, i)
+                let line = std.text.from_utf8_lossy(chunk.view_of())
+                start = i + 1
+                println("$name $line")
+                if is_json_object(line) {
+                    let at = std.sys.Clock.now()
+                    if name == "watch" {
+                        // The native watcher intentionally preserves last-good current on error.
+                        let st_tmp = "${logs.tmp}/hot/current.status.tmp"
+                        let _ = std.sys.Fs.write(st_tmp, std.bytes.of_str(line)) ?? ()
+                        let _ = std.sys.Fs.rename(st_tmp, "${logs.tmp}/hot/current.status") ?? ()
+                    }
+                    logs.messages.push(Msg { source: name.clone(), raw: line, at_ns: at })
+                }
+            }
+            i += 1
+        }
+        logs.tails[ti].off = start
+    }
+}
+
+priv fn take_matching(mut logs: LogState, name: str, kind: WaitKind) -> Option<(str, u64)> {
+    for i in 0..logs.messages.len() {
+        if logs.messages[i].source == name && matches_wait(logs.messages[i].raw, kind) {
+            return match (try logs.messages.remove(i)).ok() {
+                .Some(m) => .Some((m.raw, m.at_ns))
+                .None => .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn try_wait_opt(mut c: std.sys.IoChild) -> Option<std.sys.Exit> {
+    try { std.sys.IoChild.try_wait(mut c)? } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn got_stop_signal(sw: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let sig: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(sw)? } catch { std.sys.IoError { .. } => .None }
+    sig is .Some
+}
+
+priv fn await_json(
+    mut logs: LogState, mut target: std.sys.IoChild, name: str,
+    kind: WaitKind, timeout_s: u64, sw: std.sys.SignalWatcher,
+) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { ToolError } {
+    let deadline = std.sys.Clock.now() + timeout_s * NS_PER_SEC
+    while std.sys.Clock.now() < deadline {
+        check(!got_stop_signal(sw), "hot_proof: interrupted")?
+        if take_matching(mut logs, name, kind) is .Some(hit) { return hit }
+        pump_logs(mut logs)
+        if take_matching(mut logs, name, kind) is .Some(hit) { return hit }
+        if try_wait_opt(mut target) is .Some {
+            pump_logs(mut logs)
+            if take_matching(mut logs, name, kind) is .Some(hit) { return hit }
+            fail ToolError { msg: "hot_proof: $name exited before expected event" }
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail ToolError { msg: "hot_proof: timed out waiting for $name" }
+}
+
+priv fn stop_child(move c: std.sys.IoChild, timeout_s: u64) needs { std.sys.Process, std.sys.Clock } {
+    let exited = try_wait_opt(mut c) is .Some
+    if !exited {
+        let _ = std.sys.Process.kill(c.pid().to_u64(), SIGTERM) ?? ()
+        let deadline = std.sys.Clock.now() + timeout_s * NS_PER_SEC
+        while std.sys.Clock.now() < deadline {
+            if try_wait_opt(mut c) is .Some {
+                exited = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+    if exited {
+        let _ = std.sys.IoChild.wait(move c) ?? std.sys.Exit.Unknown
+    } else {
+        std.sys.IoChild.abort(move c)
+    }
+}
+
+priv fn wait_exit_zero(mut c: std.sys.IoChild, name: str, timeout_s: u64) needs { std.sys.Clock } fails { ToolError } {
+    let deadline = std.sys.Clock.now() + timeout_s * NS_PER_SEC
+    while std.sys.Clock.now() < deadline {
+        if try_wait_opt(mut c) is .Some(ex) {
+            check(ex == std.sys.Exit.Code { code: 0 }, "hot_proof: $name exited with $ex")?
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail ToolError { msg: "hot_proof: timed out waiting for $name to exit" }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolError } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_proof: failed to read $path" }
+    }
+}
+
+priv fn write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { ToolError } {
+    try { std.sys.Fs.write(path, data)? } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_proof: failed to write $path" }
+    }
+}
+
+priv fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { ToolError } {
+    try { let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {})? } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_proof: failed to copy $src to $dst" }
+    }
+}
+
+priv fn send_watch_line(mut watch: std.sys.IoChild, line: str) fails { ToolError } {
+    let b = std.bytes.of_str(line)
+    try { std.sys.IoChild.write_all(mut watch, b.view_of())? } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_proof: failed to write to watcher stdin" }
+    }
+}
+
+priv fn change(mut watch: std.sys.IoChild, path: str, rel: str, data: Vec<u8>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ToolError } {
+    let start = std.sys.Clock.now()
+    write_bytes(path, data)?
+    send_watch_line(mut watch, "$rel\n")?
+    start
+}
+
+priv fn ctl(ctx: ProofCtx, args: Vec<str>) -> str needs { std.sys.Process } fails { ToolError } {
+    let full: Vec<str> = ["ctl", "--socket", "${ctx.tmp}/s"]
+    for a in args { full.push(a.clone()) }
+    let cmd = make_cmd(ctx.bin, full, "", ctx.env)
+    std.sys.timeout(mut cmd, 30 * NS_PER_SEC)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_proof: ctl failed to run" }
+    }
+    let exit_ok = !out.timed_out && (out.status == std.sys.Exit.Code { code: 0 })
+    let b = std.bytes.of_str(out.stdout)
+    let parsed: Option<(bool, str)> = try {
+        let cur = std.json.Cursor.new(b.view_of())
+        if !cur.bool_or("ok", false)? {
+            .Some((false, ""))
+        } else {
+            .Some((true, std.text.from_utf8_lossy(cur.field("data")?.raw()?)))
+        }
+    } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(pair) => {
+            check(exit_ok && pair.0, "hot_proof: ctl failed: ${out.stdout} ${out.stderr}")?
+            pair.1
+        }
+        .None => fail ToolError { msg: "hot_proof: invalid ctl JSON: ${out.stdout} ${out.stderr}" }
+    }
+}
+
+priv fn verify_state(ctx: ProofCtx, marker: str) needs { std.sys.Process } fails { ToolError } {
+    let state = ctl(ctx, ["inspect"])?
+    let ok = json_str(state, "mode")? == "settings"
+        && json_str(state, "query")? == "a"
+        && json_u64(state, "selected")? == 2
+    check(ok, "hot_proof: unexpected state: $state")?
+    if marker.len() > 0 { check(state.contains(marker), "hot_proof: marker '$marker' missing from state")? }
+    let files = json_u64(ctl(ctx, ["status"])?, "files")?
+    check(files == 40000, "hot_proof: expected 40000 files, got $files")?
+}
+
+priv fn parse_sips_prop(output: str, key: str) -> u64 fails { ToolError } {
+    let prefix = "$key:"
+    for raw_line in output.lines() {
+        let line = std.text.trim(raw_line)
+        if !line.starts_with(prefix) { continue }
+        let val = std.text.trim(line[prefix.len()..line.len()].clone())
+        return try { std.num.parse_u64(val)? } catch {
+            std.Malformed { .. } => fail ToolError { msg: "hot_proof: bad sips $key: $val" }
+            std.Overflow { .. } => fail ToolError { msg: "hot_proof: overflow sips $key: $val" }
+        }
+    }
+    fail ToolError { msg: "hot_proof: missing sips $key in: $output" }
+}
+
+/// Exclude the footer toast: verify 1500x920 and hash crop box (0, 90, 1500, 800).
+priv fn png_digest(path: str, crop_tmp: str) -> str needs { std.sys.Process } fails { ToolError } {
+    let info = run_cmd("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", path.clone()], "sips info")?
+    let w = parse_sips_prop(info, "pixelWidth")?
+    let h = parse_sips_prop(info, "pixelHeight")?
+    check(w == 1500 && h == 920, "hot_proof: expected 1500x920 PNG, got ${w}x${h}")?
+    let _ = run_cmd("/usr/bin/sips", ["-c", "710", "1500", "--cropOffset", "90", "0", path.clone(), "--out", crop_tmp.clone()], "sips crop")?
+    let text = std.text.trim(run_cmd("/usr/bin/shasum", ["-a", "256", crop_tmp.clone()], "shasum")?)
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) != ' ' && text.byte(i) != '\t' { i += 1 }
+    check(i > 0, "hot_proof: empty shasum output")?
+    text[0..i].clone()
+}
+
+priv fn assert_no_dylibs(dir: str) needs { std.sys.Fs } fails { ToolError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail ToolError { msg: "hot_proof: cannot list $dir" }
+    }
+    for e in entries {
+        check(!e.name.ends_with(".dylib"), "hot_proof: leftover dylib in $dir: ${e.name}")?
+    }
+}
+
+priv fn replace_bytes(src: Vec<u8>, from: str, to: str) -> Vec<u8> fails { ToolError } {
+    let text = try { std.text.from_utf8_slice(src.view_of())? } catch {
+        std.Malformed { .. } => fail ToolError { msg: "hot_proof: source file is not valid UTF-8" }
+    }
+    std.bytes.of_str(std.text.replace(text, from, to))
+}
+
+priv fn median_u64(vals: Vec<u64>) -> u64 {
+    let s = vals.clone()
+    s.sort()
+    let n = s.len()
+    if n == 0 { return 0 }
+    if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2 }
+}
+
+priv fn fmt_scaled(val: u64, scale: u64, digits: u64) -> str {
+    let whole = val / scale
+    let frac = val % scale
+    if frac == 0 { return "$whole.0" }
+    let raw = "$frac"
+    let padded = ""
+    if raw.len() < digits {
+        for _ in 0..(digits - raw.len()) { padded.push("0") }
+    }
+    padded.push(raw)
+    let end: u64 = padded.len()
+    while end > 1 && padded.byte(end - 1) == '0' { end -= 1 }
+    "$whole.${padded[0..end].clone()}"
+}
+
+priv fn fmt_measurement(m: Measurement) -> str {
+    let swap_ms = fmt_scaled(m.swap_us, 1000, 3)
+    let load_ms = fmt_scaled(m.load_us, 1000, 3)
+    let frame_ms = fmt_scaled(m.edit_to_frame_ns, 1_000_000, 6)
+    let png_ms = fmt_scaled(m.edit_to_png_ns, 1_000_000, 6)
+    "{\"resident_build_ms\":${m.resident_build_ms},\"shards_compiled\":${m.shards_compiled},\"swap_ms\":$swap_ms,\"background_load_ms\":$load_ms,\"preparation_ticks\":${m.preparation_ticks},\"edit_to_frame_ms\":$frame_ms,\"edit_to_png_ms\":$png_ms}"
+}
+
+priv fn build_report(rows: Vec<Measurement>) -> str {
+    let edit_strs: Vec<str> = []
+    let builds: Vec<u64> = []
+    let shards: Vec<u64> = []
+    let swaps: Vec<u64> = []
+    let loads: Vec<u64> = []
+    let ticks: Vec<u64> = []
+    let frames: Vec<u64> = []
+    let pngs: Vec<u64> = []
+    for r in rows {
+        edit_strs.push(fmt_measurement(r))
+        builds.push(r.resident_build_ms)
+        shards.push(r.shards_compiled)
+        swaps.push(r.swap_us)
+        loads.push(r.load_us)
+        ticks.push(r.preparation_ticks)
+        frames.push(r.edit_to_frame_ns)
+        pngs.push(r.edit_to_png_ns)
+    }
+    let p50 = Measurement {
+        resident_build_ms: median_u64(builds), shards_compiled: median_u64(shards),
+        swap_us: median_u64(swaps), load_us: median_u64(loads),
+        preparation_ticks: median_u64(ticks),
+        edit_to_frame_ns: median_u64(frames), edit_to_png_ns: median_u64(pngs),
+    }
+    let edits_json = std.text.join(edit_strs, ",")
+    let p50_json = fmt_measurement(p50)
+    let note = "Frame timing ends at receipt of the headless presentation report, not physical display scanout."
+    "{\"edits\":[$edits_json],\"p50\":$p50_json,\"same_pid\":true,\"same_state_handle\":true,\"live_semantic_and_pixel_changes\":5,\"index_entries\":40000,\"explicit_path_reload\":true,\"error_survived\":true,\"schema_reset_restored\":true,\"loaded_dylibs_remaining\":0,\"note\":\"$note\"}"
+}
+
+priv fn run_with_app(
+    ctx: ProofCtx, mut logs: LogState, mut watch: std.sys.IoChild, mut app: std.sys.IoChild,
+    initial_abi: str, manual: str, sw: std.sys.SignalWatcher,
+) -> Vec<Measurement> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { ToolError } {
+    let (ready, _) = await_json(mut logs, mut app, "host", WaitKind.Ready, 90, sw)?
+    check(json_u64(ready, "pid")? == app.pid().to_u64(), "hot_proof: ready pid mismatch: $ready")?
+    let (first, _) = await_json(mut logs, mut app, "host", WaitKind.HasSwapUs, 90, sw)?
+    let first_handle = json_u64(first, "state_handle")?
+
+    let _ = ctl(ctx, ["{\"op\":\"dev.set\",\"mode\":\"settings\",\"query\":\"a\",\"selected\":2}"])?
+    verify_state(ctx, "")?
+    let explicit = ctl(ctx, ["reload", manual.clone()])?
+    check(json_u64(explicit, "gen")? == 2 && !json_bool(explicit, "schema_reset")?, "hot_proof: bad explicit reload: $explicit")?
+    check(json_u64(explicit, "state_handle")? == first_handle, "hot_proof: explicit reload changed state_handle")?
+    check(!(std.sys.Fs.exists(manual) ?? false), "hot_proof: manual dylib was not unlinked")?
+    verify_state(ctx, "")?
+
+    let crop_tmp = "${ctx.tmp}/crop.png"
+    let before = "${ctx.tmp}/before.png"
+    let _ = ctl(ctx, ["screenshot", before.clone()])?
+    let previous = png_digest(before, crop_tmp)?
+    let measurements: Vec<Measurement> = []
+    let run_id = std.sys.Clock.wall().ns
+    let last_marker = ""
+    let hot_dir = "${ctx.tmp}/hot"
+    let first_n: u64 = 1
+    let last_n: u64 = 5
+    for n in first_n..=last_n {
+        let marker = "Accent hot $run_id-$n"
+        last_marker = marker.clone()
+        let edited = replace_bytes(ctx.orig_settings, "SettingRow.Accent => \"Accent\"", "SettingRow.Accent => \"$marker\"")?
+        check(!(edited == ctx.orig_settings), "hot_proof: settings replacement produced no change")?
+        let start = change(mut watch, ctx.settings_path, "src/settings/settings.blood", edited)?
+        let (built, _) = await_json(mut logs, mut watch, "watch", WaitKind.HasOk, 90, sw)?
+        check(json_bool(built, "ok")?, "hot_proof: edit $n build failed: $built")?
+        let (reload, frame_at) = await_json(mut logs, mut app, "host", WaitKind.Gen { want: n + 2 }, 90, sw)?
+        let _ = ctl(ctx, ["reload"])?
+        check(!json_bool(reload, "schema_reset")?, "hot_proof: unexpected schema_reset on edit $n")?
+        let prep_ticks = json_u64(reload, "preparation_ticks")?
+        check(prep_ticks > 0, "hot_proof: expected preparation_ticks > 0 on edit $n")?
+        check(json_u64(reload, "state_handle")? == first_handle, "hot_proof: state_handle changed on edit $n")?
+        check(try_wait_opt(mut app) is .None, "hot_proof: host exited on edit $n")?
+        verify_state(ctx, marker)?
+        let png = "${ctx.tmp}/after-$n.png"
+        let _ = ctl(ctx, ["screenshot", png.clone()])?
+        let png_at = std.sys.Clock.now()
+        let digest = png_digest(png, crop_tmp)?
+        check(digest != previous, "hot_proof: changed logic did not change rendered pixels")?
+        previous = digest
+        assert_no_dylibs(hot_dir)?
+        measurements.push(Measurement {
+            resident_build_ms: json_u64(built, "total_ms")?,
+            shards_compiled: json_u64(built, "shards_compiled")?,
+            swap_us: json_u64(reload, "swap_us")?,
+            load_us: json_u64(reload, "load_us")?,
+            preparation_ticks: prep_ticks,
+            edit_to_frame_ns: if frame_at >= start { frame_at - start } else { 0 },
+            edit_to_png_ns: if png_at >= start { png_at - start } else { 0 },
+        })
+    }
+
+    // Syntax failure keeps the existing image serving controls.
+    let _ = change(mut watch, ctx.settings_path, "src/settings/settings.blood", std.bytes.of_str("namespace switchblade\nfn broken( {\n"))?
+    let (failed, _) = await_json(mut logs, mut watch, "watch", WaitKind.HasOk, 90, sw)?
+    check(!json_bool(failed, "ok")?, "hot_proof: expected syntax error build to fail")?
+    verify_state(ctx, last_marker)?
+    check(try_wait_opt(mut app) is .None, "hot_proof: host exited after syntax failure")?
+
+    // Recover and change the state schema in a single watcher batch.
+    write_bytes(ctx.settings_path, ctx.orig_settings)?
+    let edited_main = replace_bytes(ctx.orig_main, "struct LauncherState {", "struct LauncherState {\n    hot_proof_schema: u64 = 0")?
+    write_bytes(ctx.main_path, edited_main)?
+    send_watch_line(mut watch, "{\"paths\":[\"src/settings/settings.blood\",\"src/main.blood\"]}\n")?
+    let (reset_build, _) = await_json(mut logs, mut watch, "watch", WaitKind.HasOk, 90, sw)?
+    check(json_bool(reset_build, "ok")? && json_str(reset_build, "state_abi")? != initial_abi, "hot_proof: bad schema reset build: $reset_build")?
+    let _ = ctl(ctx, ["reload"])?
+    let _ = await_json(mut logs, mut app, "host", WaitKind.SchemaReset, 90, sw)?
+    check(try_wait_opt(mut app) is .None, "hot_proof: host exited after schema reset")?
+    verify_state(ctx, "Accent")?
+    let session_ok = match (try std.sys.Fs.stat("${ctx.tmp}/session.tsv")).ok() {
+        .Some(st) => st.kind is std.sys.FileKind.File
+        .None => false
+    }
+    check(session_ok, "hot_proof: missing session.tsv after schema reset")?
+    assert_no_dylibs(hot_dir)?
+    let _ = ctl(ctx, ["screenshot", "${ctx.tmp}/reset.png"])?
+    let _ = ctl(ctx, ["quit"])?
+    wait_exit_zero(mut app, "host", 15)?
+    measurements
+}
+
+priv fn run_with_watch(
+    ctx: ProofCtx, mut logs: LogState, mut watch: std.sys.IoChild, sw: std.sys.SignalWatcher,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { ToolError } {
+    let (initial, _) = await_json(mut logs, mut watch, "watch", WaitKind.HasOk, 90, sw)?
+    check(json_bool(initial, "ok")?, "hot_proof: initial build failed: $initial")?
+    let initial_dylib = json_str(initial, "dylib")?
+    let initial_abi = json_str(initial, "state_abi")?
+    let manual = "${ctx.tmp}/manual.dylib"
+    copy_file(initial_dylib, manual)?
+    copy_file("$initial_dylib.state-abi.json", "$manual.state-abi.json")?
+
+    let host_out = "${ctx.tmp}/host.out"
+    let host_err = "${ctx.tmp}/host.err"
+    logs.tails.push(StreamTail { name: "host", path: host_out.clone(), off: 0 })
+    logs.tails.push(StreamTail { name: "host-stderr", path: host_err.clone(), off: 0 })
+    let cmd = make_cmd(ctx.bin, [
+        "--headless-daemon", "--demo", "--synthetic-catalog",
+        "--socket", "${ctx.tmp}/s", "--dev-session", "${ctx.tmp}/session.tsv",
+        "--hot-current", "${ctx.tmp}/hot/current",
+    ], ctx.root, ctx.env)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: host_out, append: false },
+        stderr: std.sys.Stream.File { path: host_err, append: false },
+        own_group: false, reset_sigpipe: true,
+    }
+    let app_res: Result<Vec<Measurement>, str> = try {
+        let app = std.sys.spawn_io(cmd, opts)?
+        let inner: Result<Vec<Measurement>, str> = try {
+            .Ok(run_with_app(ctx, mut logs, mut watch, mut app, initial_abi, manual, sw)?)
+        } catch { ToolError { msg } => .Err(msg) }
+        stop_child(move app, 15)
+        inner
+    } catch { std.sys.IoError { .. } => .Err("hot_proof: failed to spawn host (${ctx.bin})") }
+    let measurements = match app_res {
+        .Ok(rows) => rows
+        .Err(msg) => fail ToolError { msg }
+    }
+
+    // Restore source AND watcher/store head while there is no old-state consumer.
+    write_bytes(ctx.settings_path, ctx.orig_settings)?
+    write_bytes(ctx.main_path, ctx.orig_main)?
+    send_watch_line(mut watch, "{\"paths\":[\"src/settings/settings.blood\",\"src/main.blood\"]}\n")?
+    let (restored, _) = await_json(mut logs, mut watch, "watch", WaitKind.HasOk, 90, sw)?
+    check(json_bool(restored, "ok")? && json_str(restored, "state_abi")? == initial_abi, "hot_proof: restore mismatch: $restored")?
+    std.sys.IoChild.close_stdin(mut watch)
+    wait_exit_zero(mut watch, "watch", 30)?
+
+    let report = build_report(measurements)
+    let pretty = try { std.json.format_pretty(report)? } catch {
+        std.json.Bad { .. } => fail ToolError { msg: "hot_proof: failed to format report JSON" }
+    }
+    write_bytes("${ctx.root}/.build/hot-proof.json", std.bytes.of_str("$pretty\n"))?
+    println("PROOF $report")
+}
+
+priv fn run_proof(ctx: ProofCtx, sw: std.sys.SignalWatcher) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all("${ctx.tmp}/hot")?
+        std.sys.Fs.make_dir_all("${ctx.tmp}/home")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !dirs_ok { return .Err("hot_proof: failed to create scratch dirs under ${ctx.tmp}") }
+    let watch_out = "${ctx.tmp}/watch.out"
+    let watch_err = "${ctx.tmp}/watch.err"
+    let logs = LogState {
+        tmp: ctx.tmp.clone(),
+        tails: [
+            StreamTail { name: "watch", path: watch_out.clone(), off: 0 },
+            StreamTail { name: "watch-stderr", path: watch_err.clone(), off: 0 },
+        ],
+        messages: [],
+    }
+    let cmd = make_cmd(ctx.blood, [
+        "--db", "${ctx.root}/.blood/hot-store", "watch",
+        "switchblade_hot.hot_abi_entry", "--dylib", "--out-dir", "${ctx.tmp}/hot",
+        "--state-type", "switchblade.LauncherState", "--stdin-paths", "--json",
+    ], ctx.root, ctx.env)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.File { path: watch_out, append: false },
+        stderr: std.sys.Stream.File { path: watch_err, append: false },
+        own_group: false, reset_sigpipe: true,
+    }
+    try {
+        let watch = std.sys.spawn_io(cmd, opts)?
+        let res: Result<(), str> = try {
+            run_with_watch(ctx, mut logs, mut watch, sw)?
+            .Ok(())
+        } catch { ToolError { msg } => .Err(msg) }
+        stop_child(move watch, 15)
+        res
+    } catch { std.sys.IoError { .. } => .Err("hot_proof: failed to spawn Blood watcher (${ctx.blood})") }
+}
+
+priv fn init_ctx() -> ProofCtx needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let root = find_root()?
+    let settings_path = "$root/src/settings/settings.blood"
+    let main_path = "$root/src/main.blood"
+    let orig_settings = read_bytes(settings_path)?
+    let orig_main = read_bytes(main_path)?
+    let tmp = make_temp_dir()?
+    ProofCtx {
+        root: root.clone(), bin: "$root/.build/switchblade-dev", blood: resolve_blood(root)?,
+        tmp: tmp.clone(), settings_path, main_path, orig_settings, orig_main,
+        env: build_env("$tmp/home"),
+    }
+}
+
+priv fn run_with_signals(sw: std.sys.SignalWatcher) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let ctx = try { init_ctx()? } catch {
+        ToolError { msg } => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let res = run_proof(ctx, sw)
+    let _ = std.sys.Fs.write(ctx.settings_path, ctx.orig_settings) ?? ()
+    let _ = std.sys.Fs.write(ctx.main_path, ctx.orig_main) ?? ()
+    let _ = std.sys.Fs.remove_tree(ctx.tmp) ?? ()
+    match res {
+        .Ok(_) => 0
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let sigs: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+        try {
+            let sw = std.sys.Signals.open(sigs)?
+            let code = run_with_signals(sw)
+            let _ = std.sys.Signals.close(move sw) ?? ()
+            code
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("hot_proof: failed to open signal watcher")
+                1
+            }
+        }
+    }
+}

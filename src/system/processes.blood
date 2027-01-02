@@ -1,0 +1,464 @@
+/// Process list parsing, port and kill query detection, filtering, and compact metadata.
+namespace switchblade
+
+/// The largest process snapshot kept from one native collector read, matching the native
+/// 2048-slot CPU and port tables so idle servers stay searchable on busy machines.
+priv const PROC_MAX_ENTRIES: u64 = 2048
+
+/// The largest row count returned for an unfiltered or term-filtered Processes list.
+priv const PROC_VIEW_MAX: u64 = 256
+
+/// A colon port query needs four or five digits before it beats the emoji shortcode.
+priv const PROC_MIN_PORT_QUERY: u64 = 1000
+
+/// The largest TCP port, shared by every port form.
+priv const PROC_MAX_PORT: u64 = 65535
+
+/// One running process as the native libproc collector reports it.
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub name: str,
+    pub name_lower: str,
+    pub cpu_x10: u32,
+    pub mem_mb: u32,
+    pub port: u16,
+    pub extra_ports: Vec<u16> = [],
+    pub command: str,
+    pub command_lower: str,
+}
+
+/// Primary listening port plus any additional unique listening ports parsed from one TSV row.
+priv struct ParsedPorts {
+    primary: u16,
+    extra: Vec<u16>,
+}
+
+/// A matched process index with its name, port, or other ranking tier.
+@derive(Copy)
+priv struct ProcHit {
+    idx: u64,
+    tier: u64,
+}
+
+/// A parsed value that fits in `u32`.
+@budget(max_heap_allocs: 0)
+priv fn proc_fits_u32(value: Option<u64>) -> bool {
+    let n = value ?? return false
+    n <= std.u32.MAX.to_u64()
+}
+
+/// A parsed PID that is usable: above 1 and not our own process.
+@budget(max_heap_allocs: 0)
+priv fn proc_pid_ok(pid: Option<u64>, self_pid: u32) -> bool {
+    let n = pid ?? return false
+    n > 1 && n <= std.u32.MAX.to_u64() && n != self_pid.to_u64()
+}
+
+/// Parses either a single TCP port (`0` means not listening) or a comma-separated list of
+/// non-zero TCP ports in `1..=65535`, deduplicating while keeping the first as primary.
+priv fn proc_parse_ports(raw: str) -> Option<ParsedPorts> {
+    if !raw.contains(",") {
+        let n = parse_u64(raw) ?? return .None
+        if n > PROC_MAX_PORT { return .None }
+        return .Some(ParsedPorts { primary: n.to_u16(), extra: [] })
+    }
+    let primary: u16 = 0
+    let extra: Vec<u16> = []
+    for part in std.text.split(raw, ",") {
+        let n = parse_u64(part) ?? return .None
+        if n == 0 || n > PROC_MAX_PORT { return .None }
+        let p = n.to_u16()
+        if primary == 0 {
+            primary = p
+        } else if p != primary && !extra.contains(p) {
+            extra.push(p)
+        }
+    }
+    if primary == 0 { return .None }
+    .Some(ParsedPorts { primary, extra })
+}
+
+/// One collector row `pid\tcpu_x10\tmem_mb\tports\tname\tcommand`, or None when malformed.
+priv fn proc_parse_line(line: str, self_pid: u32) -> Option<ProcessEntry> {
+    let text: str = strip_cr(line)
+    let fields: Vec<str> = std.text.split(text, "\t")
+    if fields.len() != 5 && fields.len() != 6 { return .None }
+    let pid_field = parse_u64(fields[0])
+    let cpu_field = parse_u64(fields[1])
+    let mem_field = parse_u64(fields[2])
+    let name: str = fields[4]
+    if !proc_pid_ok(pid_field, self_pid) || !proc_fits_u32(cpu_field) || !proc_fits_u32(mem_field)
+        || name.len() == 0 {
+        return .None
+    }
+    let ports = proc_parse_ports(fields[3]) ?? return .None
+    let command: str = if fields.len() == 6 { fields[5].clone() } else { "" }
+    .Some(ProcessEntry {
+            pid: (pid_field ?? 0).to_u32(),
+            name: name.clone(),
+            name_lower: idx_lower(name),
+            cpu_x10: (cpu_field ?? 0).to_u32(),
+            mem_mb: (mem_field ?? 0).to_u32(),
+            port: ports.primary,
+            extra_ports: ports.extra,
+            command: command.clone(),
+            command_lower: idx_lower(command),
+        })
+}
+
+/// True when `a` ranks before `b`: hotter CPU, then more memory, then a lower PID.
+@budget(max_heap_allocs: 0)
+priv fn proc_before(a: ProcessEntry, b: ProcessEntry) -> bool {
+    if a.cpu_x10 != b.cpu_x10 {
+        a.cpu_x10 > b.cpu_x10
+    } else if a.mem_mb != b.mem_mb {
+        a.mem_mb > b.mem_mb
+    } else {
+        a.pid < b.pid
+    }
+}
+
+/// Parses collector TSV, drops unusable rows and our own process, ranks all entries, and caps at
+/// PROC_MAX_ENTRIES while retaining listening-port rows ahead of quieter non-listening ones.
+priv fn parse_processes_tsv(raw: str, self_pid: u32) -> Vec<ProcessEntry> {
+    let all: Vec<ProcessEntry> = Vec.with_capacity(PROC_VIEW_MAX)
+    for line in std.text.split(raw, "\n") {
+        if proc_parse_line(line, self_pid) is .Some(entry) {
+            all.push(entry)
+        }
+    }
+    all.sort_by(|a: ProcessEntry, b: ProcessEntry| -> std.Ordering {
+        if proc_before(a, b) { .Less } else if proc_before(b, a) { .Greater } else { .Equal }
+    })
+    if all.len() <= PROC_MAX_ENTRIES { return all }
+    let listeners: u64 = 0
+    for p in all {
+        if p.port > 0 { listeners = listeners + 1 }
+    }
+    let non_listen_budget = if listeners >= PROC_MAX_ENTRIES { 0 } else { PROC_MAX_ENTRIES - listeners }
+    let kept: Vec<ProcessEntry> = Vec.with_capacity(PROC_MAX_ENTRIES)
+    let kept_non_listen: u64 = 0
+    for p in all {
+        if kept.len() >= PROC_MAX_ENTRIES { break }
+        if p.port > 0 {
+            kept.push(p.clone())
+        } else if kept_non_listen < non_listen_budget {
+            kept.push(p.clone())
+            kept_non_listen = kept_non_listen + 1
+        }
+    }
+    kept
+}
+
+/// Synthetic developer processes used in `--demo` mode so live processes never appear in demos.
+priv fn demo_processes() -> Vec<ProcessEntry> {
+    parse_processes_tsv(
+        "4821\t142\t218\t3000\tnode\t/usr/local/bin/node next dev -p 3000\n5104\t86\t312\t5173\tvite\t/opt/homebrew/bin/bun run dev\n2910\t44\t480\t4096\tserver\t/usr/local/bin/dev-server --port 4096\n6211\t18\t96\t8080\tpython3\t/usr/bin/python3 -m http.server 8080\n7402\t12\t640\t0\tBrowser\t/Applications/Browser.app/Contents/MacOS/Browser\n8120\t5\t128\t0\tTerminal\t/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal\n",
+        0,
+    )
+}
+
+/// Detects any `:N` numeric port (1..=65535), used for `:80`/`:443` listening-port fallback.
+priv fn parse_any_colon_port(query: str) -> Option<u16> {
+    let lead = skip_spaces(query, 0)
+    if lead >= query.len() || query.byte(lead) != ':' { return .None }
+    let q: str = std.text.trim(query)
+    if q.len() < 2 || q.len() > 6 { return .None }
+    let n = parse_u64(q[1..q.len()]) ?? return .None
+    if n < 1 || n > PROC_MAX_PORT { return .None }
+    .Some(n.to_u16())
+}
+
+/// Detects `:3000` (four or five digits) or `port 80` (one to five digits).
+priv fn parse_port_query(query: str) -> Option<u16> {
+    let lead = skip_spaces(query, 0)
+    if lead >= query.len() { return .None }
+    let b0: u8 = query.byte(lead)
+    if b0 != ':' && b0 != 'p' && b0 != 'P' { return .None }
+    let q: str = std.text.lower(std.text.trim(query))
+    if q.len() >= 5 && q.byte(0) == ':' {
+        let digits = q.len() - 1
+        if digits != 4 && digits != 5 { return .None }
+        let n = parse_u64(q[1..q.len()]) ?? return .None
+        if n < PROC_MIN_PORT_QUERY || n > PROC_MAX_PORT { return .None }
+        .Some(n.to_u16())
+    } else if std.text.starts_with(q, "port") {
+        let i = skip_spaces(q, 4)
+        if i == 4 || i >= q.len() { return .None }
+        let n = parse_u64(q[i..q.len()]) ?? return .None
+        if n < 1 || n > PROC_MAX_PORT { return .None }
+        .Some(n.to_u16())
+    } else {
+        .None
+    }
+}
+
+/// Detects a `kill <term>` query and returns the trimmed term in its original case.
+priv fn parse_kill_query(query: str) -> Option<str> {
+    let q = std.text.trim(query)
+    if q.len() <= 5 || q.byte(4) != ' ' || !std.text.eq_ignore_ascii_case(q[0..4], "kill") {
+        return .None
+    }
+    let term = std.text.trim(q[5..q.len()])
+    if term.len() == 0 { .None } else { .Some(term) }
+}
+
+/// Every index, in order, for an empty query.
+priv fn proc_all_indices(count: u64) -> Vec<u64> {
+    [i for i: u64 in 0..count]
+}
+
+/// True when `p` listens on `port`.
+@budget(max_heap_allocs: 0)
+priv fn proc_has_port(p: ProcessEntry, port: u16) -> bool {
+    if port == 0 { return false }
+    if p.port == port { return true }
+    for ep in p.extra_ports {
+        if ep == port { return true }
+    }
+    false
+}
+
+/// First listening port of `p` whose decimal text starts with `port_text`, or 0.
+priv fn proc_port_with_prefix(p: ProcessEntry, port_text: str) -> u16 {
+    if p.port > 0 && std.text.starts_with("${p.port}", port_text) { return p.port }
+    for ep in p.extra_ports {
+        if ep > 0 && std.text.starts_with("${ep}", port_text) { return ep }
+    }
+    0
+}
+
+/// The listening port to display and act on for `query`: a matched port when `query` searches
+/// by port, otherwise the process's primary port.
+priv fn proc_matched_port(p: ProcessEntry, query: str) -> u16 {
+    if p.extra_ports.len() == 0 { return p.port }
+    let trimmed = std.text.trim(query)
+    let body = if parse_kill_query(trimmed) is .Some(term) { term } else { trimmed }
+    let qport = if parse_port_query(body) is .Some(q) { q }
+        else if parse_any_colon_port(body) is .Some(q) { q }
+        else { return p.port }
+    if proc_has_port(p, qport) { return qport }
+    let pref = proc_port_with_prefix(p, "${qport}")
+    if pref > 0 { pref } else { p.port }
+}
+
+/// Exact port matches first, then ports whose decimal text starts with the query digits.
+priv fn proc_filter_port(procs: Vec<ProcessEntry>, port: u16) -> Vec<u64> {
+    let port_text: str = "${port}"
+    let out: Vec<u64> = [i for i: u64 in 0..procs.len() if proc_has_port(procs[i], port)]
+    for i: u64 in 0..procs.len() {
+        if !proc_has_port(procs[i], port) && proc_port_with_prefix(procs[i], port_text) > 0 { out.push(i) }
+    }
+    out
+}
+
+/// True when a term names one of this process's listening ports.
+priv fn proc_port_hit(p: ProcessEntry, term: str) -> bool {
+    if p.port > 0 && term == ":${p.port}" { return true }
+    for ep in p.extra_ports {
+        if ep > 0 && term == ":${ep}" { return true }
+    }
+    false
+}
+
+/// True when a term appears in the name, the command, the PID, or the listening port.
+priv fn proc_term_matches(p: ProcessEntry, term: str) -> bool {
+    find_sub_from(p.name_lower, term, 0) is .Some
+        || find_sub_from(p.command_lower, term, 0) is .Some
+        || std.text.starts_with("${p.pid}", term)
+        || proc_port_hit(p, term)
+}
+
+/// Ranks a process that matches every term: exact name, name prefix, name substring, port, other.
+priv fn proc_match_tier(p: ProcessEntry, terms: Vec<str>, query_lower: str) -> Option<u64> {
+    let all_prefix: bool = true
+    let any_prefix: bool = false
+    let any_port: bool = false
+    for term in terms {
+        if !proc_term_matches(p, term) { return .None }
+        if std.text.starts_with(p.name_lower, term) { any_prefix = true } else { all_prefix = false }
+        if proc_port_hit(p, term) { any_port = true }
+    }
+    let tier: u64 = if p.name_lower == query_lower { 0 }
+        else if all_prefix { 1 }
+        else if any_prefix { 2 }
+        else if any_port { 3 }
+        else { 4 }
+    .Some(tier)
+}
+
+/// Index of the outermost `.app/Contents/` marker inside the executable path of `command`, or None.
+/// Stops before any `" /"` boundary so a CLI argument mentioning a `.app` bundle is never mistaken
+/// for the process's own bundle.
+@budget(max_heap_allocs: 0)
+priv fn proc_outer_app_marker(command: str) -> Option<u64> {
+    if command.len() < 15 || command.byte(0) != '/' { return .None }
+    let idx = find_sub_from(command, ".app/Contents/", 0) ?? return .None
+    if find_sub_from(command, " /", 0) is .Some(arg_sep) {
+        if arg_sep < idx { return .None }
+    }
+    if idx == 0 { .None } else { .Some(idx) }
+}
+
+/// Outermost enclosing macOS `.app` bundle path for a process executable (including nested helpers
+/// under `Frameworks/`), or `""` for bare CLI binaries.
+priv fn proc_app_bundle_path(command: str) -> str {
+    let idx = proc_outer_app_marker(command) ?? return ""
+    command[0..(idx + 4)].clone()
+}
+
+/// True when `command` is the main executable (`<App>.app/Contents/MacOS/...`) rather than a
+/// helper inside `Frameworks/`, `PlugIns/`, or `XPCServices/`.
+@budget(max_heap_allocs: 0)
+priv fn proc_is_main_app(command: str) -> bool {
+    let idx = proc_outer_app_marker(command) ?? return false
+    std.text.starts_with(command[(idx + 4)..command.len()], "/Contents/MacOS/")
+}
+
+/// True when `a` ranks before `b`: tier first, then main app over helper subprocesses, then CPU,
+/// memory, PID, and original order.
+@budget(max_heap_allocs: 0)
+priv fn proc_hit_before(procs: Vec<ProcessEntry>, a: ProcHit, b: ProcHit) -> bool {
+    if a.tier != b.tier {
+        a.tier < b.tier
+    } else {
+        let pa: ProcessEntry = procs[a.idx]
+        let pb: ProcessEntry = procs[b.idx]
+        let a_main = proc_is_main_app(pa.command)
+        let b_main = proc_is_main_app(pb.command)
+        if a_main != b_main {
+            a_main
+        } else if pa.cpu_x10 != pb.cpu_x10 {
+            pa.cpu_x10 > pb.cpu_x10
+        } else if pa.mem_mb != pb.mem_mb {
+            pa.mem_mb > pb.mem_mb
+        } else if pa.pid != pb.pid {
+            pa.pid < pb.pid
+        } else {
+            a.idx < b.idx
+        }
+    }
+}
+
+/// Every term must match; the best-ranked names lead, then ports, then busy processes.
+priv fn proc_filter_terms(procs: Vec<ProcessEntry>, query: str) -> Vec<u64> {
+    let lower: str = idx_lower(query)
+    let body: str = if std.text.starts_with(lower, "kill ") {
+        std.text.trim(lower[5..lower.len()])
+    } else {
+        lower
+    }
+    let terms = split_query_terms(body)
+    if terms.len() == 0 { return [] }
+    let hits: Vec<ProcHit> = []
+    for i: u64 in 0..procs.len() {
+        if proc_match_tier(procs[i], terms, body) is .Some(tier) {
+            hits.insert_top_k(move ProcHit { idx: i, tier }, PROC_VIEW_MAX, |a: ProcHit, b: ProcHit| -> bool { proc_hit_before(procs, a, b) })
+        }
+    }
+    [hit.idx for hit in hits]
+}
+
+/// Indices into `procs` for a port, kill, or multi-term query; empty returns the busiest rows up to PROC_VIEW_MAX.
+priv fn filter_processes(procs: Vec<ProcessEntry>, query: str) -> Vec<u64> {
+    let trimmed: str = std.text.trim(query)
+    if trimmed.len() == 0 { return proc_all_indices(std.num.min(procs.len(), PROC_VIEW_MAX)) }
+    let body = if parse_kill_query(trimmed) is .Some(term) { term } else { trimmed }
+    if parse_port_query(body) is .Some(port) { return proc_filter_port(procs, port) }
+    if parse_any_colon_port(body) is .Some(port) { return proc_filter_port(procs, port) }
+    proc_filter_terms(procs, trimmed)
+}
+
+/// Keep Root's CPU order intact. In Processes only, Tab reorders the unfiltered
+/// indices by memory, breaking ties by CPU and PID as in the original monitor.
+priv fn process_view_indices(procs: Vec<ProcessEntry>, query: str, by_memory: bool) -> Vec<u64> {
+    if by_memory && query.len() == 0 {
+        let indices = proc_all_indices(procs.len())
+        indices.sort_by(|a: u64, b: u64| -> std.Ordering {
+            let ma = procs[a].mem_mb
+            let mb = procs[b].mem_mb
+            if ma != mb { std.Ord.cmp(mb, ma) } else { std.Ord.cmp(a, b) }
+        })
+        if indices.len() > PROC_VIEW_MAX { indices.truncate(PROC_VIEW_MAX) }
+        return indices
+    }
+    filter_processes(procs, query)
+}
+
+priv fn process_sort_label(by_memory: bool) -> str {
+    if by_memory { "Sort by CPU" } else { "Sort by Memory" }
+}
+
+/// The port already appears in the title in Processes; always show CPU alongside memory.
+priv fn process_view_meta(p: ProcessEntry) -> str {
+    "PID ${p.pid} · ${sysmon_fmt_pct(p.cpu_x10)} · ${p.mem_mb} MB"
+}
+
+/// Compact metadata for a process row using a specific displayed port: PID, then port or CPU, then memory.
+priv fn format_proc_meta_for(p: ProcessEntry, port: u16) -> str {
+    let mid: str = if port > 0 {
+        ":${port}"
+    } else if p.cpu_x10 >= 10 {
+        "${p.cpu_x10 / 10}.${p.cpu_x10 % 10}%"
+    } else {
+        ""
+    }
+    if mid.len() == 0 {
+        "PID ${p.pid} · ${p.mem_mb} MB"
+    } else {
+        "PID ${p.pid} · ${mid} · ${p.mem_mb} MB"
+    }
+}
+
+/// Compact metadata for a process row: PID, then a port or CPU, then memory.
+priv fn format_proc_meta(p: ProcessEntry) -> str {
+    format_proc_meta_for(p, p.port)
+}
+
+/// The row title with a specific displayed listening port when non-zero.
+priv fn proc_title_for(p: ProcessEntry, port: u16) -> str {
+    if port > 0 { "${p.name}  :${port}" } else { p.name.clone() }
+}
+
+/// The row title: the process name, with its listening port when it owns one.
+priv fn proc_title(p: ProcessEntry) -> str {
+    proc_title_for(p, p.port)
+}
+
+/// True when `p` is a critical process Switchblade refuses to signal (`pid <= 1`).
+priv fn proc_is_protected(p: ProcessEntry) -> bool {
+    p.pid <= 1
+}
+
+/// Toast explaining why `p` was not signaled by `SIGTERM` / `SIGKILL`.
+priv fn proc_protected_toast(p: ProcessEntry) -> str {
+    let _ = p
+    "Protected system process"
+}
+
+/// Identity of a pending two-step confirmation for terminating a listening-port process.
+@derive(Eq, Copy)
+pub struct PendingPortKill {
+    pub pid: u32 = 0
+    pub port: u16 = 0
+    pub force: bool = false
+}
+
+/// Process name for `pid` in the latest snapshot, or `""` when absent.
+priv fn proc_name_for_pid(procs: Vec<ProcessEntry>, pid: u32) -> str {
+    for p in procs {
+        if p.pid == pid { return p.name.clone() }
+    }
+    ""
+}
+
+/// The second-press toast for terminating a process listening on `port`.
+priv fn proc_kill_confirm_toast(name: str, pid: u32, port: u16, force: bool, platform: Platform) -> str {
+    let target = if name.len() > 0 { "$name :$port (PID $pid)" } else { ":$port (PID $pid)" }
+    if force {
+        let key = if platform.is_macos() { "⌘↵" } else { "Ctrl+↵" }
+        "Press $key again to force kill $target"
+    } else {
+        "Press ↵ or click again to quit $target"
+    }
+}

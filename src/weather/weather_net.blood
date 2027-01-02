@@ -1,0 +1,679 @@
+/// Async live Weather HTTP state machine over the shared `HttpRouter` transport (`host_http.blood`).
+/// Drives Open-Meteo geocoding -> Nominatim fallback, GeoJS -> ipwho.is IP geolocation fallback,
+/// and Open-Meteo forecast (with 600 s failure cooldown) -> MET Norway compact fallback.
+namespace switchblade
+
+priv const WX_IMPERIAL: u64 = 1
+priv const WX_BACKGROUND: u64 = 2
+
+priv const WX_USER_AGENT: str = "Switchblade/2.0 (https://github.com/anomalyco/switchblade)"
+priv const WX_TIMEOUT_GEO_MS: u64 = 4_000
+priv const WX_TIMEOUT_IP_MS: u64 = 3_000
+priv const WX_TIMEOUT_OM_MS: u64 = 3_000
+priv const WX_TIMEOUT_METNO_MS: u64 = 5_000
+priv const WX_MAX_BYTES_STD: u64 = 524_288
+priv const WX_MAX_BYTES_METNO: u64 = 1_048_576
+priv const WX_OM_COOLDOWN_S: i64 = 600
+priv const WX_MAX_CITY_LEN: u64 = 160
+priv const WX_ERR_CITY_MAX_BYTES: u64 = 64
+priv const WX_AUTO_LABEL_MAX_BYTES: u64 = 127
+
+priv const WX_ERR_LOCATION: str = "ERR\tUnable to determine location\n"
+priv const WX_ERR_SERVICE: str = "ERR\tUnable to reach weather service\n"
+
+/// Active hop in a weather fetch state machine.
+@derive(Copy, Eq)
+pub enum WxPhase {
+    Idle,
+    GeoPrimary,
+    GeoFallback,
+    IpPrimary,
+    IpFallback,
+    ForecastOm,
+    ForecastMetno,
+}
+
+/// Weather fetcher state embedded on `HttpRouter` (every field carries a default value).
+pub struct WeatherNetState {
+    pub env_location: str = ""
+    pub auto_lat: f64 = 0.0
+    pub auto_lon: f64 = 0.0
+    pub auto_label: str = ""
+    pub auto_tz_name: str = ""
+    pub auto_tz_offset_s: Option<i64> = .None
+    pub om_cooldown_until: i64 = 0
+    pub seq: u64 = 0
+    pub req_id: u64 = 0
+    pub active: bool = false
+    pub phase: WxPhase = WxPhase.Idle
+    pub imperial: bool = false
+    pub save_auto: bool = false
+    pub city_arg: str = ""
+    pub lat: f64 = 0.0
+    pub lon: f64 = 0.0
+    pub label: str = ""
+    pub tz_name: str = ""
+    pub tz_offset_s: Option<i64> = .None
+    pub cached_tz_lat: f64 = 0.0
+    pub cached_tz_lon: f64 = 0.0
+    pub cached_tz_offset_s: Option<i64> = .None
+}
+
+/// Independent autocomplete geocoding slot on `HttpRouter` so typing never cancels a forecast fetch.
+pub struct WeatherSuggestNetState {
+    pub seq: u64 = 0
+    pub req_id: u64 = 0
+    pub active: bool = false
+    pub query: str = ""
+}
+
+/// Completed autocomplete geocoding reply routed back to `app_weather_suggest_apply`.
+pub struct WxSuggestReply {
+    pub query: str
+    pub items: Vec<WxPlace>
+    pub ok: bool = true
+}
+
+/// Pure transition produced by `weather_net_step` and executed by `weather_net_on_event`.
+pub enum WxStep {
+    Send { spec: HttpSpec, on_send_fail: str },
+    Done { record: str },
+    Ignore,
+}
+
+priv fn wx_get_spec(url: str, timeout_ms: u64, max_bytes: u64) -> HttpSpec {
+    HttpSpec {
+        method: "GET",
+        url: url.clone(),
+        flags: 0,
+        timeout_ms,
+        max_bytes,
+        headers: [HttpHeader { name: "User-Agent", value: WX_USER_AGENT }],
+    }
+}
+
+priv fn wx_fmt_coord4(v: f64) -> str {
+    let clean = if v == 0.0 { 0.0 } else { v }
+    let out: str = ""
+    std.text.push_f64(mut out, clean, 4)
+    out
+}
+
+priv fn wx_spec_geo_openmeteo(city: str) -> HttpSpec {
+    let enc = http_url_encode(city)
+    wx_get_spec(
+        "https://geocoding-api.open-meteo.com/v1/search?name=$enc&count=1&language=en&format=json",
+        WX_TIMEOUT_GEO_MS,
+        WX_MAX_BYTES_STD,
+    )
+}
+
+/// Open-Meteo geocoding request for up to `WX_SUGGEST_COUNT` autocomplete candidates.
+priv fn wx_spec_geo_suggest(query: str) -> HttpSpec {
+    let enc = http_url_encode(query)
+    wx_get_spec(
+        "https://geocoding-api.open-meteo.com/v1/search?name=$enc&count=$WX_SUGGEST_COUNT&language=en&format=json",
+        WX_TIMEOUT_GEO_MS,
+        WX_MAX_BYTES_STD,
+    )
+}
+
+priv fn wx_spec_geo_nominatim(city: str) -> HttpSpec {
+    let enc = http_url_encode(city)
+    wx_get_spec(
+        "https://nominatim.openstreetmap.org/search?format=json&limit=1&q=$enc",
+        WX_TIMEOUT_GEO_MS,
+        WX_MAX_BYTES_STD,
+    )
+}
+
+priv fn wx_spec_ip_ipwho() -> HttpSpec {
+    wx_get_spec("https://ipwho.is/", WX_TIMEOUT_IP_MS, WX_MAX_BYTES_STD)
+}
+
+priv fn wx_spec_ip_geojs() -> HttpSpec {
+    wx_get_spec("https://get.geojs.io/v1/ip/geo.json", WX_TIMEOUT_IP_MS, WX_MAX_BYTES_STD)
+}
+
+priv fn wx_spec_openmeteo(lat: f64, lon: f64, imperial: bool) -> HttpSpec {
+    let lat4 = wx_fmt_coord4(lat)
+    let lon4 = wx_fmt_coord4(lon)
+    let tu = if imperial { "fahrenheit" } else { "celsius" }
+    let wu = if imperial { "mph" } else { "kmh" }
+    let url = "https://api.open-meteo.com/v1/forecast?latitude=$lat4&longitude=$lon4"
+    url.push("&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m")
+    url.push("&hourly=temperature_2m,weather_code,precipitation_probability,is_day,apparent_temperature,relative_humidity_2m,wind_speed_10m,wind_direction_10m")
+    url.push("&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset")
+    url.push("&temperature_unit=$tu&wind_speed_unit=$wu&forecast_days=7&timezone=auto")
+    wx_get_spec(url, WX_TIMEOUT_OM_MS, WX_MAX_BYTES_STD)
+}
+
+priv fn wx_spec_metno(lat: f64, lon: f64) -> HttpSpec {
+    let lat4 = wx_fmt_coord4(lat)
+    let lon4 = wx_fmt_coord4(lon)
+    wx_get_spec(
+        "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=$lat4&lon=$lon4",
+        WX_TIMEOUT_METNO_MS,
+        WX_MAX_BYTES_METNO,
+    )
+}
+
+priv fn wx_err_not_found(city_arg: str) -> str {
+    "ERR\tLocation not found: ${wx_tsv_field(city_arg, WX_ERR_CITY_MAX_BYTES)}\n"
+}
+
+priv fn wx_err_lookup(city_arg: str) -> str {
+    "ERR\tUnable to look up ${wx_tsv_field(city_arg, WX_ERR_CITY_MAX_BYTES)}\n"
+}
+
+priv fn wx_enter_forecast(mut wx: WeatherNetState, now_s: i64) -> HttpSpec {
+    let lat = wx.lat
+    let lon = wx.lon
+    let imperial = wx.imperial
+    if now_s >= wx.om_cooldown_until {
+        wx.phase = WxPhase.ForecastOm
+        wx_spec_openmeteo(lat, lon, imperial)
+    } else {
+        wx.phase = WxPhase.ForecastMetno
+        wx_spec_metno(lat, lon)
+    }
+}
+
+priv fn wx_finish_err(mut wx: WeatherNetState, record: str) -> WxStep {
+    wx.active = false
+    wx.phase = WxPhase.Idle
+    WxStep.Done { record: record.clone() }
+}
+
+priv const WX_LABEL_TZ_MAX_SKEW_S: i64 = 9_000
+priv const WX_TZ_COORD_EPS: f64 = 0.01
+
+/// Resolve an IANA time zone name (e.g. `Asia/Tokyo`, `America/New_York`, `Etc/GMT-9`) to its
+/// UTC offset in seconds at `now_s` using the built-in zone and DST table.
+priv fn wx_iana_offset_at(tz_name: str, now_s: i64) -> Option<i64> {
+    let low = std.text.lower(std.text.trim(tz_name))
+    if low.len() == 0 { return .None }
+    if dt_zone(low) is .Some(z) { return .Some(dt_offset_at(z, now_s)) }
+    if low == "america/halifax" {
+        return .Some(dt_offset_at(DtZone { name: "Atlantic", std_offset_s: -14400, rule: DtRule.Us }, now_s))
+    }
+    if low == "america/st_johns" {
+        return .Some(dt_offset_at(DtZone { name: "Newfoundland", std_offset_s: -12600, rule: DtRule.Us }, now_s))
+    }
+    let alias = if low.starts_with("america/argentina/") {
+        "argentina"
+    } else if low == "america/indiana/knox" || low == "america/indiana/tell_city" || low.starts_with("america/north_dakota/") {
+        "central"
+    } else if low.starts_with("america/indiana/") || low.starts_with("america/kentucky/") {
+        "eastern"
+    } else {
+        match low {
+            "asia/kolkata" | "asia/calcutta" => "india"
+            "asia/saigon" => "ho chi minh"
+            "asia/katmandu" => "kathmandu"
+            "asia/oral" => "almaty"
+            "europe/kiev" => "kyiv"
+            "europe/simferopol" => "moscow"
+            "america/boise" => "mountain"
+            "america/edmonton" => "calgary"
+            "america/winnipeg" => "winnipeg"
+            "america/bahia" => "salvador"
+            "america/noronha" => "fernando de noronha"
+            "pacific/norfolk" => "norfolk island"
+            "pacific/chatham" => "chatham islands"
+            "pacific/easter" => "easter island"
+            "pacific/kanton" | "pacific/enderbury" => "nukualofa"
+            "pacific/guadalcanal" => "honiara"
+            "pacific/efate" => "port vila"
+            "pacific/kwajalein" | "pacific/wake" => "majuro"
+            "pacific/wallis" => "wallis and futuna"
+            "pacific/chuuk" => "guam"
+            "pacific/pohnpei" | "pacific/kosrae" => "palikir"
+            "etc/utc" | "etc/gmt" | "etc/gmt+0" | "etc/gmt-0" | "etc/gmt0" => "utc"
+            _ => ""
+        }
+    }
+    if alias.len() > 0 {
+        if dt_zone(alias) is .Some(z) { return .Some(dt_offset_at(z, now_s)) }
+    }
+    if low.starts_with("etc/gmt+") || low.starts_with("etc/gmt-") {
+        // POSIX Etc/GMT signs are inverted relative to ISO UTC offsets (Etc/GMT-9 is UTC+9).
+        let sign: i64 = if low.byte(7) == '+' { -1 } else { 1 }
+        let hrs = (try std.num.parse_u64(low[8..low.len()])).ok() ?? return .None
+        if hrs > 14 { return .None }
+        return wx_valid_tz_offset(sign * hrs.to_i64() * 3600)
+    }
+    let parts = std.text.split(low, "/")
+    if parts.len() < 2 { return .None }
+    let area = parts[0].clone()
+    let leaf = std.text.replace(parts[parts.len() - 1].clone(), "_", " ")
+    if parts.len() >= 3 {
+        let sub = std.text.replace(parts[parts.len() - 2].clone(), "_", " ")
+        if dt_zone("$leaf, $sub") is .Some(z) && wx_iana_area_allows(area, z.std_offset_s) {
+            return .Some(dt_offset_at(z, now_s))
+        }
+    }
+    if dt_zone(leaf) is .Some(z) && wx_iana_area_allows(area, z.std_offset_s) {
+        .Some(dt_offset_at(z, now_s))
+    } else {
+        .None
+    }
+}
+
+/// Reject bare IANA leaf matches whose standard offset lies outside the IANA area's range
+/// (for example a `Pacific/*` zone matching an eastern US namesake).
+priv fn wx_iana_area_allows(area: str, std_offset_s: i64) -> bool {
+    match area {
+        "america" => std_offset_s >= -10 * 3600 && std_offset_s <= 0
+        "europe" => std_offset_s >= -3600 && std_offset_s <= 4 * 3600
+        "africa" => std_offset_s >= -3600 && std_offset_s <= 3 * 3600
+        "asia" => std_offset_s >= 2 * 3600 && std_offset_s <= 12 * 3600
+        "australia" => std_offset_s >= 8 * 3600 && std_offset_s <= 11 * 3600
+        "pacific" => std_offset_s <= -6 * 3600 || std_offset_s >= 9 * 3600
+        "indian" => std_offset_s >= 3 * 3600 && std_offset_s <= 7 * 3600
+        "atlantic" => std_offset_s >= -4 * 3600 && std_offset_s <= 0
+        _ => true
+    }
+}
+
+/// Match a comma-separated place label (e.g. `Tokyo, Japan`, `Paris, Texas`) against `dt_zone`,
+/// rejecting homonyms whose standard offset diverges from mean solar time at `lon` by over 2.5 h.
+priv fn wx_label_offset_at(label: str, lon: f64, now_s: i64) -> Option<i64> {
+    let solar_s = wx_round_i64(lon * 240.0)
+    for part in std.text.split(label, ",") {
+        let key = std.text.lower(std.text.trim(part))
+        if key.len() == 0 { continue }
+        if dt_zone(key) is .Some(z) {
+            let diff = z.std_offset_s - solar_s
+            let abs_diff = if diff < 0 { -diff } else { diff }
+            if abs_diff <= WX_LABEL_TZ_MAX_SKEW_S {
+                return .Some(dt_offset_at(z, now_s))
+            }
+        }
+    }
+    .None
+}
+
+/// Choose the UTC offset for formatting a MET Norway fallback reply (which carries only UTC times).
+/// Explicit cities never inherit the computer's `host_tz_s` when their location is known.
+priv fn wx_metno_tz_offset(wx: WeatherNetState, now_s: i64, host_tz_s: i64) -> i64 {
+    if wx.tz_offset_s is .Some(off) { return off }
+    if wx.tz_name.len() > 0 {
+        if wx_iana_offset_at(wx.tz_name, now_s) is .Some(off) { return off }
+    }
+    if wx.cached_tz_offset_s is .Some(off)
+        && (wx.lat - wx.cached_tz_lat).abs() <= WX_TZ_COORD_EPS
+        && (wx.lon - wx.cached_tz_lon).abs() <= WX_TZ_COORD_EPS
+    {
+        return off
+    }
+    if wx.city_arg.len() == 0 { return host_tz_s }
+    if wx_label_offset_at(wx.label, wx.lon, now_s) is .Some(off) { return off }
+    if wx.city_arg != wx.label {
+        if wx_label_offset_at(wx.city_arg, wx.lon, now_s) is .Some(off) { return off }
+    }
+    if wx_valid_location(wx.lat, wx.lon) {
+        return std.num.clamp(wx_round_i64(wx.lon / 15.0), -12, 14) * 3600
+    }
+    host_tz_s
+}
+
+priv fn wx_finish_ok(mut wx: WeatherNetState, record: str) -> WxStep {
+    if wx.save_auto && std.text.starts_with(record, "NOW\t") {
+        let clean = wx_tsv_field(wx.label, WX_AUTO_LABEL_MAX_BYTES)
+        wx.auto_lat = wx.lat
+        wx.auto_lon = wx.lon
+        wx.auto_label = clean
+        wx.auto_tz_name = wx.tz_name.clone()
+        wx.auto_tz_offset_s = wx.tz_offset_s
+    }
+    wx.active = false
+    wx.phase = WxPhase.Idle
+    WxStep.Done { record: record.clone() }
+}
+
+priv fn wx_start_forecast_step(mut wx: WeatherNetState, loc: WxLocation, now_s: i64) -> WxStep {
+    wx.lat = loc.lat
+    wx.lon = loc.lon
+    wx.label = loc.label.clone()
+    wx.tz_name = loc.tz_name.clone()
+    wx.tz_offset_s = loc.tz_offset_s
+    let spec = wx_enter_forecast(mut wx, now_s)
+    WxStep.Send { spec, on_send_fail: WX_ERR_SERVICE }
+}
+
+priv fn wx_ok_body(ev: HttpEvent) -> Option<str> {
+    match ev.kind {
+        HttpEventKind.Response => {
+            if ev.status >= 200 && ev.status < 300 && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0 {
+                (try std.bytes.to_str(ev.body.view_of())).ok()
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Pure initiation of a weather fetch: validates `city`/`flags`, advances `seq`, updates `wx`
+/// for the first hop, and returns its `HttpSpec` (or `None` on invalid input or reuse cache miss).
+priv fn weather_net_begin(mut wx: WeatherNetState, city: str, flags: u64, now_s: i64) -> Option<HttpSpec> {
+    if city.len() >= WX_MAX_CITY_LEN { return .None }
+    let trimmed = if city.len() > 0 { std.text.trim(city) } else { "" }
+    if city.len() > 0 && trimmed.len() == 0 { return .None }
+    let imperial = (flags & WX_IMPERIAL) != 0
+    let reuse = (flags & WX_BACKGROUND) != 0 && city.len() == 0
+    wx.active = false
+    wx.phase = WxPhase.Idle
+    wx.seq = wx.seq + 1
+    if reuse && !wx_valid_location(wx.auto_lat, wx.auto_lon) { return .None }
+    let city_arg = if city.len() == 0 && !reuse && wx.env_location.len() > 0 {
+        wx.env_location.clone()
+    } else {
+        trimmed
+    }
+    wx.imperial = imperial
+    wx.save_auto = city.len() == 0 && !reuse
+    wx.city_arg = city_arg
+    wx.active = true
+    if reuse {
+        wx.lat = wx.auto_lat
+        wx.lon = wx.auto_lon
+        wx.label = wx.auto_label.clone()
+        wx.tz_name = wx.auto_tz_name.clone()
+        wx.tz_offset_s = wx.auto_tz_offset_s
+        return .Some(wx_enter_forecast(mut wx, now_s))
+    }
+    wx.lat = 0.0
+    wx.lon = 0.0
+    wx.label = "Local"
+    wx.tz_name = ""
+    wx.tz_offset_s = .None
+    if wx.city_arg.len() > 0 {
+        let query = wx.city_arg.clone()
+        wx.phase = WxPhase.GeoPrimary
+        return .Some(wx_spec_geo_openmeteo(query))
+    }
+    wx.phase = WxPhase.IpPrimary
+    .Some(wx_spec_ip_geojs())
+}
+
+/// Pure initiation of a direct-coordinate forecast fetch (skips `GeoPrimary`/`GeoFallback`).
+priv fn weather_net_begin_place(mut wx: WeatherNetState, city: str, lat: f64, lon: f64, label: str, flags: u64, now_s: i64) -> Option<HttpSpec> {
+    if !wx_valid_location(lat, lon) || city.len() >= WX_MAX_CITY_LEN { return .None }
+    let trimmed = std.text.trim(city)
+    if trimmed.len() == 0 { return .None }
+    wx.active = false
+    wx.phase = WxPhase.Idle
+    wx.seq = wx.seq + 1
+    wx.imperial = (flags & WX_IMPERIAL) != 0
+    wx.save_auto = false
+    wx.city_arg = trimmed
+    wx.lat = lat
+    wx.lon = lon
+    wx.label = if label.len() > 0 { label.clone() } else { wx.city_arg.clone() }
+    wx.tz_name = ""
+    wx.tz_offset_s = .None
+    wx.active = true
+    .Some(wx_enter_forecast(mut wx, now_s))
+}
+
+/// Pure transition for one HTTP event routed to `HttpOwner.Weather { seq }`.
+priv fn weather_net_step(mut wx: WeatherNetState, seq: u64, ev: HttpEvent, now_s: i64, tz_offset_s: i64) -> WxStep {
+    if !wx.active || seq != wx.seq { return WxStep.Ignore }
+    if ev.kind is HttpEventKind.Headers || ev.kind is HttpEventKind.Chunk { return WxStep.Ignore }
+    wx.req_id = 0
+    let body_opt = wx_ok_body(ev)
+    let phase = wx.phase
+    match phase {
+        WxPhase.GeoPrimary => {
+            let city = wx.city_arg.clone()
+            let res = match body_opt {
+                .Some(raw) => wx_parse_geo_openmeteo(raw, city)
+                .None => WxGeoResult.NetError
+            }
+            match res {
+                WxGeoResult.Found { loc } => wx_start_forecast_step(mut wx, loc, now_s)
+                WxGeoResult.NotFound => wx_finish_err(mut wx, wx_err_not_found(city))
+                WxGeoResult.NetError => {
+                    wx.phase = WxPhase.GeoFallback
+                    WxStep.Send { spec: wx_spec_geo_nominatim(city), on_send_fail: wx_err_lookup(city) }
+                }
+            }
+        }
+        WxPhase.GeoFallback => {
+            let city = wx.city_arg.clone()
+            let res = match body_opt {
+                .Some(raw) => wx_parse_geo_nominatim(raw, city)
+                .None => WxGeoResult.NetError
+            }
+            match res {
+                WxGeoResult.Found { loc } => wx_start_forecast_step(mut wx, loc, now_s)
+                WxGeoResult.NotFound => wx_finish_err(mut wx, wx_err_not_found(city))
+                WxGeoResult.NetError => wx_finish_err(mut wx, wx_err_lookup(city))
+            }
+        }
+        WxPhase.IpPrimary => {
+            let loc_opt: Option<WxLocation> = match body_opt {
+                .Some(raw) => wx_parse_ip_geo(raw, false)
+                .None => Option<WxLocation>.None
+            }
+            match loc_opt {
+                .Some(loc) => wx_start_forecast_step(mut wx, loc, now_s)
+                .None => {
+                    wx.phase = WxPhase.IpFallback
+                    WxStep.Send { spec: wx_spec_ip_ipwho(), on_send_fail: WX_ERR_LOCATION }
+                }
+            }
+        }
+        WxPhase.IpFallback => {
+            let loc_opt: Option<WxLocation> = match body_opt {
+                .Some(raw) => wx_parse_ip_geo(raw, true)
+                .None => Option<WxLocation>.None
+            }
+            match loc_opt {
+                .Some(loc) => wx_start_forecast_step(mut wx, loc, now_s)
+                .None => wx_finish_err(mut wx, WX_ERR_LOCATION)
+            }
+        }
+        WxPhase.ForecastOm => {
+            let label = wx.label.clone()
+            let imperial = wx.imperial
+            let (tsv_opt, om_tz): (Option<str>, Option<i64>) = match body_opt {
+                .Some(raw) => {
+                    let formatted = wx_format_openmeteo(raw, label, imperial, now_s)
+                    let off: Option<i64> = if formatted is .Some { wx_parse_om_utc_offset(raw) } else { .None }
+                    (formatted, off)
+                }
+                .None => (Option<str>.None, Option<i64>.None)
+            }
+            match tsv_opt {
+                .Some(tsv) => {
+                    if om_tz is .Some(off) {
+                        wx.cached_tz_lat = wx.lat
+                        wx.cached_tz_lon = wx.lon
+                        wx.cached_tz_offset_s = .Some(off)
+                        wx.tz_offset_s = .Some(off)
+                    }
+                    wx_finish_ok(mut wx, tsv)
+                }
+                .None => {
+                    let lat = wx.lat
+                    let lon = wx.lon
+                    wx.om_cooldown_until = now_s + WX_OM_COOLDOWN_S
+                    wx.phase = WxPhase.ForecastMetno
+                    WxStep.Send { spec: wx_spec_metno(lat, lon), on_send_fail: WX_ERR_SERVICE }
+                }
+            }
+        }
+        WxPhase.ForecastMetno => {
+            let label = wx.label.clone()
+            let imperial = wx.imperial
+            let target_tz = wx_metno_tz_offset(wx, now_s, tz_offset_s)
+            let tsv_opt: Option<str> = match body_opt {
+                .Some(raw) => wx_format_metno(raw, label, imperial, now_s, target_tz)
+                .None => Option<str>.None
+            }
+            match tsv_opt {
+                .Some(tsv) => wx_finish_ok(mut wx, tsv)
+                .None => wx_finish_err(mut wx, WX_ERR_SERVICE)
+            }
+        }
+        WxPhase.Idle => {
+            wx.active = false
+            WxStep.Ignore
+        }
+    }
+}
+
+priv fn wx_clone_state(wx: WeatherNetState) -> WeatherNetState {
+    WeatherNetState {
+        env_location: wx.env_location.clone(),
+        auto_lat: wx.auto_lat,
+        auto_lon: wx.auto_lon,
+        auto_label: wx.auto_label.clone(),
+        auto_tz_name: wx.auto_tz_name.clone(),
+        auto_tz_offset_s: wx.auto_tz_offset_s,
+        om_cooldown_until: wx.om_cooldown_until,
+        seq: wx.seq,
+        req_id: wx.req_id,
+        active: wx.active,
+        phase: wx.phase,
+        imperial: wx.imperial,
+        save_auto: wx.save_auto,
+        city_arg: wx.city_arg.clone(),
+        lat: wx.lat,
+        lon: wx.lon,
+        label: wx.label.clone(),
+        tz_name: wx.tz_name.clone(),
+        tz_offset_s: wx.tz_offset_s,
+        cached_tz_lat: wx.cached_tz_lat,
+        cached_tz_lon: wx.cached_tz_lon,
+        cached_tz_offset_s: wx.cached_tz_offset_s,
+    }
+}
+
+priv fn wx_net_send(mut http: HttpRouter, host: HostHandle, spec: HttpSpec) -> bool needs { Http } {
+    let cur_seq = http.wx.seq
+    let req_id = HttpRouter.alloc_id(mut http)
+    let empty: Vec<u8> = []
+    if !host_http_send(host, req_id, spec, empty.view_of()) {
+        http.wx.active = false
+        http.wx.phase = WxPhase.Idle
+        http.wx.req_id = 0
+        return false
+    }
+    HttpRouter.register(mut http, req_id, HttpOwner.Weather { seq: cur_seq })
+    http.wx.req_id = req_id
+    true
+}
+
+priv fn wx_net_cancel_active(mut http: HttpRouter, host: HostHandle) needs { Http } {
+    if http.wx.req_id != 0 {
+        let old_id = http.wx.req_id
+        http.wx.req_id = 0
+        let _ = host_http_cancel(host, old_id)
+        HttpRouter.remove(mut http, old_id)
+    }
+}
+
+/// Submit `spec` before cancelling any prior request so a synchronous send refusal (such as a null
+/// host under `Http.Live`) leaves `http.wx` and its `seq` untouched.
+priv fn wx_net_commit(mut http: HttpRouter, host: HostHandle, move next_wx: WeatherNetState, spec: HttpSpec) -> bool needs { Http } {
+    let req_id = HttpRouter.alloc_id(mut http)
+    let empty: Vec<u8> = []
+    if !host_http_send(host, req_id, spec, empty.view_of()) { return false }
+    wx_net_cancel_active(mut http, host)
+    let cur_seq = next_wx.seq
+    next_wx.req_id = req_id
+    http.wx = move next_wx
+    HttpRouter.register(mut http, req_id, HttpOwner.Weather { seq: cur_seq })
+    true
+}
+
+/// Start a weather fetch over `http`, cancelling any in-flight weather request and incrementing
+/// `http.wx.seq`. Returns `false` on invalid input, a background reuse cache miss, or a rejected
+/// outbound send (including a null host under `Http.Live`).
+priv fn weather_net_request(mut http: HttpRouter, host: HostHandle, city: str, flags: u64, now_s: i64, tz_offset_s: i64) -> bool needs { Http } {
+    let _ = tz_offset_s
+    if city.len() >= WX_MAX_CITY_LEN { return false }
+    let trimmed = if city.len() > 0 { std.text.trim(city) } else { "" }
+    if city.len() > 0 && trimmed.len() == 0 { return false }
+    let next_wx = wx_clone_state(http.wx)
+    let spec = weather_net_begin(mut next_wx, city, flags, now_s) ?? {
+        wx_net_cancel_active(mut http, host)
+        next_wx.req_id = 0
+        http.wx = move next_wx
+        return false
+    }
+    wx_net_commit(mut http, host, move next_wx, spec)
+}
+
+/// Start a forecast fetch directly from known coordinates, cancelling any prior forecast request.
+priv fn weather_net_request_place(mut http: HttpRouter, host: HostHandle, city: str, lat: f64, lon: f64, label: str, flags: u64, now_s: i64) -> bool needs { Http } {
+    if !wx_valid_location(lat, lon) || city.len() >= WX_MAX_CITY_LEN { return false }
+    if std.text.trim(city).len() == 0 { return false }
+    let next_wx = wx_clone_state(http.wx)
+    let spec = weather_net_begin_place(mut next_wx, city, lat, lon, label, flags, now_s) ?? return false
+    wx_net_commit(mut http, host, move next_wx, spec)
+}
+
+/// Handle one routed HTTP event for `HttpOwner.Weather { seq }`, launching the next fallback hop
+/// or returning the completed `NOW` / `ERR` TSV payload (never leaving `active` wedged on send failure).
+priv fn weather_net_on_event(mut http: HttpRouter, host: HostHandle, seq: u64, ev: HttpEvent, now_s: i64, tz_offset_s: i64) -> Option<str> needs { Http } {
+    match weather_net_step(mut http.wx, seq, ev, now_s, tz_offset_s) {
+        WxStep.Ignore => .None
+        WxStep.Done { record } => .Some(record)
+        WxStep.Send { spec, on_send_fail } => {
+            if wx_net_send(mut http, host, spec) {
+                .None
+            } else {
+                .Some(on_send_fail)
+            }
+        }
+    }
+}
+
+/// Cancel any in-flight city autocomplete request and advance `seq` so late replies are dropped.
+priv fn weather_suggest_net_cancel(mut http: HttpRouter, host: HostHandle) needs { Http } {
+    if http.wx_suggest.req_id != 0 {
+        let old_id = http.wx_suggest.req_id
+        http.wx_suggest.req_id = 0
+        HttpRouter.remove(mut http, old_id)
+        let _ = host_http_cancel(host, old_id)
+    }
+    http.wx_suggest.active = false
+    http.wx_suggest.seq = http.wx_suggest.seq + 1
+    if http.wx_suggest.seq == 0 { http.wx_suggest.seq = 1 }
+}
+
+/// Start an Open-Meteo `count=6` autocomplete request, cancelling only prior suggestion requests.
+priv fn weather_suggest_net_request(mut http: HttpRouter, host: HostHandle, query: str) -> bool needs { Http } {
+    if query.len() >= WX_MAX_CITY_LEN { return false }
+    let trimmed = std.text.trim(query)
+    if !weather_suggest_eligible(trimmed) { return false }
+    let spec = wx_spec_geo_suggest(trimmed)
+    let req_id = HttpRouter.alloc_id(mut http)
+    let empty: Vec<u8> = []
+    if !host_http_send(host, req_id, spec, empty.view_of()) { return false }
+    weather_suggest_net_cancel(mut http, host)
+    let cur_seq = http.wx_suggest.seq
+    http.wx_suggest.req_id = req_id
+    http.wx_suggest.active = true
+    http.wx_suggest.query = trimmed
+    HttpRouter.register(mut http, req_id, HttpOwner.WeatherSuggest { seq: cur_seq })
+    true
+}
+
+/// Handle one routed HTTP event for `HttpOwner.WeatherSuggest { seq }`, dropping stale or non-terminal frames.
+priv fn weather_suggest_net_on_event(mut http: HttpRouter, seq: u64, ev: HttpEvent) -> Option<WxSuggestReply> {
+    if !http.wx_suggest.active || seq != http.wx_suggest.seq { return .None }
+    if ev.kind is HttpEventKind.Headers || ev.kind is HttpEventKind.Chunk { return .None }
+    http.wx_suggest.active = false
+    http.wx_suggest.req_id = 0
+    let query = http.wx_suggest.query.clone()
+    match wx_ok_body(ev) {
+        .Some(raw) => .Some(WxSuggestReply { query, items: wx_parse_geo_suggestions(raw), ok: true })
+        .None => .Some(WxSuggestReply { query, items: [], ok: false })
+    }
+}

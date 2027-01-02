@@ -1,0 +1,730 @@
+/// Unit tests for live exchange rates: wire parsing & inversion, cache expiry and throttling,
+/// the offline fallback, crypto parsing & formatting, and the 0600 disk-cache round-trip.
+namespace switchblade
+
+priv fn rconv(query: str, rates: RateTable) -> ConvertAnswer {
+    if eval_convert_with(query, rates, DEFAULT_CURRENCY) is .Some(ans) { return ans }
+    ConvertAnswer { title: "none", subtitle: "none", copy_text: "none", category: "none" }
+}
+
+test "fiat wire record inverts units-per-USD scales, pins USD and stamps the date" {
+    let rs = RatesState {}
+    assert rates_apply_wire_record(mut rs, "FIAT\t2026-12-11\tEUR=0.80\tJPY=160.0\n", 1_000_000)
+    assert rs.table.fiat_usd_per[0] == 1.0
+    assert rs.table.fiat_day == days_from_civil(2026, 12, 11)
+    assert rs.table.fiat_fetched_s == 1_000_000
+    assert rs.fiat_in_flight == false
+    let e = rconv("$100 to eur", rs.table)
+    assert e.title == "€80.00" && e.copy_text == "80" && e.note == "Rate · 2026-12-11"
+    let j = rconv("$100 to jpy", rs.table)
+    assert j.title == "¥16,000" && j.copy_text == "16000"
+    // omitted fiat codes keep their offline scales (USD pinned, GBP untouched)
+    assert rconv("$100 to gbp", rs.table).copy_text == "78.74"
+}
+
+test "wire records reject bad payloads and ERR only clears the in-flight flag" {
+    let rs = RatesState {}
+    assert !rates_apply_wire_record(mut rs, "FIAT\t2026-12-11\tEUR=-5\tJPY=nan\n", 1_000_000)
+    assert !rates_apply_wire_record(mut rs, "FIAT\t2026-12-11\tXXX=2\n", 1_000_000)
+    assert !rates_apply_wire_record(mut rs, "FIAT\t2026-12-11\n", 1_000_000)
+    assert rs.table.fiat_fetched_s == 0
+    rs.fiat_in_flight = true
+    assert !rates_apply_wire_record(mut rs, "ERR\tFIAT\town\n", 1_000_000)
+    assert rs.fiat_in_flight == false
+    assert rs.table.fiat_fetched_s == 0
+}
+
+test "a record with no usable rate still ends its fetch, and a success ends the retry cooldown" {
+    let rs = RatesState { fiat_in_flight: true, crypto_in_flight: true, fiat_attempt_s: 900, crypto_attempt_s: 900 }
+    // A USD-only fiat payload carries nothing to apply but must not wedge the in-flight flag.
+    assert !rates_apply_wire_record(mut rs, "FIAT\t2026-12-11\tUSD=1\n", 1000)
+    assert !rs.fiat_in_flight && rs.crypto_in_flight
+    assert rs.table.fiat_fetched_s == 0 && rs.fiat_attempt_s == 900
+    assert !rates_apply_wire_record(mut rs, "CRYPTO\tBTC=0\tXYZ=5\n", 1000)
+    assert !rs.crypto_in_flight
+    assert rs.table.crypto_fetched_s == 0 && rs.crypto_attempt_s == 900
+    // The failed attempts stay on cooldown, then retry.
+    assert !rates_cooldown_elapsed(rs.fiat_attempt_s, 1000) && rates_cooldown_elapsed(rs.fiat_attempt_s, 1500)
+    rs.fiat_in_flight = true
+    rs.crypto_in_flight = true
+    assert rates_apply_wire_record(mut rs, "FIAT\t2026-12-11\tEUR=0.80\n", 1500)
+    assert rates_apply_wire_record(mut rs, "CRYPTO\tBTC=98425\n", 1500)
+    assert !rs.fiat_in_flight && !rs.crypto_in_flight
+    assert rs.fiat_attempt_s == 0 && rs.crypto_attempt_s == 0
+    // Five minutes on the crypto price is stale and nothing but the TTL holds the refresh back.
+    assert rates_crypto_is_fresh(rs.table, 1799) && !rates_crypto_is_fresh(rs.table, 1800)
+    assert rates_cooldown_elapsed(rs.crypto_attempt_s, 1800)
+}
+
+test "every conversion spelling the converter accepts also triggers the background rate fetch" {
+    let d = RateTable.demo()
+    for q in ["0.5 btc in eur", "0.5btc in eur", "2eth to usd", "1btc->eth", "$100=btc", "2 bitcoins in usd", "100 euros to btc", "0.5 BTC", "3 Dogecoins", "50€ to btc", "0.5 btc in €", "1.5k btc to usd", "$10k to btc"] {
+        let low = std.text.lower(q)
+        assert eval_convert_with(q, d, DEFAULT_CURRENCY) is .Some
+        assert rates_query_wants_crypto(low)
+        assert rates_query_wants_fiat(low)
+    }
+    for q in [
+        "100 euros to usd", "250usd in gbp", "$100", "R$100", "R$ 100 to usd", "100 brl", "100 reais", "100 dollars=yen", "12eur->chf",
+        "50€ in $", "50 € to $", "50€", "€50 in $", "$50 to €", "50$ in €", "100£ to ¥",
+        "100₹ in $", "100₹", "₹100", "5000₩ to €", "5000₩", "₩5000", "100R$ in $", "R$100 to €",
+        "50.5€ in $", "50 eur in $", "50€ in usd",
+        "10k USD to EUR", "1.5k usd", "$10k", "$10k to eur", "€1.5m", "10k€", "10k€ in $", "10kR$ in $", "R$2k", "2 million USD to EUR", "10_000 USD to EUR",
+    ] {
+        let low = std.text.lower(q)
+        assert eval_convert_with(q, d, DEFAULT_CURRENCY) is .Some
+        assert rates_query_wants_fiat(low)
+        assert !rates_query_wants_crypto(low)
+    }
+    assert rates_query_wants_fiat("10k usd to xof")
+    for q in ["12 km to mi", "safari", "24 * 60", "72f", "50%", "50 c to f", "50°C", "50", "100 rem", "10k", "1 mb to b", "", "  ", "s"] {
+        let low = std.text.lower(q)
+        assert !rates_query_wants_fiat(low)
+        assert !rates_query_wants_crypto(low)
+    }
+}
+
+test "rates landing mid-browse rebuild Root in place without moving the selection or scroll" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.catalog.cat = CatalogIndex.demo()
+            st.catalog.cmds = builtin_commands()
+            app_set_query_plain(mut st, "s")
+            app_rebuild_rows(mut st, host)
+            assert st.rows.len() > 12
+            let last: u64 = st.rows.len() - 1
+            st.selected = last
+            st.scroll_y = root_viewport(st).reveal(st.scroll_y, last)
+            let sy: f32 = st.scroll_y
+            let title: str = st.rows[last].title.clone()
+            assert sy > 0.0
+
+            // An error record changes nothing and asks for no repaint.
+            st.dirty = false
+            st.live.rates.fiat_in_flight = true
+            app_rates_apply_records(mut st, host, ["ERR\tFIAT\tUnavailable\n"], 1_000_000)
+            assert !st.dirty && !st.live.rates.fiat_in_flight
+
+            // The daily fiat payload lands: the table updates and the browsed row stays selected in place.
+            app_rates_apply_records(mut st, host, ["FIAT\t2026-12-11\tEUR=0.80\tGBP=0.75\n", "CRYPTO\tBTC=98425\n"], 1_000_000)
+            assert st.dirty
+            assert st.live.rates.table.fiat_day == days_from_civil(2026, 12, 11)
+            assert st.live.rates.table.crypto_usd_per[0] == 98_425.0
+            assert st.selected == last && st.scroll_y == sy
+            assert st.rows.len() == last + 1 && st.rows[last].title == title
+
+            // Outside Root the rows are left alone entirely.
+            st.mode = ViewMode.CalcHistory
+            st.dirty = false
+            app_rates_apply_records(mut st, host, ["FIAT\t2026-12-12\tEUR=0.50\n"], 1_086_400)
+            assert st.dirty && st.selected == last && st.scroll_y == sy
+            assert st.live.rates.table.fiat_day == days_from_civil(2026, 12, 12)
+        }
+    }
+}
+
+test "fiat and crypto TTL boundaries, backwards clocks, and retry cooldown" {
+    let t = RateTable { fiat_fetched_s: 1000, ..RateTable.offline() }
+    assert rates_fiat_is_fresh(t, 1000)
+    assert rates_fiat_is_fresh(t, 1000 + 86_399)
+    assert !rates_fiat_is_fresh(t, 1000 + 86_400)
+    assert !rates_fiat_is_fresh(t, 999)
+    let c = RateTable { crypto_fetched_s: 5000, ..RateTable.offline() }
+    assert rates_crypto_is_fresh(c, 5000)
+    assert rates_crypto_is_fresh(c, 5000 + 299)
+    assert !rates_crypto_is_fresh(c, 5000 + 300)
+    assert !rates_crypto_is_fresh(c, 4999)
+    assert rates_cooldown_elapsed(0, 1000)
+    assert !rates_cooldown_elapsed(400, 999)
+    assert rates_cooldown_elapsed(400, 1000)
+    assert rates_cooldown_elapsed(500, 400)
+}
+
+test "offline fallback keeps exact static parity and rejects uncached crypto" {
+    assert rconv("$100 to eur", RateTable.offline()).title == "€92.59"
+    assert rconv("$100 to eur", RateTable.offline()).note == "Reference rate"
+    assert rconv("1250 eur to usd", RateTable.offline()).title == "$1,350.00"
+    assert rconv("100 usd to jpy", RateTable.offline()).title == "¥15,385"
+    assert rconv("$100 in g", RateTable.offline()).title == "£78.74"
+    assert eval_convert("0.5 btc in eur") is .None
+    assert eval_convert("2 eth to usd") is .None
+}
+
+test "crypto parsing and precision formatting over the demo table" {
+    let d = RateTable.demo()
+    let a = rconv("0.5 btc in eur", d)
+    assert a.title == "€45,567.13" && a.copy_text == "45567.13" && a.subtitle == "0.5 BTC"
+    assert a.category == "Crypto" && a.note == "Rate · 2026-12-11"
+    let b = rconv("2 eth to usd", d)
+    assert b.title == "$7,280.00" && b.subtitle == "2 ETH"
+    let c = rconv("1 btc to eth", d)
+    assert c.category == "Crypto" && c.title == "27.039835 ETH"
+    let m = rconv("$100 in btc", d)
+    assert m.copy_text == "0.001016" && m.category == "Crypto"
+    let bare = rconv("0.5 btc", d)
+    assert bare.title == "$49,212.50" && bare.subtitle == "0.5 BTC" && bare.copy_text == "49212.5"
+    assert rconv("0.5 btc in e", d).title == "€45,567.13"
+    assert rconv("0.5 btc in so", d).category == "Crypto"
+    assert eval_convert_with("0.5 btc to km", d, DEFAULT_CURRENCY) is .None
+    assert rconv("0.001 usd to eur", d).copy_text == "0.000926"
+}
+
+test "sub-cent money amounts keep their digits on both sides of the conversion" {
+    let d = RateTable.demo()
+    let tiny = rconv("0.001 usd to eur", d)
+    assert tiny.subtitle == "$0.001" && tiny.title == "€0.000926"
+    assert rconv("0.005 eur to btc", d).subtitle == "€0.005"
+    assert rconv("-0.004 gbp to usd", d).subtitle == "-£0.004"
+    assert rconv("0.0000001 usd to eur", d).subtitle == "$1e-7"
+    // At or above one cent, and at exactly zero, the amount still reads as two trimmed decimals.
+    assert rconv("0.01 usd to eur", d).subtitle == "$0.01"
+    assert rconv("1250.456 usd to eur", d).subtitle == "$1,250.46"
+    assert rconv("0 usd to eur", d).subtitle == "$0"
+    assert rconv("$100 to eur", d).subtitle == "$100"
+}
+
+test "crypto conversion ranks top in root and the x operator never shadows xrp" {
+    let d = RateTable.demo()
+    let rows = build_root_rows_borrowed(CatalogIndex.new(), SearchIndex.from_entries([]), builtin_commands(), [], [], [], [], [], [], [], d, UsageStore.new(), OverrideStore.new(), "100 xrp in usd", SearchScope.Root, RootQueryContext { now_s: 1_795_608_000, tz_offset_s: 0, limit: 12 })
+    assert rows.len() > 0
+    assert rows[0].kind is DisplayRowKind.Convert
+    assert rows[0].title == "$238.00" && rows[0].copy_text == "238"
+    assert rows[0].kind_label == "Crypto"
+    assert rows[0].subtitle == "Rate · 2026-12-11"
+    assert rows[0].answer_from == "100 XRP"
+}
+
+test "prefix lookup stays allocation-free for money and crypto kinds" {
+    let a0: u64 = std.perf.heap_allocs()
+    assert conv_lookup_prefix_with(ConvKind.Money, "sterl", RateTable.offline()) is .Some
+    assert conv_lookup_prefix_with(ConvKind.Crypto, "so", RateTable.offline()) is .None
+    assert conv_lookup_prefix_with(ConvKind.Length, "kilom", RateTable.offline()) is .Some
+    assert std.perf.heap_allocs() == a0
+}
+
+test "rates cache codec round-trips, survives corruption, and persists 0600 in an isolated home" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, Http.None, Store.Live } {
+        let rs = RatesState { table: RateTable.demo() }
+        let raw = rates_encode_cache_tsv(rs)
+        assert std.text.starts_with(raw, "SWITCHBLADE_RATES_V1")
+        let back = rates_decode_cache_tsv(raw)
+        assert back.table.fiat_day == days_from_civil(2026, 12, 11)
+        assert back.table.crypto_fetched_s == RateTable.demo().crypto_fetched_s
+        assert back.table.crypto_usd_per[0] == 98_425.0
+        assert back.table.crypto_usd_per[3] == 2.38
+        let junk = "SWITCHBLADE_RATES_V1\nnot a line\nF\tEUR\nFIAT_META\tzz\t0\t0\nC\tBTC\n"
+        let recovered = rates_decode_cache_tsv(junk)
+        assert recovered.table.fiat_usd_per[1] == 1.08
+        let pid = std.sys.Process.pid()
+        let tmp = "${std.sys.temp_dir()}/sb-rates-test-$pid"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let iso_home = resolve_store_home("/Users/demo", tmp)
+        save_rates_cache_tsv(iso_home, raw)
+        let path = host_data_path(iso_home, "rates-cache.tsv")
+        let stat = std.sys.Fs.lstat(path)?
+        assert stat.kind is std.sys.FileKind.File
+        if !std.os.windows() { assert (stat.mode & 511u16) == 384u16 }
+        assert load_rates_cache_tsv(iso_home) == raw
+    }
+}
+
+/// Exercise the ranked builder with the whole cashtag, not an artificial "1 btc" conversion.
+priv fn quote_rows(q: str, table: RateTable, now_s: i64) -> Vec<DisplayRow> {
+    build_root_rows_borrowed(CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [], [], [], table, UsageStore.new(), OverrideStore.new(), q, SearchScope.Root, RootQueryContext { now_s, limit: 1 })
+}
+
+test "exact crypto cashtags use the rates table across tickers without capturing stocks or conversions" {
+    let rates = RateTable.demo()
+    let now = rates.crypto_fetched_s
+    let dollar = "$"
+    for i: u64 in 0..14 {
+        let code = rates_crypto_code(i)
+        let q = "$dollar${std.text.lower(code)}"
+        assert stock_parse_query(q) is .None && rates_query_wants_crypto(q)
+        let rows = quote_rows("  $q  ", rates, now)
+        assert rows.len() == 1 && rows[0].is_crypto_quote()
+        assert rows[0].answer_from == "1 $code" && rows[0].title.ends_with(" USD")
+        assert rates_positive_f64(rows[0].copy_text) == Option<f64>.Some(rates.crypto_usd_per[i])
+    }
+    for sym in ["AAPL", "BTC-USD", "BT", "BTCC", "BRK.B", "LINK.L", "ETH2"] {
+        assert quote_rows("$dollar$sym", rates, now)[0].kind is DisplayRowKind.Stock
+    }
+    for q in ["$", "$100", "$100 to EUR", "1 BTC", "1 ETH to USD", "BTC", "$dollar BTC", "${dollar}BTC in EUR"] {
+        assert rates_cashtag(q) is .None
+    }
+    assert quote_rows("$100", rates, now)[0].kind_label == "Currency"
+    assert quote_rows("$100 to EUR", rates, now)[0].title == "€92.59"
+    assert quote_rows("0.5 btc in eur", rates, now)[0].title == "€45,567.13"
+}
+
+test "per-coin quote time survives partial refreshes, errors and cache reloads" {
+    let rs = RatesState {}
+    let t = RateTable.demo().crypto_fetched_s
+    let dollar = "$"
+    let q = "${dollar}bTc"
+    assert rates_apply_wire_record(mut rs, "CRYPTO\tBTC=92345.67\tDOGE=0.00001234\n", t)
+    let fresh = quote_rows(q, rs.table, t + 299)
+    assert fresh[0].title == "$92,345.67 USD" && fresh[0].copy_text == "92345.67"
+    assert fresh[0].subtitle == "Bitcoin · Fetched · 2026-12-11 12:00 UTC"
+    assert quote_rows("${dollar}DoGe", rs.table, t)[0].title == "$0.00001234 USD"
+    assert quote_rows("${dollar}ETH", rs.table, t)[0].is_quote_status()
+    assert rates_apply_wire_record(mut rs, "CRYPTO\tETH=3100.25\tBTC=0\n", t + 300)
+    assert !rates_apply_wire_record(mut rs, "ERR\tCRYPTO\tUnavailable\n", t + 301)
+    let back = rates_decode_cache_tsv(rates_encode_cache_tsv(rs))
+    let stale = quote_rows(q, back.table, t + 300)
+    assert stale[0].title == fresh[0].title && stale[0].subtitle == "Bitcoin · Stale · 2026-12-11 12:00 UTC"
+    assert quote_rows("${dollar}ETH", back.table, t + 300)[0].subtitle.contains("Fetched")
+    assert quote_rows(q, back.table, t - 1)[0].subtitle.contains("Time unknown")
+    let legacy = rates_decode_cache_tsv("SWITCHBLADE_RATES_V1\nCRYPTO_META\t$t\t0\nC\tBTC\t41000\n")
+    assert quote_rows(q, legacy.table, t)[0].subtitle.contains("Time unknown")
+}
+
+test "Root typing switches from stocks to a crypto answer ahead of an exact quicklink, app alias, file and clip" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            let dollar = "$"
+            let q = "${dollar}BTC"
+            st.visible = true
+            st.catalog.cat = CatalogIndex.demo()
+            st.catalog.cmds = builtin_commands()
+            st.catalog.quicklinks = builtin_quicklinks()
+            st.catalog.quicklinks.push(quicklink_make(10, QuicklinkInput { keyword: q.clone(), name: "Bitcoin Watchlist", url: "https://example.org/btc", symbol: "link" }))
+            st.idx = SearchIndex.from_entries([new_entry_prelowered("${q}.csv", std.text.lower("${q}.csv"), IndexDir { path: "/demo", lower: "/demo", disp: "demo" }, false, 1)])
+            let key = st.catalog.cat.apps[0].uri_key.clone()
+            OverrideStore.set_alias(mut st.overrides, q, key)
+            UsageStore.record_launch(mut st.catalog.usage, key, q, now_epoch_s())
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "$q watchlist", now_epoch_s())
+            app_commit_query_edit(mut st, mut vs, host, ("${dollar}BT", 3, 3))
+            assert st.live.stocks.active_symbol == "BT"
+            app_commit_query_edit(mut st, mut vs, host, (q.clone(), q.len(), q.len()))
+            assert st.live.stocks.active_symbol == "" && !root_uses_stock_card(st.rows, false)
+            assert st.rows.len() >= 5 && st.selected == 0
+            assert st.rows[0].is_crypto_quote() && st.rows[0].title == "$98,425.00 USD"
+            assert st.rows[1].kind is DisplayRowKind.Quicklink
+            for kind in [DisplayRowKind.App, DisplayRowKind.Entry, DisplayRowKind.Clipboard] {
+                assert st.rows.any(|r: DisplayRow| -> bool { r.kind == kind })
+            }
+            assert !st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.Stock })
+            let sections = root_sections(st.rows, root_list_shape(st))
+            assert sections.len() == 2 && sections[0].title == "Answer" && sections[1].start_row == 1
+            provide { TextMeasure.Proportional } {
+                LauncherViewState.settle_motion(mut vs)
+                let lv = root_viewport(st)
+                let hit = app_hit_mode_row(st, ROW_TEXT_X, lv.row_y(0.0, 0) + ROW_H * 0.5)
+                assert hit == Option<u64>.Some(0)
+                app_set_hover(mut st, mut vs, hit)
+                render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Root, headless: true }, now_epoch_s(), 1_000_000_000)
+                let snap = build_ui_snapshot(st, vs)
+                assert snap.audit_warnings.len() == 0
+                assert snap.elements.any(|el: UiElement| -> bool {
+                    el.ref_id == "row:0" && el.label == "$98,425.00 USD" && el.selected && el.hovered && el.rect.y == lv.row_y(0.0, 0)
+                })
+            }
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 1000)
+            assert st.selected == 1
+            app_handle_key(mut st, mut vs, host, KEY_UP, 0, 1100)
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 1200)
+            assert st.overlay.actions.filtered[0].kind is RowActionKind.CopyResult
+            assert st.overlay.actions.filtered[1].kind is RowActionKind.PasteClip
+            assert st.overlay.actions.filtered[2].kind is RowActionKind.RefreshQuote
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 1300)
+            assert !st.overlay.actions.open && st.overlay.toast == "Demo prices are fixed"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1400)
+            assert st.overlay.toast == "Copied 98425" && st.calc_history.items[0].expr == "1 BTC"
+            st.scope = SearchScope.Files
+            app_rebuild_rows(mut st, host)
+            assert st.rows.len() == 1 && st.rows[0].kind is DisplayRowKind.Entry
+        }
+    }
+}
+
+test "cold crypto quotes do not copy placeholders and repaint in place after failure and recovery" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            let dollar = "$"
+            st.visible = true
+            st.live.rates = RatesState { crypto_in_flight: true, crypto_attempt_s: now_epoch_s() }
+            app_commit_query_edit(mut st, mut vs, host, ("${dollar}BTC", 4, 4))
+            assert st.rows[0].title == "Fetching USD price" && st.rows[0].copy_text == ""
+            assert app_copy_shortcut_action(st, false) is .None
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1000)
+            assert st.calc_history.items.len() == 0 && st.overlay.toast == ""
+            st.dirty = false
+            app_rates_apply_records(mut st, host, ["ERR\tCRYPTO\tUnavailable\n"], now_epoch_s())
+            assert st.dirty && st.rows[0].title == "USD price unavailable" && st.rows[0].is_quote_status()
+            assert !row_is_calc_history_candidate(st.rows[0])
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 1200)
+            assert st.overlay.actions.filtered[0].kind is RowActionKind.RefreshQuote
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1300)
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 1400)
+            assert st.overlay.toast == "Demo prices are fixed"
+            app_rates_apply_records(mut st, host, ["CRYPTO\tBTC=87123.45\n"], now_epoch_s())
+            assert st.rows[0].title == "$87,123.45 USD" && st.rows[0].subtitle.contains("Fetched")
+            assert st.selected == 0 && st.rows[0].copy_text == "87123.45"
+        }
+    }
+}
+
+priv fn rates_test_resp(status: u16, body_str: str, rflags: u8) -> HttpEvent {
+    let b = std.bytes.Bytes.with_capacity(body_str.len())
+    b.push_str(body_str)
+    HttpEvent { kind: HttpEventKind.Response, rflags, status, req_id: 1, meta: "", body: b }
+}
+
+test "rates_iso_day_from_unix formats UTC dates and rejects non-positive epochs" {
+    assert rates_iso_day_from_unix(0) is .None
+    assert rates_iso_day_from_unix(-86_400) is .None
+    assert rates_iso_day_from_unix(1) == Option<str>.Some("1970-01-01")
+    assert rates_iso_day_from_unix(1_709_164_800) == Option<str>.Some("2024-02-29")
+    let dec11 = days_from_civil(2026, 12, 11) * DT_DAY_S + 43_200
+    assert rates_iso_day_from_unix(dec11) == Option<str>.Some("2026-12-11")
+}
+
+test "rates JSON parsers decode open.er-api, frankfurter, coinbase, and coingecko into wire records" {
+    let dec11 = days_from_civil(2026, 12, 11) * DT_DAY_S
+    let er_ok = "{\"result\":\"success\",\"time_last_update_unix\":$dec11,\"rates\":{\"USD\":1,\"EUR\":0.8,\"JPY\":160,\"GBP\":-1,\"CAD\":0}}"
+    let er_tsv = rates_parse_erapi_json(er_ok) ?? { assert false; "" }
+    assert er_tsv.starts_with("FIAT\t2026-12-11\t") && er_tsv.contains("EUR=0.8") && er_tsv.contains("JPY=160")
+    assert !er_tsv.contains("USD=") && !er_tsv.contains("GBP=") && !er_tsv.contains("CAD=")
+    let rs = RatesState {}
+    assert rates_apply_wire_record(mut rs, er_tsv, 1_000)
+    assert rconv("$100 to eur", rs.table).copy_text == "80"
+
+    assert rates_parse_erapi_json("{\"result\":\"error\",\"time_last_update_unix\":$dec11,\"rates\":{\"EUR\":0.8}}") is .None
+    assert rates_parse_erapi_json("{\"result\":\"success\",\"time_last_update_unix\":0,\"rates\":{\"EUR\":0.8}}") is .None
+    assert rates_parse_erapi_json("{\"result\":\"success\",\"time_last_update_unix\":$dec11,\"rates\":{\"USD\":1}}") is .None
+    assert rates_parse_erapi_json("{bad json") is .None
+
+    let ff_tsv = rates_parse_frankfurter_json("{\"date\":\"2026-12-12\",\"rates\":{\"EUR\":0.5}}") ?? ""
+    assert ff_tsv == "FIAT\t2026-12-12\tEUR=0.5\n"
+    assert rates_parse_frankfurter_json("{\"date\":\"\",\"rates\":{\"EUR\":0.5}}") is .None
+    assert rates_parse_frankfurter_json("{\"date\":\"2026-12-12\\tINJ\",\"rates\":{\"EUR\":0.5}}") is .None
+    assert rates_parse_frankfurter_json("{\"date\":\"2026-12-12\",\"rates\":{\"USD\":1}}") is .None
+
+    let cb_tsv = rates_parse_coinbase_json("{\"data\":{\"rates\":{\"BTC\":\"0.00001\",\"ETH\":0.0005,\"SOL\":\"0\",\"XRP\":\"-2\"}}}") ?? ""
+    assert cb_tsv.starts_with("CRYPTO\tBTC=") && cb_tsv.contains("\tETH=2000.0\n") && !cb_tsv.contains("SOL=") && !cb_tsv.contains("XRP=")
+    assert rates_apply_wire_record(mut rs, cb_tsv, 1_000)
+    assert (rs.table.crypto_usd_per[0] - 100_000.0).abs() < 0.01 && rs.table.crypto_usd_per[1] == 2_000.0
+    assert rates_parse_coinbase_json("{\"data\":{\"rates\":{\"BTC\":\"0\"}}}") is .None
+    assert rates_parse_coinbase_json("{}") is .None
+
+    let cg_tsv = rates_parse_coingecko_json("{\"bitcoin\":{\"usd\":95000},\"ethereum\":{\"usd\":-5},\"dogecoin\":\"bad\",\"unknown\":{\"usd\":1}}") ?? ""
+    assert cg_tsv == "CRYPTO\tBTC=95000.0\n"
+    assert rates_parse_coingecko_json("{\"bitcoin\":{\"usd\":0}}") is .None
+    assert rates_parse_coingecko_json("[]") is .None
+}
+
+test "rates_net_step sequences primary-to-fallback and emits ERR when both fail" {
+    assert rates_net_spec(HttpOwner.RatesFiatPrimary).url == "https://open.er-api.com/v6/latest/USD"
+    assert rates_net_spec(HttpOwner.RatesFiatFallback).url == "https://api.frankfurter.app/latest?from=USD"
+    assert rates_net_spec(HttpOwner.RatesCryptoPrimary).url == "https://api.coinbase.com/v2/exchange-rates?currency=USD"
+    assert rates_net_spec(HttpOwner.RatesCryptoFallback).url.starts_with("https://api.coingecko.com/api/v3/simple/price?")
+
+    let err_ev = HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }
+    assert rates_net_step(HttpOwner.RatesFiatPrimary, rates_test_resp(500, "{}", 0)) == RatesNetStep.Fallback { owner: HttpOwner.RatesFiatFallback }
+    assert rates_net_step(HttpOwner.RatesFiatPrimary, err_ev) == RatesNetStep.Fallback { owner: HttpOwner.RatesFiatFallback }
+    assert rates_net_step(HttpOwner.RatesFiatPrimary, rates_test_resp(200, "not-json", 0)) == RatesNetStep.Fallback { owner: HttpOwner.RatesFiatFallback }
+    assert rates_net_step(HttpOwner.RatesFiatPrimary, rates_test_resp(200, "{}", HTTP_RFLAG_TRUNCATED)) == RatesNetStep.Fallback { owner: HttpOwner.RatesFiatFallback }
+    assert rates_net_step(HttpOwner.RatesFiatFallback, rates_test_resp(200, "{\"date\":\"2026-12-12\",\"rates\":{\"EUR\":0.5}}", 0)) == RatesNetStep.Record { rec: "FIAT\t2026-12-12\tEUR=0.5\n" }
+    assert rates_net_step(HttpOwner.RatesFiatFallback, rates_test_resp(503, "", 0)) == RatesNetStep.Record { rec: "ERR\tFIAT\tUnavailable\n" }
+
+    assert rates_net_step(HttpOwner.RatesCryptoPrimary, rates_test_resp(502, "", 0)) == RatesNetStep.Fallback { owner: HttpOwner.RatesCryptoFallback }
+    assert rates_net_step(HttpOwner.RatesCryptoFallback, rates_test_resp(200, "{\"solana\":{\"usd\":200}}", 0)) == RatesNetStep.Record { rec: "CRYPTO\tSOL=200.0\n" }
+    assert rates_net_step(HttpOwner.RatesCryptoFallback, err_ev) == RatesNetStep.Record { rec: "ERR\tCRYPTO\tUnavailable\n" }
+    assert rates_net_step(HttpOwner.RatesFiatPrimary, HttpEvent { kind: HttpEventKind.Headers }) == RatesNetStep.Ignore
+
+    provide { std.sys.Host, Http.None } {
+        let http = HttpRouter {}
+        let rs = RatesState {}
+        let null_host = HostHandle { raw: 0 }
+        assert rates_net_on_event(mut http, rs, null_host, HttpOwner.RatesFiatPrimary, err_ev) == Option<str>.Some("ERR\tFIAT\tUnavailable\n")
+        assert rates_net_on_event(mut http, rs, null_host, HttpOwner.RatesCryptoPrimary, err_ev) == Option<str>.Some("ERR\tCRYPTO\tUnavailable\n")
+        rs.fiat_in_flight = true
+        assert !rates_net_request(mut http, mut rs, null_host, RATES_REQ_FIAT)
+        assert rs.fiat_in_flight
+    }
+}
+
+test "rates_net_request_at cancels and clears stale in-flight requests after 30s" {
+    assert RATES_STALE_NS == 30_000_000_000
+    assert !rates_net_is_stale(0, 99_000_000_000)
+    assert !rates_net_is_stale(5_000_000_000, 4_000_000_000)
+    assert !rates_net_is_stale(1_000_000_000, 1_000_000_000 + RATES_STALE_NS)
+    assert rates_net_is_stale(1_000_000_000, 1_000_000_000 + RATES_STALE_NS + 1)
+
+    provide { std.sys.Host, Http.None } {
+        let http = HttpRouter {}
+        let rs = RatesState { fiat_in_flight: true, crypto_in_flight: true }
+        let null_host = HostHandle { raw: 0 }
+        let fiat_id = HttpRouter.alloc_id(mut http)
+        let crypto_id = HttpRouter.alloc_id(mut http)
+        HttpRouter.register(mut http, fiat_id, HttpOwner.RatesFiatPrimary)
+        HttpRouter.register(mut http, crypto_id, HttpOwner.RatesCryptoFallback)
+        http.fiat_started_ns = 1_000_000_000
+        http.crypto_started_ns = 20_000_000_000
+
+        // Exact 30 s boundary is not stale: both entries and timestamps remain intact.
+        assert !rates_net_request_at(mut http, mut rs, null_host, RATES_REQ_FIAT | RATES_REQ_CRYPTO, 1_000_000_000 + RATES_STALE_NS)
+        assert HttpRouter.find(http, fiat_id) is .Some && http.fiat_started_ns == 1_000_000_000 && rs.fiat_in_flight
+        assert HttpRouter.find(http, crypto_id) is .Some && http.crypto_started_ns == 20_000_000_000 && rs.crypto_in_flight
+
+        // 1 ns past 30 s: stale fiat is cancelled/cleared (including fiat_in_flight) while fresh crypto stays active.
+        assert !rates_net_request_at(mut http, mut rs, null_host, RATES_REQ_FIAT | RATES_REQ_CRYPTO, 1_000_000_000 + RATES_STALE_NS + 1)
+        assert HttpRouter.find(http, fiat_id) is .None && http.fiat_started_ns == 0 && !rs.fiat_in_flight
+        assert HttpRouter.find(http, crypto_id) is .Some && http.crypto_started_ns == 20_000_000_000 && rs.crypto_in_flight
+
+        // Once crypto exceeds 30 s, it is cancelled/cleared (including crypto_in_flight) too.
+        assert !rates_net_request_at(mut http, mut rs, null_host, RATES_REQ_CRYPTO, 20_000_000_000 + RATES_STALE_NS + 1)
+        assert HttpRouter.find(http, crypto_id) is .None && http.crypto_started_ns == 0 && !rs.crypto_in_flight
+
+        // Terminal events clear started_ns timestamps.
+        http.fiat_started_ns = 5_000
+        http.crypto_started_ns = 6_000
+        let err_ev = HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }
+        assert rates_net_on_event(mut http, rs, null_host, HttpOwner.RatesFiatPrimary, err_ev) == Option<str>.Some("ERR\tFIAT\tUnavailable\n")
+        assert http.fiat_started_ns == 0 && http.crypto_started_ns == 6_000
+        assert rates_net_on_event(mut http, rs, null_host, HttpOwner.RatesCryptoFallback, err_ev) == Option<str>.Some("ERR\tCRYPTO\tUnavailable\n")
+        assert http.crypto_started_ns == 0
+    }
+}
+
+priv fn rates_test_synth_code(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(3)
+    b.push_byte('A' + ((n / 676) % 26).to_u8())
+    b.push_byte('A' + ((n / 26) % 26).to_u8())
+    b.push_byte('A' + (n % 26).to_u8())
+    bytes_into_str(b)
+}
+
+test "fiat feed keeps all valid 3-letter uppercase codes, core first, extras sorted, deduped, and capped" {
+    let dec11 = days_from_civil(2026, 12, 11) * DT_DAY_S
+    // Invalid keys/values: lowercase, wrong length, digits, reserved XXX/XTS, negative, zero, NaN, inf, non-numeric, underflow.
+    let mixed = "{\"result\":\"success\",\"time_last_update_unix\":$dec11,\"rates\":{\"USD\":1,\"ZAR\":18.0,\"EUR\":0.8,\"PLN\":4.0,\"PLN\":4.2,\"THB\":35.0,\"pln\":9.0,\"PL\":1,\"PLNN\":1,\"P1N\":1,\"XXX\":2,\"XTS\":2,\"BAD\":-1,\"ZER\":0,\"NAN\":\"nan\",\"INF\":\"inf\",\"STR\":\"abc\",\"NUL\":null,\"TNY\":1e-320,\"BIG\":1e309}}"
+    let tsv = rates_parse_erapi_json(mixed) ?? { assert false; "" }
+    assert tsv == "FIAT\t2026-12-11\tEUR=0.8\tPLN=4.2\tTHB=35.0\tZAR=18.0\n"
+
+    // 167-style feed (17 core + 150 extra) parses completely, applies, and round-trips through the disk cache.
+    let j166 = std.bytes.Bytes.with_capacity(4096)
+    j166.push_str("{\"result\":\"success\",\"time_last_update_unix\":$dec11,\"rates\":{\"USD\":1")
+    for i: u64 in 1..RATES_FIAT_CODES.len() {
+        j166.push_str(",\"${RATES_FIAT_CODES[i]}\":2")
+    }
+    let added: u64 = 0
+    let k: u64 = 0
+    while added < 150 {
+        let code = rates_test_synth_code(k)
+        k = k + 1
+        if !rates_is_fiat_code(code) || rates_core_fiat_index(code) is .Some { continue }
+        j166.push_str(",\"$code\":4")
+        added = added + 1
+    }
+    j166.push_str("}}")
+    let tsv166 = rates_parse_erapi_json(bytes_into_str(j166)) ?? { assert false; "" }
+    let rs = RatesState {}
+    assert rates_apply_wire_record(mut rs, tsv166, 2_000)
+    assert rs.table.extra_fiat.len() == 150
+    for i: u64 in 1..rs.table.extra_fiat.len() {
+        assert rs.table.extra_fiat[i - 1].code.cmp(rs.table.extra_fiat[i].code) is std.Ordering.Less
+    }
+    let cached = rates_encode_cache_tsv(rs)
+    let back = rates_decode_cache_tsv(cached)
+    assert back.table.extra_fiat.len() == 150
+    assert back.table.extra_fiat[0] == rs.table.extra_fiat[0]
+    assert back.table.extra_fiat[149] == rs.table.extra_fiat[149]
+
+    // Partial follow-up merges over existing extra rates and keeps offline fallback for untouched core codes.
+    let rs2 = RatesState {}
+    assert rates_apply_wire_record(mut rs2, "FIAT\t2026-12-11\tPLN=4.0\tTHB=32.0\n", 2_000)
+    assert rates_apply_wire_record(mut rs2, "FIAT\t2026-12-12\tPLN=5.0\n", 3_000)
+    assert rs2.table.extra_fiat.len() == 2
+    assert rconv("100 usd to pln", rs2.table).copy_text == "500"
+    assert rconv("100 usd to thb", rs2.table).copy_text == "3200"
+    assert rs2.table.fiat_usd_per[1] == 1.08
+
+    // Malformed feed with 320 extra codes is capped so total fiat (17 core + extra) <= RATES_FIAT_MAX (256).
+    let jbig = std.bytes.Bytes.with_capacity(8192)
+    jbig.push_str("{\"result\":\"success\",\"time_last_update_unix\":$dec11,\"rates\":{\"USD\":1,\"EUR\":0.9")
+    let big_n: u64 = 0
+    let m: u64 = 0
+    while big_n < 320 {
+        let code = rates_test_synth_code(m)
+        m = m + 1
+        if !rates_is_fiat_code(code) || rates_core_fiat_index(code) is .Some { continue }
+        jbig.push_str(",\"$code\":2")
+        big_n = big_n + 1
+    }
+    jbig.push_str("}}")
+    let tsv_big = rates_parse_erapi_json(bytes_into_str(jbig)) ?? { assert false; "" }
+    let rs_big = RatesState {}
+    assert rates_apply_wire_record(mut rs_big, tsv_big, 4_000)
+    assert RATES_FIAT_CODES.len() + rs_big.table.extra_fiat.len() == RATES_FIAT_MAX
+    assert !rates_apply_wire_record(mut rs_big, "FIAT\t2026-12-12\tZZZ=2\n", 5_000)
+    assert RATES_FIAT_CODES.len() + rs_big.table.extra_fiat.len() == RATES_FIAT_MAX
+    // Lowercase and wrong-length codes are also rejected in wire records.
+    assert !rates_apply_wire_record(mut rs_big, "FIAT\t2026-12-12\teur=0.8\tPLNN=2\tXTS=2\n", 5_000)
+}
+
+test "legacy or incomplete rates cache is treated as stale while preserving fallback scales" {
+    let day = days_from_civil(2026, 12, 11)
+    let fetched = day * DT_DAY_S + 3_600
+    let now_s = fetched + 60
+
+    // Pre-#254 14-currency cache (missing IDR, HUF, BRL, and all extra fiat codes).
+    let legacy14 = std.bytes.Bytes.with_capacity(512)
+    legacy14.push_str("SWITCHBLADE_RATES_V1\n")
+    legacy14.push_str("FIAT_META\t$day\t$fetched\t$fetched\n")
+    legacy14.push_str("CRYPTO_META\t$fetched\t0\n")
+    for i: u64 in 0..14 {
+        legacy14.push_str("F\t${RATES_FIAT_CODES[i]}\t")
+        if i == 1 { legacy14.push_str("1.25") } else { rates_push_f64(mut legacy14, RATES_FIAT_FALLBACK_USD[i]) }
+        legacy14.push_byte('\n')
+    }
+    // Duplicate core rows must not inflate the distinct core count.
+    legacy14.push_str("F\tEUR\t1.25\nF\tEUR\t1.25\nF\tEUR\t1.25\n")
+    let dec14 = rates_decode_cache_tsv(bytes_into_str(legacy14))
+    assert dec14.table.fiat_fetched_s == 0 && dec14.fiat_attempt_s == 0
+    assert !rates_fiat_is_fresh(dec14.table, now_s)
+    assert dec14.table.fiat_day == day
+    assert dec14.table.fiat_usd_per[1] == 1.25
+    assert dec14.table.fiat_usd_per[16] == RATES_FIAT_FALLBACK_USD[16]
+    assert dec14.table.crypto_fetched_s == fetched
+    assert rconv("100 usd to eur", dec14.table).copy_text == "80"
+
+    // All 17 core codes present, but zero extra fiat rows: still treated as stale.
+    let core_only = RatesState { table: RateTable { fiat_day: day, fiat_fetched_s: fetched, ..RateTable.offline() } }
+    let dec_core = rates_decode_cache_tsv(rates_encode_cache_tsv(core_only))
+    assert dec_core.table.fiat_fetched_s == 0 && !rates_fiat_is_fresh(dec_core.table, now_s)
+
+    // Extra fiat present, but missing a core code (BRL): still treated as stale.
+    let missing_core = std.bytes.Bytes.with_capacity(512)
+    missing_core.push_str("SWITCHBLADE_RATES_V1\nFIAT_META\t$day\t$fetched\t0\n")
+    for i: u64 in 0..(RATES_FIAT_CODES.len() - 1) {
+        missing_core.push_str("F\t${RATES_FIAT_CODES[i]}\t")
+        rates_push_f64(mut missing_core, RATES_FIAT_FALLBACK_USD[i])
+        missing_core.push_byte('\n')
+    }
+    missing_core.push_str("F\tQAR\t0.2747\n")
+    let dec_miss = rates_decode_cache_tsv(bytes_into_str(missing_core))
+    assert dec_miss.table.fiat_fetched_s == 0 && !rates_fiat_is_fresh(dec_miss.table, now_s)
+
+    // An unfetched cache keeps its retry cooldown timestamp intact.
+    let unfetched = rates_decode_cache_tsv("SWITCHBLADE_RATES_V1\nFIAT_META\t0\t0\t$fetched\n")
+    assert unfetched.table.fiat_fetched_s == 0 && unfetched.fiat_attempt_s == fetched
+    assert !rates_cooldown_elapsed(unfetched.fiat_attempt_s, now_s)
+
+    // A cache with all core codes plus extra fiat stays fresh and converts extra pairs.
+    let full = RatesState {}
+    assert rates_apply_wire_record(mut full, "FIAT\t2026-12-11\tEUR=0.80\tQAR=3.64\tPHP=58.24\tXOF=600\n", fetched)
+    let dec_full = rates_decode_cache_tsv(rates_encode_cache_tsv(full))
+    assert dec_full.table.fiat_fetched_s == fetched
+    assert rates_fiat_is_fresh(dec_full.table, now_s)
+    assert rconv("100 usd to eur", dec_full.table).copy_text == "80"
+    assert rconv("1 qar to php", dec_full.table).copy_text == "16"
+    assert rconv("10k USD to XOF", dec_full.table).copy_text == "6000000"
+}
+
+test "fallback fiat reply only dates currencies it sent and retries well before 24h (#1465)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let st = test_launcher(ViewMode.Root, false)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 1 }
+        assert rconv("100 usd to ngn", st.live.rates.table).note == "Reference rate"
+
+        assert rates_net_request_at(mut st.live.http, mut st.live.rates, host, RATES_REQ_FIAT, 10_000)
+        HttpSimControl.push_event(sim_http_resp(sim_http_find_owner_id(st.live.http, HttpOwner.RatesFiatPrimary), 429, "", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 11_000)
+
+        let ff_body = "{\"amount\":1.0,\"base\":\"USD\",\"date\":\"2026-12-30\",\"rates\":{\"EUR\":0.94366,\"GBP\":0.78747,\"PLN\":4.1894}}"
+        HttpSimControl.push_event(sim_http_resp(sim_http_find_owner_id(st.live.http, HttpOwner.RatesFiatFallback), 200, ff_body, 0), false)
+        app_http_on_ready(mut st, mut vs, host, 12_000)
+
+        let t = st.live.rates.table
+        assert t.fiat_partial
+        assert rconv("100 usd to eur", t).note == "Rate · 2026-12-30"
+        assert rconv("100 usd to pln", t).note == "Rate · 2026-12-30"
+        assert rconv("100 usd to ngn", t).note == "Reference rate"
+        assert rconv("100 eur to ngn", t).note == "Reference rate"
+        assert eval_convert_with("100 usd to aed", t, DEFAULT_CURRENCY) is .None
+        assert eval_convert_with("100 usd to vnd", t, DEFAULT_CURRENCY) is .None
+
+        assert rates_fiat_is_fresh(t, t.fiat_fetched_s + RATES_FIAT_FALLBACK_TTL_S - 1)
+        assert !rates_fiat_is_fresh(t, t.fiat_fetched_s + RATES_FIAT_FALLBACK_TTL_S)
+        assert !rates_fiat_is_fresh(t, t.fiat_fetched_s + 3_600)
+
+        // Per-currency quote days and the partial-TTL flag survive a cache reload.
+        let back = rates_decode_cache_tsv(rates_encode_cache_tsv(st.live.rates))
+        assert back.table.fiat_partial
+        assert !rates_fiat_is_fresh(back.table, back.table.fiat_fetched_s + 3_600)
+        assert rconv("100 usd to eur", back.table).note == "Rate · 2026-12-30"
+        assert rconv("100 usd to ngn", back.table).note == "Reference rate"
+
+        // Once the primary feed recovers, missing currencies convert and the 24h TTL returns.
+        let dec30_unix = days_from_civil(2026, 12, 30) * DT_DAY_S + 3_600
+        assert rates_net_request_at(mut st.live.http, mut st.live.rates, host, RATES_REQ_FIAT, 20_000)
+        let er_body = "{\"result\":\"success\",\"time_last_update_unix\":$dec30_unix,\"rates\":{\"EUR\":0.94,\"NGN\":1393.19,\"AED\":3.67,\"VND\":25400}}"
+        HttpSimControl.push_event(sim_http_resp(sim_http_find_owner_id(st.live.http, HttpOwner.RatesFiatPrimary), 200, er_body, 0), false)
+        app_http_on_ready(mut st, mut vs, host, 21_000)
+        let t2 = st.live.rates.table
+        assert !t2.fiat_partial
+        assert rates_fiat_is_fresh(t2, t2.fiat_fetched_s + 3_600)
+        assert rconv("100 usd to ngn", t2).note == "Rate · 2026-12-30"
+        assert rconv("100 usd to aed", t2).copy_text == "367"
+        assert rconv("100 usd to vnd", t2).copy_text == "2540000"
+    } }
+
+    // A partial refresh preserves an older saved quote day on omitted currencies, and legacy
+    // three-column F rows do not claim the batch date.
+    let rs = RatesState {}
+    assert rates_apply_wire_record(mut rs, "FIAT\t2026-12-28\tEUR=0.90\tNGN=1400\tAED=3.67\n", 10_000)
+    assert rates_apply_wire_record(mut rs, "FIAT_PARTIAL\t2026-12-30\tEUR=0.95\n", 20_000)
+    assert rconv("100 usd to eur", rs.table).note == "Rate · 2026-12-30"
+    assert rconv("100 usd to ngn", rs.table).note == "Rate · 2026-12-28"
+    assert rconv("100 eur to ngn", rs.table).note == "Rate · 2026-12-28"
+    assert rconv("100 usd to aed", rs.table).note == "Rate · 2026-12-28"
+    let day = days_from_civil(2026, 12, 30)
+    let legacy = rates_decode_cache_tsv("SWITCHBLADE_RATES_V1\nFIAT_META\t$day\t1000\t0\nF\tEUR\t1.1\n")
+    assert rconv("100 usd to eur", legacy.table).note == "Reference rate"
+}
+
+test "crypto conversion notes reflect the oldest leg or Reference rate (#1712)" {
+    let d29 = days_from_civil(2026, 12, 29) * DT_DAY_S + 3_600
+    let d30 = days_from_civil(2026, 12, 30) * DT_DAY_S + 3_600
+    let d31 = days_from_civil(2026, 12, 31) * DT_DAY_S + 3_600
+
+    let rs = RatesState {}
+    assert rates_apply_wire_record(mut rs, "FIAT\t2026-12-29\tEUR=0.80\n", d29)
+    assert rates_apply_wire_record(mut rs, "CRYPTO\tBTC=100000\tETH=4000\n", d30)
+    assert rates_apply_wire_record(mut rs, "CRYPTO\tETH=4200\n", d31)
+
+    // Unfetched fiat leg stays labeled as a built-in reference rate in either direction.
+    assert rconv("1 btc to ngn", rs.table).note == "Reference rate"
+    assert rconv("1000 ngn to eth", rs.table).note == "Reference rate"
+
+    // Older fiat leg caps a newer coin quote.
+    assert rconv("1 eth to eur", rs.table).note == "Rate · 2026-12-29"
+
+    // Omitted coin keeps its own earlier quote day; coin-to-coin uses the older coin.
+    assert rconv("1 btc to usd", rs.table).note == "Rate · 2026-12-30"
+    assert rconv("500 usd to btc", rs.table).note == "Rate · 2026-12-30"
+    assert rconv("1 btc to eth", rs.table).note == "Rate · 2026-12-30"
+    assert rconv("1 eth to usd", rs.table).note == "Rate · 2026-12-31"
+
+    // Once both legs are refreshed on the same day, that day is shown.
+    assert rates_apply_wire_record(mut rs, "FIAT\t2026-12-31\tEUR=0.80\n", d31)
+    assert rconv("1 eth to eur", rs.table).note == "Rate · 2026-12-31"
+
+    // A legacy cached coin row without a per-coin timestamp does not claim the batch date.
+    let legacy = rates_decode_cache_tsv("SWITCHBLADE_RATES_V1\nCRYPTO_META\t$d31\nC\tBTC\t95000\n")
+    assert rconv("1 btc to usd", legacy.table).note == "Reference rate"
+}

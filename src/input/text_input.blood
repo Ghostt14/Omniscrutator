@@ -1,0 +1,775 @@
+namespace switchblade
+
+priv fn ti_is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 128
+}
+
+priv fn ti_is_letter_at(s: str, pos: u64) -> bool {
+    let b = s.byte(pos)
+    if b < 128 { return std.text.is_ascii_alpha(b) }
+    std.text.is_alphabetic(std.text.decode_char(s, pos).c)
+}
+
+priv fn ti_is_word_at(s: str, pos: u64) -> bool {
+    let b = s.byte(pos)
+    if b < 128 {
+        if std.text.is_ascii_alnum(b) || b == '_' { return true }
+        if b != '\'' { return false }
+    } else {
+        let c = std.text.decode_char(s, pos).c
+        if std.text.is_alphanumeric(c) { return true }
+        let cp: u32 = c
+        if cp != 0x2019 { return false }
+    }
+    if pos == 0 { return false }
+    let next = ti_next_char(s, pos)
+    next < s.len() && ti_is_letter_at(s, ti_prev_char(s, pos)) && ti_is_letter_at(s, next)
+}
+
+priv fn ti_clamp(s: str, pos: u64) -> u64 {
+    let p = if pos > s.len() { s.len() } else { pos }
+    while p > 0 && p < s.len() && (s.byte(p) & 192) == 128 { p = p - 1 }
+    p
+}
+
+priv fn ti_prev_char(s: str, pos: u64) -> u64 {
+    let p = ti_clamp(s, pos)
+    if p == 0 { return 0 }
+    std.text.prev_grapheme(s, p)
+}
+
+priv fn ti_next_char(s: str, pos: u64) -> u64 {
+    let p = ti_clamp(s, pos)
+    if p >= s.len() { return s.len() }
+    std.text.next_grapheme(s, p)
+}
+
+priv fn ti_prev_word(s: str, pos: u64) -> u64 {
+    let p = ti_clamp(s, pos)
+    while p > 0 {
+        let prev = ti_prev_char(s, p)
+        if ti_is_word_at(s, prev) { break }
+        p = prev
+    }
+    while p > 0 {
+        let prev = ti_prev_char(s, p)
+        if !ti_is_word_at(s, prev) { break }
+        p = prev
+    }
+    p
+}
+
+priv fn ti_next_word(s: str, pos: u64) -> u64 {
+    let p = ti_clamp(s, pos)
+    while p < s.len() && !ti_is_word_at(s, p) { p = ti_next_char(s, p) }
+    while p < s.len() && ti_is_word_at(s, p) { p = ti_next_char(s, p) }
+    p
+}
+
+priv fn ti_sel_range(s: str, cursor: u64, anchor: u64) -> (u64, u64) {
+    let c = ti_clamp(s, cursor)
+    let a = ti_clamp(s, anchor)
+    if c <= a { (c, a) } else { (a, c) }
+}
+
+priv fn ti_has_sel(s: str, cursor: u64, anchor: u64) -> bool {
+    let (lo, hi) = ti_sel_range(s, cursor, anchor)
+    hi > lo
+}
+
+priv fn ti_selected_text(s: str, cursor: u64, anchor: u64) -> str {
+    let (lo, hi) = ti_sel_range(s, cursor, anchor)
+    if hi > lo { s[lo..hi].clone() } else { "" }
+}
+
+priv fn ti_replace_sel(s: str, cursor: u64, anchor: u64, ins: str) -> (str, u64, u64) {
+    let (lo, hi) = ti_sel_range(s, cursor, anchor)
+    let buf = std.bytes.Bytes.with_capacity(s.len() - (hi - lo) + ins.len())
+    if lo > 0 { buf.push_str(s[0..lo]) }
+    if ins.len() > 0 { buf.push_str(ins) }
+    if hi < s.len() { buf.push_str(s[hi..s.len()]) }
+    let nc = lo + ins.len()
+    (bytes_into_str(buf), nc, nc)
+}
+
+priv fn ti_delete_range(s: str, del_lo: u64, del_hi: u64) -> (str, u64, u64) {
+    ti_replace_sel(s, del_lo, del_hi, "")
+}
+
+priv fn ti_move(s: str, cursor: u64, anchor: u64, target: u64, extend: bool) -> (u64, u64) {
+    let t = ti_clamp(s, target)
+    if extend { (t, ti_clamp(s, anchor)) } else { (t, t) }
+}
+
+/// Keep `prev_scroll` while `caret_x_pt` stays inside `[prev_scroll, prev_scroll + vis]`;
+/// otherwise scroll minimally to reveal the caret, clamping when the text shrinks.
+@budget(max_heap_allocs: 0)
+priv fn ti_scroll_x_sticky(prev_scroll: f32, query_w_pt: f32, caret_x_pt: f32, input_w: f32) -> f32 {
+    let vis = input_w - 6.0
+    if vis <= 0.0 || query_w_pt <= vis { return 0.0 }
+    let max_sc = query_w_pt - vis
+    if caret_x_pt < 0.0 { return max_sc }
+    let sc = std.num.clamp(prev_scroll, 0.0, max_sc)
+    if caret_x_pt < sc {
+        std.num.clamp(caret_x_pt, 0.0, max_sc)
+    } else if caret_x_pt > sc + vis {
+        std.num.clamp(caret_x_pt - vis, 0.0, max_sc)
+    } else {
+        sc
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ti_scroll_x(query_w_pt: f32, caret_x_pt: f32, input_w: f32) -> f32 {
+    ti_scroll_x_sticky(0.0, query_w_pt, caret_x_pt, input_w)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ti_spans_all(n: u64, c: u64, a: u64) -> bool {
+    n > 0 && ((c == 0 && a == n) || (a == 0 && c == n))
+}
+
+/// Search-field font size in sixteenths of a point (`TYPE_SEARCH * 16`).
+priv const QUERY_SIZE_X16: u64 = 296
+
+/// Replace the selection with `text` (control characters stripped), capped so the result stays at
+/// or below `max` bytes on a UTF-8 boundary without cutting existing text outside the selection.
+/// Returns `None` when nothing would be inserted (control-only input or no room left).
+priv fn ti_insert_capped(s: str, cursor: u64, anchor: u64, text: str, max: u64) -> Option<(str, u64, u64)> {
+    let (lo, hi) = ti_sel_range(s, cursor, anchor)
+    let kept = s.len() - (hi - lo)
+    let room = if max > kept { max - kept } else { 0 }
+    let ins = draft_append_capped("", text, room)
+    if ins.len() == 0 { return .None }
+    .Some(ti_replace_sel(s, lo, hi, ins))
+}
+
+/// Outcome of applying a single-line editing or navigation key to a `(text, caret, anchor)` field.
+priv enum TiKeyResult {
+    Ignored,
+    Handled,
+    Moved { caret: u64, anchor: u64 },
+    Edited { text: str, caret: u64, anchor: u64 },
+}
+
+priv fn ti_move_result(s: str, c: u64, a: u64, target: u64, extend: bool) -> TiKeyResult {
+    let (nc, na) = ti_move(s, c, a, target, extend)
+    if nc == c && na == a { .Handled } else { .Moved { caret: nc, anchor: na } }
+}
+
+priv fn ti_edit_result(s: str, move edit: (str, u64, u64)) -> TiKeyResult {
+    let (ns, nc, na) = edit
+    if ns == s { .Handled } else { .Edited { text: ns, caret: nc, anchor: na } }
+}
+
+/// True when `mods` requests a line-edge jump or delete (Command on macOS/Linux, never Windows Ctrl).
+@budget(max_heap_allocs: 0)
+priv fn ti_mod_by_line(mods: KeyMods, win: bool) -> bool { mods.cmd && !win }
+
+/// True when `mods` requests a word-level arrow jump (Ctrl on Windows, Alt on macOS/Linux).
+@budget(max_heap_allocs: 0)
+priv fn ti_mod_by_word(mods: KeyMods, win: bool) -> bool { (mods.cmd && win) || (mods.alt && !win) }
+
+/// Apply Backspace to `(s, cursor, anchor)`, deleting back to `line_start` for line-level delete.
+priv fn ti_backspace_at(s: str, cursor: u64, anchor: u64, line_start: u64, mods: KeyMods, win: bool) -> (str, u64, u64) {
+    let c = ti_clamp(s, cursor)
+    let a = ti_clamp(s, anchor)
+    if ti_has_sel(s, c, a) {
+        ti_replace_sel(s, c, a, "")
+    } else if ti_mod_by_line(mods, win) {
+        ti_delete_range(s, line_start, c)
+    } else if (mods.cmd && win) || mods.alt || (mods.ctrl && !win) {
+        ti_delete_range(s, ti_prev_word(s, c), c)
+    } else {
+        ti_delete_range(s, ti_prev_char(s, c), c)
+    }
+}
+
+/// Apply forward Delete to `(s, cursor, anchor)`.
+priv fn ti_delete_forward_at(s: str, cursor: u64, anchor: u64, mods: KeyMods, win: bool) -> (str, u64, u64) {
+    let c = ti_clamp(s, cursor)
+    let a = ti_clamp(s, anchor)
+    let del_word = if win { mods.cmd && !mods.alt && !mods.ctrl } else { mods.alt }
+    if ti_has_sel(s, c, a) {
+        ti_replace_sel(s, c, a, "")
+    } else if del_word {
+        ti_delete_range(s, c, ti_next_word(s, c))
+    } else {
+        ti_delete_range(s, c, ti_next_char(s, c))
+    }
+}
+
+/// Apply Left/Right movement, bounding line-level jumps to `[line_start, line_end]`.
+priv fn ti_move_horiz(s: str, cursor: u64, anchor: u64, line_start: u64, line_end: u64, right: bool, mods: KeyMods, win: bool) -> (u64, u64) {
+    let c = ti_clamp(s, cursor)
+    let a = ti_clamp(s, anchor)
+    if win && mods.alt && !mods.cmd { return (c, a) }
+    let (lo, hi) = ti_sel_range(s, c, a)
+    let plain = !mods.shift && hi > lo && !mods.cmd && !mods.alt
+    let target: u64 = if plain {
+        if right { hi } else { lo }
+    } else if ti_mod_by_line(mods, win) {
+        if right { line_end } else { line_start }
+    } else if ti_mod_by_word(mods, win) {
+        let from = if !mods.shift && hi > lo { if right { hi } else { lo } } else { c }
+        if right { ti_next_word(s, from) } else { ti_prev_word(s, from) }
+    } else if right {
+        ti_next_char(s, c)
+    } else {
+        ti_prev_char(s, c)
+    }
+    ti_move(s, c, a, target, mods.shift)
+}
+
+/// Shared single-line key handling for embedded text fields (arrows, word/line jumps, Home/End,
+/// Shift-selection, ⌘A, Backspace/Delete with word/line modifiers, Emacs Ctrl chords, and ⌘C/⌘X/⌘V).
+/// Empty-field Backspace returns `Ignored` so callers with an empty-draft action can handle it.
+priv fn ti_field_key(
+    mut st: LauncherState,
+    host: HostHandle,
+    s: str,
+    caret: u64,
+    anchor: u64,
+    max: u64,
+    key: u32,
+    mods: KeyMods,
+    now_ns: u64,
+) -> TiKeyResult needs { Clipboard } {
+    let n = s.len()
+    let c = ti_clamp(s, caret)
+    let a = ti_clamp(s, anchor)
+    let win = st.platform.is_windows()
+    let has_sel = ti_has_sel(s, c, a)
+    let word_ctrl = !win && mods.ctrl && !mods.cmd && !mods.alt
+
+    if (key == KEY_HOME || key == KEY_END) && !mods.cmd && !mods.alt && !mods.ctrl && (n > 0 || mods.shift) {
+        return ti_move_result(s, c, a, if key == KEY_HOME { 0 } else { n }, mods.shift)
+    }
+    if key == KEY_LEFT || key == KEY_RIGHT {
+        if win && mods.alt && !mods.cmd { return .Ignored }
+        if n == 0 { return .Handled }
+        let (nc, na) = ti_move_horiz(s, c, a, 0, n, key == KEY_RIGHT, mods, win)
+        return if nc == c && na == a { .Handled } else { .Moved { caret: nc, anchor: na } }
+    }
+    if word_ctrl && (key == 'a' || key == 'e' || key == 'b' || key == 'f') {
+        if n == 0 { return .Handled }
+        let target: u64 = if key == 'a' { 0 }
+            else if key == 'e' { n }
+            else if key == 'b' { ti_prev_char(s, c) }
+            else { ti_next_char(s, c) }
+        return ti_move_result(s, c, a, target, mods.shift)
+    }
+    if mods.only_cmd() && key == 'a' {
+        if n == 0 || (c == n && a == 0) { return .Handled }
+        return .Moved { caret: n, anchor: 0 }
+    }
+    if key == KEY_BACKSPACE {
+        if n == 0 { return .Ignored }
+        return ti_edit_result(s, ti_backspace_at(s, c, a, 0, mods, win))
+    }
+    if word_ctrl && (key == 'w' || key == 'u' || key == 'h') {
+        if n == 0 { return .Handled }
+        let edit = if has_sel {
+            ti_replace_sel(s, c, a, "")
+        } else if key == 'w' {
+            ti_delete_range(s, ti_prev_word(s, c), c)
+        } else if key == 'u' {
+            ti_delete_range(s, 0, c)
+        } else {
+            ti_delete_range(s, ti_prev_char(s, c), c)
+        }
+        return ti_edit_result(s, edit)
+    }
+    if key == KEY_DELETE || (word_ctrl && key == 'd') {
+        if n == 0 { return .Handled }
+        return ti_edit_result(s, ti_delete_forward_at(s, c, a, mods, win))
+    }
+    if mods.only_cmd() && key == 'v' {
+        let pasted = std.text.trim(host_read_paste_line(host))
+        if ti_insert_capped(s, c, a, pasted, max) is .Some((ns, nc, na)) {
+            return .Edited { text: ns, caret: nc, anchor: na }
+        }
+        return .Handled
+    }
+    if mods.only_cmd() && (key == 'c' || key == 'x') {
+        if !has_sel { return .Handled }
+        let picked = ti_selected_text(s, c, a)
+        if picked.len() > 0 && !host_write_clipboard(host, picked) {
+            app_set_toast(mut st, "Couldn’t copy to clipboard", now_ns)
+            return .Handled
+        }
+        if key == 'x' {
+            let (ns, nc, na) = ti_replace_sel(s, c, a, "")
+            app_set_toast(mut st, "Cut", now_ns)
+            return .Edited { text: ns, caret: nc, anchor: na }
+        }
+        app_set_toast(mut st, "Copied", now_ns)
+        return .Handled
+    }
+    .Ignored
+}
+
+/// Nearest UTF-8 scalar boundary in `s` to horizontal offset `x` (points from the start of `s`).
+priv fn ti_caret_at_x(host: HostHandle, s: str, x: f32) -> u64 needs { Panel } {
+    if x <= 0.0 || s.len() == 0 { return 0 }
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi {
+        let mid = ti_grapheme_floor(s, lo, (lo + hi) / 2)
+        let after = ti_next_char(s, mid)
+        let a = if mid == 0 { 0.0 } else { host_measure_pt(host, s[0..mid], QUERY_SIZE_X16) }
+        let b = host_measure_pt(host, s[0..after], QUERY_SIZE_X16)
+        if x < (a + b) * 0.5 { hi = mid } else { lo = after }
+    }
+    lo
+}
+
+/// Nearest UTF-8 scalar boundary in `s` to `x` (points from the start of `s`), measured through
+/// `TextMeasure` at `size_pt` so hit-testing matches fields drawn with `view_text_w`.
+priv fn ti_caret_at_x_pt(s: str, x: f32, size_pt: f32) -> u64 needs { TextMeasure } {
+    if x <= 0.0 || s.len() == 0 { return 0 }
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi {
+        let mid = ti_grapheme_floor(s, lo, (lo + hi) / 2)
+        let after = ti_next_char(s, mid)
+        let a = if mid == 0 { 0.0 } else { view_text_w(s[0..mid], size_pt, 0) }
+        let b = view_text_w(s[0..after], size_pt, 0)
+        if x < (a + b) * 0.5 { hi = mid } else { lo = after }
+    }
+    lo
+}
+
+/// Nearest UTF-8 scalar boundary in a horizontally scrolled `view_text_w` field starting at `line_x`.
+priv fn ti_field_caret_at(s: str, cursor: u64, line_x: f32, line_w: f32, px: f32, size_pt: f32) -> u64 needs { TextMeasure } {
+    let cur = ti_clamp(s, cursor)
+    let full = view_text_w(s, size_pt, 0)
+    let cx = if cur == 0 { 0.0 } else if cur == s.len() { full } else { view_text_w(s[0..cur], size_pt, 0) }
+    ti_caret_at_x_pt(s, px - line_x + ti_scroll_x(full, cx, line_w), size_pt)
+}
+
+/// The active view's rendered header search-field rect when it is bound to `st.query`.
+priv fn query_search_rect(st: LauncherState, vs: LauncherViewState) -> Option<ui.Rect> needs { TextMeasure } {
+    if st.mode is ViewMode.Root {
+        if root_has_staged_create_event(st) { return .None }
+        if vs.scope_pill_w > 0.0 {
+            let x = SCOPE_PILL_RECT.x + vs.scope_pill_w + 10.0
+            let right = if screenshots_is_active(st) { screenshots_search_right() } else { PANEL_W - SPINE_X }
+            return .Some(ui.Rect.new(x, 11.0, std.num.max(right - x, 40.0), 34.0))
+        }
+        return .Some(ui.Rect.new(SPINE_X, 11.0, PANEL_W - SPINE_X * 2.0, 34.0))
+    }
+    if ql_picker_open(st) || settings_has_page(st) { return .None }
+    if st.mode is ViewMode.Clipboard && st.overlay.paste_deck.open { return .None }
+    if st.mode is ViewMode.Quicklinks && st.overlay.ql_editor.editing { return .None }
+    if st.mode is ViewMode.Storage && st.storage.cleanup.reviewing { return .None }
+    if st.mode is ViewMode.Plugin && !plugin_has_search(st.live.plugin) { return .None }
+    if st.mode is ViewMode.Translate | ViewMode.Scratchpad | ViewMode.AppIcon | ViewMode.SystemMonitor | ViewMode.Speedtest | ViewMode.Uninstall | ViewMode.Camera | ViewMode.Onboarding {
+        return .None
+    }
+    vs.mode_search
+}
+
+/// Horizontal scroll offset for `st.query` inside `input_w`, keeping `vs.query_scroll_x` sticky
+/// whenever the caret is already visible.
+@budget(max_heap_allocs: 0)
+priv fn app_query_scroll_x(st: LauncherState, vs: LauncherViewState, input_w: f32) -> f32 {
+    let cx_rel = if st.input.query_caret_x >= 0.0 { st.input.query_caret_x } else { st.input.query_w }
+    ti_scroll_x_sticky(vs.query_scroll_x, st.input.query_w, cx_rel, input_w)
+}
+
+/// Nearest UTF-8 scalar boundary in the rendered `st.query` bar at panel-space `px`.
+priv fn app_query_caret_at(st: LauncherState, mut vs: LauncherViewState, host: HostHandle, r: ui.Rect, px: f32) -> u64 needs { Panel } {
+    let scroll_x = app_query_scroll_x(st, vs, r.w)
+    vs.query_scroll_x = scroll_x
+    ti_caret_at_x(host, st.query, px - r.x + scroll_x)
+}
+
+/// Place (or with Shift, extend) the search-field caret when clicking a non-empty `st.query` bar,
+/// and begin a pointer drag selection anchored at the resulting selection anchor.
+priv fn app_try_query_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, mods: u32, now_ns: u64) -> bool needs { Panel, TextMeasure } {
+    if st.query.len() == 0 { return false }
+    let .Some(r) = query_search_rect(st, vs) else { return false }
+    let hit = ui.Rect.new(r.x - 6.0, r.y - 2.0, r.w + 6.0, r.h + 4.0)
+    if !hit_test_rect(hit, 0.0, px, py) { return false }
+    let pos = app_query_caret_at(st, mut vs, host, r, px)
+    let (nc, na) = app_query_text_click(st, mut vs, host, r, pos, px, py, mods, now_ns)
+    st.input.query_anchor = na
+    let _ = app_commit_query_move(mut st, host, nc, true)
+    vs.query_scroll_x = app_query_scroll_x(st, vs, r.w)
+    true
+}
+
+priv fn app_sync_query_metrics(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    let n = st.query.len()
+    if st.input.query_sel_all && n > 0 && !(st.input.query_anchor == n && st.input.query_cursor == 0) {
+        st.input.query_anchor = 0
+        st.input.query_cursor = n
+    } else {
+        st.input.query_cursor = ti_clamp(st.query, st.input.query_cursor)
+        st.input.query_anchor = ti_clamp(st.query, st.input.query_anchor)
+        st.input.query_sel_all = ti_spans_all(n, st.input.query_cursor, st.input.query_anchor)
+    }
+    if st.mode is ViewMode.Translate | ViewMode.Scratchpad {
+        st.input.query_w = 0.0
+        return ()
+    }
+    st.input.query_w = host_measure_pt(host, st.query, QUERY_SIZE_X16)
+    if n == 0 {
+        st.input.query_caret_x = 0.0
+        st.input.query_sel_x0 = 0.0
+        st.input.query_sel_x1 = 0.0
+        return ()
+    }
+    let cur = st.input.query_cursor
+    let caret_x = if cur == n { st.input.query_w } else if cur == 0 { 0.0 } else { host_measure_pt(host, st.query[0..cur], QUERY_SIZE_X16) }
+    st.input.query_caret_x = caret_x
+    let (lo, hi) = ti_sel_range(st.query, cur, st.input.query_anchor)
+    if hi > lo {
+        let x0 = if lo == 0 { 0.0 } else if lo == cur { caret_x } else { host_measure_pt(host, st.query[0..lo], QUERY_SIZE_X16) }
+        let x1 = if hi == n { st.input.query_w } else if hi == cur { caret_x } else { host_measure_pt(host, st.query[0..hi], QUERY_SIZE_X16) }
+        st.input.query_sel_x0 = x0
+        st.input.query_sel_x1 = x1
+    } else {
+        st.input.query_sel_x0 = 0.0
+        st.input.query_sel_x1 = 0.0
+    }
+}
+
+priv fn app_set_query_plain(mut st: LauncherState, text: str) {
+    app_clear_query_preedit(mut st)
+    st.query = text.clone()
+    st.input.query_cursor = st.query.len()
+    st.input.query_anchor = st.query.len()
+    st.input.query_sel_all = false
+    if st.query.len() == 0 {
+        st.input.query_w = 0.0
+        st.input.query_caret_x = 0.0
+        st.input.query_sel_x0 = 0.0
+        st.input.query_sel_x1 = 0.0
+    }
+}
+
+priv fn app_commit_query_move(mut st: LauncherState, host: HostHandle, target: u64, extend: bool) -> bool needs { Panel } {
+    if st.mode is ViewMode.Translate {
+        tr_place(mut st, target, extend: extend)
+        return true
+    }
+    if st.mode is ViewMode.Scratchpad {
+        sp_place(mut st, target, extend: extend)
+        return true
+    }
+    let (nc, na) = ti_move(st.query, st.input.query_cursor, st.input.query_anchor, target, extend)
+    st.input.query_cursor = nc
+    st.input.query_anchor = na
+    st.input.query_sel_all = ti_spans_all(st.query.len(), nc, na)
+    app_sync_query_metrics(mut st, host)
+    st.dirty = true
+    true
+}
+
+/// Apply a `(query, cursor, anchor)` edit to `st`, clearing `query_sel_all`, collapsing Root's
+/// expanded focused list when emptied, clearing any transient toast, and refreshing results.
+priv fn app_commit_query_edit(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    move edit: (str, u64, u64),
+) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if st.mode is ViewMode.Scratchpad && st.live.scratchpad.read_failed { return () }
+    let (ns, nc, na) = edit
+    if st.mode is ViewMode.Translate && ns != st.query {
+        if st.live.translator.undo.len() >= 64 { let _ = (try st.live.translator.undo.remove(0)).ok() }
+        st.live.translator.undo.push(tr_snapshot(st))
+        st.live.translator.redo.clear()
+    } else if st.mode is ViewMode.Scratchpad && ns != st.query {
+        sp_push_undo(mut st)
+    }
+    app_clear_query_preedit(mut st)
+    st.query = ns
+    st.input.query_cursor = nc
+    st.input.query_anchor = na
+    st.input.query_sel_all = false
+    if st.mode is ViewMode.Root { dt_sync_memo(mut st.input.dt_memo, st.query) }
+    if st.query.len() == 0 { st.panel.labs_root_expanded = false }
+    let _ = app_clear_system_confirm(mut st)
+    app_clear_toast(mut st)
+    app_refresh_results(mut st, mut vs, host)
+}
+
+priv fn app_try_query_edit_key(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    key: u32,
+    mods: KeyMods,
+    now_ns: u64,
+) -> bool needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if st.mode is ViewMode.AppIcon || st.mode is ViewMode.SystemMonitor | ViewMode.Speedtest | ViewMode.Uninstall { return false }
+    if st.mode is ViewMode.Plugin && !plugin_has_search(st.live.plugin) { return false }
+    let n = st.query.len()
+    let win = st.platform.is_windows()
+    let has_sel = ti_has_sel(st.query, st.input.query_cursor, st.input.query_anchor)
+    let word_ctrl = !win && mods.ctrl && !mods.cmd && !mods.alt
+
+    if win && (key == KEY_HOME || key == KEY_END) && !mods.cmd && !mods.alt && !mods.ctrl && (n > 0 || mods.shift) {
+        let target: u64 = if key == KEY_HOME { 0 } else { n }
+        return app_commit_query_move(mut st, host, target, mods.shift)
+    }
+
+    if key == KEY_LEFT || key == KEY_RIGHT {
+        if win && mods.alt && !mods.cmd { return false }
+        let settings_cycles = (st.mode is ViewMode.Settings) && !mods.cmd && !mods.alt && !mods.shift && !mods.ctrl && (settings_selected_row(st) ?? SettingRow.DockIcon).cycles_for(st.platform)
+        let take_arrow = if n == 0 || settings_cycles {
+            false
+        } else if st.mode is ViewMode.Emoji || (st.mode is ViewMode.Gif && st.live.gif.request is .None && st.live.gif.hits.len() > 0) || (st.mode is ViewMode.Plugin && plugin_is_grid(st.live.plugin)) || (screenshots_is_grid(st) && st.rows.len() > 0) {
+            (mods.alt && !win) || mods.shift || mods.cmd
+        } else if st.mode is ViewMode.Audio && mods.cmd && !mods.shift {
+            false
+        } else {
+            true
+        }
+        if !take_arrow { return false }
+        let (lo, hi) = ti_sel_range(st.query, st.input.query_cursor, st.input.query_anchor)
+        let plain = !mods.shift && has_sel && !mods.cmd && !mods.alt
+        let by_line = mods.cmd && !win
+        let by_word = (mods.cmd && win) || (mods.alt && !win)
+        let target: u64 = if key == KEY_LEFT {
+            if plain { lo }
+            else if by_line { 0 }
+            else if by_word { ti_prev_word(st.query, if !mods.shift && has_sel { lo } else { st.input.query_cursor }) }
+            else { ti_prev_char(st.query, st.input.query_cursor) }
+        } else {
+            if plain { hi }
+            else if by_line { n }
+            else if by_word { ti_next_word(st.query, if !mods.shift && has_sel { hi } else { st.input.query_cursor }) }
+            else { ti_next_char(st.query, st.input.query_cursor) }
+        }
+        return app_commit_query_move(mut st, host, target, mods.shift)
+    }
+
+    if word_ctrl && n > 0 && (key == 'a' || key == 'e' || key == 'b' || key == 'f') {
+        if st.mode is ViewMode.Emoji && !mods.shift && (key == 'b' || key == 'f') { return false }
+        let target: u64 = if key == 'a' { 0 }
+            else if key == 'e' { n }
+            else if key == 'b' { ti_prev_char(st.query, st.input.query_cursor) }
+            else { ti_next_char(st.query, st.input.query_cursor) }
+        return app_commit_query_move(mut st, host, target, mods.shift)
+    }
+
+    let kill_eol = key == 'k' && st.mode is ViewMode.Weather
+    if word_ctrl && n > 0 && (key == 'w' || key == 'u' || kill_eol || key == 'h') {
+        let edit = if has_sel {
+            ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, "")
+        } else if key == 'w' {
+            ti_delete_range(st.query, ti_prev_word(st.query, st.input.query_cursor), st.input.query_cursor)
+        } else if key == 'u' {
+            ti_delete_range(st.query, 0, st.input.query_cursor)
+        } else if kill_eol {
+            ti_delete_range(st.query, st.input.query_cursor, n)
+        } else {
+            ti_delete_range(st.query, ti_prev_char(st.query, st.input.query_cursor), st.input.query_cursor)
+        }
+        app_commit_query_edit(mut st, mut vs, host, edit)
+        return true
+    }
+
+    if (key == KEY_DELETE || (word_ctrl && key == 'd')) && n > 0 {
+        let del_word = if win { mods.cmd && !mods.alt && !mods.ctrl } else { mods.alt }
+        let edit = if has_sel {
+            ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, "")
+        } else if del_word {
+            ti_delete_range(st.query, st.input.query_cursor, ti_next_word(st.query, st.input.query_cursor))
+        } else {
+            ti_delete_range(st.query, st.input.query_cursor, ti_next_char(st.query, st.input.query_cursor))
+        }
+        app_commit_query_edit(mut st, mut vs, host, edit)
+        return true
+    }
+
+    if word_ctrl && key == 'c' {
+        if n > 0 {
+            app_commit_query_edit(mut st, mut vs, host, ("", 0, 0))
+        } else if !(st.mode is ViewMode.Root) {
+            if !app_cancel_emoji_draft(mut st, mut vs, host) { app_back_step(mut st, mut vs, host) }
+        } else {
+            app_hide(mut st, host)
+        }
+        return true
+    }
+
+    if mods.only_cmd() && has_sel && (key == 'x' || key == 'c') {
+        let picked = ti_selected_text(st.query, st.input.query_cursor, st.input.query_anchor)
+        if picked.len() > 0 && !host_write_clipboard(host, picked) {
+            app_set_toast(mut st, "Couldn’t copy to clipboard", now_ns)
+            return true
+        }
+        if key == 'x' && !(st.mode is ViewMode.Scratchpad && st.live.scratchpad.read_failed) {
+            app_commit_query_edit(mut st, mut vs, host, ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, ""))
+            app_set_toast(mut st, "Cut", now_ns)
+        } else {
+            app_set_toast(mut st, "Copied", now_ns)
+        }
+        return true
+    }
+
+    false
+}
+
+/// Stable base node ID for launcher-owned editable text-field nodes pushed to `Panel.a11y_update`.
+/// Kept non-zero because native accessibility adapters skip node ID 0.
+priv const TEXT_FIELD_A11Y_BASE: u64 = 0x5342_0001
+
+/// One visible, unobstructed editable text field and its accessibility label (never its value).
+@derive(Eq)
+pub struct TextFieldSpec {
+    pub rect: ui.Rect
+    pub label: str
+}
+
+priv fn push_text_field(mut out: Vec<TextFieldSpec>, rect: ui.Rect, label: str) {
+    if rect.w > 0.0 && rect.h > 0.0 {
+        out.push(TextFieldSpec { rect, label: label.clone() })
+    }
+}
+
+priv fn push_opt_text_field(mut out: Vec<TextFieldSpec>, rect: Option<ui.Rect>, label: str) {
+    if rect is .Some(r) { push_text_field(mut out, r, label) }
+}
+
+/// Active, unobstructed text-field rects in panel points for the most recently encoded frame.
+/// Ordered from topmost overlay down to match `app_handle_mouse_down`, so modal cards, popovers,
+/// the Actions menu, and the hotkey recorder suppress any text field underneath them.
+priv fn app_text_fields(st: LauncherState, vs: LauncherViewState) -> Vec<TextFieldSpec> needs { TextMeasure } {
+    let out: Vec<TextFieldSpec> = []
+    if !st.visible { return out }
+    match st.overlay.card {
+        PanelCard.AxPrimer { .. } => return out
+        PanelCard.OpenWith { shown } => {
+            push_text_field(mut out, open_with_input_rect(shown), "Filter apps")
+            return out
+        }
+        PanelCard.None => ()
+    }
+    if alias_editor_open(st) {
+        let pop = actions_popover_rect(st.overlay.actions)
+        push_text_field(mut out, alias_input_rect(PopLayout.of(pop)), "Alias")
+        return out
+    }
+    if st.overlay.actions.recording() { return out }
+    if st.overlay.actions.open {
+        let (pw, ph) = app_panel_size(st)
+        push_text_field(mut out, actions_search_rect_in(st.overlay.actions, pw, ph), "Filter actions")
+        return out
+    }
+    if template_form_open(st) {
+        let form = st.overlay.tpl_form
+        let n = std.num.min(form.fields.len(), form.inputs.len())
+        for i: u64 in 0..n { push_text_field(mut out, tpl_field_rect(i), "Field") }
+        return out
+    }
+    if script_output_open(st) || whats_new_open(st) { return out }
+    if emoji_combo_editor_open(st) {
+        push_text_field(mut out, emoji_combo_input_rect(st.overlay.combo_ed.current.len() > 0), "Combo name")
+        return out
+    }
+    if snip_editor_open(st) {
+        push_text_field(mut out, snip_ed_field_rect(SnippetField.Name), "Name")
+        push_text_field(mut out, snip_ed_field_rect(SnippetField.Keyword), "Keyword")
+        push_text_field(mut out, snip_ed_field_rect(SnippetField.Content), "Text")
+        push_text_field(mut out, snip_ed_field_rect(SnippetField.Symbol), "Symbol")
+        return out
+    }
+    if win_layout_editor_open(st) {
+        push_text_field(mut out, win_layout_input_rect(), "Layout name")
+        return out
+    }
+    match st.mode {
+        ViewMode.Onboarding => {
+            if st.onb_step() is OnbStep.TryIt { push_text_field(mut out, onb_field_rect(), "Try It") }
+        }
+        ViewMode.Root => {
+            if root_has_staged_create_event(st) {
+                push_text_field(mut out, calendar_input_rect(vs), "Event description")
+            } else {
+                push_opt_text_field(mut out, query_search_rect(st, vs), "Search")
+            }
+        }
+        ViewMode.Settings => match st.panel.settings.page {
+            SettingsPage.None => push_opt_text_field(mut out, vs.mode_search, "Filter settings")
+            SettingsPage.IgnoredApps { .. } => push_text_field(mut out, settings_page_input_rect(), "App identifier")
+            SettingsPage.IgnoredPatterns { .. } | SettingsPage.FileIgnorePatterns { .. } => push_text_field(mut out, settings_page_input_rect(), "Pattern")
+            SettingsPage.FileIncludeFolders { .. } => push_text_field(mut out, settings_page_input_rect(), "Folder path")
+            SettingsPage.Applications { .. } => push_opt_text_field(mut out, vs.mode_search, "Search applications")
+            SettingsPage.Commands { .. } => push_opt_text_field(mut out, vs.mode_search, "Search commands and settings")
+            SettingsPage.Currency { .. } => push_opt_text_field(mut out, vs.mode_search, "Search currencies")
+            SettingsPage.Aliases { .. } | SettingsPage.Fallbacks { .. } | SettingsPage.Hyperkey { .. } | SettingsPage.Group { .. } => ()
+        }
+        ViewMode.Quicklinks => {
+            if ql_picker_open(st) {
+                push_opt_text_field(mut out, vs.mode_search, "Search applications")
+            } else if st.overlay.ql_editor.editing {
+                push_text_field(mut out, ql_editor_field_rect(QuicklinkField.Keyword), "Keyword")
+                push_text_field(mut out, ql_editor_field_rect(QuicklinkField.Name), "Name")
+                push_text_field(mut out, ql_editor_field_rect(QuicklinkField.Url), "Link")
+                push_text_field(mut out, ql_editor_field_rect(QuicklinkField.Label), "Action Label")
+            } else {
+                push_opt_text_field(mut out, vs.mode_search, "Search")
+            }
+        }
+        ViewMode.Translate => push_text_field(mut out, tr_text_rect(false), "Source")
+        ViewMode.Scratchpad => push_text_field(mut out, sp_text_rect(), "Scratchpad")
+        ViewMode.Camera | ViewMode.AppIcon | ViewMode.SystemMonitor | ViewMode.Speedtest | ViewMode.Uninstall => ()
+        _ => push_opt_text_field(mut out, vs.mode_search, "Search")
+    }
+    out
+}
+
+priv fn text_fields_eq(a: Vec<TextFieldSpec>, b: Vec<TextFieldSpec>) -> bool {
+    if a.len() != b.len() { return false }
+    for i: u64 in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Push incremental editable text-field nodes to the host so macOS and Windows show I-beam cursors
+/// for the active frame's fields. Values are intentionally omitted so passwords and private text
+/// are never copied here and keystrokes do not churn accessibility notifications.
+priv fn app_sync_text_fields(st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { Panel, TextMeasure } {
+    let next = app_text_fields(st, vs)
+    if text_fields_eq(vs.host_text_fields, next) { return () }
+    let nodes: Vec<ui.slab.A11yNode> = []
+    let bytes = std.bytes.Bytes.new()
+    for i: u64 in 0..next.len() {
+        if i < vs.host_text_fields.len() && vs.host_text_fields[i] == next[i] { continue }
+        let f = next[i]
+        let at = bytes.len()
+        bytes.push_str(f.label)
+        nodes.push(ui.slab.A11yNode {
+            id: TEXT_FIELD_A11Y_BASE + i,
+            parent: 0,
+            x: f.rect.x,
+            y: f.rect.y,
+            w: f.rect.w,
+            h: f.rect.h,
+            label_at: at.to_u32(),
+            label_len: f.label.len().to_u32(),
+            value_at: 0,
+            value_len: 0,
+            pos_in_set: 0,
+            set_size: 0,
+            role: ui.slab.Role.TextField.raw(),
+            flags: 0,
+            reserved: 0,
+            pad: 0,
+        })
+    }
+    let removed: Vec<u64> = []
+    for i: u64 in next.len()..vs.host_text_fields.len() {
+        removed.push(TEXT_FIELD_A11Y_BASE + i)
+    }
+    if Panel.a11y_update(host, nodes.view_of(), removed.view_of(), bytes.view_of()) {
+        vs.host_text_fields = next
+    }
+}

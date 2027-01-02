@@ -1,0 +1,332 @@
+/// Live fiat & crypto exchange-rate HTTP fetching, fallback sequencing, and JSON-to-TSV decoding.
+/// Fiat queries open.er-api.com then api.frankfurter.app; crypto queries api.coinbase.com then
+/// api.coingecko.com. Produces `FIAT\t...`, `CRYPTO\t...`, or `ERR\t...` records for `rates.blood`.
+namespace switchblade
+
+priv const RATES_USER_AGENT: str = "Switchblade/2.0 (https://github.com/anomalyco/switchblade)"
+priv const RATES_HTTP_TIMEOUT_MS: u64 = 10_000
+priv const RATES_HTTP_MAX_BYTES: u64 = 262_144
+
+priv const RATES_URL_FIAT_PRIMARY: str = "https://open.er-api.com/v6/latest/USD"
+priv const RATES_URL_FIAT_FALLBACK: str = "https://api.frankfurter.app/latest?from=USD"
+priv const RATES_URL_CRYPTO_PRIMARY: str = "https://api.coinbase.com/v2/exchange-rates?currency=USD"
+priv const RATES_URL_CRYPTO_FALLBACK: str = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,ripple,binancecoin,cardano,dogecoin,avalanche-2,polkadot,chainlink,litecoin,bitcoin-cash,usd-coin,tether&vs_currencies=usd"
+
+priv const RATES_COINGECKO_IDS: [str; 14] = [
+    "bitcoin", "ethereum", "solana", "ripple", "binancecoin", "cardano", "dogecoin",
+    "avalanche-2", "polkadot", "chainlink", "litecoin", "bitcoin-cash", "usd-coin", "tether",
+]
+
+/// Outcome of handling one HTTP event for a rates owner (pure so tests drive fallback directly).
+@derive(Eq)
+pub enum RatesNetStep {
+    Record { rec: str },
+    Fallback { owner: HttpOwner },
+    Ignore,
+}
+
+/// Format a strictly-positive Unix timestamp as UTC `YYYY-MM-DD`, or `None` when out of range.
+priv fn rates_iso_day_from_unix(unix_s: i64) -> Option<str> {
+    if unix_s <= 0 { return .None }
+    let (y, m, d) = civil_from_days(dt_floor_div(unix_s, DT_DAY_S))
+    if y < 1 || y > 9999 { return .None }
+    let ys = if y < 10 { "000$y" } else if y < 100 { "00$y" } else if y < 1000 { "0$y" } else { "$y" }
+    .Some("$ys-${fmt_pad2(m)}-${fmt_pad2(d)}")
+}
+
+priv fn rates_json_positive_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        std.json.Value.Number { value: n } => rates_positive_f64(n.text)
+        std.json.Value.Str { value: s } => rates_positive_f64(s)
+        _ => .None
+    }
+}
+
+priv fn rates_json_i64(v: std.json.Value, key: str) -> i64 {
+    match json_get(v, key) {
+        .Some(std.json.Value.Number { value: n }) => (try std.num.parse_i64(n.text)).ok() ?? 0
+        .Some(std.json.Value.Str { value: s }) => (try std.num.parse_i64(std.text.trim(s))).ok() ?? 0
+        _ => 0
+    }
+}
+
+priv fn rates_day_is_safe(day: str) -> bool {
+    if day.len() == 0 { return false }
+    for i in 0..day.len() {
+        let b = day.byte(i)
+        if b == '\t' || b == '\r' || b == '\n' || b == 0 { return false }
+    }
+    true
+}
+
+/// Format `FIAT\tYYYY-MM-DD\tCODE=units_per_usd\t...\n`. The 15 non-USD core codes come first in
+/// `RATES_FIAT_CODES` order, followed by all other valid `[A-Z]{3}` codes sorted, deduplicated, and
+/// capped so total fiat entries (including USD) stay within `RATES_FIAT_MAX`. USD (index 0) is never
+/// sent and never counts as a usable rate, so a USD-only payload returns `None` and triggers fallback.
+priv fn rates_fiat_tsv(rates: std.json.Value, day: str) -> Option<str> {
+    if !rates_day_is_safe(day) { return .None }
+    let std.json.Value.Object { keys, values } = rates else { return .None }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("FIAT\t")
+    out.push_str(day)
+    let n: u64 = 0
+    for i in 1..RATES_FIAT_CODES.len() {
+        let code = rates_fiat_code(i)
+        let val = json_get(rates, code) ?? continue
+        let d = rates_json_positive_f64(val) ?? continue
+        if !rates_is_usable_fiat_rate(d) { continue }
+        out.push_byte('\t')
+        out.push_str(code)
+        out.push_byte('=')
+        rates_push_f64(mut out, d)
+        n = n + 1
+    }
+    let extras: Vec<ExtraFiatRate> = []
+    let count = std.num.min(keys.len(), values.len())
+    for i: u64 in 0..count {
+        let code = keys[i]
+        if !rates_is_fiat_code(code) || rates_core_fiat_index(code) is .Some { continue }
+        let d = rates_json_positive_f64(values[i]) ?? continue
+        if !rates_is_usable_fiat_rate(d) { continue }
+        let _ = rates_set_extra_fiat(mut extras, code, d, 0)
+    }
+    rates_sort_extra_fiat(mut extras)
+    for i: u64 in 0..extras.len() {
+        out.push_byte('\t')
+        out.push_str(extras[i].code)
+        out.push_byte('=')
+        rates_push_f64(mut out, extras[i].usd_per)
+        n = n + 1
+    }
+    if n == 0 { return .None }
+    out.push_byte('\n')
+    .Some(bytes_into_str(out))
+}
+
+/// Parse an `open.er-api.com` v6 response into a `FIAT` wire record.
+priv fn rates_parse_erapi_json(raw: str) -> Option<str> {
+    let root = json_parse(raw) ?? return .None
+    if json_str(root, "result") != "success" { return .None }
+    let rates = json_get(root, "rates") ?? return .None
+    let unix_s = rates_json_i64(root, "time_last_update_unix")
+    let day = rates_iso_day_from_unix(unix_s) ?? return .None
+    rates_fiat_tsv(rates, day)
+}
+
+/// Parse an `api.frankfurter.app` latest response into a `FIAT` wire record.
+priv fn rates_parse_frankfurter_json(raw: str) -> Option<str> {
+    let root = json_parse(raw) ?? return .None
+    let date = json_str(root, "date")
+    let rates = json_get(root, "rates") ?? return .None
+    rates_fiat_tsv(rates, date)
+}
+
+/// Parse an `api.coinbase.com` v2 USD exchange-rates response (inverting coins-per-USD to USD/coin).
+priv fn rates_parse_coinbase_json(raw: str) -> Option<str> {
+    let root = json_parse(raw) ?? return .None
+    let data = json_get(root, "data") ?? return .None
+    let rates = json_get(data, "rates") ?? return .None
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("CRYPTO")
+    let n: u64 = 0
+    for i in 0..14 {
+        let code = rates_crypto_code(i)
+        let val = json_get(rates, code) ?? continue
+        let coins = rates_json_positive_f64(val) ?? continue
+        let usd = 1.0 / coins
+        if usd <= 0.0 || usd != usd || usd == (1.0 / 0.0) { continue }
+        out.push_byte('\t')
+        out.push_str(code)
+        out.push_byte('=')
+        rates_push_f64(mut out, usd)
+        n = n + 1
+    }
+    if n == 0 { return .None }
+    out.push_byte('\n')
+    .Some(bytes_into_str(out))
+}
+
+/// Parse an `api.coingecko.com` simple/price response into a `CRYPTO` wire record.
+priv fn rates_parse_coingecko_json(raw: str) -> Option<str> {
+    let root = json_parse(raw) ?? return .None
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("CRYPTO")
+    let n: u64 = 0
+    for i in 0..14 {
+        let entry = json_get(root, RATES_COINGECKO_IDS[i]) ?? continue
+        let val = json_get(entry, "usd") ?? continue
+        let usd = rates_json_positive_f64(val) ?? continue
+        out.push_byte('\t')
+        out.push_str(rates_crypto_code(i))
+        out.push_byte('=')
+        rates_push_f64(mut out, usd)
+        n = n + 1
+    }
+    if n == 0 { return .None }
+    out.push_byte('\n')
+    .Some(bytes_into_str(out))
+}
+
+/// Build the `HttpSpec` for a rates provider owner.
+priv fn rates_net_spec(owner: HttpOwner) -> HttpSpec {
+    let url = match owner {
+        HttpOwner.RatesFiatPrimary => RATES_URL_FIAT_PRIMARY
+        HttpOwner.RatesFiatFallback => RATES_URL_FIAT_FALLBACK
+        HttpOwner.RatesCryptoPrimary => RATES_URL_CRYPTO_PRIMARY
+        HttpOwner.RatesCryptoFallback => RATES_URL_CRYPTO_FALLBACK
+        _ => ""
+    }
+    HttpSpec {
+        method: "GET",
+        url,
+        flags: 0,
+        timeout_ms: RATES_HTTP_TIMEOUT_MS,
+        max_bytes: RATES_HTTP_MAX_BYTES,
+        headers: [HttpHeader { name: "User-Agent", value: RATES_USER_AGENT }],
+    }
+}
+
+/// Pure transition for one rates HTTP event: emit a wire record, request the fallback, or ignore.
+priv fn rates_net_step(owner: HttpOwner, ev: HttpEvent) -> RatesNetStep {
+    let ok_body: Option<str> = match ev.kind {
+        HttpEventKind.Response => {
+            if ev.status >= 200 && ev.status < 300 && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0 {
+                (try std.bytes.to_str(ev.body.view_of())).ok()
+            } else {
+                .None
+            }
+        }
+        HttpEventKind.Error => .None
+        _ => return .Ignore
+    }
+    if ok_body is .Some(raw) {
+        let parsed: Option<str> = match owner {
+            HttpOwner.RatesFiatPrimary => rates_parse_erapi_json(raw)
+            HttpOwner.RatesFiatFallback => rates_parse_frankfurter_json(raw)
+            HttpOwner.RatesCryptoPrimary => rates_parse_coinbase_json(raw)
+            HttpOwner.RatesCryptoFallback => rates_parse_coingecko_json(raw)
+            _ => .None
+        }
+        if parsed is .Some(rec) {
+            return .Record { rec }
+        }
+    }
+    match owner {
+        HttpOwner.RatesFiatPrimary => .Fallback { owner: HttpOwner.RatesFiatFallback }
+        HttpOwner.RatesFiatFallback => .Record { rec: "ERR\tFIAT\tUnavailable\n" }
+        HttpOwner.RatesCryptoPrimary => .Fallback { owner: HttpOwner.RatesCryptoFallback }
+        HttpOwner.RatesCryptoFallback => .Record { rec: "ERR\tCRYPTO\tUnavailable\n" }
+        _ => .Ignore
+    }
+}
+
+priv const RATES_STALE_NS: u64 = 30_000_000_000
+
+priv fn rates_owner_is_fiat(owner: HttpOwner) -> bool {
+    (owner is HttpOwner.RatesFiatPrimary) || (owner is HttpOwner.RatesFiatFallback)
+}
+
+priv fn rates_owner_is_crypto(owner: HttpOwner) -> bool {
+    (owner is HttpOwner.RatesCryptoPrimary) || (owner is HttpOwner.RatesCryptoFallback)
+}
+
+/// True when an in-flight rates request started at `started_ns` has outlived the 30 s watchdog.
+priv fn rates_net_is_stale(started_ns: u64, now_ns: u64) -> bool {
+    started_ns > 0 && now_ns > started_ns && now_ns - started_ns > RATES_STALE_NS
+}
+
+priv fn rates_net_cancel_kind(mut http: HttpRouter, host: HostHandle, is_fiat: bool) needs { Http } {
+    let cancel_ids: Vec<u64> = []
+    for i in 0..http.active.len() {
+        let ow = http.active[i].owner
+        let hit = if is_fiat { rates_owner_is_fiat(ow) } else { rates_owner_is_crypto(ow) }
+        if hit { cancel_ids.push(http.active[i].req_id) }
+    }
+    for req_id in cancel_ids {
+        HttpRouter.remove(mut http, req_id)
+        let _ = host_http_cancel(host, req_id)
+    }
+}
+
+priv fn rates_net_send(mut router: HttpRouter, host: HostHandle, owner: HttpOwner, now_ns: u64) -> bool needs { Http } {
+    let req_id = HttpRouter.alloc_id(mut router)
+    let empty: Vec<u8> = []
+    if !host_http_send(host, req_id, rates_net_spec(owner), empty.view_of()) {
+        return false
+    }
+    HttpRouter.register(mut router, req_id, owner)
+    let stamp = if now_ns > 0 { now_ns } else { 1 }
+    if rates_owner_is_fiat(owner) {
+        if router.fiat_started_ns == 0 || (owner is HttpOwner.RatesFiatPrimary) {
+            router.fiat_started_ns = stamp
+        }
+    } else if rates_owner_is_crypto(owner) {
+        if router.crypto_started_ns == 0 || (owner is HttpOwner.RatesCryptoPrimary) {
+            router.crypto_started_ns = stamp
+        }
+    }
+    true
+}
+
+/// Queue primary fiat and/or crypto requests at `now_ns`, cancelling and clearing any in-flight
+/// request past `RATES_STALE_NS` (30 s) before retrying.
+priv fn rates_net_request_at(mut http: HttpRouter, mut rs: RatesState, host: HostHandle, kind: u64, now_ns: u64) -> bool needs { Http } {
+    let queued = false
+    if (kind & RATES_REQ_FIAT) != 0 {
+        let stale = rs.fiat_in_flight && rates_net_is_stale(http.fiat_started_ns, now_ns)
+        if stale {
+            rates_net_cancel_kind(mut http, host, true)
+            http.fiat_started_ns = 0
+            rs.fiat_in_flight = false
+        }
+        if !rs.fiat_in_flight {
+            if rates_net_send(mut http, host, HttpOwner.RatesFiatPrimary, now_ns) { queued = true }
+        }
+    }
+    if (kind & RATES_REQ_CRYPTO) != 0 {
+        let stale = rs.crypto_in_flight && rates_net_is_stale(http.crypto_started_ns, now_ns)
+        if stale {
+            rates_net_cancel_kind(mut http, host, false)
+            http.crypto_started_ns = 0
+            rs.crypto_in_flight = false
+        }
+        if !rs.crypto_in_flight {
+            if rates_net_send(mut http, host, HttpOwner.RatesCryptoPrimary, now_ns) { queued = true }
+        }
+    }
+    queued
+}
+
+/// Queue primary fiat and/or crypto requests over the shared HTTP router, skipping any kind that
+/// is already in flight unless it has outlived the 30 s staleness watchdog.
+priv fn rates_net_request(mut http: HttpRouter, mut rs: RatesState, host: HostHandle, kind: u64) -> bool needs { Http, std.sys.Clock } {
+    rates_net_request_at(mut http, mut rs, host, kind, std.sys.Clock.now())
+}
+
+/// Handle one routed HTTP event for rates: launch the fallback request on primary failure (or emit
+/// `ERR\t...\tUnavailable\n` immediately if the host cannot accept the fallback so flags never wedge).
+priv fn rates_net_on_event(mut http: HttpRouter, rs: RatesState, host: HostHandle, owner: HttpOwner, ev: HttpEvent) -> Option<str> needs { Http, std.sys.Clock } {
+    let _ = rs
+    match rates_net_step(owner, ev) {
+        RatesNetStep.Record { rec } => {
+            if rates_owner_is_fiat(owner) { http.fiat_started_ns = 0 }
+            if rates_owner_is_crypto(owner) { http.crypto_started_ns = 0 }
+            if owner is HttpOwner.RatesFiatFallback && rec.starts_with("FIAT\t") {
+                return .Some("FIAT_PARTIAL${rec[4..rec.len()]}")
+            }
+            .Some(rec)
+        }
+        RatesNetStep.Fallback { owner: fb } => {
+            if rates_net_send(mut http, host, fb, std.sys.Clock.now()) {
+                .None
+            } else if fb is HttpOwner.RatesFiatFallback {
+                http.fiat_started_ns = 0
+                .Some("ERR\tFIAT\tUnavailable\n")
+            } else {
+                http.crypto_started_ns = 0
+                .Some("ERR\tCRYPTO\tUnavailable\n")
+            }
+        }
+        RatesNetStep.Ignore => .None
+    }
+}

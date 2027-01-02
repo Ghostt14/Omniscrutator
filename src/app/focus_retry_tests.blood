@@ -1,0 +1,426 @@
+/// Tests for the next-turn key-focus check (#74): the pure `FocusRetry` state machine
+/// (`focus_retry.blood`), its controller and `LogRing` line (`app_focus.blood`), and the native
+/// contract that keeps the panel non-activating without losing paste-back or focus-loss dismissal.
+namespace switchblade
+
+priv const FOCUS_RETRY_LOG_KEY: str = "switchblade: panel not key on next runloop turn; retried makeKeyAndOrderFront (key=true)"
+priv const FOCUS_RETRY_LOG_NOT_KEY: str = "switchblade: panel not key on next runloop turn; retried makeKeyAndOrderFront (key=false)"
+
+/// A launcher as a real macOS run sees it, with no host behind it (handle 0).
+priv fn focus_live_launcher() -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.platform = Platform.MacOS
+    st.visible = true
+    st
+}
+
+test "the next-turn key check is supported on macOS and Windows live panels only" {
+    assert focus_retry_supported(Platform.MacOS)
+    assert focus_retry_supported(Platform.Windows)
+    assert !focus_retry_supported(Platform.Linux)
+}
+
+test "FocusRetry stays idle and decides nothing until a live show arms it" {
+    let r = FocusRetry {}
+    assert r.stage is FocusRetryStage.Idle
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.None
+    FocusRetry.arm(mut r, false, 0)
+    assert r.stage is FocusRetryStage.Idle
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.None
+    assert FocusRetry.decide(mut r, is_key: true) == FocusRetryDecision.None
+    assert r.stage is FocusRetryStage.Idle
+}
+
+test "FocusRetry confirms a panel that is key on the next turn and ignores later checks" {
+    let r = FocusRetry {}
+    FocusRetry.arm(mut r, true, 0)
+    assert r.stage is FocusRetryStage.AwaitCheck
+    assert FocusRetry.decide(mut r, is_key: true) == FocusRetryDecision.Confirm
+    assert r.stage is FocusRetryStage.Confirmed
+    assert FocusRetry.decide(mut r, is_key: true) == FocusRetryDecision.None
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.None
+    assert r.stage is FocusRetryStage.Confirmed
+}
+
+test "FocusRetry retries a panel that is not key exactly once per show and records how it ended" {
+    let r = FocusRetry {}
+    FocusRetry.arm(mut r, true, 0)
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.RetryOnce
+    assert r.stage is FocusRetryStage.Retried { key_after: false }
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.None
+    assert FocusRetry.record_retry(mut r, true) == FOCUS_RETRY_LOG_KEY
+    assert r.stage is FocusRetryStage.Retried { key_after: true }
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.None
+    assert FocusRetry.decide(mut r, is_key: true) == FocusRetryDecision.None
+
+    FocusRetry.arm(mut r, true, 0)
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.RetryOnce
+    assert FocusRetry.record_retry(mut r, false) == FOCUS_RETRY_LOG_NOT_KEY
+    assert r.stage is FocusRetryStage.Retried { key_after: false }
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.None
+}
+
+test "FocusRetry waits while the panel is hidden or its show is still pending, and a hide cancels the check" {
+    let r = FocusRetry {}
+    FocusRetry.arm(mut r, true, 0)
+    assert FocusRetry.decide(mut r, visible: false, is_key: false) == FocusRetryDecision.None
+    assert FocusRetry.decide(mut r, pending_show: true, is_key: false) == FocusRetryDecision.None
+    assert r.stage is FocusRetryStage.AwaitCheck
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.RetryOnce
+
+    FocusRetry.arm(mut r, true, 0)
+    FocusRetry.reset(mut r)
+    assert r.stage is FocusRetryStage.Idle
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.None
+
+    FocusRetry.arm(mut r, true, 0)
+    assert r.stage is FocusRetryStage.AwaitCheck
+    assert FocusRetry.decide(mut r, is_key: true) == FocusRetryDecision.Confirm
+}
+
+test "FocusRetry holds focus loss only while its check is owed, and never past the hold deadline" {
+    let r = FocusRetry {}
+    assert !FocusRetry.holds_blur(r, 0)
+    FocusRetry.arm(mut r, false, 1000)
+    assert !FocusRetry.holds_blur(r, 1000)
+
+    FocusRetry.arm(mut r, true, 1000)
+    assert r.hold_until_ns == 1000 + FOCUS_CHECK_HOLD_NS
+    assert FocusRetry.holds_blur(r, 1000) && FocusRetry.holds_blur(r, 999 + FOCUS_CHECK_HOLD_NS)
+    assert !FocusRetry.holds_blur(r, 1000 + FOCUS_CHECK_HOLD_NS)
+    assert r.stage is FocusRetryStage.AwaitCheck
+
+    assert FocusRetry.decide(mut r, is_key: true) == FocusRetryDecision.Confirm
+    assert !FocusRetry.holds_blur(r, 1000)
+    FocusRetry.arm(mut r, true, 5000)
+    assert FocusRetry.holds_blur(r, 5000)
+    assert FocusRetry.decide(mut r, is_key: false) == FocusRetryDecision.RetryOnce
+    assert !FocusRetry.holds_blur(r, 5000)
+    FocusRetry.arm(mut r, true, 9000)
+    FocusRetry.reset(mut r)
+    assert !FocusRetry.holds_blur(r, 9000)
+}
+
+test "FocusRetry arm, decide, holds_blur and reset allocate nothing" {
+    let r = FocusRetry {}
+    let a0: u64 = std.perf.heap_allocs()
+    FocusRetry.arm(mut r, true, 0)
+    let held = FocusRetry.holds_blur(r, 1)
+    let first = FocusRetry.decide(mut r, is_key: false)
+    let second = FocusRetry.decide(mut r, is_key: false)
+    FocusRetry.reset(mut r)
+    FocusRetry.arm(mut r, true, 0)
+    let third = FocusRetry.decide(mut r, is_key: true)
+    assert std.perf.heap_allocs() == a0
+    assert held && first == FocusRetryDecision.RetryOnce && second == FocusRetryDecision.None && third == FocusRetryDecision.Confirm
+}
+
+test "a panel that is key on the next turn is confirmed by the host's focus check without a log line" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = focus_live_launcher()
+            app_show_panel(mut st, host)
+            assert st.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 9u32, a: MENU_FOCUS_CHECK, ..host_event_zero() }, 2000)
+            assert st.panel.focus_retry.stage is FocusRetryStage.Confirmed
+            assert st.visible && st.logs.total == 0
+        }
+    }
+}
+
+test "a panel that is not key on the next turn is retried once, logged to the LogRing, and keeps a deferred Blur from hiding it" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = focus_live_launcher()
+            app_show_panel(mut st, host)
+            st.panel.blur_deferred = true
+            assert app_on_focus_check_with(mut st, host, false)
+            assert !st.panel.blur_deferred
+            assert st.panel.focus_retry.stage is FocusRetryStage.Retried { key_after: true }
+            let lines = LogRing.tail(st.logs, 5)
+            assert lines.len() == 1 && lines[0] == FOCUS_RETRY_LOG_KEY
+            assert std.text.contains(log_ring_json(st.logs, 5), "retried makeKeyAndOrderFront (key=true)")
+
+            assert !app_on_focus_check_with(mut st, host, false)
+            assert !app_on_focus_check_with(mut st, host, true)
+            assert st.logs.total == 1
+        }
+    }
+}
+
+test "a retry that still leaves the panel without key logs key=false, keeps a deferred Blur armed, and never retries again" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = focus_live_launcher()
+            app_show_panel(mut st, host)
+            st.panel.blur_deferred = true
+            // The native retry reports the panel is still not key.
+            assert app_focus_check_wants_retry(mut st, false)
+            app_focus_retry_finished(mut st, false)
+            assert st.panel.blur_deferred
+            assert st.panel.focus_retry.stage is FocusRetryStage.Retried { key_after: false }
+            let lines = LogRing.tail(st.logs, 5)
+            assert lines.len() == 1 && lines[0] == FOCUS_RETRY_LOG_NOT_KEY
+            assert !app_on_focus_check_with(mut st, host, false)
+            assert st.logs.total == 1
+        }
+    }
+}
+
+test "a slow summon keeps a Blur and the focus recheck waiting until its focus check has run the one retry" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = focus_live_launcher()
+            app_show_panel(mut st, host)
+            // The 180 ms summon grace is over (nothing suppresses the Blur) and the check has not drained yet.
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 12u32, ..host_event_zero() }, 2000)
+            assert st.visible && st.panel.blur_deferred
+            assert st.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, 1000000) == 250
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: false)
+            assert st.visible && st.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+
+            assert app_on_focus_check_with(mut st, host, false)
+            assert st.visible && !st.panel.blur_deferred
+            assert st.panel.focus_retry.stage is FocusRetryStage.Retried { key_after: true }
+            assert st.logs.total == 1
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: true)
+            assert st.visible
+
+            // No Blur at all: the recheck alone waits for the check, and the loop keeps waking for it.
+            let quiet = focus_live_launcher()
+            app_show_panel(mut quiet, host)
+            app_recheck_focus(mut quiet, host, suppressed: false, has_key_focus: false)
+            assert quiet.visible && !quiet.panel.blur_deferred
+            assert app_wait_ms_for(quiet, WaitActivity {}, 1000, 1000000) == 250
+            quiet.panel.focus_retry.hold_until_ns = 0
+            assert app_wait_ms_for(quiet, WaitActivity {}, 1000, 1000000) != 250
+        }
+    }
+}
+
+test "once the focus check has run, or was lost for the whole hold, focus loss dismisses the panel as before" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let confirmed = focus_live_launcher()
+            app_show_panel(mut confirmed, host)
+            assert app_focus_check_owed(confirmed)
+            assert !app_on_focus_check_with(mut confirmed, host, true)
+            assert !app_focus_check_owed(confirmed)
+            app_apply_blur(mut confirmed, host, false)
+            assert !confirmed.visible && !confirmed.panel.blur_deferred
+
+            // The retry leaves the panel without key.
+            let failed = focus_live_launcher()
+            app_show_panel(mut failed, host)
+            app_recheck_focus(mut failed, host, suppressed: false, has_key_focus: false)
+            assert failed.visible
+            assert app_focus_check_wants_retry(mut failed, false)
+            app_focus_retry_finished(mut failed, false)
+            assert failed.panel.focus_retry.stage is FocusRetryStage.Retried { key_after: false }
+            app_recheck_focus(mut failed, host, suppressed: true, has_key_focus: false)
+            assert failed.visible
+            app_recheck_focus(mut failed, host, suppressed: false, has_key_focus: false)
+            assert !failed.visible
+
+            // A check that never arrives stops holding focus loss once the hold deadline passes.
+            let lost = focus_live_launcher()
+            app_show_panel(mut lost, host)
+            lost.panel.focus_retry.hold_until_ns = 0
+            assert lost.panel.focus_retry.stage is FocusRetryStage.AwaitCheck && !app_focus_check_owed(lost)
+            app_apply_blur(mut lost, host, false)
+            assert !lost.visible && lost.panel.focus_retry.stage is FocusRetryStage.Idle
+
+            let lost_key = focus_live_launcher()
+            app_show_panel(mut lost_key, host)
+            lost_key.panel.focus_retry.hold_until_ns = 0
+            app_recheck_focus(mut lost_key, host, suppressed: false, has_key_focus: false)
+            assert !lost_key.visible
+        }
+    }
+}
+
+test "hiding cancels a pending focus check, a new show re-arms it, and demo, headless and Linux shows never arm one" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, true)
+            st.headless = false
+            st.visible = true
+            app_show_panel(mut st, host)
+            assert st.panel.focus_retry.stage is FocusRetryStage.Idle
+
+            FocusRetry.arm(mut st.panel.focus_retry, true, std.perf.now_ns())
+            app_hide(mut st, host)
+            assert !st.visible && st.panel.focus_retry.stage is FocusRetryStage.Idle
+            assert !app_on_focus_check_with(mut st, host, false)
+            assert st.logs.total == 0
+
+            let live = focus_live_launcher()
+            app_show_panel(mut live, host)
+            assert app_on_focus_check_with(mut live, host, false)
+            app_show_panel(mut live, host)
+            assert live.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+            assert app_on_focus_check_with(mut live, host, false)
+            assert live.logs.total == 2
+
+            let windows = focus_live_launcher()
+            windows.platform = Platform.Windows
+            app_show_panel(mut windows, host)
+            assert windows.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+
+            let linux = focus_live_launcher()
+            linux.platform = Platform.Linux
+            app_show_panel(mut linux, host)
+            assert linux.panel.focus_retry.stage is FocusRetryStage.Idle
+
+            let headless = focus_live_launcher()
+            headless.headless = true
+            app_show_panel(mut headless, host)
+            assert headless.panel.focus_retry.stage is FocusRetryStage.Idle
+            assert !app_on_focus_check_with(mut headless, host, false)
+        }
+    }
+}
+
+test "panel show callers arm or defer the focus check, and blur suppression and deferred blurs gate dismissal" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+
+            // `app_apply_blur` defers when suppressed even after the focus check is no longer owed,
+            // and `app_recheck_focus` hides on a deferred blur even if key focus is still reported.
+            let sup = focus_live_launcher()
+            assert !app_focus_check_owed(sup)
+            app_apply_blur(mut sup, host, true)
+            assert sup.visible && sup.panel.blur_deferred
+            app_recheck_focus(mut sup, host, suppressed: true, has_key_focus: true)
+            assert sup.visible && sup.panel.blur_deferred
+            app_recheck_focus(mut sup, host, suppressed: false, has_key_focus: true)
+            assert !sup.visible && !sup.panel.blur_deferred
+
+            // `app_summon` defers showing until `app_present` instead of arming immediately.
+            let sum = focus_live_launcher()
+            sum.visible = false
+            app_summon(mut sum, mut vs, host, 100)
+            assert sum.visible && sum.panel.pending_show
+            assert sum.panel.focus_retry.stage is FocusRetryStage.Idle
+
+            // `app_dev_session_restore` arms when restoring visible and resets when restoring hidden.
+            let dev = focus_live_launcher()
+            dev.visible = false
+            app_dev_session_restore(mut dev, mut vs, host, DevSessionSnapshot { visible: true }, true)
+            assert dev.visible && dev.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+            app_dev_session_restore(mut dev, mut vs, host, DevSessionSnapshot { visible: false }, true)
+            assert !dev.visible && dev.panel.focus_retry.stage is FocusRetryStage.Idle
+
+            // Menu-bar and color-picker show paths arm when showing immediately and defer when hidden.
+            let menu_open = focus_live_launcher()
+            menu_open.panel.ax_trusted = true
+            app_handle_menu(mut menu_open, mut vs, host, ui.HostEvent { kind: 9u32, a: MENU_STATUS_OPEN, ..host_event_zero() }, 200)
+            assert menu_open.visible && menu_open.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+
+            let menu_hidden = focus_live_launcher()
+            menu_hidden.visible = false
+            menu_hidden.panel.ax_trusted = true
+            app_handle_menu(mut menu_hidden, mut vs, host, ui.HostEvent { kind: 9u32, a: MENU_STATUS_OPEN, ..host_event_zero() }, 210)
+            assert menu_hidden.visible && menu_hidden.panel.pending_show
+            assert menu_hidden.panel.focus_retry.stage is FocusRetryStage.Idle
+
+            let menu_settings = focus_live_launcher()
+            menu_settings.panel.ax_trusted = true
+            app_handle_menu(mut menu_settings, mut vs, host, ui.HostEvent { kind: 9u32, a: MENU_STATUS_SETTINGS, ..host_event_zero() }, 220)
+            assert menu_settings.mode is ViewMode.Settings
+            assert menu_settings.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+
+            let color_cancel = focus_live_launcher()
+            color_cancel.visible = false
+            app_handle_menu(mut color_cancel, mut vs, host, ui.HostEvent { kind: 9u32, a: MENU_COLOR_CANCELLED, ..host_event_zero() }, 230)
+            assert color_cancel.visible && color_cancel.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+
+            // Demo Screen OCR only toasts and never arms; on macOS a null host returns 0 and
+            // re-shows via `app_show_panel` (Linux's null-host OCR spawns a background thread, and
+            // Linux/Windows clipboard writes ignore `host == 0`, so guard the live host-0 cases).
+            let ocr_demo = test_launcher(ViewMode.Root, true)
+            ocr_demo.visible = true
+            app_start_screen_ocr(mut ocr_demo, host, 300)
+            assert ocr_demo.visible && ocr_demo.panel.focus_retry.stage is FocusRetryStage.Idle
+            assert ocr_demo.overlay.toast == "Screen OCR ready"
+
+            if Platform.detect().is_macos() {
+                let ocr = focus_live_launcher()
+                app_start_screen_ocr(mut ocr, host, 310)
+                assert ocr.visible && ocr.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+                assert ocr.overlay.toast == "Screen OCR is already running"
+
+                let color_pick = focus_live_launcher()
+                color_pick.visible = false
+                app_handle_menu(mut color_pick, mut vs, host, ui.HostEvent { kind: 9u32, a: MENU_COLOR_PICKED, b: 0x112233, ..host_event_zero() }, 320)
+                assert color_pick.visible && color_pick.panel.focus_retry.stage is FocusRetryStage.AwaitCheck
+                assert color_pick.query == "#112233"
+            }
+        }
+    }
+}
+
+test "the macOS panel is a non-activating key panel whose show schedules one focus check per show" {
+    provide { std.sys.Host } {
+        let shell: str = std.sys.Fs.read_text("libs/ui/mac/shell_mac.m")?
+        for needle in [
+            "static void focus_nonactivating_panel(MacShell *s) {",
+            "- (BOOL)canBecomeKeyWindow { return self.allowsKey; }",
+            "if (!s || s->headless || !s->is_panel || s->no_key) return;",
+            "if (s->window && (s->activating || !s->window.isKeyWindow)) emit_panel_blur(s);",
+            "s->shown_over_pid = (front && front.processIdentifier != getpid()) ? front.processIdentifier : 0;",
+            "if (!s->activating && s->window.isKeyWindow && app.processIdentifier == s->shown_over_pid) return;",
+            "} else if (s->window && !s->no_key) {",
+            "if (was_visible && s->is_panel && !s->no_key && NSApp.isActive) {",
+            "[s->metal_view.inputContext activate];",
+        ] {
+            assert shell.contains(needle)
+        }
+        let nonact = (try std.text.find(shell, "static void focus_nonactivating_panel(MacShell *s) {")).ok() ?? 0
+        let nonact_end = (try std.text.find(shell, "// Focus left a visible key panel")).ok() ?? 0
+        assert nonact > 0 && nonact_end > nonact
+        let body = shell[nonact..nonact_end].clone()
+        assert body.contains("[s->window makeKeyAndOrderFront:nil];") && !body.contains("activateIgnoringOtherApps")
+        // Both hide paths forget the app the panel was over, so any app activating later counts as focus leaving.
+        assert std.text.count(shell, "s->shown_over_pid = 0;") == 2
+        assert !shell.contains("if (!s->activating && s->window.isKeyWindow) return;")
+
+        let desktop: str = std.sys.Fs.read_text("libs/switchblade_host/mac/desktop_mac.m")?
+        for needle in [
+            "static void desktop_schedule_focus_check(SwitchbladeDesktop *d) {",
+            "desktop_post_menu(cur, SWITCHBLADE_MENU_FOCUS_CHECK, 0);",
+            "cur->focus_check_gen != gen",
+            "uint64_t switchblade_mac_reassert_panel_key(uint64_t host) {",
+            "return win.isKeyWindow ? 1uLL : 0uLL;",
+        ] {
+            assert desktop.contains(needle)
+        }
+        assert std.text.count(desktop, "desktop_schedule_focus_check(d);") == 2
+        assert !desktop.contains("activateIgnoringOtherApps")
+
+        let windows: str = std.sys.Fs.read_text("libs/switchblade_host/mac/windows_mac.m")?
+        assert windows.contains("cfg.activates = YES;")
+        // Launch Services reopens the app, so it is the last resort: only when Accessibility and the direct request were both refused.
+        assert windows.contains("ax_activated = (AXUIElementSetAttributeValue(app_el, kAXFrontmostAttribute, kCFBooleanTrue) == kAXErrorSuccess);")
+        assert windows.contains("if (!ax_activated && !activated && !app.isActive && app.bundleURL) {")
+        let unhide_at = (try std.text.find(windows, "if (app.isHidden) [app unhide];")).ok() ?? 0
+        let front_at = (try std.text.find(windows, "kAXFrontmostAttribute")).ok() ?? 0
+        assert unhide_at > 0 && front_at > unhide_at
+        let knobs: str = std.sys.Fs.read_text("libs/switchblade_host/mac/knobs_mac.m")?
+        assert knobs.contains("cp.hidesOnDeactivate = NO;") && knobs.contains("[w makeKeyAndOrderFront:nil];")
+        assert !knobs.contains("!NSApp.isActive")
+        let media: str = std.sys.Fs.read_text("libs/switchblade_host/mac/sys_media_mac.m")?
+        assert media.contains("[NSApp activateIgnoringOtherApps:YES];\n        [panel makeKeyAndOrderFront:nil];")
+    }
+}

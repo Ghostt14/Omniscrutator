@@ -1,0 +1,349 @@
+/// Unit tests for the optional macOS floating timer pill: ⌘K actions, single-timer pinning,
+/// deduplicated sync across running/paused/done/deleted/cleared states, host-event controls,
+/// and no-op behavior on non-macOS, demo, and headless runs.
+namespace switchblade
+
+priv service FloatTimerLog {
+    fn push(snap: FloatingTimerSnapshot)
+    fn calls() -> Vec<FloatingTimerSnapshot>
+    fn clear()
+}
+
+priv layer FloatTimerLogStore(): FloatTimerLog {
+    let items: std.sync.Shared<std.sync.Mutex<Vec<FloatingTimerSnapshot>>> =
+        std.sync.Shared.new_mutex<Vec<FloatingTimerSnapshot>>([])
+    fn push(snap: FloatingTimerSnapshot) {
+        let entry = snap.clone()
+        std.sync.Shared.with_mutex<Vec<FloatingTimerSnapshot>, ()>(items, { mut v: Vec<FloatingTimerSnapshot> => v.push(entry.clone()) })
+    }
+    fn calls() -> Vec<FloatingTimerSnapshot> {
+        let out: Vec<FloatingTimerSnapshot> = []
+        std.sync.Shared.with_mutex<Vec<FloatingTimerSnapshot>, ()>(items, { mut v: Vec<FloatingTimerSnapshot> => out = v.clone() })
+        out
+    }
+    fn clear() {
+        std.sync.Shared.with_mutex<Vec<FloatingTimerSnapshot>, ()>(items, { mut v: Vec<FloatingTimerSnapshot> => v.clear() })
+    }
+}
+
+priv layer FloatTimerNotifySpy: Notify needs { FloatTimerLog } {
+    fn ask(host: HostHandle) { let _ = host }
+    fn timer(host: HostHandle, title: str, body: str) -> bool { let _ = host; let _ = title; let _ = body; false }
+    fn meetings_sync(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; true }
+    fn hud_toast(host: HostHandle, msg: str, ttl_ms: u64) { let _ = host; let _ = msg; let _ = ttl_ms }
+    fn haptic(host: HostHandle, kind: HapticKind) { let _ = host; let _ = kind }
+    fn announce(host: HostHandle, msg: str) { let _ = host; let _ = msg }
+    fn set_menu_bar_title(host: HostHandle, title: str) { let _ = host; let _ = title }
+    fn set_menu_bar_meeting(host: HostHandle, line: str) { let _ = host; let _ = line }
+    fn set_floating_timer(host: HostHandle, snap: FloatingTimerSnapshot) {
+        let _ = host
+        FloatTimerLog.push(snap)
+    }
+}
+
+priv fn ft_live_mac() -> LauncherState {
+    let st = test_launcher(ViewMode.Timers, false)
+    st.home = ""
+    st.platform = Platform.MacOS
+    st.visible = true
+    st
+}
+
+test "floating timer: ⌘K exposes Float/Hide only on macOS for countdowns and stopwatches" {
+    let ts = TimersState.new()
+    let focus = TimersState.start(mut ts, 2700, "Focus", 1000)
+
+    let mac_acts = build_timers_view_actions_for(ts, Platform.MacOS, 0)
+    assert mac_acts.any(|a: RowAction| -> bool {
+        a.kind is RowActionKind.TimerFloat && a.title == "Float on Screen" && a.symbol == "pin" && a.payload_idx == focus.to_u64()
+    })
+
+    let pinned_acts = build_timers_view_actions_for(ts, Platform.MacOS, focus)
+    assert pinned_acts.any(|a: RowAction| -> bool {
+        a.kind is RowActionKind.TimerFloat && a.title == "Hide Floating Timer" && a.symbol == "pin.slash" && a.payload_idx == focus.to_u64()
+    })
+
+    // Non-macOS omits the action completely.
+    for plat in [Platform.Linux, Platform.Windows] {
+        let acts = build_timers_view_actions_for(ts, plat, 0)
+        assert !acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.TimerFloat })
+    }
+
+    // Multiple items: named Float labels, stopwatch included, scheduled alarm excluded.
+    let sw = TimersState.start_entry_ms(mut ts, TimerEntrySpec { kind: TimerKind.Stopwatch, label: "" }, 1000 * 1000)
+    let al = TimersState.start_alarm(mut ts, TimerKind.Alarm, 5000, "Standup", 1000)
+    let multi = build_timers_view_actions_for(ts, Platform.MacOS, focus)
+    assert multi.any(|a: RowAction| -> bool { a.kind is RowActionKind.TimerFloat && a.payload_idx == focus.to_u64() && a.title == "Hide Floating Timer" })
+    assert multi.any(|a: RowAction| -> bool { a.kind is RowActionKind.TimerFloat && a.payload_idx == sw.to_u64() && a.title == "Float Stopwatch on Screen" })
+    assert !multi.any(|a: RowAction| -> bool { a.kind is RowActionKind.TimerFloat && a.payload_idx == al.to_u64() })
+
+    // Finished timer: offers Hide only while still pinned, never Float when unpinned.
+    let _ = TimersState.tick(mut ts, 4000)
+    let done_pinned = build_timers_view_actions_for(ts, Platform.MacOS, focus)
+    assert done_pinned.any(|a: RowAction| -> bool { a.kind is RowActionKind.TimerFloat && a.payload_idx == focus.to_u64() && a.title == "Hide Floating Timer" })
+    let done_unpinned = build_timers_view_actions_for(ts, Platform.MacOS, 0)
+    assert !done_unpinned.any(|a: RowAction| -> bool { a.kind is RowActionKind.TimerFloat && a.payload_idx == focus.to_u64() })
+}
+
+test "floating timer: float/unfloat via ⌘K action keeps only one timer floating" {
+    provide { std.sys.Host, FloatTimerLogStore, AppTest } {
+        provide { FloatTimerNotifySpy } {
+            let host = HostHandle { raw: 1 }
+            let st = ft_live_mac()
+            let now = now_epoch_s()
+            let a = TimersState.start(mut st.live.timers, 600, "Focus", now)
+            let b = TimersState.start(mut st.live.timers, 300, "", now)
+            let al = TimersState.start_alarm(mut st.live.timers, TimerKind.Alarm, now + 3600, "Call", now)
+
+            // Pinning an alarm is ignored.
+            app_exec_timer_action(mut st, host, RowActionKind.TimerFloat, al.to_u64(), 50)
+            assert st.live.floating_timer_id == 0
+            assert FloatTimerLog.calls().len() == 0
+
+            // Pin first countdown.
+            app_exec_timer_action(mut st, host, RowActionKind.TimerFloat, a.to_u64(), 100)
+            assert st.live.floating_timer_id == a
+            assert st.live.floating_timer_sent.timer_id == a
+            assert st.live.floating_timer_sent.phase == FloatingTimerPhase.Running
+
+            // Pin second countdown: replaces first.
+            app_exec_timer_action(mut st, host, RowActionKind.TimerFloat, b.to_u64(), 200)
+            assert st.live.floating_timer_id == b
+            assert st.live.floating_timer_sent.timer_id == b
+            assert st.live.floating_timer_sent.phase == FloatingTimerPhase.Running
+
+            // Toggling the pinned timer again hides it without removing it.
+            app_exec_timer_action(mut st, host, RowActionKind.TimerFloat, b.to_u64(), 300)
+            assert st.live.floating_timer_id == 0
+            assert st.live.floating_timer_sent.phase == FloatingTimerPhase.Hidden
+            assert st.live.timers.items.len() == 3
+        }
+    }
+}
+
+test "floating timer: sync deduplicates and tracks running, paused, done, deleted, cleared, and stopwatch" {
+    provide { std.sys.Host, FloatTimerLogStore, AppTest } {
+        provide { FloatTimerNotifySpy } {
+            let host = HostHandle { raw: 1 }
+            let st = ft_live_mac()
+            let id = TimersState.start(mut st.live.timers, 100, "Tea", 1000)
+            app_toggle_floating_timer(mut st, host, id, 1000, 10)
+            assert FloatTimerLog.calls() == [
+                FloatingTimerSnapshot { timer_id: id, phase: FloatingTimerPhase.Running, clock: "01:40" },
+            ]
+
+            // Same second: skipped.
+            app_sync_menu_bar_timer(mut st, host, 1000)
+            assert FloatTimerLog.calls().len() == 1
+
+            // Halfway through.
+            app_sync_menu_bar_timer(mut st, host, 1050)
+            assert FloatTimerLog.calls().len() == 2
+            assert st.live.floating_timer_sent == FloatingTimerSnapshot {
+                timer_id: id, phase: FloatingTimerPhase.Running, clock: "00:50",
+            }
+
+            // Paused: stays fixed across later seconds with no redundant updates.
+            TimersState.pause_toggle(mut st.live.timers, id, 1050)
+            app_sync_menu_bar_timer(mut st, host, 1050)
+            assert st.live.floating_timer_sent == FloatingTimerSnapshot {
+                timer_id: id, phase: FloatingTimerPhase.Paused, clock: "00:50",
+            }
+            let paused_calls = FloatTimerLog.calls().len()
+            app_sync_menu_bar_timer(mut st, host, 1060)
+            assert FloatTimerLog.calls().len() == paused_calls
+
+            // Resume and finish -> Done snapshot.
+            TimersState.pause_toggle(mut st.live.timers, id, 1060)
+            let _ = TimersState.tick(mut st.live.timers, 1110)
+            app_sync_menu_bar_timer(mut st, host, 1110)
+            assert st.live.floating_timer_sent == FloatingTimerSnapshot {
+                timer_id: id, phase: FloatingTimerPhase.Done, clock: "Done",
+            }
+
+            // Clear finished timers -> Hidden and id cleared.
+            TimersState.clear_done(mut st.live.timers)
+            app_sync_menu_bar_timer(mut st, host, 1111)
+            assert st.live.floating_timer_id == 0
+            assert st.live.floating_timer_sent.phase == FloatingTimerPhase.Hidden
+
+            // Stopwatch shows elapsed clock and hides cleanly when deleted.
+            let sw = TimersState.start_entry_ms(mut st.live.timers, TimerEntrySpec { kind: TimerKind.Stopwatch, label: "" }, 2000 * 1000)
+            app_toggle_floating_timer(mut st, host, sw, 2045, 20)
+            assert st.live.floating_timer_sent == FloatingTimerSnapshot {
+                timer_id: sw, phase: FloatingTimerPhase.Running, clock: "00:45",
+            }
+            TimersState.remove(mut st.live.timers, sw)
+            app_sync_menu_bar_timer(mut st, host, 2046)
+            assert st.live.floating_timer_id == 0
+            assert st.live.floating_timer_sent.phase == FloatingTimerPhase.Hidden
+        }
+    }
+}
+
+test "floating timer: host menu events toggle pause/resume and hide or dismiss finished timer" {
+    provide { std.sys.Host, FloatTimerLogStore, AppTest } {
+        provide { FloatTimerNotifySpy } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = ft_live_mac()
+            let now = now_epoch_s()
+            let id = TimersState.start(mut st.live.timers, 600, "Focus", now)
+            app_toggle_floating_timer(mut st, host, id, now, 10)
+
+            let base_ev = host_event_zero()
+            let toggle_ev = ui.HostEvent { kind: 9, a: MENU_FLOATING_TIMER_TOGGLE, b: id.to_i32(), ..base_ev }
+            let dismiss_ev = ui.HostEvent { kind: 9, a: MENU_FLOATING_TIMER_DISMISS, b: id.to_i32(), ..base_ev }
+
+            // Pause via pill button.
+            app_handle_menu(mut st, mut vs, host, toggle_ev, 20)
+            assert st.live.timers.items[0].run == TimerRun.Paused
+            assert st.live.floating_timer_sent.phase == FloatingTimerPhase.Paused
+
+            // Resume via pill button.
+            app_handle_menu(mut st, mut vs, host, toggle_ev, 30)
+            assert st.live.timers.items[0].run == TimerRun.Running
+            assert st.live.floating_timer_sent.phase == FloatingTimerPhase.Running
+
+            // Close while running hides the pill without deleting the timer.
+            app_handle_menu(mut st, mut vs, host, dismiss_ev, 40)
+            assert st.live.floating_timer_id == 0
+            assert st.live.floating_timer_sent.phase == FloatingTimerPhase.Hidden
+            assert st.live.timers.items.len() == 1
+            assert st.live.timers.items[0].run == TimerRun.Running
+
+            // Re-pin, finish, verify toggle is ignored and dismiss removes the finished timer.
+            app_toggle_floating_timer(mut st, host, id, now, 50)
+            let _ = TimersState.tick(mut st.live.timers, now + 700)
+            app_sync_floating_timer(mut st, host, now + 700)
+            assert st.live.floating_timer_sent.phase == FloatingTimerPhase.Done
+
+            app_handle_menu(mut st, mut vs, host, toggle_ev, 60)
+            assert st.live.timers.items[0].run == TimerRun.Done
+
+            app_handle_menu(mut st, mut vs, host, dismiss_ev, 70)
+            assert st.live.floating_timer_id == 0
+            assert st.live.floating_timer_sent.phase == FloatingTimerPhase.Hidden
+            assert st.live.timers.items.len() == 0
+        }
+    }
+}
+
+test "floating timer: hidden and no-op on non-macOS, demo, and headless runs" {
+    provide { std.sys.Host, FloatTimerLogStore, AppTest } {
+        provide { FloatTimerNotifySpy } {
+            let host = HostHandle { raw: 1 }
+
+            // Non-macOS live runs ignore toggle and never notify the host.
+            for plat in [Platform.Linux, Platform.Windows] {
+                let st = ft_live_mac()
+                st.platform = plat
+                let id = TimersState.start(mut st.live.timers, 300, "Tea", 1000)
+                app_toggle_floating_timer(mut st, host, id, 1000, 10)
+                assert st.live.floating_timer_id == 0
+                app_sync_floating_timer(mut st, host, 1001)
+                assert FloatTimerLog.calls().len() == 0
+            }
+
+            // Demo run never pushes a pill to the host.
+            let demo_st = test_launcher(ViewMode.Timers, true)
+            demo_st.platform = Platform.MacOS
+            let did = TimersState.start(mut demo_st.live.timers, 300, "Tea", 1000)
+            app_toggle_floating_timer(mut demo_st, host, did, 1000, 10)
+            app_sync_floating_timer(mut demo_st, host, 1005)
+            assert demo_st.live.floating_timer_sent.phase == FloatingTimerPhase.Hidden
+            assert FloatTimerLog.calls().len() == 0
+
+            // Headless non-demo run never pushes a pill to the host.
+            let hl_st = ft_live_mac()
+            hl_st.headless = true
+            let hid = TimersState.start(mut hl_st.live.timers, 300, "Tea", 1000)
+            app_toggle_floating_timer(mut hl_st, host, hid, 1000, 10)
+            app_sync_floating_timer(mut hl_st, host, 1005)
+            assert hl_st.live.floating_timer_sent.phase == FloatingTimerPhase.Hidden
+            assert FloatTimerLog.calls().len() == 0
+        }
+    }
+}
+
+test "floating timer: pill events preserve scroll and selection in unrelated views" {
+    provide { std.sys.Host, FloatTimerLogStore, AppTest } {
+        provide { FloatTimerNotifySpy } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = ft_live_mac()
+            let now = now_epoch_s()
+            let id = TimersState.start(mut st.live.timers, 600, "Focus", now)
+            app_toggle_floating_timer(mut st, host, id, now, 10)
+
+            // Switch to a scrolled Clipboard view; one timer has timers_max_scroll == 0.
+            st.mode = ViewMode.Clipboard
+            st.scroll_y = 420.0
+            st.selected = 12
+
+            let base_ev = host_event_zero()
+            let toggle_ev = ui.HostEvent { kind: 9, a: MENU_FLOATING_TIMER_TOGGLE, b: id.to_i32(), ..base_ev }
+            let dismiss_ev = ui.HostEvent { kind: 9, a: MENU_FLOATING_TIMER_DISMISS, b: id.to_i32(), ..base_ev }
+
+            // Pause and resume keep Clipboard scroll and selection intact.
+            app_handle_menu(mut st, mut vs, host, toggle_ev, 20)
+            assert st.live.timers.items[0].run == TimerRun.Paused
+            assert st.scroll_y == 420.0 && st.selected == 12
+
+            app_handle_menu(mut st, mut vs, host, toggle_ev, 30)
+            assert st.live.timers.items[0].run == TimerRun.Running
+            assert st.scroll_y == 420.0 && st.selected == 12
+
+            // Dismissing a finished pill also leaves Clipboard scroll and selection intact.
+            let _ = TimersState.tick(mut st.live.timers, now + 700)
+            app_sync_floating_timer(mut st, host, now + 700)
+            app_handle_menu(mut st, mut vs, host, dismiss_ev, 40)
+            assert st.live.timers.items.len() == 0
+            assert st.scroll_y == 420.0 && st.selected == 12
+
+            // Inside Timers, dismissing a finished pill still clamps stale scroll_y.
+            st.mode = ViewMode.Timers
+            let id2 = TimersState.start(mut st.live.timers, 60, "Tea", now)
+            app_toggle_floating_timer(mut st, host, id2, now, 50)
+            let _ = TimersState.tick(mut st.live.timers, now + 120)
+            st.scroll_y = 420.0
+            let dismiss2 = ui.HostEvent { kind: 9, a: MENU_FLOATING_TIMER_DISMISS, b: id2.to_i32(), ..base_ev }
+            app_handle_menu(mut st, mut vs, host, dismiss2, 60)
+            assert st.scroll_y == 0.0
+        }
+    }
+}
+
+test "floating timer: stale or untagged pill events are ignored after replacement" {
+    provide { std.sys.Host, FloatTimerLogStore, AppTest } {
+        provide { FloatTimerNotifySpy } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = ft_live_mac()
+            let now = now_epoch_s()
+            // Two identically labeled/timed countdowns so only timer_id distinguishes them.
+            let a = TimersState.start(mut st.live.timers, 600, "Focus", now)
+            let b = TimersState.start(mut st.live.timers, 600, "Focus", now)
+            app_toggle_floating_timer(mut st, host, a, now, 10)
+            app_toggle_floating_timer(mut st, host, b, now, 20)
+            assert st.live.floating_timer_id == b
+            assert st.live.floating_timer_sent.timer_id == b
+            assert FloatTimerLog.calls().len() == 2
+
+            let base_ev = host_event_zero()
+            let stale_ids: Vec<i32> = [0, a.to_i32()]
+            for stale in stale_ids {
+                app_handle_menu(mut st, mut vs, host, ui.HostEvent { kind: 9, a: MENU_FLOATING_TIMER_TOGGLE, b: stale, ..base_ev }, 30)
+                app_handle_menu(mut st, mut vs, host, ui.HostEvent { kind: 9, a: MENU_FLOATING_TIMER_DISMISS, b: stale, ..base_ev }, 40)
+            }
+            assert st.live.floating_timer_id == b
+            assert st.live.timers.items[0].run == TimerRun.Running
+            assert st.live.timers.items[1].run == TimerRun.Running
+
+            // Matching timer ID still toggles the active replacement pill.
+            app_handle_menu(mut st, mut vs, host, ui.HostEvent { kind: 9, a: MENU_FLOATING_TIMER_TOGGLE, b: b.to_i32(), ..base_ev }, 50)
+            assert st.live.timers.items[0].run == TimerRun.Running
+            assert st.live.timers.items[1].run == TimerRun.Paused
+        }
+    }
+}

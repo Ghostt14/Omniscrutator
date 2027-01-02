@@ -1,0 +1,378 @@
+/// Actions-menu and copy-shortcut keyboard handlers extracted from input_keys.blood.
+namespace switchblade
+
+priv fn app_set_actions_query(mut st: LauncherState, host: HostHandle, nq: str) needs { Panel } {
+    ActionsMenuState.set_query(mut st.overlay.actions, nq)
+    st.overlay.actions.query_w = host_measure_pt(host, st.overlay.actions.query, 200)
+    st.dirty = true
+}
+
+/// The `ClipId` raw payload bound to an open Clipboard History Cmd+K menu, or 0 when none applies.
+@budget(max_heap_allocs: 0)
+priv fn actions_clip_payload(st: LauncherState) -> u64 {
+    if !(st.mode is ViewMode.Clipboard) || st.overlay.paste_deck.open { return 0 }
+    for a in st.overlay.actions.all_items {
+        if clip_action_targets_entry(a.kind) && a.payload_idx > 0 { return a.payload_idx }
+    }
+    0
+}
+
+priv fn actions_find_shortcut(actions: ActionsMenuState, want: str) -> Option<RowAction> {
+    // Some platform-aware actions (Contacts, Schedule) already store the displayed Ctrl+ chord.
+    let ctrl = if want.starts_with("⌘") { std.text.replace(want, "⌘", "Ctrl+") } else { want.clone() }
+    for a in actions.filtered {
+        if a.shortcut == want || a.shortcut == ctrl { return .Some(a.clone()) }
+    }
+    return .None
+}
+
+priv fn act_when(on: bool, kind: RowActionKind) -> Option<RowActionKind> {
+    if on { .Some(kind) } else { .None }
+}
+
+/// Shared Root row shortcut chords (`⌘Y` QuickLook works in every mode except Plugin; `⌘T`, `⌘O`,
+/// `⌃⌥X`, `⌃X`, `⌘P`, and `⌘⇧H` apply in Root), used identically whether the `⌘K` actions menu is open or closed.
+@budget(max_heap_allocs: 0)
+priv fn root_chord_action(key: u32, mods: KeyMods, mode: ViewMode, row_kind: Option<DisplayRowKind>) -> Option<RowActionKind> {
+    if mode is ViewMode.Plugin || row_kind is .Some(DisplayRowKind.CalendarCreate | DisplayRowKind.PluginInline) { return .None }
+    if mods.only_cmd() && key == 'y' { return .Some(RowActionKind.QuickLook) }
+    if !(mode is ViewMode.Root) { return .None }
+    if mods.only_cmd() && key == 't' { .Some(RowActionKind.OpenInTerminal) }
+    else if mods.only_cmd() && key == 'o' && !(row_kind is .Some(DisplayRowKind.Contact)) { .Some(RowActionKind.OpenWith) }
+    else if mods.ctrl && !mods.cmd && mods.alt && key == 'x' { .Some(RowActionKind.ResetQueryRanking) }
+    else if mods.ctrl && !mods.cmd && !mods.alt && key == 'x' { .Some(RowActionKind.ResetItemRanking) }
+    else if mods.only_cmd() && key == 'p' { .Some(RowActionKind.ToggleFavorite) }
+    else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl && key == 'h' { .Some(RowActionKind.ConfigureHotkey) }
+    else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl && key == 'v' && (row_kind is .Some(DisplayRowKind.Entry)) { .Some(RowActionKind.PasteFile) }
+    else { .None }
+}
+
+/// Visible Root item count (tile count in the Screenshots grid; row count otherwise).
+@budget(max_heap_allocs: 0)
+priv fn root_visible_count(st: LauncherState) -> u64 {
+    if focused_compact(st) { 0 } else { st.rows.len() }
+}
+
+/// True when `⌃⌫` in Root should hide the selected row (or dismiss the What's New notice)
+/// instead of editing the query.
+priv fn root_can_hide_chord(st: LauncherState) -> bool {
+    if !(st.mode is ViewMode.Root) || st.overlay.dev_inspect.open || (st.live.strip_sel is .Some)
+        || (st.input.active_arg is .Some) || ti_has_sel(st.query, st.input.query_cursor, st.input.query_anchor)
+        || st.selected >= root_visible_count(st) {
+        return false
+    }
+    let row = st.rows[st.selected]
+    row.uri_key == WHATS_NEW_NOTICE_URI_KEY || row_can_hide(row)
+}
+
+/// The copy that ⌘C (`shift` false) or ⌘⇧C (`shift` true) means for the active mode's selection: the
+/// action its ⌘K row lists under that chord, so it works the same with the menu open or closed. None
+/// when the selection has no such copy.
+priv fn app_copy_shortcut_action(st: LauncherState, shift: bool) -> Option<RowActionKind> {
+    match st.mode {
+        ViewMode.Root => {
+            if st.live.strip_sel is .Some || st.selected >= root_visible_count(st) || st.rows[st.selected].is_quote_status() {
+                .None
+            } else {
+                match st.rows[st.selected].kind {
+                    DisplayRowKind.Emoji => .Some(if shift { RowActionKind.CopyName } else { RowActionKind.CopyEmoji })
+                    DisplayRowKind.Entry => .Some(if shift { RowActionKind.CopyPath } else { RowActionKind.CopyFile })
+                    DisplayRowKind.App | DisplayRowKind.Script | DisplayRowKind.RecentProject => act_when(shift, RowActionKind.CopyPath)
+                    DisplayRowKind.SshHost => .Some(if shift { RowActionKind.CopyName } else { RowActionKind.CopyResult })
+                    DisplayRowKind.Quicklink | DisplayRowKind.Bookmark | DisplayRowKind.Pane => act_when(shift, RowActionKind.CopyUrl)
+                    DisplayRowKind.Process => act_when(shift, RowActionKind.CopyPid)
+                    DisplayRowKind.Stock | DisplayRowKind.Dictionary => if st.rows[st.selected].copy_text.len() == 0 { .None } else { .Some(RowActionKind.CopyResult) }
+                    DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Color
+                        | DisplayRowKind.DateTime | DisplayRowKind.Timer
+                        | DisplayRowKind.BrowserTab | DisplayRowKind.Clipboard | DisplayRowKind.Transform
+                        | DisplayRowKind.CalendarCreate => .Some(RowActionKind.CopyResult)
+                    DisplayRowKind.PluginInline => {
+                        let row = st.rows[st.selected]
+                        let mods = KeyMods { cmd: true, shift }
+                        if plugin_inline_shortcut_action(st.live.plugin_root, row.plugin_uri, row.plugin_item_id, 'c', mods) is .Some {
+                            .None
+                        } else {
+                            .Some(RowActionKind.CopyResult)
+                        }
+                    }
+                    DisplayRowKind.Command => act_when(shift, if row_is_typed_url(st.rows[st.selected]) { RowActionKind.CopyUrl } else { RowActionKind.CopyResult })
+                    DisplayRowKind.Snippet => .Some(RowActionKind.CopySnippet)
+                    DisplayRowKind.Extension => act_when(shift, RowActionKind.CopyName)
+                    DisplayRowKind.Contact => contact_copy_chord(contact_capability(ContactPresence { email: st.rows[st.selected].contact_has_email, phone: st.rows[st.selected].contact_has_phone }), shift)
+                }
+            }
+        }
+        ViewMode.Emoji => if emoji_draft_active(st) { .None } else { .Some(if shift { RowActionKind.CopyName } else { RowActionKind.CopyEmoji }) }
+        ViewMode.Clipboard => {
+            if st.overlay.paste_deck.open || st.selected >= st.input.clip_indices.len() {
+                .None
+            } else {
+                let it = st.clipboard.items[st.input.clip_indices[st.selected]]
+                let has_ocr = (it.kind is ClipKind.Image) && it.ocr_text.len() > 0
+                let has_link_body = (it.kind is ClipKind.Link) && clip_has_link_body(it)
+                .Some(if shift && has_ocr { RowActionKind.CopyOcrText } else if shift && has_link_body { RowActionKind.CopyLinkBody } else { RowActionKind.CopyResult })
+            }
+        }
+        ViewMode.Processes => act_when(shift, RowActionKind.CopyPid)
+        ViewMode.Speedtest => act_when(!shift && st.live.speed.has_results(), RowActionKind.CopyResult)
+        ViewMode.SystemMonitor => act_when(!shift && st.live.sysmon.ready, RowActionKind.SysMonCopySummary)
+        ViewMode.Weather => act_when(shift, RowActionKind.WeatherCopySummary)
+        ViewMode.Translate => act_when(!shift, RowActionKind.TranslateCopy)
+        ViewMode.Scratchpad => act_when(shift && st.query.len() > 0, RowActionKind.ScratchpadCopyAll)
+        ViewMode.Dictionary => .Some(if st.dict.tab is DictTab.Thesaurus { RowActionKind.DictCopySynonym } else if st.dict.tab is DictTab.Etymology { RowActionKind.DictCopyEtymology } else { RowActionKind.DictCopyDefinition })
+        ViewMode.Gif => gif_copy_shortcut_action(st, shift)
+        ViewMode.Tabs => .Some(RowActionKind.TabCopyUrl)
+        ViewMode.Uninstall | ViewMode.Windows | ViewMode.MenuItems | ViewMode.Plugin => .None
+        ViewMode.Storage => act_when(st.selected < st.storage.page.visible.len(), RowActionKind.CopyPath)
+        ViewMode.Schedule => act_when(shift, RowActionKind.ScheduleCopyLink)
+        ViewMode.Timers => timers_copy_shortcut_action(st.live.timers, shift)
+        ViewMode.Widgets | ViewMode.Audio | ViewMode.Bluetooth | ViewMode.Settings | ViewMode.AppIcon | ViewMode.Onboarding => .None
+        ViewMode.CalcHistory => act_when(st.selected < st.calc_history.filtered.len(), if shift { RowActionKind.CopyName } else { RowActionKind.CopyResult })
+        ViewMode.Snippets => act_when(st.selected < st.catalog.snippet_indices.len(), RowActionKind.CopySnippet)
+        ViewMode.Quicklinks => act_when(!st.overlay.ql_editor.editing && st.selected < st.catalog.quicklink_indices.len(), RowActionKind.CopyUrl)
+        ViewMode.Camera => act_when(!shift && CameraState.has_scan(st.live.cam), RowActionKind.CameraCopyScan)
+        ViewMode.Contacts => if st.live.contacts.status is ContactsStatus.Ready && st.selected < st.live.contacts.filtered.len() {
+            let c = st.live.contacts.items[st.live.contacts.filtered[st.selected]]
+            contact_copy_chord(contact_capability(ContactPresence { email: c.emails.len() > 0, phone: c.phones.len() > 0 }), shift)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Shortcut label printed on an Actions menu row for a chord or Tab, or `""` when the key is
+/// handled elsewhere (navigation, editing, Return, Backspace, Escape, or plain text).
+priv fn actions_shortcut_label(key: u32, mods: KeyMods) -> str {
+    if key == KEY_TAB && !mods.cmd && !mods.alt && !mods.ctrl {
+        return if mods.shift { "⇧⇥" } else { "⇥" }
+    }
+    if !mods.cmd || mods.alt || mods.ctrl { return "" }
+    let upper: u32 = if key >= 'a' && key <= 'z' { key - ('a' - 'A') }
+        else if (key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') { key }
+        else { return "" }
+    let ch = std.text.from_scalar(upper)
+    if mods.shift { "⌘⇧$ch" } else { "⌘$ch" }
+}
+
+priv const COPY_HUD_TOAST_MS: u64 = 1800
+
+/// Dismiss a live panel and show the floating confirmation HUD after a `⌘C`/`⌘⇧C` copy succeeded.
+/// Demo and headless runs stay open with the footer toast, matching `app_copy_clip` and `PasteClip`.
+priv fn app_finish_copy_shortcut(mut st: LauncherState, host: HostHandle, before_seq: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.overlay.copy_seq == before_seq { return () }
+    if !(st.overlay.card is PanelCard.None) || template_form_open(st) { return () }
+    if !st.is_live() { return () }
+    let raw = if st.overlay.toast.len() > 0 { st.overlay.toast.clone() } else { "Copied to clipboard" }
+    let msg = clip_flatten_line(raw)
+    if st.visible {
+        if st.mode is ViewMode.Root { st.panel.reset_to_root_on_show = true }
+        app_hide(mut st, host)
+    }
+    app_notify_hud(mut st, host, msg, COPY_HUD_TOAST_MS, now_ns)
+}
+
+/// Run a `⌘C`/`⌘⇧C` action and, on a successful item copy, close the live panel with a HUD toast.
+/// Copying a Chat transcript text selection stays open so the user can keep reading or paste into the composer.
+priv fn app_dispatch_copy_shortcut(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let before_seq = st.overlay.copy_seq
+    let before_gif_seq = st.live.gif.online.media_seq
+    app_dispatch_picked_action(mut st, mut vs, host, kind, payload_idx, now_ns)
+    app_finish_copy_shortcut(mut st, host, before_seq, now_ns)
+    if st.overlay.copy_seq == before_seq && st.mode is ViewMode.Gif {
+        app_gif_mark_pending_copy_shortcut(mut st, before_gif_seq)
+    }
+}
+
+priv fn actions_close_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    ActionsMenuState.close(mut st.overlay.actions)
+    app_dispatch_picked_action(mut st, mut vs, host, kind, payload_idx, now_ns)
+    st.dirty = true
+}
+
+priv fn app_handle_actions_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, is_repeat: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let win = st.platform.is_windows()
+    let shortcut = actions_shortcut_label(key, mods)
+    let sel_kind: Option<DisplayRowKind> = if st.mode is ViewMode.Root && (st.live.strip_sel is .None) && st.selected < root_visible_count(st) { .Some(st.rows[st.selected].kind) } else { .None }
+    if key == KEY_ESCAPE {
+        if st.overlay.actions.query.len() > 0 {
+            app_set_actions_query(mut st, host, "")
+        } else {
+            ActionsMenuState.close(mut st.overlay.actions)
+            st.dirty = true
+        }
+    } else if mods.only_cmd() && key == 'a' && st.overlay.actions.query.len() > 0 {
+        st.overlay.actions.query_sel_all = true
+        st.dirty = true
+    } else if mods.only_cmd() && key == 'v' && !st.demo {
+        let pasted = host_read_paste_line(host)
+        if pasted.len() > 0 {
+            let nq: str = if st.overlay.actions.query_sel_all { "" } else { st.overlay.actions.query.clone() }
+            nq.push(pasted)
+            app_set_actions_query(mut st, host, nq)
+        }
+    } else if mods.only_cmd() && key == 'c' && st.overlay.actions.query_sel_all && st.overlay.actions.query.len() > 0 {
+        let q = st.overlay.actions.query.clone()
+        app_copy_to_clipboard(mut st, host, q, "Copied query", now_ns)
+    } else if mods.cmd && !mods.alt && !mods.ctrl && key == 'c' && app_copy_shortcut_action(st, mods.shift) is .Some(copy_act) {
+        let payload = actions_clip_payload(st)
+        ActionsMenuState.close(mut st.overlay.actions)
+        app_dispatch_copy_shortcut(mut st, mut vs, host, copy_act, payload, now_ns)
+        st.dirty = true
+    } else if !(win && mods.ctrl) && !st.overlay.paste_deck.open && (!(st.mode is ViewMode.Root) || (sel_kind is .Some)) && root_chord_action(key, mods, st.mode, sel_kind) is .Some(chord_act) {
+        if !(is_repeat && chord_act is RowActionKind.ToggleFavorite) {
+            actions_close_dispatch(mut st, mut vs, host, chord_act, actions_clip_payload(st), now_ns)
+        }
+    } else if mods.only_cmd() && key == 's' && st.mode is ViewMode.Camera {
+        ActionsMenuState.close(mut st.overlay.actions)
+        app_snap_camera(mut st, host, CameraSnapMode.SaveAndCopy, now_ns)
+        st.dirty = true
+    } else if mods.only_cmd() && key == 'o' && st.mode is ViewMode.Clipboard && !st.overlay.paste_deck.open {
+        actions_close_dispatch(mut st, mut vs, host, RowActionKind.OpenUrl, actions_clip_payload(st), now_ns)
+    } else if clip_can_clear_unpinned_shortcut(st) && is_clip_clear_unpinned_chord(st.platform, key, mods) {
+        if !is_repeat { actions_close_dispatch(mut st, mut vs, host, RowActionKind.ClearClips, 0, now_ns) }
+    } else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl && key == KEY_BACKSPACE && actions_find_shortcut(st.overlay.actions, "⌘⇧⌫") is .Some(act) {
+        if !is_repeat { actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns) }
+    } else if mods.cmd && !mods.shift && !mods.ctrl && key == KEY_BACKSPACE && st.overlay.actions.query.len() == 0 && actions_find_shortcut(st.overlay.actions, if mods.alt { "⌥⌘⌫" } else { "⌘⌫" }) is .Some(act) {
+        if !is_repeat { actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns) }
+    } else if !win && mods.ctrl && !mods.cmd && !mods.alt && !mods.shift && key == KEY_BACKSPACE && st.overlay.actions.query.len() == 0 && actions_find_shortcut(st.overlay.actions, "⌃⌫") is .Some(act) {
+        if !is_repeat { actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns) }
+    } else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl && (key == KEY_UP || key == KEY_DOWN) && actions_find_shortcut(st.overlay.actions, if key == KEY_UP { "⌘⇧↑" } else { "⌘⇧↓" }) is .Some(act) {
+        actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
+    } else if !mods.shift && !mods.alt && !mods.ctrl && (key == KEY_LEFT || key == KEY_RIGHT) && actions_find_shortcut(st.overlay.actions, if mods.cmd { if key == KEY_LEFT { "⌘←" } else { "⌘→" } } else if key == KEY_LEFT { "←" } else { "→" }) is .Some(act) {
+        actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
+    } else if shortcut.len() > 0 {
+        if actions_find_shortcut(st.overlay.actions, shortcut) is .Some(act) {
+            if !(is_repeat && (act.kind is RowActionKind.PinClip || act.kind is RowActionKind.ToggleFavorite)) {
+                actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
+            }
+        }
+    } else if (st.mode is ViewMode.Plugin || sel_kind is .Some(DisplayRowKind.PluginInline)) && !(win && mods.ctrl) && !is_repeat && key != KEY_BACKSPACE && plugin_format_chord(key, mods).len() > 0 && actions_find_shortcut(st.overlay.actions, plugin_format_chord(key, mods)) is .Some(act) {
+        actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
+    } else if key == KEY_BACKSPACE && st.overlay.actions.query.len() > 0 {
+        let nq = if st.overlay.actions.query_sel_all || (mods.cmd && !win) { "" }
+            else if (mods.cmd && win) || mods.alt || (mods.ctrl && !win) {
+                let end = ti_prev_word(st.overlay.actions.query, st.overlay.actions.query.len())
+                st.overlay.actions.query[0..end].clone()
+            }
+            else { pop_last_utf8_char(st.overlay.actions.query) }
+        app_set_actions_query(mut st, host, nq)
+    } else if NavStep.for_key_on(key, mods, st.platform) is .Some(step) {
+        ActionsMenuState.nav(mut st.overlay.actions, step)
+        st.dirty = true
+    } else if key == KEY_RETURN && !is_repeat {
+        if mods.cmd || mods.shift || mods.alt || mods.ctrl {
+            let chord_want = if mods.only_cmd() { "⌘↵" }
+                else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl { "⌘⇧↵" }
+                else if !mods.cmd && !mods.ctrl && mods.alt && mods.shift { "⌥⇧↵" }
+                else if !mods.cmd && !mods.ctrl && mods.shift && !mods.alt { "⇧↵" }
+                else if !mods.cmd && !mods.ctrl && mods.alt && !mods.shift { "⌥↵" }
+                else { "" }
+            if chord_want.len() > 0 && actions_find_shortcut(st.overlay.actions, chord_want) is .Some(act) {
+                actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
+            }
+        } else {
+            let pick = ActionsMenuState.selected_action(st.overlay.actions)
+            ActionsMenuState.close(mut st.overlay.actions)
+            if pick is .Some(act) {
+                app_dispatch_picked_action(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
+            }
+            st.dirty = true
+        }
+    }
+}
+
+priv fn app_dispatch_picked_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, act_kind: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if act_kind is RowActionKind.ImportExport | RowActionKind.UndoImport {
+        return app_import(mut st, mut vs, host, act_kind is RowActionKind.UndoImport, now_ns)
+    }
+    if act_kind is RowActionKind.ClearAlias | RowActionKind.ClearHotkey {
+        let current = selected_bindings(st)
+        let shown = st.overlay.actions.bindings
+        if current.key.len() == 0 || current.key != shown.key { return () }
+        if act_kind is RowActionKind.ClearAlias {
+            if current.alias.len() == 0 || current.alias != shown.alias { return () }
+        } else if current.hotkey is .None || current.hotkey != shown.hotkey { return () }
+    }
+    if st.mode is ViewMode.Snippets | ViewMode.Quicklinks && (act_kind is RowActionKind.ClearHotkey | RowActionKind.ClearAlias | RowActionKind.SetAlias | RowActionKind.ConfigureHotkey) {
+        app_exec_list_binding_action(mut st, mut vs, host, act_kind, now_ns)
+        return ()
+    }
+    if act_kind is RowActionKind.OpenWidgets && st.live.strip_sel is .Some {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Widgets)
+        return ()
+    }
+    if act_kind is RowActionKind.FollowPrice {
+        app_follow_price(mut st, mut vs, host, now_ns)
+        return ()
+    }
+    if act_kind is RowActionKind.EditPrice {
+        app_edit_price(mut st, mut vs, host)
+        return ()
+    }
+    if act_kind is RowActionKind.AllowNowPlaying {
+        app_request_now_playing_perm(mut st, host, now_ns)
+        return ()
+    }
+    if act_kind is RowActionKind.ToggleScreenshotsView {
+        app_set_screenshots_grid(mut st, mut vs, host, !st.overrides.screenshots_grid)
+        return ()
+    }
+    if act_kind is RowActionKind.RefreshQuote && price_focused(st) {
+        app_price_refresh(mut st, host, now_ns)
+        return ()
+    }
+    match st.mode {
+        ViewMode.Clipboard => {
+            let target: Option<ClipId> = if payload_idx > 0 && clip_action_targets_entry(act_kind) {
+                .Some(ClipId { raw: payload_idx.to_u32() })
+            } else {
+                .None
+            }
+            if act_kind is RowActionKind.PinClip {
+                if target is .Some(cid) { app_toggle_clip_pin_id(mut st, mut vs, host, cid, now_ns) }
+                else { app_toggle_clip_pin(mut st, mut vs, host, now_ns) }
+            } else {
+                app_exec_clip_action_for(mut st, host, act_kind, target, now_ns)
+            }
+        }
+        ViewMode.Emoji => {
+            vs.hover_row = .None
+            app_exec_emoji_action(mut st, host, act_kind, now_ns)
+        }
+        ViewMode.Processes => app_exec_proc_action(mut st, mut vs, host, act_kind, now_ns)
+        ViewMode.Camera => app_exec_camera_action(mut st, host, act_kind, payload_idx, now_ns)
+        ViewMode.Weather => app_exec_weather_action(mut st, host, act_kind, now_ns)
+        ViewMode.Dictionary => app_exec_dict_action(mut st, host, act_kind, now_ns)
+        ViewMode.Timers => app_exec_timer_action(mut st, host, act_kind, payload_idx, now_ns)
+        ViewMode.Gif => app_gif_action(mut st, host, act_kind, now_ns)
+        ViewMode.Tabs => app_exec_tab_action(mut st, host, act_kind, now_ns)
+        ViewMode.Windows => if app_is_window_layout_action(act_kind) { app_exec_window_layout_action(mut st, host, act_kind, payload_idx, now_ns) } else { app_exec_window_action(mut st, host, act_kind, now_ns) }
+        ViewMode.CalcHistory => app_exec_calc_history_action(mut st, host, act_kind, now_ns)
+        ViewMode.Contacts => app_exec_contacts_action(mut st, host, act_kind, now_ns)
+        ViewMode.Storage => app_storage_action(mut st, mut vs, host, act_kind, now_ns)
+        ViewMode.Uninstall => app_uninstall_action(mut st, mut vs, host, act_kind)
+        ViewMode.Plugin => app_plugin_dispatch_action(mut st, mut vs, host, act_kind, now_ns)
+        ViewMode.Speedtest => app_speedtest_action(mut st, mut vs, host, act_kind, now_ns)
+        ViewMode.SystemMonitor => app_exec_sysmon_action(mut st, mut vs, host, act_kind, now_ns)
+        ViewMode.Translate => app_exec_translator_action(mut st, host, act_kind, payload_idx, now_ns)
+        ViewMode.Scratchpad => app_exec_scratchpad_action(mut st, mut vs, host, act_kind, now_ns)
+        ViewMode.Schedule => app_exec_schedule_action(mut st, mut vs, host, act_kind, now_ns)
+        ViewMode.Audio => app_exec_audio_action(mut st, mut vs, host, act_kind, now_ns)
+        ViewMode.Bluetooth => app_exec_bluetooth_action(mut st, host, act_kind, now_ns)
+        ViewMode.Snippets => app_exec_snippet_action(mut st, host, act_kind, now_ns)
+        ViewMode.Quicklinks => app_exec_quicklink_action(mut st, mut vs, host, act_kind, now_ns)
+        ViewMode.Settings => if act_kind is RowActionKind.SummonRecord { app_open_summon_recorder(mut st, host) } else { app_exec_settings_action(mut st, mut vs, host, act_kind, now_ns) }
+        ViewMode.MenuItems => if act_kind is RowActionKind.MenuItemsRefresh { app_refresh_menu_items(mut st, host) }
+        ViewMode.AppIcon => app_exec_studio3d_action(mut st, host, act_kind, now_ns)
+        ViewMode.Widgets | ViewMode.Onboarding => ()
+        ViewMode.Root => {
+            if st.live.strip_sel is .Some(wi) && wi < st.live.root_widgets.len() && (act_kind is RowActionKind.TimerPause | RowActionKind.TimerResume | RowActionKind.TimerClearDone | RowActionKind.MediaPlayPause) {
+                let aw_c = st.live.root_widgets[wi].clone()
+                app_exec_widget_action(mut st, mut vs, host, aw_c, now_ns)
+            } else {
+                let row_i = st.selected
+                app_exec_root_action(mut st, mut vs, host, row_i, act_kind, now_ns)
+            }
+        }
+    }
+}

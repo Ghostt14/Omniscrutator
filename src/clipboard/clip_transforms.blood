@@ -1,0 +1,298 @@
+/// Next-level clipboard utilities: FIFO Paste Stack, contextual text transforms (strip UTM/tracking
+/// params, pretty-print JSON, single-line, trim, case transforms), source-app icon lookup, and
+/// low-prior Root clipboard + Vision OCR hit injection.
+namespace switchblade
+
+/// Push `id` onto the FIFO paste stack if not already queued; returns the new stack depth.
+priv fn clip_stack_push(mut h: ClipboardHistory, id: ClipId) -> u64 {
+    if !h.paste_stack.contains(id) {
+        h.paste_stack.push(id)
+        h.stack_revision += 1
+    }
+    h.paste_stack.len()
+}
+
+/// Pop the oldest queued ClipId (FIFO) from the paste stack.
+priv fn clip_stack_pop_front(mut h: ClipboardHistory) -> Option<ClipId> {
+    paste_deck_pop_at(mut h, 0)
+}
+
+/// 1-based FIFO position of `id` in the paste stack, or `0` if not queued.
+@budget(max_heap_allocs: 0)
+priv fn clip_stack_pos(h: ClipboardHistory, id: ClipId) -> u64 {
+    match (try h.paste_stack.index_of(id)).ok() {
+        .Some(i) => i + 1
+        .None => 0
+    }
+}
+
+/// Remove a deleted clip from the paste stack.
+priv fn clip_stack_remove(mut h: ClipboardHistory, id: ClipId) {
+    let count = h.paste_stack.len()
+    h.paste_stack.retain(|x: ClipId| -> bool { x != id })
+    if h.paste_stack.len() != count { h.stack_revision += 1 }
+}
+
+/// Clear every entry from the paste stack.
+priv fn clip_stack_clear(mut h: ClipboardHistory) {
+    if h.paste_stack.len() > 0 {
+        h.paste_stack.clear()
+        h.stack_revision += 1
+    }
+}
+
+/// Attach source-app provenance (`bundle_id`, `app_name`) to the most recently recorded top clip.
+priv fn clip_set_top_source(mut h: ClipboardHistory, app_id: str, name: str) {
+    if h.items.len() == 0 { return () }
+    h.items[0].src_bundle = app_id.clone()
+    h.items[0].src_name = name.clone()
+}
+
+/// Resolve a clip's `src_bundle` to a warm-cached macOS `.app` path in `CatalogIndex`, if known.
+priv fn clip_source_app_path(cat: CatalogIndex, bundle_id: str) -> str {
+    if bundle_id.len() == 0 { return "" }
+    for a in cat.apps {
+        if a.bundle_id == bundle_id && a.has_icon { return a.path.clone() }
+    }
+    ""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_is_x_host(host_low: str) -> bool {
+    match host_low {
+        "x.com" | "www.x.com" | "mobile.x.com" | "m.x.com"
+        | "twitter.com" | "www.twitter.com" | "mobile.twitter.com" | "m.twitter.com" => true,
+        _ => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_is_tracking_param(host_low: str, key_low: str) -> bool {
+    if key_low.starts_with("utm_")
+        || key_low == "fbclid" || key_low == "gclid" || key_low == "dclid" || key_low == "msclkid"
+        || key_low == "twclid"
+        || key_low == "mc_cid" || key_low == "mc_eid" || key_low == "igsh" || key_low == "igshid"
+        || key_low == "si" || key_low == "_hsenc" || key_low == "_hsmi" || key_low == "ref_src"
+        || key_low == "ref_url" {
+        return true
+    }
+    clip_is_x_host(host_low) && (key_low == "s" || key_low == "t")
+}
+
+/// Strip common UTM and social/ad tracking query parameters from an HTTP(S) URL; returns `None` if unchanged.
+priv fn clip_strip_tracking_url(raw: str) -> Option<str> {
+    let trimmed = std.text.trim(raw)
+    let low = std.text.lower(trimmed)
+    if !low.starts_with("http://") && !low.starts_with("https://") { return .None }
+    let hash_pos = find_sub_from(trimmed, "#", 0) ?? trimmed.len()
+    let qpos = find_sub_from(trimmed, "?", 0) ?? return .None
+    if qpos >= hash_pos { return .None }
+    let host_low = link_extract_host(low)
+    let base = trimmed[0..qpos].clone()
+    let query = trimmed[qpos + 1..hash_pos].clone()
+    let frag = if hash_pos < trimmed.len() { trimmed[hash_pos..trimmed.len()].clone() } else { "" }
+    let kept: Vec<str> = []
+    let removed = false
+    for pair in std.text.split(query, "&") {
+        if pair.len() == 0 { continue }
+        let eq = find_sub_from(pair, "=", 0) ?? pair.len()
+        let key = percent_decode_forgiving(pair[0..eq].clone(), true)
+        if clip_is_tracking_param(host_low, std.text.lower(key)) {
+            removed = true
+        } else {
+            kept.push(pair.clone())
+        }
+    }
+    if !removed { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str(base)
+    if kept.len() > 0 {
+        out.push_byte('?')
+        for i: u64 in 0..kept.len() {
+            if i > 0 { out.push_byte('&') }
+            out.push_str(kept[i])
+        }
+    }
+    out.push_str(frag)
+    .Some(bytes_into_str(out))
+}
+
+priv fn json_push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    let d = std.num.min(depth, 16)
+    for _ in 0..(d * 2) { out.push_byte(' ') }
+}
+
+/// Clean 2-space pretty-printer for JSON objects and arrays; returns `None` if input is not JSON.
+priv fn clip_pretty_json(raw: str) -> Option<str> {
+    let s = std.text.trim(raw)
+    if s.len() < 2 || s.len() > 32_768 { return .None }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    let ok_braces = (first == '{' && last == '}') || (first == '[' && last == ']')
+    if !ok_braces || (json_parse(s) is .None) { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 64)
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_str = false }
+            continue
+        }
+        if std.text.is_ascii_space(b) { continue }
+        if b == '"' {
+            in_str = true
+            out.push_byte(b)
+        } else if b == '{' || b == '[' {
+            out.push_byte(b)
+            let next_i = i + 1
+            while next_i < s.len() && std.text.is_ascii_space(s.byte(next_i)) { next_i = next_i + 1 }
+            let close_b: u8 = if b == '{' { '}' } else { ']' }
+            depth = depth + 1
+            if next_i >= s.len() || s.byte(next_i) != close_b {
+                out.push_byte('\n')
+                json_push_indent(mut out, depth)
+            }
+        } else if b == '}' || b == ']' {
+            if depth == 0 { return .None }
+            depth = depth - 1
+            let prev_empty = out.len() > 0 && ((b == '}' && out.byte(out.len() - 1) == '{') || (b == ']' && out.byte(out.len() - 1) == '['))
+            if !prev_empty {
+                out.push_byte('\n')
+                json_push_indent(mut out, depth)
+            }
+            out.push_byte(b)
+        } else if b == ',' {
+            out.push_byte(',')
+            out.push_byte('\n')
+            json_push_indent(mut out, depth)
+        } else if b == ':' {
+            out.push_byte(':')
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if in_str || depth != 0 { return .None }
+    .Some(bytes_into_str(out))
+}
+
+/// Collapse newlines and whitespace runs into a single trimmed line.
+priv fn clip_single_line(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_sp = true
+    for i: u64 in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_space(b) {
+            if !prev_sp { out.push_byte(' '); prev_sp = true }
+        } else {
+            out.push_byte(b)
+            prev_sp = false
+        }
+    }
+    std.text.trim(bytes_into_str(out))
+}
+
+/// Trim leading and trailing whitespace from each line and drop outer blank lines.
+priv fn clip_trim_clean(raw: str) -> str {
+    let lines = std.text.split(raw, "\n")
+    let out = std.bytes.Bytes.new()
+    for i: u64 in 0..lines.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(std.text.trim(strip_cr(lines[i])))
+    }
+    std.text.trim(bytes_into_str(out))
+}
+
+priv const CLIP_CURLY_APOSTROPHE: u32 = 0x2019
+
+/// Convert words to Title Case across Unicode letters while keeping apostrophes (`'`, `’`),
+/// combining marks, and punctuation intact.
+priv fn clip_title_case(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let start_word = true
+    let i: u64 = 0
+    while i < raw.len() && std.text.is_char_boundary(raw, i) {
+        let d = std.text.decode_char(raw, i)
+        let end = std.text.next_grapheme(raw, i)
+        if end <= i { break () }
+        if std.text.is_alphabetic(d.c) {
+            let mapped = if start_word { std.text.upper_char(d.c) } else { std.text.lower_char(d.c) }
+            let _ = out.push_scalar(mapped)
+            if i + d.len < end { out.push_str(raw[(i + d.len)..end]) }
+            start_word = false
+        } else {
+            out.push_str(raw[i..end])
+            let cp: u32 = d.c
+            if std.text.is_alphanumeric(d.c) {
+                start_word = false
+            } else if cp != '\'' && cp != CLIP_CURLY_APOSTROPHE {
+                start_word = true
+            }
+        }
+        i = end
+    }
+    bytes_into_str(out)
+}
+
+/// Convert Unicode letters to UPPERCASE.
+priv fn clip_upper(raw: str) -> str {
+    std.text.upper(raw)
+}
+
+/// Inject up to 2 strong clipboard / Vision OCR matches into Root `rows` at a calm prior below apps/commands.
+priv fn inject_root_clipboard_hits(mut rows: Vec<DisplayRow>, clip_hist: ClipboardHistory, enabled: bool, query: str, now_s: i64, limit: u64) {
+    if !enabled { return () }
+    let trimmed = std.text.trim(query)
+    if trimmed.len() < 3 || clip_hist.items.len() == 0 { return () }
+    let terms = split_query_terms(trimmed)
+    if terms.len() == 0 { return () }
+    let probes = [clip_probe(t) for t in terms]
+    let added: u64 = 0
+    for i: u64 in 0..clip_hist.items.len() {
+        if added >= 2 { break () }
+        let c = clip_hist.items[i]
+        let ok = for k: u64 in 0..terms.len() {
+            if !clip_has_root_term(c, terms[k], probes[k]) { break false }
+        } else { true }
+        if !ok { continue }
+        let meta = clip_link_meta_or(c, CLIP_NO_LINK_META)
+        let is_rich_link = (c.kind is ClipKind.Link) && meta.title.len() > 0
+        let title = if c.kind is ClipKind.Image && c.ocr_text.len() > 0 {
+            clip_make_preview(c.ocr_text)
+        } else if is_rich_link {
+            meta.title.clone()
+        } else {
+            c.preview.clone()
+        }
+        let age = clip_relative_time(c.copied_at_s, now_s)
+        let sub = if is_rich_link && meta.subtitle.len() > 0 {
+            "${meta.subtitle} · $age"
+        } else if c.src_name.len() > 0 {
+            "Copied from ${c.src_name} · $age"
+        } else {
+            "Clipboard · $age"
+        }
+        let kind_lbl = if c.kind is ClipKind.Image { "Clip OCR" } else if is_rich_link { "Clip Link" } else { "Clipboard" }
+        let post = 820 + (if c.pinned { 100 } else { 0 }) + 600
+        let rk = pack_rank_key(3, post, 600, 0, 15000 - std.num.min(i, 15000))
+        let rc = RankReceipt { rank_key: rk, stratum: 3, prior_cb: 820, lexical_cb: 600 }
+        let row = DisplayRow {
+            kind: DisplayRowKind.Clipboard,
+            title,
+            subtitle: sub,
+            kind_label: kind_lbl,
+            url: if is_rich_link && preview_host_is_public(meta.domain) { meta.domain.clone() } else { "" },
+            copy_text: if c.kind is ClipKind.Image && c.ocr_text.len() > 0 { c.ocr_text.clone() } else { c.text.clone() },
+            uri_key: "clip:${c.id.raw}",
+            rank_key: rk,
+            receipt: rc,
+            clip_id: c.id,
+            sf_symbol: clip_kind_symbol(c.kind),
+        }
+        res_insert_ranked(mut rows, row, limit)
+        added = added + 1
+    }
+}

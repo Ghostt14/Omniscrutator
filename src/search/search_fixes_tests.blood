@@ -1,0 +1,296 @@
+/// Regression tests for search normalization (#770), learned-file recall past the lexical cap (#775),
+/// live package-folder deltas (#777), and removing basename-ignored folders (#779).
+namespace switchblade
+
+// --- #770: NFC normalization of search keys ---
+
+test "unicode_nfc composes decomposed Latin, Hangul jamo, kana, and reordered marks (#770)" {
+    assert !nfc_needs_work("plain-ascii_123.pdf")
+    assert !nfc_needs_work("Café")
+    assert !nfc_needs_work("한글.txt")
+    assert nfc_needs_work("Re\u{0301}sume\u{0301}.pdf")
+    assert nfc_needs_work("\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt")
+
+    assert unicode_nfc("Re\u{0301}sume\u{0301}.pdf") == "Résumé.pdf"
+    assert unicode_nfc("\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt") == "한글.txt"
+    assert unicode_nfc("\u{1100}\u{1161}") == "\u{ac00}"
+    assert unicode_nfc("\u{ac00}\u{11a8}") == "\u{ac01}"
+    // Canonical ordering: dot-below (CCC 220) and circumflex (CCC 230) in either order.
+    assert unicode_nfc("a\u{0302}\u{0323}") == "\u{1ead}"
+    assert unicode_nfc("a\u{0323}\u{0302}") == "\u{1ead}"
+    // Precomposed starter followed by a lower-CCC mark decomposes, reorders, and recomposes.
+    assert unicode_nfc("\u{00e9}\u{0323}") == unicode_nfc("e\u{0323}\u{0301}")
+    // Japanese voiced sound mark and singleton decomposition (Angstrom sign -> A-ring).
+    assert unicode_nfc("\u{304b}\u{3099}") == "\u{304c}"
+    assert unicode_nfc("\u{212b}") == "\u{00c5}"
+    // Same-CCC marks stay in input order (blocked).
+    assert unicode_nfc("e\u{0302}\u{0301}") == "\u{1ebf}"
+    assert unicode_nfc("e\u{0301}\u{0302}") != "\u{1ebf}"
+    // Case folding after NFC matches both spellings identically.
+    assert idx_lower("RE\u{0301}SUME\u{0301}.PDF") == "résumé.pdf"
+    assert idx_lower("Résumé.pdf") == "résumé.pdf"
+}
+
+test "file search matches decomposed Latin and Hangul names and preserves on-disk paths (#770)" {
+    provide { std.sys.Host } {
+        let root = idxt_fixture_root("nfc-search-770")
+        defer { let _ = std.sys.Fs.remove_tree(root) ?? () }
+        let nfd_resume = "Re\u{0301}sume\u{0301}.pdf"
+        let nfd_hangul = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt"
+        let nfd_dir = "Cafe\u{0301}"
+        let p_resume = "$root/$nfd_resume"
+        let p_hangul = "$root/$nfd_hangul"
+        let p_nested = "$root/$nfd_dir/menu.txt"
+        idxt_write_files([p_resume.clone(), p_hangul.clone(), p_nested.clone()])
+
+        let idx = index_files_soa(root, [root.clone()], 7, 40000)
+        let ctx = RootQueryContext { now_s: 1000, platform: Platform.Linux, limit: 10 }
+        let ov = OverrideStore.new()
+        let u = UsageStore.new()
+
+        // Precomposed queries find decomposed filenames with PrefixWord class and exact raw path.
+        let r_res = build_root_rows(CatalogIndex.new(), idx, [], [], [], [], [], [], u, ov, "Résumé", SearchScope.Root, ctx)
+        assert r_res.len() >= 1 && r_res[0].uri_key == "file:$p_resume"
+        assert r_res[0].title == nfd_resume
+        assert r_res[0].receipt.class is MatchClass.PrefixWord
+        // Different byte length between raw NFD and NFC key avoids splitting combining marks.
+        assert r_res[0].hl_mask64 == 0
+
+        let r_han = build_root_rows(CatalogIndex.new(), idx, [], [], [], [], [], [], u, ov, "한글", SearchScope.Root, ctx)
+        assert r_han.len() >= 1 && r_han[0].uri_key == "file:$p_hangul"
+        assert r_han[0].title == nfd_hangul
+        assert r_han[0].receipt.class is MatchClass.PrefixWord
+
+        // Decomposed folder name matches a precomposed path term (both full scan and upsert).
+        let r_dir = build_root_rows(CatalogIndex.new(), idx, [], [], [], [], [], [], u, ov, "Café menu", SearchScope.Files, ctx)
+        assert r_dir.len() == 1 && r_dir[0].uri_key == "file:$p_nested"
+
+        // Decomposed query also finds a precomposed filename.
+        let nfc_root = idxt_fixture_root("nfc-search-770-pre")
+        defer { let _ = std.sys.Fs.remove_tree(nfc_root) ?? () }
+        let p_pre = "$nfc_root/Résumé.pdf"
+        idxt_write_files([p_pre.clone()])
+        let pre_idx = index_files_soa(nfc_root, [nfc_root.clone()], 7, 40000)
+        let r_pre = build_root_rows(CatalogIndex.new(), pre_idx, [], [], [], [], [], [], u, ov, "Re\u{0301}sume\u{0301}", SearchScope.Root, ctx)
+        assert r_pre.len() >= 1 && r_pre[0].uri_key == "file:$p_pre"
+        assert r_pre[0].receipt.class is MatchClass.PrefixWord
+
+        // Word-start offset stays aligned with NFC name_lower for extension matching.
+        let r_ext = search_files_two_phase(idx, split_query_terms("pdf"), true, 0, 5)
+        assert r_ext.hits.len() == 1 && (r_ext.hits[0].class is MatchClass.WholeWord)
+    }
+}
+
+// --- #775: frequently opened deep file survives the lexical file_cap ---
+
+priv fn sf_learned_file_row(name: str, query: str, others: u64) -> (i64, u64) needs { std.sys.Host, AppServices } {
+    let st = test_launcher(ViewMode.Root, true)
+    st.catalog.cat = CatalogIndex.demo()
+    let vs = LauncherViewState.new()
+    let host = HostHandle { raw: 0 }
+    let entries: Vec<FileEntry> = []
+    for i: u64 in 0..others { entries.push(res_entry(name, "/demo/p$i", "/demo", false, 2)) }
+    entries.push(res_entry(name, "/demo/work/shop/src/pages", "/demo", false, 5))
+    st.idx = SearchIndex.from_entries(entries)
+    let key = "file:/demo/work/shop/src/pages/$name"
+    for i: u64 in 0..6 {
+        app_set_query_plain(mut st, "shop $name")
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows[0].uri_key == key
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.Open, 100 + i)
+    }
+    app_set_query_plain(mut st, query)
+    app_refresh_results(mut st, mut vs, host)
+    let row: i64 = -1
+    let files: u64 = 0
+    for i: u64 in 0..st.rows.len() {
+        if st.rows[i].uri_key == key { row = i.to_i64() }
+        if st.rows[i].kind is DisplayRowKind.Entry { files = files + 1 }
+    }
+    (row, files)
+}
+
+test "a frequently opened deep file stays first past the 24 and 48 file caps (#775)" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let (r23, f23) = sf_learned_file_row("notes.md", "notes", 23)
+            let (r24, f24) = sf_learned_file_row("notes.md", "notes", 24)
+            let (r47, f47) = sf_learned_file_row("index.ts", "index.ts", 47)
+            let (r48, f48) = sf_learned_file_row("index.ts", "index.ts", 48)
+            assert r23 == 1 && f23 == 24
+            assert r24 == 1 && f24 == 24
+            assert r47 == 0 && f47 == 48
+            assert r48 == 0 && f48 == 48
+        }
+    }
+}
+
+test "a decayed learned deep file does not displace shallower matches and stays within file_cap (#775)" {
+    let entries: Vec<FileEntry> = []
+    for i: u64 in 0..30 { entries.push(res_entry("notes.md", "/demo/p$i", "/demo", false, 2)) }
+    entries.push(res_entry("notes.md", "/demo/work/shop/src/pages", "/demo", false, 5))
+    let idx = SearchIndex.from_entries(entries)
+    let usage = UsageStore.new()
+    let key = "file:/demo/work/shop/src/pages/notes.md"
+    // One launch 500 days ago decays well below the 0.001 frecency floor.
+    UsageStore.record_launch(mut usage, key, "shop notes.md", 0)
+    let ctx = RootQueryContext { now_s: 500 * 86400, platform: Platform.Linux, limit: 48 }
+    let rows = build_root_rows(CatalogIndex.demo(), idx, [], [], [], [], [], [], usage, OverrideStore.new(), "notes", SearchScope.Root, ctx)
+    let found = false
+    let files: u64 = 0
+    for r in rows {
+        if r.uri_key == key { found = true }
+        if r.kind is DisplayRowKind.Entry { files = files + 1 }
+    }
+    assert !found && files == 24
+}
+
+// --- #777: live package-folder deltas match full scan ---
+
+test "live upsert and delete index .xcodeproj and .framework as leaves without interiors (#777)" {
+    provide { std.sys.Host } {
+        let root = idxt_fixture_root("pkg-delta-777")
+        defer { let _ = std.sys.Fs.remove_tree(root) ?? () }
+        let old_proj = "$root/Projects/Old.xcodeproj"
+        let new_proj = "$root/Projects/New.xcodeproj"
+        let new_fw = "$root/Projects/New.framework"
+        let new_dir = "$root/Projects/New-folder"
+        let new_app = "$root/Projects/Skip.app"
+        idxt_write_files(["$old_proj/project.pbxproj"])
+
+        let idx = index_files_soa(root, [root.clone()], 7, 40000)
+        assert idxt_has(idx, old_proj)
+        assert !idxt_has(idx, "$old_proj/project.pbxproj")
+
+        idxt_write_files([
+            "$new_proj/project.pbxproj",
+            "$new_fw/inside.txt",
+            "$new_dir/readme.md",
+            "$new_app/Contents/Info.plist",
+        ])
+        let _ = std.sys.Fs.remove_tree(old_proj) ?? ()
+
+        let delta = "U\t$new_proj\nU\t$new_proj/project.pbxproj\nU\t$new_fw\nU\t$new_fw/inside.txt\nU\t$new_dir\nU\t$new_app\nD\t$old_proj\n"
+        let (changed, full) = SearchIndex.apply_delta_tsv(mut idx, delta, root, [root.clone()], 7)
+        assert changed && !full
+        assert !idxt_has(idx, old_proj)
+        assert idxt_has(idx, new_proj)
+        assert !idxt_has(idx, "$new_proj/project.pbxproj")
+        assert idxt_has(idx, new_fw)
+        assert !idxt_has(idx, "$new_fw/inside.txt")
+        assert idxt_has(idx, new_dir)
+        assert idxt_has(idx, "$new_dir/readme.md")
+        assert !idxt_has(idx, new_app)
+
+        // Matches the full walk's leaf classification (File, not Dir) and extension.
+        let .Some(pid) = SearchIndex.find_path(idx, new_proj) else { assert false; return () }
+        let pe = SearchIndex.entry(idx, pid)
+        assert !(pe.kind is EntryKind.Dir) && pe.ext == "xcodeproj"
+
+        // Explicit --root / included-folder coverage still treats package folders as not descended into.
+        assert !idx_root_covers(root, new_proj, false)
+        assert !include_root_covers(root, new_fw, Platform.MacOS, true)
+    }
+}
+
+// --- #779: removing or renaming a folder matched by a basename ignore pattern ---
+
+test "remove_path and delta rename drop children of a basename-ignored folder (#779)" {
+    provide { std.sys.Host } {
+        let root = idxt_fixture_root("ignore-move-779")
+        defer { let _ = std.sys.Fs.remove_tree(root) ?? () }
+        let old_tax = "$root/tax-2026"
+        let new_tax = "$root/tax-2027"
+        let sibling_tax = "$root/tax-2026-extra"
+        let old_plain = "$root/plain-2026"
+        idxt_write_files([
+            "$old_tax/report-tax.pdf",
+            "$old_tax/sub/receipt.pdf",
+            "$sibling_tax/keep.pdf",
+            "$old_plain/report-plain.pdf",
+        ])
+
+        let ov = OverrideStore.new()
+        assert OverrideStore.ignore_file_pattern(mut ov, "tax-*")
+        let filter = FileIgnoreFilter.from_overrides(ov, Platform.Linux)
+        let idx = index_files_soa_filtered(root, [root.clone()], 7, 40000, WinEnv {}, filter)
+
+        // Control: tax-2026 itself is hidden, while its files stay indexed.
+        assert !idxt_has(idx, old_tax)
+        assert idxt_has(idx, "$old_tax/report-tax.pdf")
+        assert idxt_has(idx, "$old_tax/sub/receipt.pdf")
+        assert idxt_has(idx, "$sibling_tax/keep.pdf")
+        assert idxt_has(idx, "$old_plain/report-plain.pdf")
+
+        // Empty path is a safe no-op and never wipes the index.
+        assert !SearchIndex.remove_path(mut idx, "")
+
+        // Simulate renaming tax-2026 -> tax-2027 with only folder-level D and U events.
+        let _ = std.sys.Fs.remove_tree(old_tax) ?? ()
+        idxt_write_files(["$new_tax/report-tax.pdf"])
+        let (changed, full) = SearchIndex.apply_delta_tsv_filtered(
+            mut idx,
+            "D\t$old_tax\nU\t$new_tax\n",
+            root,
+            [root.clone()],
+            7,
+            filter,
+        )
+        assert changed && !full
+        assert !idxt_has(idx, "$old_tax/report-tax.pdf")
+        assert !idxt_has(idx, "$old_tax/sub/receipt.pdf")
+        assert !idxt_has(idx, new_tax)
+        assert idxt_has(idx, "$new_tax/report-tax.pdf")
+        assert idxt_has(idx, "$sibling_tax/keep.pdf")
+        assert idxt_has(idx, "$old_plain/report-plain.pdf")
+
+        // Removing a second time returns false; moving tax-2027 away (Trash) removes its file.
+        assert !SearchIndex.remove_path(mut idx, old_tax)
+        assert SearchIndex.remove_path(mut idx, new_tax)
+        assert !idxt_has(idx, "$new_tax/report-tax.pdf")
+    }
+}
+
+test "Tab completion keeps a literal backslash in POSIX filenames and folders (#2145)" {
+    if std.os.windows() { return () }
+    let home = "/sandbox"
+    let bs_file = ik_file_entry("East\\notes.txt", home, home, false, 1)
+    let nested = ik_file_entry("notes.txt", "/sandbox/East", home, false, 2)
+    let bs_dir = ik_file_entry("East\\", home, home, true, 1)
+    let plain = ik_file_entry("West.txt", home, home, false, 1)
+
+    assert file_path_completion("~/Eas", bs_file, home) == .Some("~/East\\notes.txt")
+    assert file_path_completion("East\\no", bs_file, home) == .Some("~/East\\notes.txt")
+    assert file_path_completion("/sandbox/Eas", bs_file, home) == .Some("/sandbox/East\\notes.txt")
+    assert file_path_completion("~/Eas", bs_dir, home) == .Some("~/East\\/")
+
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ik_test_state(ViewMode.Root)
+            st.home = home.clone()
+            st.scope = SearchScope.Files
+            st.idx = SearchIndex.from_entries([bs_file, nested, plain])
+
+            for (q, want_title, want_query) in [
+                ("~/Wes", "West.txt", "~/West.txt"),
+                ("~/Eas", "East\\notes.txt", "~/East\\notes.txt"),
+            ] {
+                app_set_query_plain(mut st, q)
+                app_refresh_results(mut st, mut vs, host)
+                let idx_pos = for i: u64 in 0..st.rows.len() {
+                    if st.rows[i].title == want_title { break i }
+                } else { st.rows.len() }
+                assert idx_pos < st.rows.len()
+                st.selected = idx_pos
+                let before_key = st.rows[idx_pos].uri_key.clone()
+                assert app_root_tab_target(st) == RootTabTarget.PathComplete
+                app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 200)
+                assert st.query == want_query
+                assert st.rows.len() > 0
+                assert st.rows[st.selected].uri_key == before_key
+            }
+        }
+    }
+}

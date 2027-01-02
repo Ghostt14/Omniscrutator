@@ -1,0 +1,424 @@
+/// Pure Blood tests for macOS "Pair with Current" and reusable multi-window layout primitives:
+/// identity/capability validation, unsupported states, atomic rollback, post-move verification,
+/// grouped Restore (from either window and when invalidated), and demo-mode integration.
+namespace switchblade
+
+priv fn wp_ready_snap(pid: u64, wid: u64, frame: ui.Rect) -> WinSnapshot {
+    WinSnapshot { id: WinId { pid, wid }, frame, caps: WIN_CAP_MOVABLE_MASK }
+}
+
+priv fn wp_row(pid: u64, wid: u64, app: str, on_screen: bool, minimized: bool, hidden_app: bool) -> OpenWindow {
+    OpenWindow { wid, pid, app: app.clone(), title: app.clone(), on_screen, minimized, hidden_app }
+}
+
+priv fn wp_expect_ready(geom: WinGeometry, wins: Vec<WinSnapshot>, sel: OpenWindow, gap: f32) -> WinPairPlan {
+    match win_pair_plan(geom, wins, sel, gap) {
+        WinPairPlanResult.Ready { plan } => plan.clone()
+        WinPairPlanResult.Rejected { .. } => {
+            assert false
+            WinPairPlan { moves: [] }
+        }
+    }
+}
+
+priv fn wp_expect_rejected(geom: WinGeometry, wins: Vec<WinSnapshot>, sel: OpenWindow, want: WinRejectReason) {
+    match win_pair_plan(geom, wins, sel, 0.0) {
+        WinPairPlanResult.Rejected { reason } => assert reason == want
+        WinPairPlanResult.Ready { .. } => assert false
+    }
+}
+
+/// Drive a `WinBatchTxn` with predetermined boolean outcomes and return `(applied_ids, reverted_ids, final_phase)`.
+priv fn wp_drive(moves: Vec<WinMove>, outcomes: Vec<bool>) -> (Vec<u64>, Vec<u64>, WinBatchPhase, WinBatchTxn) {
+    let tx = WinBatchTxn.new(moves)
+    let applied: Vec<u64> = []
+    let reverted: Vec<u64> = []
+    let oi: u64 = 0
+    while true {
+        let step = WinBatchTxn.next(tx)
+        match step {
+            WinBatchStep.Apply { id, .. } => {
+                let ok = if oi < outcomes.len() { outcomes[oi] } else { false }
+                oi = oi + 1
+                applied.push(id.wid)
+                WinBatchTxn.record(mut tx, ok)
+            }
+            WinBatchStep.Revert { id, .. } => {
+                let ok = if oi < outcomes.len() { outcomes[oi] } else { false }
+                oi = oi + 1
+                reverted.push(id.wid)
+                WinBatchTxn.record(mut tx, ok)
+            }
+            WinBatchStep.Done { .. } => break ()
+        }
+    }
+    (applied, reverted, tx.phase, tx)
+}
+
+test "win_metrics_parse_windows parses valid WIN rows and drops malformed, synthetic, or duplicate entries" {
+    let raw = std.text.join([
+        "WINFRAME_V1\nPRIMARY\t900.00\nSCR\t0\t0\t0\t1440\t900\t0\t70\t1440\t805\t2\n",
+        "WIN\t2001\t101\t180.00\t110.00\t960.00\t640.00\t113\n",
+        "WIN\t2001\t101\t0.00\t0.00\t500.00\t500.00\t113\n",
+        "WIN\t2002\t102\t-1700.00\t120.00\t800.00\t600.00\t81\n",
+        "WIN\t0\t103\t10\t10\t100\t100\t113\n",
+        "WIN\t2003\t0\t10\t10\t100\t100\t113\n",
+        "WIN\t2003\t2147483648\t10\t10\t100\t100\t113\n",
+        "WIN\t2147483648\t104\t10\t10\t100\t100\t113\n",
+        "WIN\t2004\t105\tNaN\t10\t100\t100\t113\n",
+        "WIN\t2004\t106\tinf\t10\t100\t100\t113\n",
+        "WIN\t2004\t107\t10\t10\t0\t100\t113\n",
+        "WIN\t2004\t108\tabc\t10\t100\t100\t113\n",
+        "WIN\t2004\t109\t10\t10\t100\t100\n",
+    ], "")
+    let wins = win_metrics_parse_windows(raw)
+    assert WIN_CAP_MOVABLE_MASK == (WIN_CAP_ON_SCREEN | WIN_CAP_STANDARD | WIN_CAP_CAN_MOVE | WIN_CAP_CAN_RESIZE)
+    assert wins.len() == 2
+    assert (wins[0].id == WinId { pid: 2001, wid: 101 }) && wins[0].frame.w == 960.0 && wins[0].caps == 113
+    assert (wins[1].id == WinId { pid: 2002, wid: 102 }) && wins[1].frame.x == -1700.0 && wins[1].caps == 81
+    assert win_metrics_parse_windows("").len() == 0
+    assert win_metrics_parse_windows("GARBAGE\nWIN\t1\t2\t0\t0\t100\t100\t113\n").len() == 0
+    // Existing WINFRAME_V1 geometry parser still parses cleanly alongside WIN rows.
+    assert win_geometry_parse_tsv(raw) is .Some
+}
+
+test "win_pair_plan splits origin left and selected right on origin display, including gaps and secondary-display source" {
+    let geom = WinGeometry.demo()
+    let wins = win_metrics_demo_windows()
+    let safari = wp_row(2002, 102, "Safari", true, false, false)
+
+    let p0 = wp_expect_ready(geom, wins, safari, 0.0)
+    assert p0.moves.len() == 2
+    // Selected moves first to right half; origin moves second to left half.
+    assert p0.moves[0].id == WinId { pid: 2002, wid: 102 }
+    assert p0.moves[0].after.x == 720.0 && p0.moves[0].after.y == 25.0 && p0.moves[0].after.w == 720.0 && p0.moves[0].after.h == 805.0
+    assert p0.moves[1].id == WinId { pid: 2001, wid: 101 }
+    assert p0.moves[1].after.x == 0.0 && p0.moves[1].after.y == 25.0 && p0.moves[1].after.w == 720.0 && p0.moves[1].after.h == 805.0
+    assert win_pair_success_toast(p0.origin_app, p0.selected_app) == "Paired Terminal and Safari"
+
+    let p12 = wp_expect_ready(geom, wins, safari, 12.0)
+    assert p12.moves[1].after.x == 12.0 && p12.moves[1].after.w == 702.0
+    assert p12.moves[0].after.x - p12.moves[1].after.right() == 12.0
+
+    // Same-app second window (pid 2001, wid 104 on secondary display) pairs onto origin's display.
+    let term2 = wp_row(2001, 104, "Terminal", true, false, false)
+    let ps = wp_expect_ready(geom, wins, term2, 0.0)
+    assert (ps.moves[0].id == WinId { pid: 2001, wid: 104 }) && ps.moves[0].after.x == 720.0
+    assert win_pair_success_toast(ps.origin_app, ps.selected_app) == "Paired two Terminal windows"
+}
+
+test "win_pair_plan rejects invalid identities, same window, missing displays, cross-space, fullscreen, and missing AX caps" {
+    let geom = WinGeometry.demo()
+    let wins = win_metrics_demo_windows()
+    let safari = wp_row(2002, 102, "Safari", true, false, false)
+
+    assert win_pair_plan(WinGeometry {}, wins, safari, 0.0) is WinPairPlanResult.Rejected { reason: WinRejectReason.NoDisplays }
+    let no_origin = WinGeometry { primary_h: 900.0, displays: geom.displays.clone(), target: Option<WinTarget>.None }
+    wp_expect_rejected(no_origin, wins, safari, WinRejectReason.NoOriginWindow)
+    wp_expect_rejected(geom, wins, wp_row(0, 102, "Safari", true, false, false), WinRejectReason.InvalidIdentity)
+    wp_expect_rejected(geom, wins, wp_row(2002, 0, "Safari", true, false, false), WinRejectReason.InvalidIdentity)
+    wp_expect_rejected(geom, wins, wp_row(2002, WIN_SYNTHETIC_WID, "Safari", true, false, false), WinRejectReason.InvalidIdentity)
+    wp_expect_rejected(geom, wins, wp_row(2001, 101, "Terminal", true, false, false), WinRejectReason.SameWindow)
+
+    // Missing from on-screen WIN snapshot: preserve accurate reason from Switch Window row.
+    wp_expect_rejected(geom, wins, wp_row(2099, 199, "Ghost", true, true, false), WinRejectReason.Minimized)
+    wp_expect_rejected(geom, wins, wp_row(2099, 199, "Ghost", true, false, true), WinRejectReason.HiddenApp)
+    wp_expect_rejected(geom, wins, wp_row(2099, 199, "Ghost", false, false, false), WinRejectReason.OtherSpace)
+    wp_expect_rejected(geom, wins, wp_row(2099, 199, "Ghost", true, false, false), WinRejectReason.WindowNotFound)
+
+    // Snapshot capability violations on selected window.
+    let base = wp_ready_snap(2001, 101, ui.Rect.new(100.0, 100.0, 600.0, 400.0))
+    let f = ui.Rect.new(200.0, 100.0, 600.0, 400.0)
+    wp_expect_rejected(geom, [base, WinSnapshot { id: WinId { pid: 2002, wid: 102 }, frame: f, caps: WIN_CAP_MOVABLE_MASK | WIN_CAP_FULLSCREEN }], safari, WinRejectReason.Fullscreen)
+    wp_expect_rejected(geom, [base, WinSnapshot { id: WinId { pid: 2002, wid: 102 }, frame: f, caps: WIN_CAP_MINIMIZED | WIN_CAP_STANDARD }], safari, WinRejectReason.Minimized)
+    wp_expect_rejected(geom, [base, WinSnapshot { id: WinId { pid: 2002, wid: 102 }, frame: f, caps: WIN_CAP_HIDDEN | WIN_CAP_STANDARD }], safari, WinRejectReason.HiddenApp)
+    wp_expect_rejected(geom, [base, WinSnapshot { id: WinId { pid: 2002, wid: 102 }, frame: f, caps: WIN_CAP_STANDARD | WIN_CAP_CAN_MOVE | WIN_CAP_CAN_RESIZE }], safari, WinRejectReason.OtherSpace)
+    wp_expect_rejected(geom, [base, WinSnapshot { id: WinId { pid: 2002, wid: 102 }, frame: f, caps: WIN_CAP_ON_SCREEN | WIN_CAP_CAN_MOVE | WIN_CAP_CAN_RESIZE }], safari, WinRejectReason.NotStandardWindow)
+    wp_expect_rejected(geom, [base, WinSnapshot { id: WinId { pid: 2002, wid: 102 }, frame: f, caps: WIN_CAP_ON_SCREEN | WIN_CAP_STANDARD | WIN_CAP_CAN_RESIZE }], safari, WinRejectReason.NotMovable)
+    wp_expect_rejected(geom, [base, WinSnapshot { id: WinId { pid: 2002, wid: 102 }, frame: f, caps: WIN_CAP_ON_SCREEN | WIN_CAP_STANDARD | WIN_CAP_CAN_MOVE }], safari, WinRejectReason.NotResizable)
+
+    // Fullscreen originating window is also rejected without touching selected.
+    let fs_orig = WinSnapshot { id: WinId { pid: 2001, wid: 101 }, frame: f, caps: WIN_CAP_MOVABLE_MASK | WIN_CAP_FULLSCREEN }
+    wp_expect_rejected(geom, [fs_orig, wp_ready_snap(2002, 102, f)], safari, WinRejectReason.Fullscreen)
+
+    // Narrow display that cannot hold two WIN_MIN_SPAN halves.
+    let tiny = WinGeometry {
+        primary_h: 400.0,
+        displays: [WinDisplay { index: 0, frame: ui.Rect.new(0.0, 0.0, 200.0, 400.0), visible: ui.Rect.new(0.0, 25.0, 200.0, 375.0), scale: 1.0 }],
+        target: geom.target.clone(),
+    }
+    wp_expect_rejected(tiny, [base, wp_ready_snap(2002, 102, f)], safari, WinRejectReason.DisplayTooSmall)
+}
+
+test "WinBatchTxn commits cleanly, rolls back in reverse order on failure, and flags partial rollback" {
+    let m1 = WinMove { id: WinId { pid: 2001, wid: 11 }, before: ui.Rect.new(10.0, 10.0, 400.0, 300.0), after: ui.Rect.new(0.0, 0.0, 500.0, 500.0) }
+    let m2 = WinMove { id: WinId { pid: 2002, wid: 22 }, before: ui.Rect.new(20.0, 20.0, 400.0, 300.0), after: ui.Rect.new(500.0, 0.0, 500.0, 500.0) }
+    let m3 = WinMove { id: WinId { pid: 2003, wid: 33 }, before: ui.Rect.new(30.0, 30.0, 400.0, 300.0), after: ui.Rect.new(0.0, 500.0, 500.0, 300.0) }
+
+    // Failure on first move issues zero reverts.
+    let (a0, r0, p0, _) = wp_drive([m1, m2], [false])
+    assert p0 == WinBatchPhase.RolledBack && a0.len() == 1 && r0.len() == 0
+
+    // Failure on second move reverts first move.
+    let (a1, r1, p1, _) = wp_drive([m1, m2], [true, false, true])
+    assert p1 == WinBatchPhase.RolledBack && a1.len() == 2 && r1.len() == 1 && r1[0] == 11
+
+    // 3-window batch failure on third reverts in reverse order: 22 then 11.
+    let (a2, r2, p2, _) = wp_drive([m1, m2, m3], [true, true, false, true, true])
+    assert p2 == WinBatchPhase.RolledBack && a2.len() == 3 && r2.len() == 2 && r2[0] == 22 && r2[1] == 11
+
+    // Revert failure reports PartialRollback.
+    let (_, r3, p3, tx3) = wp_drive([m1, m2], [true, false, false])
+    assert p3 == WinBatchPhase.PartialRollback && r3.len() == 1 && tx3.revert_failures == 1
+
+    // Post-move verification failure rolls back all already-applied moves.
+    let (_, _, p4, tx4) = wp_drive([m1, m2], [true, true])
+    assert p4 == WinBatchPhase.Committed
+    WinBatchTxn.begin_rollback(mut tx4)
+    let rev: Vec<u64> = []
+    while true {
+        let s = WinBatchTxn.next(tx4)
+        match s {
+            WinBatchStep.Revert { id, .. } => { rev.push(id.wid); WinBatchTxn.record(mut tx4, true) }
+            WinBatchStep.Done { phase } => { assert phase == WinBatchPhase.RolledBack; break () }
+            WinBatchStep.Apply { .. } => { assert false; break () }
+        }
+    }
+    assert rev.len() == 2 && rev[0] == 22 && rev[1] == 11
+}
+
+test "win_batch_confirm_rollback downgrades RolledBack when a failed write leaves a window displaced or unreadable" {
+    let before1 = ui.Rect.new(100.0, 100.0, 640.0, 480.0)
+    let after1 = ui.Rect.new(720.0, 25.0, 720.0, 805.0)
+    let before2 = ui.Rect.new(180.0, 110.0, 960.0, 640.0)
+    let after2 = ui.Rect.new(0.0, 25.0, 720.0, 805.0)
+    let m1 = WinMove { id: WinId { pid: 2002, wid: 102 }, before: before1, after: after1 }
+    let m2 = WinMove { id: WinId { pid: 2001, wid: 101 }, before: before2, after: after2 }
+
+    // First write failed, and snapshot confirms window 102 is back at before1 (untouched 101 ignored).
+    let (_, _, _, tx_ok) = wp_drive([m1, m2], [false])
+    assert tx_ok.attempted_count == 1 && tx_ok.phase == WinBatchPhase.RolledBack
+    win_batch_confirm_rollback(mut tx_ok, [wp_ready_snap(2002, 102, before1)])
+    assert tx_ok.phase == WinBatchPhase.RolledBack
+    assert win_batch_error_toast(tx_ok.phase, false).contains("restored")
+
+    // First write failed, leaving window 102 moved to (720, 25) with its old size.
+    let (_, _, _, tx_moved) = wp_drive([m1, m2], [false])
+    let displaced1 = ui.Rect.new(720.0, 25.0, 640.0, 480.0)
+    assert !win_batch_verify_restored(tx_moved, [wp_ready_snap(2002, 102, displaced1)])
+    win_batch_confirm_rollback(mut tx_moved, [wp_ready_snap(2002, 102, displaced1)])
+    assert tx_moved.phase == WinBatchPhase.PartialRollback
+    assert win_batch_error_toast(tx_moved.phase, false).contains("stayed moved")
+
+    // First write failed and snapshot is missing window 102: cannot claim restoration.
+    let (_, _, _, tx_missing) = wp_drive([m1, m2], [false])
+    win_batch_confirm_rollback(mut tx_missing, [])
+    assert tx_missing.phase == WinBatchPhase.PartialRollback
+
+    // Second write failed and first reverted: both must be back at their starting frames.
+    let (_, _, _, tx_both) = wp_drive([m1, m2], [true, false, true])
+    assert tx_both.attempted_count == 2
+    let tx_second_moved = tx_both.clone()
+    win_batch_confirm_rollback(mut tx_second_moved, [wp_ready_snap(2002, 102, before1), wp_ready_snap(2001, 101, ui.Rect.new(0.0, 25.0, 960.0, 640.0))])
+    assert tx_second_moved.phase == WinBatchPhase.PartialRollback
+    win_batch_confirm_rollback(mut tx_both, [wp_ready_snap(2002, 102, before1), wp_ready_snap(2001, 101, before2)])
+    assert tx_both.phase == WinBatchPhase.RolledBack
+}
+
+test "win_batch_verify accepts terminal cell snap, records actual frame, and rejects drift or wrong display" {
+    let geom = WinGeometry.demo()
+    let left = ui.Rect.new(0.0, 25.0, 720.0, 805.0)
+    let right = ui.Rect.new(720.0, 25.0, 720.0, 805.0)
+    let moves: Vec<WinMove> = [
+        WinMove { id: WinId { pid: 2002, wid: 102 }, before: ui.Rect.new(260.0, 140.0, 980.0, 660.0), after: right },
+        WinMove { id: WinId { pid: 2001, wid: 101 }, before: ui.Rect.new(180.0, 110.0, 960.0, 640.0), after: left },
+    ]
+    // Terminal snapped height down by 18 pt (<= 32 pt).
+    let snapped_left = ui.Rect.new(0.0, 25.0, 714.0, 787.0)
+    match win_batch_verify(moves, geom.displays, [wp_ready_snap(2002, 102, right), wp_ready_snap(2001, 101, snapped_left)]) {
+        WinVerifyResult.Ok { members } => assert members.len() == 2 && members[1].applied.h == 787.0
+        WinVerifyResult.Failed => assert false
+    }
+    // Min-size clamp drifted by 120 pt (> 32 pt).
+    let clamped = ui.Rect.new(0.0, 25.0, 840.0, 805.0)
+    assert win_batch_verify(moves, geom.displays, [wp_ready_snap(2002, 102, right), wp_ready_snap(2001, 101, clamped)]) is WinVerifyResult.Failed
+    // Stuck on secondary display.
+    let wrong_disp = ui.Rect.new(-1200.0, 25.0, 720.0, 805.0)
+    assert win_batch_verify(moves, geom.displays, [wp_ready_snap(2002, 102, wrong_disp), wp_ready_snap(2001, 101, left)]) is WinVerifyResult.Failed
+    // Missing window after move.
+    assert win_batch_verify(moves, geom.displays, [wp_ready_snap(2001, 101, left)]) is WinVerifyResult.Failed
+}
+
+test "grouped Restore unwinds pair from either window if unchanged, preserves prior history, and drops on drift or command" {
+    let geom = WinGeometry.demo()
+    let a = WinId { pid: 2001, wid: 101 }
+    let b = WinId { pid: 2002, wid: 102 }
+    let a_prev = ui.Rect.new(50.0, 50.0, 800.0, 500.0)
+    let a0 = ui.Rect.new(180.0, 110.0, 960.0, 640.0)
+    let b0 = ui.Rect.new(260.0, 140.0, 980.0, 660.0)
+    let a1 = ui.Rect.new(0.0, 25.0, 714.0, 787.0)
+    let b1 = ui.Rect.new(720.0, 25.0, 720.0, 805.0)
+
+    // Restore from selected window B unwinds both and preserves A's older frame a_prev.
+    let layout = WindowLayoutState {}
+    win_restore_push(mut layout, a.pid, a.wid, a_prev)
+    win_group_commit(mut layout, [WinGroupMember { id: b, before: b0, applied: b1 }, WinGroupMember { id: a, before: a0, applied: a1 }], 100)
+    match win_group_plan_restore(mut layout, b, geom.displays, [wp_ready_snap(a.pid, a.wid, a1), wp_ready_snap(b.pid, b.wid, b1)]) {
+        WinGroupRestorePlan.Unwind { gen, moves } => {
+            assert moves.len() == 2 && moves[0].after.x == 260.0 && moves[1].after.x == 180.0
+            win_group_finish_restore(mut layout, gen, b, 200)
+        }
+        WinGroupRestorePlan.None => assert false
+    }
+    assert layout.groups.len() == 0
+    assert win_restore_pop(mut layout, b.pid, b.wid) is .None
+    match win_restore_pop(mut layout, a.pid, a.wid) {
+        .Some(r) => assert r.x == 50.0 && r.w == 800.0
+        .None => assert false
+    }
+
+    // Restore from originating window A also unwinds both.
+    let lo = WindowLayoutState {}
+    win_group_commit(mut lo, [WinGroupMember { id: b, before: b0, applied: b1 }, WinGroupMember { id: a, before: a0, applied: a1 }], 100)
+    assert win_group_plan_restore(mut lo, a, geom.displays, [wp_ready_snap(a.pid, a.wid, a1), wp_ready_snap(b.pid, b.wid, b1)]) is WinGroupRestorePlan.Unwind { .. }
+    assert win_batch_error_toast(WinBatchPhase.RolledBack, false).contains("restored")
+    assert win_batch_error_toast(WinBatchPhase.PartialRollback, false).contains("stayed moved")
+    assert win_batch_error_toast(WinBatchPhase.RolledBack, true).contains("restore")
+
+    // Manual drag of B invalidates group so Restore falls back to single-window Restore for A only.
+    let l2 = WindowLayoutState {}
+    win_group_commit(mut l2, [WinGroupMember { id: b, before: b0, applied: b1 }, WinGroupMember { id: a, before: a0, applied: a1 }], 100)
+    let b_moved = ui.Rect.new(800.0, 25.0, 640.0, 805.0)
+    assert win_group_plan_restore(mut l2, a, geom.displays, [wp_ready_snap(a.pid, a.wid, a1), wp_ready_snap(b.pid, b.wid, b_moved)]) is WinGroupRestorePlan.None
+    assert l2.groups.len() == 0
+    assert win_plan_command(mut l2, WinCommand.Restore, geom, 0.0, 300) is WinPlan.SetFrame { .. }
+
+    // Partner closing invalidates group cleanly.
+    let l3 = WindowLayoutState {}
+    win_group_commit(mut l3, [WinGroupMember { id: b, before: b0, applied: b1 }, WinGroupMember { id: a, before: a0, applied: a1 }], 100)
+    assert win_group_plan_restore(mut l3, a, geom.displays, [wp_ready_snap(a.pid, a.wid, a1)]) is WinGroupRestorePlan.None
+    assert l3.groups.len() == 0
+
+    // Running a Switchblade move on A drops the group.
+    let l4 = WindowLayoutState {}
+    win_group_commit(mut l4, [WinGroupMember { id: b, before: b0, applied: b1 }, WinGroupMember { id: a, before: a0, applied: a1 }], 100)
+    let _ = win_plan_command(mut l4, WinCommand.Maximize, geom, 0.0, 400)
+    assert l4.groups.len() == 0
+
+    // Re-pairing A with C supersedes (A, B).
+    let c = WinId { pid: 2003, wid: 103 }
+    let l5 = WindowLayoutState {}
+    win_group_commit(mut l5, [WinGroupMember { id: b, before: b0, applied: b1 }, WinGroupMember { id: a, before: a0, applied: a1 }], 100)
+    win_group_commit(mut l5, [WinGroupMember { id: c, before: b0, applied: b1 }, WinGroupMember { id: a, before: a1, applied: a1 }], 200)
+    assert l5.groups.len() == 1
+    assert win_group_plan_restore(mut l5, b, geom.displays, [wp_ready_snap(a.pid, a.wid, a1), wp_ready_snap(b.pid, b.wid, b1), wp_ready_snap(c.pid, c.wid, b1)]) is WinGroupRestorePlan.None
+}
+
+test "grouped Restore keeps a window spanning two displays and clamps when a display is unplugged (#1317)" {
+    let left = ui.Rect.new(0.0, 0.0, 1920.0, 1080.0)
+    let right = ui.Rect.new(1920.0, 0.0, 1920.0, 1080.0)
+    let both: Vec<WinDisplay> = [
+        WinDisplay { index: 0, frame: left, visible: left, scale: 1.0 },
+        WinDisplay { index: 1, frame: right, visible: right, scale: 1.0 },
+    ]
+    let only_left: Vec<WinDisplay> = [WinDisplay { index: 0, frame: left, visible: left, scale: 1.0 }]
+    let a = WinId { pid: 7, wid: 11 }
+    let b = WinId { pid: 8, wid: 12 }
+    let before_a = ui.Rect.new(320.0, 100.0, 2400.0, 700.0)
+    let before_b = ui.Rect.new(2100.0, 200.0, 800.0, 600.0)
+    let half_a = ui.Rect.new(0.0, 0.0, 960.0, 1080.0)
+    let half_b = ui.Rect.new(960.0, 0.0, 960.0, 1080.0)
+    let snaps: Vec<WinSnapshot> = [wp_ready_snap(a.pid, a.wid, half_a), wp_ready_snap(b.pid, b.wid, half_b)]
+
+    let lo = WindowLayoutState {}
+    win_group_commit(mut lo, [WinGroupMember { id: b, before: before_b, applied: half_b }, WinGroupMember { id: a, before: before_a, applied: half_a }], 100)
+    match win_group_plan_restore(mut lo, a, both, snaps) {
+        WinGroupRestorePlan.Unwind { moves, .. } => {
+            assert moves.len() == 2
+            for m in moves {
+                if m.id.wid == 11 {
+                    assert m.after.x == 320.0 && m.after.y == 100.0 && m.after.w == 2400.0 && m.after.h == 700.0
+                } else {
+                    assert m.after.x == 2100.0 && m.after.y == 200.0 && m.after.w == 800.0 && m.after.h == 600.0
+                }
+            }
+        }
+        _ => assert false
+    }
+
+    match win_group_plan_restore(mut lo, a, only_left, snaps) {
+        WinGroupRestorePlan.Unwind { moves, .. } => {
+            assert moves.len() == 2
+            for m in moves {
+                if m.id.wid == 11 {
+                    assert m.after.x == 0.0 && m.after.y == 100.0 && m.after.w == 1920.0 && m.after.h == 700.0
+                } else {
+                    assert m.after.x >= 0.0 && m.after.right() <= 1920.0 && m.after.w == 800.0 && m.after.h == 600.0
+                }
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "Switch Window ⌘K offers Pair with Current only on macOS and demo mode pairs, refuses invalid rows, and restores" {
+    let w = WindowsState.demo()
+    let has_pair_mac = false
+    for a in build_windows_view_actions(w, Platform.MacOS) {
+        if a.kind is RowActionKind.WinPairCurrent && a.title == "Pair with Current" && a.shortcut == "⌘J" {
+            has_pair_mac = true
+        }
+    }
+    assert has_pair_mac
+    for a in build_windows_view_actions(w, Platform.Linux) { assert !(a.kind is RowActionKind.WinPairCurrent) }
+    for a in build_windows_view_actions(w, Platform.Windows) { assert !(a.kind is RowActionKind.WinPairCurrent) }
+
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Windows, true)
+            st.live.windows = WindowsState.demo()
+
+            // Row 0 is Terminal (current): rejected as SameWindow.
+            app_exec_window_action(mut st, host, RowActionKind.WinPairCurrent, 100)
+            assert st.overlay.toast == WinRejectReason.SameWindow.message()
+
+            // Row 4 is Music (minimized): rejected as Minimized.
+            st.live.windows.selected = 4
+            app_exec_window_action(mut st, host, RowActionKind.WinPairCurrent, 200)
+            assert st.overlay.toast == WinRejectReason.Minimized.message()
+
+            // Row 1 is Safari: pairs cleanly via ⌘J (and ⌘⇧J does not pair), then Restore unwinds the group.
+            st.live.windows.selected = 1
+            st.selected = 1
+            app_windows_handle_key(mut st, mut vs, host, 'j', KeyMods { cmd: true, shift: true }, false, 290)
+            assert st.live.win_layout.groups.len() == 0
+            app_windows_handle_key(mut st, mut vs, host, 'j', KeyMods { cmd: true }, false, 300)
+            assert st.overlay.toast == "Paired Terminal and Safari" && st.live.win_layout.groups.len() == 1
+            app_run_window_system_action(mut st, mut vs, host, SystemAction.WindowRestore, 400)
+            assert st.live.win_layout.groups.len() == 0 && st.overlay.toast == "Window: Restored pair"
+
+            // Non-macOS refuses honestly even if invoked directly.
+            st.platform = Platform.Linux
+            app_exec_window_action(mut st, host, RowActionKind.WinPairCurrent, 500)
+            assert st.overlay.toast == WinRejectReason.UnsupportedPlatform.message()
+        }
+    }
+}
+
+test "windows_mac.m enforces exact identity, AX writability, on-screen check, and strict op without logging" {
+    provide { std.sys.Host } {
+        let m: str = std.sys.Fs.read_text("libs/switchblade_host/mac/windows_mac.m")?
+        for needle in [
+            "AXUIElementIsAttributeSettable",
+            "wins_apply_frame_strict",
+            "wins_find_ax_window_mode(pid, wid32, true)",
+            "kCGWindowListOptionOnScreenOnly",
+            "op == 4uLL",
+        ] {
+            assert m.contains(needle)
+        }
+        assert !m.contains("NSLog") && !m.contains("printf") && !m.contains("CGWindowListCreateImage")
+    }
+}

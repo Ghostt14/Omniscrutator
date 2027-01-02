@@ -1,0 +1,340 @@
+/// Pure What's New version-tracking policy, SemVer ordering, platform-filtered Markdown assembly,
+/// and the dismissible empty-Root upgrade notice row.
+namespace switchblade
+
+priv const WHATS_NEW_STATE_FILE: str = "last-seen-version"
+priv const WHATS_NEW_NOTICE_URI_KEY: str = "notice:whats_new"
+priv const WHATS_NEW_RELEASES_URL: str = "https://github.com/anomalyco/switchblade/releases"
+priv const WHATS_NEW_SYMBOL: str = "doc.text"
+
+/// One offline release note compiled from `changelog/<version>.md`.
+pub struct ChangelogEntry {
+    pub version: str
+    pub date: str
+    pub summary: str
+    pub body: str
+}
+
+/// Boot-time decision after comparing the persisted `last-seen-version` with the running version.
+@derive(Eq)
+pub enum WhatsNewBootAction {
+    None,
+    RecordOnly,
+    ShowNotice { from: str },
+}
+
+priv fn wn_cmp_u64(a: u64, b: u64) -> i64 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+priv fn wn_cmp_pre_ident(a: str, b: str) -> i64 {
+    let an = release_parse_safe_uint(a)
+    let bn = release_parse_safe_uint(b)
+    match (an, bn) {
+        (.Some(x), .Some(y)) => wn_cmp_u64(x, y)
+        (.Some(_), .None) => -1
+        (.None, .Some(_)) => 1
+        (.None, .None) => match a.cmp(b) {
+            Ordering.Less => -1
+            Ordering.Greater => 1
+            Ordering.Equal => 0
+        }
+    }
+}
+
+/// Compare two strict SemVer 2.0.0 strings (without build metadata). Returns `-1`, `0`, or `1`,
+/// or `.None` when either string is not valid SemVer.
+priv fn whats_new_semver_cmp(a: str, b: str) -> Option<i64> {
+    if !release_is_valid_semver(a) || !release_is_valid_semver(b) { return .None }
+    let ad = find_byte_at(a, '-', 0)
+    let bd = find_byte_at(b, '-', 0)
+    let ac = match ad { .Some(i) => a[0..i].clone(), .None => a.clone() }
+    let bc = match bd { .Some(i) => b[0..i].clone(), .None => b.clone() }
+    let ap = std.text.split(ac, ".")
+    let bp = std.text.split(bc, ".")
+    for i: u64 in 0..3 {
+        let av = release_parse_safe_uint(ap[i]) ?? return .None
+        let bv = release_parse_safe_uint(bp[i]) ?? return .None
+        let c = wn_cmp_u64(av, bv)
+        if c != 0 { return .Some(c) }
+    }
+    match (ad, bd) {
+        (.None, .None) => .Some(0)
+        (.None, .Some(_)) => .Some(1)
+        (.Some(_), .None) => .Some(-1)
+        (.Some(ai), .Some(bi)) => {
+            let apre = std.text.split(a[(ai + 1)..a.len()].clone(), ".")
+            let bpre = std.text.split(b[(bi + 1)..b.len()].clone(), ".")
+            let n = std.num.min(apre.len(), bpre.len())
+            for i: u64 in 0..n {
+                let c = wn_cmp_pre_ident(apre[i], bpre[i])
+                if c != 0 { return .Some(c) }
+            }
+            .Some(wn_cmp_u64(apre.len(), bpre.len()))
+        }
+    }
+}
+
+/// Select entries (preserving newest-first order) for an upgrade (`from_ver < v <= current`)
+/// or for the standalone command (`from_ver == ""`, showing entries `<= current`, falling back to
+/// all embedded entries on a local `0.1.0` build).
+priv fn whats_new_select_entries(entries: Vec<ChangelogEntry>, from_ver: str, current: str) -> Vec<ChangelogEntry> {
+    let out: Vec<ChangelogEntry> = []
+    let has_from = from_ver.len() > 0 && release_is_valid_semver(from_ver)
+    let has_cur = release_is_valid_semver(current)
+    for e in entries {
+        if has_cur && (whats_new_semver_cmp(e.version, current) ?? 1) > 0 { continue }
+        if has_from && (whats_new_semver_cmp(e.version, from_ver) ?? -1) <= 0 { continue }
+        out.push(e.clone())
+    }
+    if out.len() == 0 && !has_from {
+        for e in entries { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Decide whether to show the one-time upgrade notice, silently record `current`, or do nothing.
+/// Fresh installs, onboarding, same-version launches, downgrades, and prerelease bumps without a
+/// new changelog entry never show the notice.
+priv fn whats_new_decide_boot(stored_raw: str, current: str, entries: Vec<ChangelogEntry>, first_run: bool) -> WhatsNewBootAction {
+    if !release_is_valid_semver(current) { return WhatsNewBootAction.None }
+    let prev = std.text.trim(stored_raw)
+    if first_run || prev.len() == 0 || !release_is_valid_semver(prev) {
+        return WhatsNewBootAction.RecordOnly
+    }
+    let cmp = whats_new_semver_cmp(current, prev) ?? return WhatsNewBootAction.RecordOnly
+    if cmp == 0 { return WhatsNewBootAction.None }
+    if cmp < 0 { return WhatsNewBootAction.RecordOnly }
+    if find_byte_at(current, '-', 0) is .Some && whats_new_select_entries(entries, prev, current).len() == 0 {
+        return WhatsNewBootAction.RecordOnly
+    }
+    WhatsNewBootAction.ShowNotice { from: prev }
+}
+
+/// Load `last-seen-version` on a live launch and return the previous version when an upgrade
+/// notice should be shown (empty otherwise). Never reads or writes state in demo or headless runs.
+priv fn app_init_whats_new(home: str, current: str, run_mode: UpdateRunMode, first_run: bool) -> str needs { Store, std.sys.Fs } {
+    if !(run_mode is UpdateRunMode.Live) || home.len() == 0 { return "" }
+    let raw = match host_read_data(home, WHATS_NEW_STATE_FILE) {
+        ConfigRead.Text { text } => text
+        ConfigRead.Missing => ""
+        ConfigRead.Failed => return ""
+    }
+    match whats_new_decide_boot(raw, current, embedded_changelog_entries(), first_run) {
+        WhatsNewBootAction.None => ""
+        WhatsNewBootAction.RecordOnly => {
+            let _ = host_write_private_data(home, WHATS_NEW_STATE_FILE, "$current\n")
+            ""
+        }
+        WhatsNewBootAction.ShowNotice { from } => from
+    }
+}
+
+/// Persist `current` as the last seen version in live runs only; never overwrites an unreadable file.
+priv fn whats_new_mark_seen(home: str, current: str, is_live: bool) needs { Store } {
+    if !is_live || home.len() == 0 || !release_is_valid_semver(current) { return () }
+    if Store.read_private_checked(host_data_path(home, WHATS_NEW_STATE_FILE)) is ConfigRead.Failed { return () }
+    let _ = host_write_private_data(home, WHATS_NEW_STATE_FILE, "$current\n")
+}
+
+/// Parse an ATX heading line into `(level, trimmed_title)` when `1 <= level <= 6`.
+priv fn wn_heading(line: str) -> Option<(u64, str)> {
+    let n = line.len()
+    let lvl: u64 = 0
+    while lvl < n && lvl < 6 && line.byte(lvl) == '#' { lvl += 1 }
+    if lvl == 0 || lvl >= n || line.byte(lvl) != ' ' { return .None }
+    .Some((lvl, std.text.trim(line[(lvl + 1)..n].clone())))
+}
+
+priv fn wn_is_other_platform_heading(title: str, platform: Platform) -> bool {
+    let low = std.text.lower(title)
+    if low == "macos" { return !platform.is_macos() }
+    if low == "linux" { return !platform.is_linux() }
+    if low == "windows" { return !platform.is_windows() }
+    false
+}
+
+/// Drop `##`/`###` sections titled solely for another OS (`macOS`, `Linux`, `Windows`), plus any
+/// parent `##` heading left with no remaining content.
+priv fn whats_new_filter_platform_body(body: str, platform: Platform) -> str {
+    let kept: Vec<str> = []
+    let skip_lvl: u64 = 0
+    let pending_h2: str = ""
+    let in_fence = false
+    for line in std.text.split(body, "\n") {
+        let trimmed = std.text.trim(line)
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence
+        }
+        if !in_fence && wn_heading(line) is .Some((lvl, title)) {
+            if skip_lvl > 0 && lvl <= skip_lvl { skip_lvl = 0 }
+            if skip_lvl > 0 { continue }
+            if wn_is_other_platform_heading(title, platform) {
+                skip_lvl = lvl
+                continue
+            }
+            if lvl == 2 {
+                pending_h2 = line.clone()
+                continue
+            }
+        }
+        if skip_lvl > 0 { continue }
+        if trimmed.len() == 0 {
+            if kept.len() > 0 && kept[kept.len() - 1].len() > 0 {
+                kept.push("")
+            }
+            continue
+        }
+        if pending_h2.len() > 0 {
+            if kept.len() > 0 && kept[kept.len() - 1].len() > 0 { kept.push("") }
+            kept.push(pending_h2)
+            kept.push("")
+            pending_h2 = ""
+        }
+        kept.push(line.clone())
+    }
+    while kept.len() > 0 && kept[kept.len() - 1].len() == 0 {
+        let _ = (try kept.pop()).ok()
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    for i: u64 in 0..kept.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(kept[i])
+    }
+    bytes_into_str(out)
+}
+
+/// Format an ISO `YYYY-MM-DD` date for display (e.g. `2027-01-01` -> `Jan 1, 2027`).
+/// Checks every byte is ASCII before slicing and returns `raw` unchanged otherwise.
+priv fn whats_new_format_date(raw: str) -> str {
+    if raw.len() != 10 { return raw.clone() }
+    for i: u64 in 0..10 {
+        let b = raw.byte(i)
+        if i == 4 || i == 7 {
+            if b != '-' { return raw.clone() }
+        } else if !std.text.is_ascii_digit(b) {
+            return raw.clone()
+        }
+    }
+    let month: u64 = (raw.byte(5) - '0').to_u64() * 10 + (raw.byte(6) - '0').to_u64()
+    let day: u64 = (raw.byte(8) - '0').to_u64() * 10 + (raw.byte(9) - '0').to_u64()
+    if month < 1 || month > 12 || day < 1 || day > 31 { return raw.clone() }
+    let year = raw[0..4].clone()
+    "${month_name(month)} $day, $year"
+}
+
+priv fn wn_platform_name(platform: Platform) -> str {
+    match platform {
+        Platform.MacOS => "macOS"
+        Platform.Linux => "Linux"
+        Platform.Windows => "Windows"
+    }
+}
+
+/// One platform-filtered release ready for display in What's New.
+priv struct WhatsNewRelease {
+    priv version: str
+    priv date: str
+    priv body: str
+}
+
+/// Filter selected entries for `platform`. Uses `summary` only when an entry has no original body;
+/// entries whose entire body targets other platforms are omitted.
+priv fn whats_new_filter_releases(chosen: Vec<ChangelogEntry>, platform: Platform) -> Vec<WhatsNewRelease> {
+    let out: Vec<WhatsNewRelease> = []
+    for e in chosen {
+        let body = if std.text.trim(e.body).len() == 0 {
+            std.text.trim(e.summary)
+        } else {
+            whats_new_filter_platform_body(e.body, platform)
+        }
+        if body.len() > 0 {
+            out.push(WhatsNewRelease {
+                version: e.version.clone(),
+                date: e.date.clone(),
+                body,
+            })
+        }
+    }
+    out
+}
+
+/// Fallback message when What's New has no release notes to show for `platform`.
+priv fn whats_new_empty_message(had_chosen: bool, current: str, platform: Platform) -> str {
+    if !had_chosen {
+        return "No offline release notes are included for $current.\n\nPress Return to view release notes on GitHub."
+    }
+    let name = wn_platform_name(platform)
+    "No changes for $name in $current.\n\nPress Return to view full release notes on GitHub."
+}
+
+/// True when each kept release should render its own version header: either multiple releases are
+/// shown, or an upgrade's sole remaining release differs from `current` (e.g. upgrading A -> C
+/// where C only changed another OS, so the top bar says "What's New in C" above B's notes).
+priv fn whats_new_show_headers(releases: Vec<WhatsNewRelease>, from_ver: str, current: str) -> bool {
+    releases.len() > 1 || (releases.len() == 1 && from_ver.len() > 0 && releases[0].version != current)
+}
+
+/// Assemble a plain Markdown document for the selected What's New releases.
+/// Uses `summary` only when an entry has no original body; entries whose entire body targets
+/// other platforms are skipped so no other-OS summary or dangling heading/divider is shown.
+priv fn whats_new_build_markdown(entries: Vec<ChangelogEntry>, from_ver: str, current: str, platform: Platform) -> str {
+    let chosen = whats_new_select_entries(entries, from_ver, current)
+    let kept = whats_new_filter_releases(chosen, platform)
+    if kept.len() == 0 {
+        return whats_new_empty_message(chosen.len() > 0, current, platform)
+    }
+    let show_headers = whats_new_show_headers(kept, from_ver, current)
+    let out = std.bytes.Bytes.with_capacity(8192)
+    for i: u64 in 0..kept.len() {
+        let r = kept[i]
+        if i > 0 { out.push_str("\n\n---\n\n") }
+        if show_headers {
+            out.push_str("# v${r.version}")
+            if r.date.len() > 0 {
+                let date = whats_new_format_date(r.date)
+                out.push_str(" · $date")
+            }
+            out.push_str("\n\n")
+        }
+        out.push_str(r.body)
+    }
+    std.text.trim(bytes_into_str(out))
+}
+
+/// GitHub Releases URL for `version` (specific tag for shipped stable releases, index otherwise).
+priv fn whats_new_release_url(version: str) -> str {
+    if release_is_valid_semver(version) && (find_byte_at(version, '-', 0) is .None) && version != "0.1.0" {
+        "$WHATS_NEW_RELEASES_URL/tag/v$version"
+    } else {
+        WHATS_NEW_RELEASES_URL
+    }
+}
+
+/// Insert the dismissible upgrade notice at the top of empty Root's `Suggestions` section (after
+/// any contiguous `Pinned` rows so pin grouping and drag indices stay intact).
+priv fn inject_root_whats_new_row(mut rows: Vec<DisplayRow>, from_ver: str, current: str, query: str) {
+    if from_ver.len() == 0 || query.len() > 0 { return () }
+    let pos: u64 = 0
+    while pos < rows.len() && rows[pos].is_pinned { pos += 1 }
+    let row = DisplayRow {
+        kind: DisplayRowKind.Command,
+        title: "What's New in $current",
+        subtitle: "Updated from $from_ver",
+        kind_label: "Release Notes",
+        copy_text: "",
+        uri_key: WHATS_NEW_NOTICE_URI_KEY,
+        sf_symbol: WHATS_NEW_SYMBOL,
+        run_label: "Open",
+    }
+    let _ = rows.insert(pos, row) ?? ()
+}
+
+/// Contextual `⌘K` actions for the transient empty-Root upgrade notice row.
+priv fn build_whats_new_notice_actions(platform: Platform) -> Vec<RowAction> {
+    let dismiss_key = if platform.is_windows() { "" } else { "⌃⌫" }
+    [
+        act_make(RowActionKind.RunCommand, "View Release Notes", WHATS_NEW_SYMBOL, "↵"),
+        act_make(RowActionKind.DismissWhatsNew, "Dismiss", "xmark.circle", dismiss_key),
+    ]
+}
